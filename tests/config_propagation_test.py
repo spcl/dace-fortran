@@ -15,6 +15,8 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 
+from dace_fortran.bindings import FrozenSignature
+from dace_fortran.bindings.frozen_signature import get_frozen_signature
 from dace_fortran.config_propagation import ConfigPropagation, specialize_config, staged_copies
 
 N = dace.symbol("N")
@@ -280,16 +282,16 @@ def constant_sized_flag_sdfg() -> dace.SDFG:
     sdfg.add_array("res", ["K"], dace.int32)
     sdfg.add_array("flag", [1], dace.int32)
     sdfg.arg_names = ["res", "flag"]
-    sdfg.frontend_metadata = {"origin": "test"}
+    sdfg._frozen_signature = FrozenSignature(entry=sdfg.name, mangled="signature_kept", args=())
     write_by_branch(sdfg, "flag[0] == 1")
     return sdfg
 
 
-def test_root_keeps_argument_order_metadata_and_constants():
+def test_root_keeps_argument_order_signature_and_constants():
     with tempfile.TemporaryDirectory() as folder:
         root = ConfigPropagation({"flag": [0, 1]}, folder).apply_pass(constant_sized_flag_sdfg(), {})
         assert root.arg_names == ["res", "flag"]
-        assert root.frontend_metadata == {"origin": "test"}
+        assert get_frozen_signature(root) == FrozenSignature(entry="signature_kept", mangled="signature_kept", args=())
         assert "K" in root.constants_prop
 
         res = np.zeros(4, dtype=np.int32)

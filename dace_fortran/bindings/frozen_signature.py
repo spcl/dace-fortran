@@ -9,13 +9,15 @@ invalidate a generated wrapper.
 
 Drift gate lives in ``build_fortran_library``: before emit/link it calls
 ``fs.verify_against(sdfg)``, raising ``SignatureDriftError`` on
-divergence.  dace-core contributes only the opaque ``SDFG.frontend_metadata``
-dict this rides in and never reads it -- the contract is dace-fortran-only.
+divergence.  Saving an SDFG also writes a ``.signature.json`` sidecar,
+which loading restores; the contract is dace-fortran-only.
 """
 
 from __future__ import annotations
 
 import json
+import os
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -256,13 +258,11 @@ class FrozenSignature:
 
 # ----- On-SDFG storage ----------------------------------------------------
 #
-# The snapshot lives inside ``sdfg.frontend_metadata``, a dace Property, so it
-# survives ``sdfg.save()`` / ``SDFG.from_file()``.  It is still reached through
-# the historical ``sdfg._frozen_signature`` name, installed below as a
-# descriptor on ``SDFG``; before this it was a plain Python attribute, which
-# every serialization round-trip silently dropped.
+# The snapshot lives in a sidecar next to the saved SDFG, so dace-core needs no
+# frontend metadata. The in-memory object is reached through the historical
+# ``sdfg._frozen_signature`` descriptor installed below.
 
-SDFG_METADATA_KEY = "frozen_signature"
+SDFG_SIDECAR_SUFFIX = ".signature.json"
 _CACHE_ATTR = "_frozen_signature_cache"
 
 # Argument kinds an optimization pass is allowed to delete; see :func:`refreeze`.
@@ -270,48 +270,77 @@ _MAY_SHRINK = frozenset({FrozenArgKind.SCALAR, FrozenArgKind.SYMBOL})
 
 
 def get_frozen_signature(sdfg: SDFG) -> FrozenSignature | None:
-    """Deserialise the snapshot stored on ``sdfg``; None if it carries none."""
-    raw = _metadata(sdfg).get(SDFG_METADATA_KEY)
-    if raw is None:
-        return None
-    # Hand back the same object while the stored dict is untouched, so repeated
-    # reads don't rebuild several hundred FrozenArgs apiece.
+    """Return the snapshot attached to ``sdfg``; None if it carries none."""
     cached = vars(sdfg).get(_CACHE_ATTR)
-    if cached is not None and cached[0] is raw:
-        return cached[1]
-    frozen = FrozenSignature.from_dict(raw)
-    vars(sdfg)[_CACHE_ATTR] = (raw, frozen)
-    return frozen
-
-
-def _metadata(sdfg: SDFG) -> dict[str, Any]:
-    """The SDFG's mutable ``frontend_metadata`` dict (dace's property is annotated as a read-only mapping)."""
-    return cast(dict[str, Any], sdfg.frontend_metadata)
+    return None if cached is None else cached[1]
 
 
 def attach_to_sdfg(sdfg: SDFG, frozen: FrozenSignature | None) -> None:
     """Store ``frozen`` on ``sdfg`` in serialized form; None clears it."""
     if frozen is None:
-        _metadata(sdfg).pop(SDFG_METADATA_KEY, None)
         vars(sdfg).pop(_CACHE_ATTR, None)
         return
     raw = frozen.to_dict()
-    _metadata(sdfg)[SDFG_METADATA_KEY] = raw
     vars(sdfg)[_CACHE_ATTR] = (raw, frozen)
 
 
+def sidecar_path(filename: str) -> str:
+    return os.path.expanduser(filename) + SDFG_SIDECAR_SUFFIX
+
+
 def _install_sdfg_accessor() -> None:
-    """Make ``sdfg._frozen_signature`` a view onto ``sdfg.frontend_metadata``."""
+    """Install the snapshot descriptor and its SDFG save/load persistence."""
     from dace.sdfg import SDFG
 
     if isinstance(SDFG.__dict__.get("_frozen_signature"), property):
         return
-    if "frontend_metadata" not in cast(Any, SDFG).__properties__:  # set by dace's make_properties
-        raise RuntimeError(
-            "this dace has no SDFG.frontend_metadata property, so a frozen "
-            "signature could not survive save/load; update dace"
+
+    original_save = SDFG.save
+    original_from_file = SDFG.from_file
+
+    def save_with_signature(
+        self: SDFG,
+        filename: str,
+        use_pickle=False,
+        hash=None,  # noqa: A002 - keep SDFG.save's public signature
+        exception=None,
+        compress=False,
+        readable=False,
+        include_transformation_history=False,
+    ) -> str | None:
+        result = original_save(
+            self,
+            filename,
+            use_pickle=use_pickle,
+            hash=hash,
+            exception=exception,
+            compress=compress,
+            readable=readable,
+            include_transformation_history=include_transformation_history,
         )
-    cast(Any, SDFG)._frozen_signature = property(get_frozen_signature, attach_to_sdfg)  # installed accessor
+        path = sidecar_path(filename)
+        frozen = get_frozen_signature(self)
+        if frozen is None:
+            with suppress(FileNotFoundError):
+                os.remove(path)
+        else:
+            with open(path, "w", encoding="utf-8") as sidecar:
+                json.dump(frozen.to_dict(), sidecar)
+        return result
+
+    def from_file_with_signature(filename: str) -> SDFG:
+        sdfg = original_from_file(filename)
+        try:
+            with open(sidecar_path(filename), encoding="utf-8") as sidecar:
+                frozen = FrozenSignature.from_dict(json.load(sidecar))
+        except FileNotFoundError:
+            return sdfg
+        attach_to_sdfg(sdfg, frozen)
+        return sdfg
+
+    cast(Any, SDFG)._frozen_signature = property(get_frozen_signature, attach_to_sdfg)
+    cast(Any, SDFG).save = save_with_signature
+    cast(Any, SDFG).from_file = staticmethod(from_file_with_signature)
 
 
 _install_sdfg_accessor()

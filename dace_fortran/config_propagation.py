@@ -21,6 +21,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 
+from dace_fortran.bindings.frozen_signature import attach_to_sdfg, get_frozen_signature
 from dace_fortran.dace_types import connectors
 from dace_fortran.specialize import nested_bindings, specialize_scalars, specialize_symbols
 
@@ -177,7 +178,7 @@ class ConfigPropagation(ppl.Pass):
         root = SDFG(sdfg.name)
         root.arg_names = list(sdfg.arg_names)
         root.constants_prop = copy.deepcopy(sdfg.constants_prop)
-        root.frontend_metadata = copy.deepcopy(sdfg.frontend_metadata)
+        attach_to_sdfg(root, copy.deepcopy(get_frozen_signature(sdfg)))
         for name, desc in sdfg.arrays.items():
             if not desc.transient:
                 root.add_datadesc(name, copy.deepcopy(desc))

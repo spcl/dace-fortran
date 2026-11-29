@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FrozenSignature`` self-contained tests -- JSON round-trip, drift detection.
 No HLFIR pipeline or flang-new needed; exercises binding-side plumbing in isolation.
 """
@@ -96,10 +98,10 @@ def test_json_roundtrip(tmp_path: Path):
 
 
 def test_signature_survives_sdfg_roundtrip(tmp_path: Path):
-    """The snapshot rides along in the SDFG file and comes back byte-for-byte identical.
+    """The sidecar restores the snapshot byte-for-byte identically.
 
-    It used to be a plain Python attribute, which save/load silently dropped -- leaving the
-    binding emitter with nothing to emit against unless the frontend ran in the same process.
+    A plain Python attribute would be lost on save/load, leaving the binding emitter
+    with nothing to emit against unless the frontend ran in the same process.
     """
     sdfg = dace.SDFG("compute")
     sdfg.add_symbol("m", dace.int64)
@@ -114,12 +116,11 @@ def test_signature_survives_sdfg_roundtrip(tmp_path: Path):
     loaded = dace.SDFG.from_file(str(path))
 
     assert loaded._frozen_signature == fs
-    assert loaded.frontend_metadata["frozen_signature"] == fs.to_dict()
+    assert Path(str(path) + ".signature.json").is_file()
 
 
 def test_signature_absent_on_a_plain_sdfg():
     assert dace.SDFG("plain")._frozen_signature is None
-    assert dace.SDFG("plain").frontend_metadata == {}
 
 
 def test_refreeze_drops_specialized_scalar_and_symbol():
