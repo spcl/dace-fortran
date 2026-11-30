@@ -1,6 +1,19 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Changelog
 
 All notable changes to dace-fortran 1.x, the line on DaCe's FaCe branch.
+
+## 1.4.1 (2026-11-30)
+
+Pins DaCe FaCe 575ca204ec.
+
+### Fixes
+- Plain DaCe can load and reserialize SDFGs with unused frozen-signature metadata; binding signatures are available
+  when dace-fortran is imported.
+- `EXPONENT` uses DaCe's `frexp` wrapper.
+- Generated interfaces no longer inherit scoped-name collisions from a previously built kernel.
 
 ## 1.4.0
 

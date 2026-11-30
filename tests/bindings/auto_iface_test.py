@@ -1,3 +1,6 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Auto-derived ``OriginalInterface`` correctness.
 
 ``SDFGBuilder.build`` snapshots the entry's pre-flatten dummy list onto
@@ -24,6 +27,56 @@ from tests._util import build_sdfg
 def _auto(src: str, tmp_path: Path, name: str, entry: str) -> OriginalInterface:
     sdfg = build_sdfg(src, tmp_path / "sdfg", name=name, entry=entry).build()
     return build_auto_interface(sdfg._fortran_interface_raw, name)
+
+
+def test_auto_iface_ignores_previous_build_collisions(tmp_path):
+    """An earlier build's inlined-name collisions must not rename the next caller ABI."""
+    first_src = """
+module first_mod
+contains
+subroutine callee(vc, xk, deexx, n)
+  integer, intent(in) :: n
+  complex(8), intent(in) :: vc(n)
+  real(8), intent(in) :: xk(3)
+  complex(8), intent(inout) :: deexx(n)
+  deexx = deexx + vc * xk(1)
+end subroutine
+
+subroutine first(out, n)
+  integer, intent(in) :: n
+  real(8), intent(out) :: out(n)
+  complex(8), allocatable :: vc(:, :), deexx(:, :), other(:, :)
+  real(8) :: xk(3), other_xk(3)
+  integer :: j
+  allocate(vc(n, 2), deexx(n, 2), other(n, 2))
+  vc = 1
+  deexx = 2
+  other = 3
+  xk = 4
+  other_xk = 5
+  do j = 1, 2
+    call callee(other(:, j), other_xk, other(:, j), n)
+    out = out + real(vc(:, j) + deexx(:, j) + other(:, j)) + xk(1)
+  end do
+end subroutine
+end module
+"""
+    _auto(first_src, tmp_path / "first", "first", "first_mod::first")
+
+    second_src = """
+module second_mod
+contains
+subroutine second(vc, xk, deexx, n)
+  integer, intent(in) :: n
+  complex(8), intent(in) :: vc(n)
+  real(8), intent(in) :: xk(3)
+  complex(8), intent(inout) :: deexx(n)
+  deexx = deexx + vc * xk(1)
+end subroutine
+end module
+"""
+    auto = _auto(second_src, tmp_path / "second", "second", "second_mod::second")
+    assert [arg.name for arg in auto.args] == ["vc", "xk", "deexx", "n"]
 
 
 def test_auto_iface_flat_matches_handwritten(tmp_path):

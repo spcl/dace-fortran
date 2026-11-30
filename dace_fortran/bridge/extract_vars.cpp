@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // extract_vars.cpp  --  Collect and classify every hlfir.declare.
 // ============================================================================
@@ -4696,6 +4698,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
 }
 
 FortranInterfaceInfo extractFortranInterface(mlir::ModuleOp module, const std::string& entry) {
+  // The source-level interface must not inherit collision overrides from a previously extracted module.
+  clearManglingOverrides();
   FortranInterfaceInfo out;
 
   // Locate the entry function: by mangled name, else the single public one.
