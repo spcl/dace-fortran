@@ -1,6 +1,14 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Changelog
 
 All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release.
+
+## 2.0.0a3 (2026-12-01)
+
+### Fixes
+- Generated interfaces no longer inherit scoped-name collisions from a previously built kernel.
 
 ## 2.0.0a2
 
