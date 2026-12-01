@@ -4736,6 +4736,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
 }
 
 FortranInterfaceInfo extractFortranInterface(mlir::ModuleOp module, const std::string& entry) {
+  // The source-level interface must not inherit collision overrides from a previously extracted module.
+  clearManglingOverrides();
   FortranInterfaceInfo out;
 
   // Locate the entry function: by mangled name, else the single public one.
