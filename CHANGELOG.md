@@ -5,7 +5,7 @@
 
 All notable changes to dace-fortran 1.x, the line on DaCe's FaCe branch.
 
-## 1.4.1 (2026-11-30)
+## 1.4.1 (2026-12-01)
 
 Pins DaCe FaCe 575ca204ec.
 
