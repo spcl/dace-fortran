@@ -5,6 +5,14 @@
 
 All notable changes to dace-fortran 1.x, the line on DaCe's FaCe branch.
 
+## 1.4.3 (2026-12-03)
+
+Pins DaCe FaCe 575ca204ec, as 1.4.2.
+
+### Fixes
+- An in-place FFT on an array section (QE vexx's `invfft` on one wave column) reads and writes one View, so the
+  transform stays in place on that section instead of writing a second container.
+
 ## 1.4.2 (2026-12-03)
 
 Pins DaCe FaCe 575ca204ec, as 1.4.1.
