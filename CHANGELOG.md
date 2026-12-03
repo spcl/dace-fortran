@@ -5,6 +5,12 @@
 
 All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release.
 
+## 2.0.0a5 (2026-12-03)
+
+### Fixes
+- An in-place FFT on an array section (QE vexx's `invfft` on one wave column) reads and writes one View, so the
+  transform stays in place on that section instead of writing a second container.
+
 ## 2.0.0a4 (2026-12-03)
 
 The tag `v2.0.0a4` points at `122e4b6`, one commit before the version bump, so its source still reports 2.0.0a3.
