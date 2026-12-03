@@ -5,6 +5,11 @@
 
 All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release.
 
+## 2.0.0a4 (2026-12-03)
+
+### Fixes
+- A Fortran integer division assigned to a symbol truncates (QE newdxx's `numblock = (ngms + 255) / 256` reached the interstate edge as true division).
+
 ## 2.0.0a3 (2026-12-01)
 
 ### Fixes
