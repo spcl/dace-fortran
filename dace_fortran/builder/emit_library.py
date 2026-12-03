@@ -1757,7 +1757,10 @@ def emit_fft(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowReg
     # A section buffer (QE ``invfft('Wave', temppsic_d(:, ii), dfftt)``) transforms only that section: the node reads
     # and writes a View of it, so its expansion sees the section's extent and not the whole array.
     in_section = fft_section_view(ctx, state, in_arr, sections[0], is_read=True) if sections[0] else None
-    out_section = fft_section_view(ctx, state, out_arr, sections[1], is_read=False) if sections[1] else None
+    # An in-place call on one section reads and writes one View, so the transform stays in place on that section.
+    in_place = (out_arr, sections[1]) == (n.call_args[0], sections[0])
+    reuse = in_section.data if in_section is not None and in_place else None
+    out_section = fft_section_view(ctx, state, out_arr, sections[1], is_read=False, view=reuse) if sections[1] else None
     if in_section:
         in_arr = in_section.data
     if out_section:
@@ -1818,9 +1821,12 @@ def emit_fft(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowReg
         ensure_view_writeback_link(builder, state, out_node, out_arr)
 
 
-def fft_section_view(ctx: Ctx, state: SDFGState, base: str, subset: str, is_read: bool) -> AccessNode:
-    """A fresh View of ``base[subset]`` linked to a fresh ``base`` access node (base -> view for a read, view -> base
-    for a write); the dims the subset indexes with a scalar drop out of the view's shape."""
+def fft_section_view(
+    ctx: Ctx, state: SDFGState, base: str, subset: str, is_read: bool, view: str | None = None
+) -> AccessNode:
+    """An access node of a View of ``base[subset]`` linked to a fresh ``base`` access node (base -> view for a read,
+    view -> base for a write); the dims the subset indexes with a scalar drop out of the view's shape. ``view`` names
+    an existing View of the same section to reuse; without it a fresh View is added."""
     from dace import subsets
 
     desc = ctx.sdfg.arrays[base]
@@ -1830,14 +1836,15 @@ def fft_section_view(ctx: Ctx, state: SDFGState, base: str, subset: str, is_read
     subset = ", ".join(parts)
     section = subsets.Range.from_string(subset)
     kept = [dim for dim, part in enumerate(parts) if ":" in part]
-    view, _ = ctx.sdfg.add_view(
-        f"{base}_section",
-        [section.size()[dim] for dim in kept],
-        desc.dtype,
-        storage=desc.storage,
-        strides=[desc.strides[dim] * section.ranges[dim][2] for dim in kept],
-        find_new_name=True,
-    )
+    if view is None:
+        view, _ = ctx.sdfg.add_view(
+            f"{base}_section",
+            [section.size()[dim] for dim in kept],
+            desc.dtype,
+            storage=desc.storage,
+            strides=[desc.strides[dim] * section.ranges[dim][2] for dim in kept],
+            find_new_name=True,
+        )
     view_node = state.add_access(view)
     if is_read:
         state.add_edge(state.add_read(base), None, view_node, "views", Memlet(f"{base}[{subset}]"))

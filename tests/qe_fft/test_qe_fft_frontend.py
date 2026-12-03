@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Frontend-recognition tests for QE fwfft/invfft call sites: each ``run_<dir>`` entry of qe_fft_probe.f90 must lower to a single FFT (forward) or IFFT (backward) library node.
 
 3-D-grid extraction from QE's fft_type_descriptor is out of scope -- only recognition + lowering is pinned here.
@@ -14,7 +16,7 @@ _SECTION_SRC = _HERE / "qe_fft_section_probe.f90"
 
 def _build_and_assert(entry: str, expected_node: str, tmp_path):
     src = _SRC.read_text()
-    name = entry.split("::")[-1]
+    name = entry.rsplit("::", maxsplit=1)[-1]
     sdfg = dace_fortran.build_sdfg(src, out_dir=str(tmp_path / name), entry=entry, name=name)
     sdfg.validate()
     classes = {type(n).__name__ for s in sdfg.states() for n in s.nodes()}
@@ -72,6 +74,23 @@ def test_qe_fwfft_on_allocatable_section_transforms_that_column(tmp_path):
     np.testing.assert_allclose(f, want, rtol=1e-12, atol=1e-12)
 
 
+def test_qe_fft_on_a_section_stays_in_place(tmp_path):
+    """An in-place ``invfft_y(..., f(:, j), ...)`` reads and writes one View of the section; two Views became two
+    containers after view removal and the transform was no longer in place (QE vexx, dace-fortran b7016cd)."""
+    sdfg = dace_fortran.build_sdfg(
+        _SECTION_SRC.read_text(),
+        out_dir=str(tmp_path / "in_place"),
+        entry="qe_fft_section_probe::run_invfft_columns",
+        name="run_invfft_columns",
+    )
+    ffts = [(n, s) for n, s in sdfg.all_nodes_recursive() if type(n).__name__ in ("FFT", "IFFT")]
+    assert ffts
+    for node, state in ffts:
+        (source,) = {e.data.data for e in state.in_edges(node)}
+        (target,) = {e.data.data for e in state.out_edges(node)}
+        assert source == target, f"{node.label}: {source} -> {target}"
+
+
 def test_qe_fwfft_on_remapped_pointer_transforms_its_flat_extent(tmp_path):
     """``p(1:n*jc) => f(:, 2:1+jc); fwfft_y(..., p, ...)`` with a run-time ``jc`` (QE vexx ``prhoc_d``): one flat
     transform over the n*jc elements of columns 2..1+jc; column 1 is untouched."""
@@ -90,6 +109,7 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp))
     for test in (
+        test_qe_fft_on_a_section_stays_in_place,
         test_qe_invfft_on_columns_transforms_each_column,
         test_qe_fwfft_on_rows_transforms_each_strided_row,
         test_qe_fwfft_on_allocatable_section_transforms_that_column,
