@@ -5,6 +5,14 @@
 
 All notable changes to dace-fortran 1.x, the line on DaCe's FaCe branch.
 
+## 1.4.2 (2026-12-03)
+
+Pins DaCe FaCe 575ca204ec, as 1.4.1.
+
+### Fixes
+- A Fortran integer division assigned to a symbol truncates (QE newdxx's `numblock = (ngms + 255) / 256` reached the
+  interstate edge as true division).
+
 ## 1.4.1 (2026-12-01)
 
 Pins DaCe FaCe 575ca204ec.
