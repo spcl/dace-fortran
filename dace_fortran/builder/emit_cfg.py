@@ -10,6 +10,7 @@ stitches states and regions together.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import Counter
 from collections.abc import Collection, Sequence
@@ -44,6 +45,42 @@ if TYPE_CHECKING:
     from dace_fortran.builder import SDFGBuilder
 
 _DACE_CAST_RE = re.compile(r"dace\.(?:int32|int64|float32|float64)\(")
+
+
+def truncate_integer_divisions(expr: str, integers: Collection[str]) -> str:
+    """``expr`` with every ``a / b`` between integer operands (names in ``integers``, integer literals and their
+    ``+ - *``) spelled as Fortran's truncating division, ``int_floor(a - FtnMod(a, b), b)``. A symbol assignment's
+    right-hand side comes in tasklet form, where ``/`` is C++'s truncation; DaCe reads ``/`` in a symbolic
+    expression as true division (QE newdxx's ``numblock = (ngms + 255) / 256``). Any other ``/`` stays."""
+    if "/" not in expr:
+        return expr
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return expr
+
+    def integral(node: ast.expr) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, int) and not isinstance(node.value, bool)
+        if isinstance(node, ast.Name):
+            return node.id in integers
+        if isinstance(node, ast.UnaryOp):
+            return isinstance(node.op, (ast.USub, ast.UAdd)) and integral(node.operand)
+        if isinstance(node, ast.BinOp):
+            return isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)) and integral(node.left) and integral(node.right)
+        if isinstance(node, ast.Call):  # a division rewritten below
+            return isinstance(node.func, ast.Name) and node.func.id == "int_floor"
+        return False
+
+    class Truncate(ast.NodeTransformer):
+        def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+            self.generic_visit(node)
+            if not (isinstance(node.op, ast.Div) and integral(node.left) and integral(node.right)):
+                return node
+            a, b = ast.unparse(node.left), ast.unparse(node.right)
+            return ast.parse(f"int_floor(({a}) - FtnMod({a}, {b}), {b})", mode="eval").body
+
+    return ast.unparse(Truncate().visit(tree))
 
 
 def _strip_dace_casts(expr: str) -> str:
@@ -210,6 +247,7 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         indirect_syms = mint_indirect_syms(builder, ctx, region, n)
         rhs = array_read_to_dace_expr(builder, n, ctx.iter_map, ctx.sdfg, indirect_syms)
         rhs = _strip_dace_casts(rhs)
+        rhs = truncate_integer_divisions(rhs, builder.symbols)
         # No-op symbol self-assignment (``x = x``): an inlined callee dummy
         # bound to an actual that flattens to the SAME symbol name -- e.g. the
         # nested block-loop inline ``grad_fd_norm_oce_3d_onblock(.., blockno)``
@@ -726,7 +764,7 @@ def emit_loop(
     # LoopRegion's init / cond hit the correct element.
     bound = _fortran_subs_to_dace(n.loop_bound, builder)
     lower_expr = _fortran_subs_to_dace(n.loop_lower_expr, builder) if n.loop_lower_expr else ""
-    lower = lower_expr if lower_expr else (n.loop_lower if n.loop_lower >= 0 else 1)
+    lower = lower_expr or (n.loop_lower if n.loop_lower >= 0 else 1)
 
     # Hoist non-trivial bounds onto pre-LoopRegion symbols so the
     # LoopRegion's init / cond carry only symbol names -- the bridge
