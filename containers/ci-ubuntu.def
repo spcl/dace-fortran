@@ -1,0 +1,36 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The CI toolchain (.github/actions/setup) as an Apptainer image, for clusters without apt: Ubuntu 24.04, LLVM/MLIR/flang
+# from apt.llvm.org, gfortran, OpenMPI, NetCDF, HDF5, libfyaml, LAPACK, and uv. Build: apptainer build ci-ubuntu.sif
+# containers/ci-ubuntu.def  (LLVM major: --build-arg LLVM=23). The repository's uv environment is created at run time.
+Bootstrap: docker
+From: ubuntu:24.04
+
+%arguments
+    LLVM=22
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates curl wget gnupg software-properties-common git
+    wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key > /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+    add-apt-repository -y "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-{{ LLVM }} main"
+    apt-get update
+    V={{ LLVM }}
+    apt-get install -y --no-install-recommends \
+        llvm-$V-dev libmlir-$V-dev mlir-$V-tools libflang-$V-dev flang-$V clang-$V clang-tidy-$V \
+        build-essential cmake ninja-build meson libtool gfortran libgomp1 libopenmpi-dev openmpi-bin \
+        libnetcdff-dev libnetcdf-dev libhdf5-dev libfftw3-dev libfyaml-dev libxml2-dev liblapack-dev libblas-dev \
+        pkg-config perl bear autoconf automake m4 rsync zlib1g-dev cppcheck valgrind python3 python3-dev
+    ln -sf /usr/lib/llvm-$V/bin/clang-tidy /usr/local/bin/clang-tidy
+    ln -sf /usr/lib/llvm-$V/bin/flang-$V /usr/local/bin/flang-new-$V
+    ln -sf "$(command -v mpifort)" /usr/local/bin/mpif90
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+    rm -rf /var/lib/apt/lists/*
+
+%environment
+    export PATH=/usr/lib/llvm-{{ LLVM }}/bin:$PATH
+    export LANG=C.UTF-8
