@@ -177,7 +177,7 @@ def _icon_mod_dirs(icon_build: Path) -> list:
     return sorted({p.parent.resolve() for p in icon_build.rglob("*.mod")})
 
 
-def _render_icon_wrapper() -> str:
+def render_icon_wrapper() -> str:
     """Render a Fortran wrapper ``solve_nh_dace_icon`` that forwards to the
     SDFG-generated ``solve_nh_dace`` inside ``solve_nh_dace_bindings``.
 
@@ -194,7 +194,7 @@ def _render_icon_wrapper() -> str:
         "                                  l_init, l_recompute, lsave_mflx, &",
         "                                  lprep_adv, lclean_mflx, &",
         "                                  idyn_timestep, jstep, dtime, lacc)",
-        "  USE iso_c_binding,     ONLY: c_int, c_double, c_bool",
+        "  USE iso_c_binding,     ONLY: c_int, c_double",
         "  USE solve_nh_dace_bindings, ONLY: solve_nh_dace",
         "  USE mo_model_domain,   ONLY: t_patch",
         "  USE mo_intp_data_strc, ONLY: t_int_state",
@@ -205,15 +205,15 @@ def _render_icon_wrapper() -> str:
         "  TYPE(t_patch),       TARGET, INTENT(INOUT) :: p_patch",
         "  TYPE(t_prepare_adv), TARGET, INTENT(INOUT) :: prep_adv",
         "  INTEGER(c_int),              INTENT(IN)    :: nnow, nnew",
-        "  LOGICAL(c_bool),             INTENT(IN)    :: l_init",
-        "  LOGICAL(c_bool),             INTENT(IN)    :: l_recompute",
-        "  LOGICAL(c_bool),             INTENT(IN)    :: lsave_mflx",
-        "  LOGICAL(c_bool),             INTENT(IN)    :: lprep_adv",
-        "  LOGICAL(c_bool),             INTENT(IN)    :: lclean_mflx",
+        "  LOGICAL,                     INTENT(IN)    :: l_init",
+        "  LOGICAL,                     INTENT(IN)    :: l_recompute",
+        "  LOGICAL,                     INTENT(IN)    :: lsave_mflx",
+        "  LOGICAL,                     INTENT(IN)    :: lprep_adv",
+        "  LOGICAL,                     INTENT(IN)    :: lclean_mflx",
         "  INTEGER(c_int),              INTENT(IN)    :: idyn_timestep",
         "  INTEGER(c_int),              INTENT(IN)    :: jstep",
         "  REAL(c_double),              INTENT(IN)    :: dtime",
-        "  LOGICAL(c_bool),             INTENT(IN)    :: lacc",
+        "  LOGICAL,                     INTENT(IN)    :: lacc",
         "  CALL solve_nh_dace(p_nh, p_patch, p_int, prep_adv, &",
         "                   nnow, nnew, &",
         "                   l_init, l_recompute, lsave_mflx, &",
@@ -328,7 +328,7 @@ def build_solve_nh_binding(
         iface = build_auto_interface(sdfg._fortran_interface_raw, "solve_nh")
         plan = FlattenPlan.from_dict(sdfg._flatten_plan_raw or {})
 
-        wrapper_f90.write_text(_render_icon_wrapper())
+        wrapper_f90.write_text(render_icon_wrapper())
         icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build))
 
         lib = build_fortran_library(
