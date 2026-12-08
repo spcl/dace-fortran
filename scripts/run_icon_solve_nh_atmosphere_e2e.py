@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end integration: DaCe-backed ``solve_nh`` inside a real ICON atmosphere run.
 
 Workflow (mirrors ``run_icon_e2e.sh`` for velocity, adapted to ``solve_nh``):
@@ -33,6 +35,7 @@ from pathlib import Path
 import netCDF4
 import numpy as np
 
+from tests.icon.full import _icon_binding_access
 from tests.icon.full._icon_solve_nh_patch import write_patched_solve_nh
 
 _HERE = Path(__file__).resolve().parent
@@ -345,6 +348,9 @@ def main() -> int:
     solve_nh_bak = solve_nh_f90.with_suffix(".f90.bak")
 
     try:
+        # 0. Make the state the binding reads public (no result changes), in both builds.
+        _icon_binding_access.apply(icon_src)
+
         # 1. Stock ICON build (also produces the .mod files the DaCe binding needs).
         if not args.skip_stock:
             _build_icon(
@@ -439,6 +445,7 @@ def main() -> int:
         return 0
     finally:
         # Restore the pristine source so the shared tree is not left patched.
+        _icon_binding_access.restore(icon_src)
         if solve_nh_bak.is_file():
             shutil.copy2(solve_nh_bak, solve_nh_f90)
             print("[main] restored pristine mo_solve_nonhydro.f90", flush=True)

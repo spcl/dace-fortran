@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Container, Sequence
+from collections.abc import Collection, Container, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -984,11 +984,51 @@ def build_finalize(iface: OriginalInterface) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: A downcast: the struct-member path the kernel reads through (``p_patch%comm_pat_c``) and the module and concrete
+#: type its components belong to (``mo_communication_orig``, ``t_comm_pattern_orig``).
+Downcasts = Mapping[str, tuple[str, str]]
+
+
+def downcast_local(path: str) -> str:
+    return "dc__" + path.replace("%", "_")
+
+
+def apply_downcasts(entry: str, head: str, body: str, downcasts: Downcasts) -> tuple[str, str]:
+    """``head`` and ``body`` reading every component under a downcast path through a pointer of the concrete type.
+
+    The kernel was built against a declaration where the member has the concrete type; the host declares it
+    polymorphic (``CLASS(t_comm_pattern), POINTER``), which has no such components. The wrapper binds a pointer of the
+    concrete type once, by SELECT TYPE, and stops with a message when the dynamic type is another one."""
+    binds = []
+    for path, (_, type_name) in sorted(downcasts.items()):
+        local = downcast_local(path)
+        component = re.compile(re.escape(path) + r"%", re.IGNORECASE)
+        head, body = component.sub(f"{local}%", head), component.sub(f"{local}%", body)
+        head += f"\n    type({type_name}), pointer :: {local}\n"
+        binds.append(
+            f"""    {local} => null()
+    if (associated({path})) then
+      select type (dc__selector => {path})
+      type is ({type_name})
+        {local} => dc__selector
+      class default
+        error stop "{entry}_dace: {path} is not {type_name}"
+      end select
+    end if
+"""
+        )
+    return head, "".join(binds) + body
+
+
 def assemble_module(
-    iface: OriginalInterface, frozen: FrozenSignature, blocks: dict, plan: FlattenPlan | None = None
+    iface: OriginalInterface,
+    frozen: FrozenSignature,
+    blocks: dict,
+    plan: FlattenPlan | None = None,
+    downcasts: Downcasts | None = None,
 ) -> str:
     """Stitch the rendered blocks into the complete Fortran module
-    (template: templates/module.f90.in)."""
+    (template: templates/module.f90.in). ``downcasts``: see :func:`apply_downcasts`."""
     use_lines = [f"  use {mod}, only: {', '.join(syms)}" for mod, syms in sorted(iface.used_modules.items())]
     # Module-sourced free symbols: import each member under a <sym>__mod alias so
     # it doesn't clash with the wrapper's own local <sym>. Group by module.
@@ -1006,8 +1046,13 @@ def assemble_module(
             aos_by_mod.setdefault(a.aos_origin_mod, set()).add(a.aos_origin_struct)
     for mod, structs in sorted(aos_by_mod.items()):
         use_lines.append(f"  use {mod}, only: {', '.join(sorted(structs))}")
+    for mod, type_name in sorted(set((downcasts or {}).values())):
+        use_lines.append(f"  use {mod}, only: {type_name}")
     use_statements = "\n".join(use_lines)
-    wrapper_body = blocks["wrapper_head"] + "\n" + blocks["wrapper_body"] + "\n" + blocks["wrapper_tail"]
+    head, rest = blocks["wrapper_head"], blocks["wrapper_body"] + "\n" + blocks["wrapper_tail"]
+    if downcasts:
+        head, rest = apply_downcasts(iface.entry, head, rest, downcasts)
+    wrapper_body = head + "\n" + rest
     module_src = _load("module.f90.in").format(
         entry=iface.entry,
         schema_version=frozen.schema_version,

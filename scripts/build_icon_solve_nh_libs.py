@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone driver: build the DaCe-backed ``libsolve_nh.so``
 (and ICON-side wrapper) that a patched ICON atmosphere model links against.
 
@@ -35,7 +37,6 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
 from pathlib import Path
 
 import dace
@@ -45,7 +46,6 @@ from dace_fortran.bindings import FlattenPlan, build_fortran_library
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
 from tests._util import build_sdfg, have_flang
-from tests.icon._halo_modes import _MPI_STUB
 from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_WRAPPER_NAME
 from tests.icon.full.test_dycore_from_icon_source import (
     _ICON_DEFINES_FALLBACK,
@@ -256,66 +256,6 @@ def build_solve_nh_sdfg(icon_src: Path, icon_build: Path, sdfg_dir: Path):
 _SINGLE_TU = _DACE_FORTRAN / "tests" / "icon" / "atmosphere" / "solve_nonhydro_inlined_single_tu.f90"
 
 
-def _stage_single_tu_sources(sdfg_dir: Path) -> tuple[Path, Path]:
-    """Stage the single-TU source plus the MPI stub module it needs."""
-    print(f"[build_icon_solve_nh_libs] single-TU source: {_SINGLE_TU}", flush=True)
-    tu_src = _SINGLE_TU.read_text()
-    if "MODULE mo_mpi\n" not in tu_src:
-        raise ValueError("single-TU anchor MODULE mo_mpi not found; cannot inject USE mpi")
-    # The MPI stub module provides a single TYPE(*) interface for point-to-point
-    # calls, avoiding gfortran's dual-typed implicit-interface error.
-    use_mpi_tu = sdfg_dir / "solve_nonhydro_single_tu_usempi.f90"
-    use_mpi_tu.write_text(tu_src.replace("MODULE mo_mpi\n", "MODULE mo_mpi\n  use mpi\n", 1))
-    mpi_stub = sdfg_dir / "_mpi_stub.f90"
-    mpi_stub.write_text(_MPI_STUB)
-    return use_mpi_tu, mpi_stub
-
-
-def _compile_single_tu_objects(sdfg_dir: Path, fflags: Sequence[str]) -> tuple[Path, Path, Path]:
-    """Compile the single-TU source + MPI stub to objects in a private dir.
-
-    Keeping the objects out of the binding's ``out_dir`` prevents their stub
-    ``.mod`` files from shadowing ICON's real module files while the wrapper is
-    compiled.  The resulting objects are linked into ``libsolve_nh.so`` so the
-    wrapper's references to module scalar symbols (e.g.
-    ``__mo_mpi_MOD_process_is_mpi_parallel``) are satisfied from within the DSO
-    instead of relying on hidden symbols in ``libicon.a``.
-
-    Only ``mo_mpi`` is exposed through ``singletu_mods``; ICON's real
-    ``mo_mpi.mod`` keeps these scalar variables private, so the binding cannot
-    compile against it.  ``mo_sync`` and all other single-TU modules intentionally
-    shadow nothing: the binding compiles against the real ICON ``.mod`` files and
-    gets the correct ``t_patch``/``t_nh_state`` layouts, while the single-TU object
-    still provides the link-time symbols that the SDFG references.
-    """
-    use_mpi_tu, mpi_stub = _stage_single_tu_sources(sdfg_dir)
-    obj_dir = sdfg_dir / "singletu_objs"
-    mod_dir = sdfg_dir / "singletu_mods"
-    obj_dir.mkdir(parents=True, exist_ok=True)
-    mod_dir.mkdir(parents=True, exist_ok=True)
-
-    def _compile(src: Path, obj: Path) -> Path:
-        cmd = ["gfortran", "-c", "-fPIC", *fflags, "-fopenmp", f"-J{obj_dir}", str(src), "-o", str(obj)]
-        print(f"[build_icon_solve_nh_libs] {' '.join(cmd)}", flush=True)
-        subprocess.check_call(cmd, cwd=obj_dir)
-        return obj
-
-    mpi_stub_o = _compile(mpi_stub, obj_dir / "_mpi_stub.o")
-    tu_o = _compile(use_mpi_tu, obj_dir / "solve_nonhydro_single_tu.o")
-
-    # Only ``mo_mpi`` needs the stub interface for compilation; everything else
-    # must resolve to ICON's real module files so the struct layouts match.
-    for mod_name in ("mo_mpi.mod",):
-        src_mod = obj_dir / mod_name
-        dst_mod = mod_dir / mod_name
-        if src_mod.is_file():
-            shutil.copy2(src_mod, dst_mod)
-        else:
-            raise FileNotFoundError(f"single-TU build did not produce {src_mod}")
-
-    return mpi_stub_o, tu_o, mod_dir
-
-
 def build_solve_nh_sdfg_single_tu(sdfg_dir: Path):
     """Lower the pre-merged single-file ``solve_nonhydro`` checkpoint to an SDFG.
 
@@ -330,6 +270,14 @@ def build_solve_nh_sdfg_single_tu(sdfg_dir: Path):
     sdfg = build_sdfg(_SINGLE_TU.read_text(), out_dir=sdfg_dir / "sdfg", name="solve_nh", entry=_SOLVE_NH_ENTRY).build()
     sdfg.name = "solve_nh"
     return sdfg
+
+
+#: Patch members ICON declares ``CLASS(t_comm_pattern), POINTER``; the single-TU checkpoint the SDFG is built from
+#: declares their concrete type, whose components the inlined halo exchange reads.
+_POLYMORPHIC_MEMBERS = {
+    "p_patch%comm_pat_c": ("mo_communication_orig", "t_comm_pattern_orig"),
+    "p_patch%comm_pat_e": ("mo_communication_orig", "t_comm_pattern_orig"),
+}
 
 
 def build_solve_nh_binding(
@@ -363,20 +311,16 @@ def build_solve_nh_binding(
         if single_tu:
             sdfg = build_solve_nh_sdfg_single_tu(sdfg_dir)
             sdfg.build_folder = str(sdfg_dir / "dacecache")
-            # Compile the single-TU stub modules to objects in a private directory
-            # so their .mod files do NOT shadow ICON's real modules while the
-            # binding is compiled.  The objects are then linked into
-            # libsolve_nh.so to satisfy the wrapper's references to module scalar
-            # symbols that are hidden inside libicon.a.
-            mpi_stub_o, tu_o, singletu_mod_dir = _compile_single_tu_objects(sdfg_dir, fflags)
+            # The wrapper reads ICON's own module state (the e2e makes it public, see
+            # tests/icon/full/_icon_binding_access.py); no single-TU stub module or object
+            # enters the library, so every module symbol resolves to ICON's at link time.
             prelude_sources = [diff_f90]
-            extra_sources = [wrapper_f90, mpi_stub_o, tu_o]
+            extra_sources = [wrapper_f90]
             bind_c_shim = True
         else:
             sdfg = build_solve_nh_sdfg(icon_src.resolve(), icon_build.resolve(), sdfg_dir)
             sdfg.name = "solve_nh"
             sdfg.build_folder = str(sdfg_dir / "dacecache")
-            singletu_mod_dir = None
             prelude_sources = [diff_f90]
             extra_sources = [wrapper_f90]
             bind_c_shim = False
@@ -386,11 +330,6 @@ def build_solve_nh_binding(
 
         wrapper_f90.write_text(_render_icon_wrapper())
         icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build))
-        # Single-TU mo_mpi/mo_sync expose symbols the real modules keep private;
-        # put that include dir first so the wrapper sees them, while every other
-        # module resolves to ICON's real .mod files.
-        if singletu_mod_dir is not None:
-            icon_incs = (f"-I{singletu_mod_dir}", *icon_incs)
 
         lib = build_fortran_library(
             sdfg,
@@ -402,6 +341,7 @@ def build_solve_nh_binding(
             extra_sources=extra_sources,
             bind_c_shim=bind_c_shim,
             flags=(*fflags, *icon_incs),
+            downcasts=_POLYMORPHIC_MEMBERS,
         )
     finally:
         dace.Config.set("compiler", "cpu", "args", value=orig_cxx_args)
