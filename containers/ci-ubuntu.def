@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The CI toolchain (.github/actions/setup) as an Apptainer image, for clusters without apt: Ubuntu 24.04, LLVM/MLIR/flang
-# from apt.llvm.org, gfortran, OpenMPI, NetCDF, HDF5, libfyaml, LAPACK, and uv. Build: apptainer build ci-ubuntu.sif
-# containers/ci-ubuntu.def  (LLVM major: --build-arg LLVM=23). The repository's uv environment is created at run time.
+# from apt.llvm.org, gfortran, OpenMPI, NetCDF, HDF5, libfyaml, ecCodes (ICON --enable-grib2), LAPACK, and uv.
+# Build: apptainer build ci-ubuntu.sif containers/ci-ubuntu.def  (LLVM major: --build-arg LLVM=23). The repository's uv environment is created at run time.
 Bootstrap: docker
 From: ubuntu:24.04
 
@@ -23,7 +23,7 @@ From: ubuntu:24.04
     apt-get install -y --no-install-recommends \
         llvm-$V-dev libmlir-$V-dev mlir-$V-tools libflang-$V-dev flang-$V clang-$V clang-tidy-$V \
         build-essential cmake ninja-build meson libtool gfortran libgomp1 libopenmpi-dev openmpi-bin \
-        libnetcdff-dev libnetcdf-dev libhdf5-dev libfftw3-dev libfyaml-dev libxml2-dev liblapack-dev libblas-dev \
+        libnetcdff-dev libnetcdf-dev libhdf5-dev libfftw3-dev libfyaml-dev libxml2-dev libeccodes-dev liblapack-dev libblas-dev \
         pkg-config perl bear autoconf automake m4 rsync zlib1g-dev cppcheck valgrind python3 python3-dev
     ln -sf /usr/lib/llvm-$V/bin/clang-tidy /usr/local/bin/clang-tidy
     ln -sf /usr/lib/llvm-$V/bin/flang-$V /usr/local/bin/flang-new-$V

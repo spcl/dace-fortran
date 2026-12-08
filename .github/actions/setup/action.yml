@@ -28,7 +28,7 @@ runs:
       pkgs=(
         llvm-$V-dev libmlir-$V-dev mlir-$V-tools libflang-$V-dev flang-$V clang-$V clang-tidy-$V
         build-essential cmake ninja-build libtool gfortran libgomp1 libopenmpi-dev openmpi-bin
-        libnetcdff-dev libnetcdf-dev libhdf5-dev libfftw3-dev libfyaml-dev libxml2-dev liblapack-dev libblas-dev
+        libnetcdff-dev libnetcdf-dev libhdf5-dev libfftw3-dev libfyaml-dev libxml2-dev libeccodes-dev liblapack-dev libblas-dev
         pkg-config perl bear autoconf automake m4 rsync zlib1g-dev cppcheck valgrind
       )
       # The runner's Ubuntu mirror drops DNS for minutes at a time; apt backs off per file, the loop rides out the rest.
