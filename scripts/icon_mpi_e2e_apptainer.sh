@@ -24,7 +24,7 @@ apptainer exec --cleanenv --bind "$PWD" --bind "$work" \
   --env "OMPI_MCA_hwloc_base_report_bindings=1,OMP_NUM_THREADS=1,MPICC=mpicc,UV_CACHE_DIR=$work/uv-cache" \
   "$sif" bash -euo pipefail -c '
     work=$1; jobs=$2; shift 2
-    uv sync --frozen --no-default-groups --group testing --group mpi
+    uv sync --frozen --no-default-groups --group testing --group mpi --group icon
     source .venv/bin/activate
     python -c "import dace_fortran; dace_fortran.SDFGBuilder"  # builds the HLFIR bridge when stale
     reuse=()

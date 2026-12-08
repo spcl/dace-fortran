@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: dace-fortran toolchain
 description: LLVM/flang from apt.llvm.org, the Fortran/MPI/ICON build dependencies, the locked uv environment and the
   HLFIR bridge (restored from the cache when its sources and the LLVM build are unchanged).
@@ -46,7 +48,7 @@ runs:
     shell: bash
     run: |
       rm -f ~/.dace.conf
-      MPICC=mpicc uv sync --frozen --no-default-groups --group testing --group mpi
+      MPICC=mpicc uv sync --frozen --no-default-groups --group testing --group mpi --group icon
       echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
   - name: Verify the toolchain

@@ -61,6 +61,9 @@ testing = [
 ]
 # mpi4py builds against the system MPI: ``MPICC=mpicc uv sync --group mpi``.
 mpi = ["mpi4py"]
+# The ICON end-to-end runs read and compare ICON NetCDF output (scripts/run_icon_solve_nh_atmosphere_e2e.py,
+# tests/icon/full/compare_icon_*.py).
+icon = ["netCDF4"]
 # Pinned so a local ``pre-commit run`` agrees with the CI ``format`` job (see .pre-commit-config.yaml).
 linting = [
     "pre-commit",
