@@ -21,8 +21,7 @@ from dace.transformation.transformation import ExpandTransformation
 from dace_fortran.dace_types import library_node
 
 from .. import environments
-from .node import FortranIONode, fio_type
-from .write import c_string
+from .node import FortranIONode, io_lines
 
 
 @dace.library.expansion
@@ -35,15 +34,7 @@ class ExpandReadFortranIO(ExpandTransformation):
     ) -> nodes.Tasklet:
         assert isinstance(node, Read)
         items = node.ordered_items(parent_sdfg, parent_state, "_out_", edges_in=False, num_items=node.num_items)
-        path = c_string(node.filename)
-        lines = [f'int _u = dace_fio_open("{path}", {len(node.filename.encode())}, 0);']
-        for conn, desc, count, is_value in items:
-            suffix, ctype = fio_type(desc.dtype)
-            if is_value:
-                lines.append(f"dace_fio_read_{suffix}(_u, ({ctype} *)&{conn});")
-            else:
-                lines.append(f"dace_fio_read_{suffix}_arr(_u, ({ctype} *){conn}, {count});")
-        lines.append("dace_fio_close(_u);")
+        lines = io_lines(node.filename, items, verb="read", mode=0, const=False)
         return nodes.Tasklet(
             node.name,
             node.in_connectors,

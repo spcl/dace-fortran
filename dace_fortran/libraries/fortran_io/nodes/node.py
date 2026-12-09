@@ -41,6 +41,25 @@ def fio_type(dtype: dtypes.typeclass) -> FioType:
     return _FIO_TYPES[base]
 
 
+def c_string(text: str) -> str:
+    """Render ``text`` as a C string literal body (escaping ``\\`` and ``"``)."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def io_lines(filename: str, items: list[IoItem], *, verb: str, mode: int, const: bool) -> list[str]:
+    """The C++ body of a Fortran I/O tasklet: one open, one typed ``dace_fio_<verb>_*`` call per item
+    (a scalar by address), one close.  ``mode`` is the ``fopen`` mode; a written item is ``const``."""
+    lines = [f'int _u = dace_fio_open("{c_string(filename)}", {len(filename.encode())}, {mode});']
+    cast = "const {} *" if const else "{} *"
+    for conn, desc, count, is_value in items:
+        suffix, ctype = fio_type(desc.dtype)
+        entry = f"dace_fio_{verb}_{suffix}" + ("" if is_value else "_arr")
+        target = f"&{conn}" if is_value else f"{conn}, {count}"
+        lines.append(f"{entry}(_u, ({cast.format(ctype)}){target});")
+    lines.append("dace_fio_close(_u);")
+    return lines
+
+
 class FortranIONode(nodes.LibraryNode):
     """Abstract base for a Fortran external-file I/O library node.
 

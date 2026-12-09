@@ -21,12 +21,7 @@ from dace.transformation.transformation import ExpandTransformation
 from dace_fortran.dace_types import library_node
 
 from .. import environments
-from .node import FortranIONode, fio_type
-
-
-def c_string(text: str) -> str:
-    """Render ``text`` as a C string literal body (escaping ``\\`` and ``"``)."""
-    return text.replace("\\", "\\\\").replace('"', '\\"')
+from .node import FortranIONode, io_lines
 
 
 @dace.library.expansion
@@ -39,15 +34,7 @@ class ExpandWriteFortranIO(ExpandTransformation):
     ) -> nodes.Tasklet:
         assert isinstance(node, Write)
         items = node.ordered_items(parent_sdfg, parent_state, "_in_", edges_in=True, num_items=node.num_items)
-        path = c_string(node.filename)
-        lines = [f'int _u = dace_fio_open("{path}", {len(node.filename.encode())}, 1);']
-        for conn, desc, count, is_value in items:
-            suffix, ctype = fio_type(desc.dtype)
-            if is_value:
-                lines.append(f"dace_fio_write_{suffix}(_u, (const {ctype} *)&{conn});")
-            else:
-                lines.append(f"dace_fio_write_{suffix}_arr(_u, (const {ctype} *){conn}, {count});")
-        lines.append("dace_fio_close(_u);")
+        lines = io_lines(node.filename, items, verb="write", mode=1, const=True)
         return nodes.Tasklet(
             node.name,
             node.in_connectors,
