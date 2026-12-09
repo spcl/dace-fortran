@@ -270,7 +270,7 @@ end module sym_idx_mod
 def test_dummy_arg_allocatable_literal_negative_index(tmp_path: Path):
     """Dummy-arg deferred-shape allocatable with literal negative indices,
     mirroring ICON velocity_tendencies' flattened ``start_block(-10)`` reads;
-    literal-index inference sets ``offset_arr_d0`` without bindings-layer involvement."""
+    a direct call without bindings defaults the free offset to the deepest literal."""
     src = """
 module read_dummy_mod
 contains
@@ -288,10 +288,8 @@ end module read_dummy_mod
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(src, sdfg_dir, name="read_dummy", entry="read_dummy_mod::read_dummy").build()
     sdfg.validate()
-    assert dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0") == -3, (
-        f"expected offset_arr_d0 == -3 (most-negative literal); "
-        f"got {dict(getattr(sdfg, '_fortran_offset_values', sdfg.constants)).get('offset_arr_d0')}"
-    )
+    # ``arr(-3)`` proves only lbound <= -3 (#26): the offset stays a call argument that defaults to -3.
+    assert "offset_arr_d0" in sdfg.arglist() and sdfg.fortran_offset_defaults.get("offset_arr_d0") == -3
 
     # Buffer is 1-based numpy; SDFG reads at arr[N-(-3)]=arr[N+3], so for
     # N in [-3,5] buf[0]=arr(-3)=-30, buf[3]=arr(0)=0, buf[8]=arr(5)=50.
