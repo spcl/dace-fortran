@@ -656,6 +656,13 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             and len(syms) == len(builder.arrays[ptr_rebind_src[v.fortran_name]].shape_symbols)
         ):
             syms = list(builder.arrays[ptr_rebind_src[v.fortran_name]].shape_symbols)
+        # Section view whose full ``:`` dim did not render in the bridge: the
+        # view dim spans the whole source dim, so take the source's extent.
+        if v.role == "view_alias" and ":" in syms and v.view_source in builder.arrays:
+            src_syms = builder.arrays[v.view_source].shape_symbols
+            src_dims = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
+            src_ext = [f"{v.view_source}_d{i}" if s == "?" else s for i, s in enumerate(src_syms)]
+            syms = [src_ext[src_dims[d]] if s == ":" else s for d, s in enumerate(syms)]
         for dim, s in enumerate(syms):
             if s == "?":
                 syms[dim] = f"{v.fortran_name}_d{dim}"
@@ -1000,7 +1007,14 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 builder.offset_values[sym_name] = 1
                 continue
             lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
-            builder.offset_values[sym_name] = _offset_value(lb)
+            offset = _offset_value(lb)
+            if offset is None and v.role == "view_alias" and v.view_subset == [""]:
+                # Whole-array ``p => a`` takes a's bounds: ICON's ``p_pat => p_patch % comm_pat_e`` left
+                # free bound the alias's offset to 0 and shifted every ``pelist_recv(np)`` read by one.
+                offset = f"offset_{v.view_source}_d{d}"
+                if offset not in sdfg.symbols:
+                    sdfg.add_symbol(offset, dace.int64)
+            builder.offset_values[sym_name] = offset
 
     # Scalars that are the TARGET of a scalar POINTER rebind (``tmp => x``)
     # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind

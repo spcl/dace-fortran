@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: Fortran Tests
 
 permissions:
@@ -73,6 +75,8 @@ jobs:
 
     # tests/_cache.py keeps the f2py reference builds and the generated-code warning verdicts here, each under a digest
     # of its source, flags and toolchain, so a restored entry is exactly what a rebuild would produce.
+    - name: Single-node Open MPI environment (mpi.env)
+      run: grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
     - name: Restore the test reference cache
       uses: actions/cache@v4
       with:

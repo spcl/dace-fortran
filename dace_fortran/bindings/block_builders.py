@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Container, Sequence
+from collections.abc import Collection, Container, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -645,7 +645,16 @@ def build_wrapper_body(
             # are its own size symbols, so an explicit allocate would be circular.
             # Guard with allocated/associated; fall back to a degenerate buffer.
             deferred = (is_alloc or is_ptr) and not alloc_inside and oa.rank > 0
-            if alloc_inside:
+            if alloc_inside and oa.rank > 0 and (is_alloc or is_ptr):
+                # Kernel may ALLOCATE this global, but only to grow it (ICON mo_mpi p_request): an allocated host
+                # copy is live data, and sizes the buffer; an unallocated one gets the arg's own extent.
+                dims = _position_symbols_as_elements(_allocation_dims(oa.sdfg_name, oa.shape, oa.rank), frozen)
+                body.append(f"    if ({_present(alias, is_ptr)}) then")
+                body.append(f"      {oa.sdfg_name} = {alias}")
+                body.append("    else")
+                body.append(f"      allocate({oa.sdfg_name}({dims}))  ! kernel-allocated, host unallocated on entry")
+                body.append("    end if")
+            elif alloc_inside:
                 # Kernel ALLOCATEs this global itself: host alias holds no data on
                 # entry (reading it is UB); write-back assigns it on exit.
                 if oa.rank > 0:
@@ -687,6 +696,7 @@ def build_wrapper_body(
 
     unsourced = _unsourced_array_args(frozen, iface, plan)
     if unsourced:
+        member_paths = _struct_member_symbol_sources(iface).member_paths
         body.append("")
         body.append("    ! ----- Absent-optional buffers (degenerate, no host source) -----")
         for a in unsourced:
@@ -694,11 +704,25 @@ def build_wrapper_body(
             # SDFG may WRITE an absent-optional buffer that's actually an inlined
             # LOCAL, and a degenerate (1,1,..) local overruns on a mesh-sized write.
             # Fall back to (1,..) only when the shape isn't symbol-recoverable.
-            shape = tuple(str(s) for s in (a.shape or ()))
-            dims = ", ".join(shape) if len(shape) == a.rank and all(shape) else ", ".join("1" for _ in range(a.rank))
-            dims = _position_symbols_as_elements(dims, frozen)
-            body.append(f"    allocate({a.sdfg_name}({dims}))")
-            body.append(f"    {a.sdfg_name} = {_zero_literal(a.dtype)}")
+            dims = _position_symbols_as_elements(_allocation_dims(a.sdfg_name, a.shape or (), a.rank), frozen)
+            host = member_paths.get(a.sdfg_name)
+            if host is None:
+                body.append(f"    allocate({a.sdfg_name}({dims}))")
+                body.append(f"    {a.sdfg_name} = {_zero_literal(a.dtype)}")
+                continue
+            # A member read through a pointer record (ICON p_patch%comm_pat_c%recv_src) has no flatten entry, only its
+            # extent symbols: copy the host data in, or the kernel reads zeros (no halo exchanged). Read-only, no copy-out.
+            # shortcut: guards the pointer record only, not the member's own allocation; fine while every record
+            # member is allocated together (ICON setup_comm_pattern), upgrade when one is not.
+            guard = _entry_presence_guard(iface, host)
+            extents = ", ".join(f"size({host}, dim={i + 1})" for i in range(a.rank))
+            body.append(f"    if ({guard or '.true.'}) then")
+            body.append(f"      allocate({a.sdfg_name}({extents}))")
+            body.append(f"      {a.sdfg_name} = {host}")
+            body.append("    else")
+            body.append(f"      allocate({a.sdfg_name}({dims}))")
+            body.append(f"      {a.sdfg_name} = {_zero_literal(a.dtype)}")
+            body.append("    end if")
 
     optional_dummies = _optional_outer_dummies(frozen, iface)
     if optional_dummies:
@@ -966,15 +990,55 @@ def splice_acc_staging(
 
 
 # ---------------------------------------------------------------------------
-# Finalize subroutine
+# Module assembler
 # ---------------------------------------------------------------------------
 
 
+#: A downcast: the struct-member path the kernel reads through (``p_patch%comm_pat_c``) and the module and concrete
+#: type its components belong to (``mo_communication_orig``, ``t_comm_pattern_orig``).
+Downcasts = Mapping[str, tuple[str, str]]
+
+
+def downcast_local(path: str) -> str:
+    return "dc__" + path.replace("%", "_")
+
+
+def apply_downcasts(entry: str, head: str, body: str, downcasts: Downcasts) -> tuple[str, str]:
+    """``head`` and ``body`` reading every component under a downcast path through a pointer of the concrete type.
+
+    The kernel was built against a declaration where the member has the concrete type; the host declares it
+    polymorphic (``CLASS(t_comm_pattern), POINTER``), which has no such components. The wrapper binds a pointer of the
+    concrete type once, by SELECT TYPE, and stops with a message when the dynamic type is another one."""
+    binds = []
+    for path, (_, type_name) in sorted(downcasts.items()):
+        local = downcast_local(path)
+        component = re.compile(re.escape(path) + r"%", re.IGNORECASE)
+        head, body = component.sub(f"{local}%", head), component.sub(f"{local}%", body)
+        head += f"\n    type({type_name}), pointer :: {local}\n"
+        binds.append(
+            f"""    {local} => null()
+    if (associated({path})) then
+      select type (dc__selector => {path})
+      type is ({type_name})
+        {local} => dc__selector
+      class default
+        error stop "{entry}_dace: {path} is not {type_name}"
+      end select
+    end if
+"""
+        )
+    return head, "".join(binds) + body
+
+
 def assemble_module(
-    iface: OriginalInterface, frozen: FrozenSignature, blocks: dict, plan: FlattenPlan | None = None
+    iface: OriginalInterface,
+    frozen: FrozenSignature,
+    blocks: dict,
+    plan: FlattenPlan | None = None,
+    downcasts: Downcasts | None = None,
 ) -> str:
     """Stitch the rendered blocks into the complete Fortran module
-    (template: templates/module.f90.in)."""
+    (template: templates/module.f90.in). ``downcasts``: see :func:`apply_downcasts`."""
     use_lines = [f"  use {mod}, only: {', '.join(syms)}" for mod, syms in sorted(iface.used_modules.items())]
     # Module-sourced free symbols: import each member under a <sym>__mod alias so
     # it doesn't clash with the wrapper's own local <sym>. Group by module.
@@ -992,8 +1056,13 @@ def assemble_module(
             aos_by_mod.setdefault(a.aos_origin_mod, set()).add(a.aos_origin_struct)
     for mod, structs in sorted(aos_by_mod.items()):
         use_lines.append(f"  use {mod}, only: {', '.join(sorted(structs))}")
+    for mod, type_name in sorted(set((downcasts or {}).values())):
+        use_lines.append(f"  use {mod}, only: {type_name}")
     use_statements = "\n".join(use_lines)
-    wrapper_body = blocks["wrapper_head"] + "\n" + blocks["wrapper_body"] + "\n" + blocks["wrapper_tail"]
+    head, rest = blocks["wrapper_head"], blocks["wrapper_body"] + "\n" + blocks["wrapper_tail"]
+    if downcasts:
+        head, rest = apply_downcasts(iface.entry, head, rest, downcasts)
+    wrapper_body = head + "\n" + rest
     module_src = _load("module.f90.in").format(
         entry=iface.entry,
         schema_version=frozen.schema_version,
@@ -1246,6 +1315,16 @@ def _extra_local_symbols(frozen: FrozenSignature, iface: OriginalInterface, plan
 
 
 _POSITION_SYMBOL = re.compile(r"\b__sym_(\w+)\b")
+
+
+def _allocation_dims(name: str, shape: tuple[str, ...] | list[str], rank: int) -> str:
+    """Extents to allocate the wrapper's ``name`` with: its shape, or ``(1, ..)`` when the shape is unknown or names
+    the array's own extent symbols ``<name>_d<i>``, which are read back off this very buffer after the allocate."""
+    dims = [str(s) for s in shape]
+    own = re.compile(r"\b" + re.escape(name) + r"_d\d+\b")
+    if len(dims) != rank or not all(dims) or any(own.search(d) for d in dims):
+        return ", ".join("1" for _ in range(rank))
+    return ", ".join(dims)
 
 
 def _position_symbols_as_elements(expr: str, frozen: FrozenSignature) -> str:

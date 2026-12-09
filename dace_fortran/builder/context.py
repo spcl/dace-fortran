@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 class Ctx:
     """Tracks the current state and pending scalar assignments."""
 
-    __slots__ = ("builder", "cond_cache", "cur", "iter_map", "mpi_req_posts", "pending", "sdfg")
+    __slots__ = ("builder", "cond_cache", "cur", "iter_map", "pending", "sdfg")
 
     sdfg: SDFG
     builder: Any
@@ -29,7 +29,6 @@ class Ctx:
     cur: Any
     pending: list[tuple[str, str]]
     iter_map: dict[str, str]
-    mpi_req_posts: dict[str, int]
     cond_cache: dict[str, str]
 
     def __init__(self, sdfg: SDFG, builder: Any) -> None:
@@ -41,9 +40,6 @@ class Ctx:
         # by ``emit_loop`` so downstream emitters can substitute iterators in
         # conditions/RHS expressions.
         self.iter_map = {}
-        # isend/irecv posts per request array (base name -> N); ``emit_mpi`` uses
-        # this as the MPI_Waitall count when the Fortran count arg renders "?".
-        self.mpi_req_posts = {}
         # Branch conditions already hoisted in THIS region (condition text ->
         # symbol), for reuse by a later identical one.  Per-region on purpose:
         # a region's statements run in sequence, so an earlier hoist dominates

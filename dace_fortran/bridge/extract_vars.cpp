@@ -4088,6 +4088,11 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         for (auto& s : v.view_subset) {
           auto colon = s.find(':');
           if (colon == std::string::npos) continue;  // scalar-fixed dim
+          if (s == ":") {
+            // Unrendered full dim: descriptors.py takes the source's extent.
+            viewShape.emplace_back(":");
+            continue;
+          }
           std::string const lo = s.substr(0, colon);
           std::string const rest = s.substr(colon + 1);
           auto colon2 = rest.find(':');  // strip a trailing ``:stride``

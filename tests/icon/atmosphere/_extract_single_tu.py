@@ -1,9 +1,11 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Extract one ICON atmosphere kernel into a single, self-contained, COMPILING .f90 -- the input->single-TU stage for the dynamical core.  Mirrors :mod:`icon.ocean._extract_single_tu` but inlines the halo exchange (sync_patch_array/exchange_data) instead of externalising it; the inliner's monomorphisation pass devirtualises the t_comm_pattern dispatch.
 
 Pipeline: merge_used_modules -> inline_to_single_tu(expand_cpp, tolerate_external_uses, monomorphize) -> gfortran -fsyntax-only.
 Runs as a memory-capped subprocess (fparser on the ~140k-line merged closure can OOM the host).  Prints RESULT/TU_PATH/TU_LINES on success.
 
-Usage: _extract_single_tu.py <source_relpath> <module::entry> <out_dir> [mem_gb] [halo_mode] [loop_exchange] [keep_acc]
+Usage: _extract_single_tu.py <source_relpath> <module::entry> <out_dir> [mem_gb] [halo_mode] [loop_exchange] [keep_acc] [inline_velocity]
 """
 
 import os
@@ -25,6 +27,7 @@ def main(argv):
     # transients between (nlev, nproma, nblks) and (nproma, nlev, nblks).
     loop_exchange = argv[6] != "0" if len(argv) > 6 else True
     keep_acc = argv[7] != "0" if len(argv) > 7 else False
+    inline_velocity = argv[8] != "0" if len(argv) > 8 else False
     hard = resource.getrlimit(resource.RLIMIT_AS)[1]
     cap = int(mem_gb * 1024**3)
     if hard != resource.RLIM_INFINITY:
@@ -37,7 +40,7 @@ def main(argv):
     from dace_fortran.preprocess import merge_used_modules
     from tests.icon.atmosphere._atmo_harness import SRC, atmo_config, atmo_search_dirs
 
-    cfg = atmo_config(halo_mode, entry, loop_exchange=loop_exchange)
+    cfg = atmo_config(halo_mode, entry, loop_exchange=loop_exchange, inline_velocity=inline_velocity)
 
     def log(m):
         print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)

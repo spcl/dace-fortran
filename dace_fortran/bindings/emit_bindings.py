@@ -12,6 +12,7 @@ from pathlib import Path
 
 from dace_fortran.bindings.acc_transfers import AccTransferPlan, Directive
 from dace_fortran.bindings.block_builders import (
+    Downcasts,
     assemble_module,
     build_c_interface,
     build_handle_state,
@@ -35,6 +36,7 @@ def emit_bindings(
     acc_residency: AccTransferPlan | None = None,
     init_symbols: tuple[str, ...] | None = None,
     directive: Directive = Directive.OPENACC,
+    downcasts: Downcasts | None = None,
 ) -> Path:
     """Emit a Fortran binding module for the built SDFG.
 
@@ -63,6 +65,9 @@ def emit_bindings(
 
     ``directive`` picks the language the staging is written in: OpenACC (nvfortran, ICON) or OpenMP offload
     (e.g. ROCm amdflang); the plan is the same.
+
+    ``downcasts`` reads members the host declares polymorphic through their concrete type
+    (:func:`block_builders.apply_downcasts`).
     """
     from dace_fortran.bindings.acc_transfers import plan_frozen_transfers
 
@@ -82,5 +87,5 @@ def emit_bindings(
         ),
     }
     blocks = splice_acc_staging(blocks, iface.entry, acc_residency, directive)
-    out_file.write_text(assemble_module(iface, frozen, blocks, plan))
+    out_file.write_text(assemble_module(iface, frozen, blocks, plan, downcasts))
     return out_file

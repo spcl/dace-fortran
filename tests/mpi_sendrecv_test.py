@@ -74,10 +74,11 @@ def test_send_recv_lower_to_mpi_libnodes(tmp_path: Path):
     assert len(sends) == 1, f"expected 1 Send node, got {len(sends)}"
     assert len(recvs) == 1, f"expected 1 Recv node, got {len(recvs)}"
 
-    assert set(sends[0].in_connectors) == {"_buffer", "_dest", "_tag", "_comm"}
-    assert not sends[0].out_connectors
-    assert set(recvs[0].in_connectors) == {"_src", "_tag", "_comm"}
-    assert set(recvs[0].out_connectors) == {"_buffer"}
+    # Every MPI node also reads and writes the ``__mpi_order`` token, which keeps MPI calls in program order.
+    assert set(sends[0].in_connectors) == {"_buffer", "_dest", "_tag", "_comm", "_mpi_order_in"}
+    assert set(sends[0].out_connectors) == {"_mpi_order_out"}
+    assert set(recvs[0].in_connectors) == {"_src", "_tag", "_comm", "_mpi_order_in"}
+    assert set(recvs[0].out_connectors) == {"_buffer", "_mpi_order_out"}
 
     # No leftover opaque ``call`` node for the recognised MPI calls.
     kinds = [getattr(n, "kind", None) for n, _ in sdfg.all_nodes_recursive()]
@@ -113,7 +114,7 @@ end subroutine nbring
 
 
 def test_isend_irecv_wait_lower_to_mpi_libnodes(tmp_path: Path):
-    """MPI_Isend/MPI_Irecv/MPI_Wait become Isend/Irecv/Wait nodes; the request threads producer->Wait via an opaque(MPI_Request) transient, and each MPI call gets its own state so interstate edges enforce program order."""
+    """MPI_Isend/MPI_Irecv/MPI_Wait become Isend/Irecv/Wait nodes; each Wait reads its Fortran request handle back into an opaque(MPI_Request) transient, and each MPI call gets its own state so interstate edges enforce program order."""
     import dace
     from dace.libraries.comm.nodes.irecv import Irecv
     from dace.libraries.comm.nodes.isend import Isend
