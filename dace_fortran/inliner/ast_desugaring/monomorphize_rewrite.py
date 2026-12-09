@@ -830,10 +830,10 @@ def retype_to_concrete(program: f03.Program, base: str, concrete: str) -> int:
 
 def _arm_index(plan: MonomorphizationPlan, type_name: str) -> int | None:
     """1-based tag value for a concrete arm type, or ``None`` if it is not an arm."""
-    for i, arm in enumerate(plan.arms, start=1):
-        if arm.type_name.lower() == type_name.lower():
-            return i
-    return None
+    try:
+        return _find_arm(plan, type_name).tag
+    except KeyError:
+        return None
 
 
 def _dummy_arg_names(sub: f03.Base) -> list[str]:

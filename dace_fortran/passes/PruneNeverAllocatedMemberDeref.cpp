@@ -89,29 +89,12 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
 
 namespace {
-
-/// Peel fir.box / fir.class / fir.ref / fir.heap / fir.pointer down to the
-/// innermost element type.
-mlir::Type unwrapAllWrappers(mlir::Type t) {
-  for (;;) {
-    mlir::Type inner = t;
-    if (auto x = mlir::dyn_cast<fir::BaseBoxType>(t))
-      inner = x.getEleTy();
-    else if (auto x = mlir::dyn_cast<fir::ReferenceType>(t))
-      inner = x.getEleTy();
-    else if (auto x = mlir::dyn_cast<fir::HeapType>(t))
-      inner = x.getEleTy();
-    else if (auto x = mlir::dyn_cast<fir::PointerType>(t))
-      inner = x.getEleTy();
-    if (inner == t) return t;
-    t = inner;
-  }
-}
 
 /// True when the designate reads an ALLOCATABLE or POINTER member.
 bool isAllocatableOrPointer(hlfir::DesignateOp dg) {
@@ -196,7 +179,7 @@ struct PruneNeverAllocatedMemberDerefPass
     module.walk([&](hlfir::DesignateOp dg) {
       auto compAttr = dg.getComponentAttr();
       if (!compAttr) return;
-      mlir::Type parentRec = unwrapAllWrappers(dg.getMemref().getType());
+      mlir::Type parentRec = unwrapFIRWrappers(dg.getMemref().getType());
       auto rec = mlir::dyn_cast<fir::RecordType>(parentRec);
       if (!rec) return;
       std::string const key = (rec.getName() + "::" + compAttr.getValue()).str();
@@ -204,7 +187,7 @@ struct PruneNeverAllocatedMemberDerefPass
       // Candidate = allocatable/pointer member whose pointee is itself a record
       // (the "opaque object" shape); plain numeric allocatables are out of
       // scope for this prune.
-      if (isAllocatableOrPointer(dg) && mlir::isa<fir::RecordType>(unwrapAllWrappers(dg.getResult().getType())))
+      if (isAllocatableOrPointer(dg) && mlir::isa<fir::RecordType>(unwrapFIRWrappers(dg.getResult().getType())))
         candidate[key] = true;
     });
 

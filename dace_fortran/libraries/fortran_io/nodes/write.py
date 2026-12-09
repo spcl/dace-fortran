@@ -13,7 +13,7 @@ from typing import Any
 
 import dace.library
 import dace.properties
-from dace import SDFG, SDFGState, dtypes
+from dace import SDFG, SDFGState
 from dace.sdfg import nodes
 from dace.sdfg.nodes import LibraryNode
 from dace.transformation.transformation import ExpandTransformation
@@ -21,7 +21,7 @@ from dace.transformation.transformation import ExpandTransformation
 from dace_fortran.dace_types import library_node
 from dace_fortran.libraries.fortran_io import environments
 
-from .node import FortranIONode, c_string, fio_type
+from .node import FortranIONode, c_string, io_tasklet, transfer_line
 
 
 @dace.library.expansion
@@ -36,21 +36,10 @@ class ExpandWriteFortranIO(ExpandTransformation):
         items = node.ordered_items(parent_sdfg, parent_state, "_in_", edges_in=True, num_items=node.num_items)
         path = c_string(node.filename)
         lines = [f'int _u = dace_fio_open("{path}", {len(node.filename.encode())}, 1);']
-        for conn, desc, count, is_value in items:
-            suffix, ctype = fio_type(desc.dtype)
-            if is_value:
-                lines.append(f"dace_fio_write_{suffix}(_u, (const {ctype} *)&{conn});")
-            else:
-                lines.append(f"dace_fio_write_{suffix}_arr(_u, (const {ctype} *){conn}, {count});")
+        for item in items:
+            lines.append(transfer_line("dace_fio_write", "_u", item, const="const "))
         lines.append("dace_fio_close(_u);")
-        return nodes.Tasklet(
-            node.name,
-            node.in_connectors,
-            node.out_connectors,
-            "\n".join(lines),
-            language=dtypes.Language.CPP,
-            side_effects=True,
-        )
+        return io_tasklet(node, lines)
 
 
 @library_node
