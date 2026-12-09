@@ -971,18 +971,6 @@ def splice_acc_staging(
 # ---------------------------------------------------------------------------
 
 
-def build_finalize(iface: OriginalInterface) -> str:
-    """Placeholder -- the finalize subroutine is baked into wrapper_call.f90.in
-    and emitted with the main wrapper tail. Kept as a named function for API symmetry."""
-    del iface  # unused
-    return ""
-
-
-# ---------------------------------------------------------------------------
-# Module assembler
-# ---------------------------------------------------------------------------
-
-
 def assemble_module(
     iface: OriginalInterface, frozen: FrozenSignature, blocks: dict, plan: FlattenPlan | None = None
 ) -> str:
@@ -1014,7 +1002,6 @@ def assemble_module(
         c_interface=blocks["c_interface"],
         handle_state=blocks["handle_state"],
         wrapper_body=wrapper_body,
-        finalize_body=blocks["finalize"],
     )
     # gfortran rejects identifiers over 63 chars; rename any such name uniquely.
     return _shorten_long_idents(module_src)
