@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Negative-lower-bound Fortran arrays.
 
 ICON uses refined-cell-tag indexing (``start_block(min_rlcell_int:max_rlcell_int)``,
@@ -470,6 +472,56 @@ end module param_bound_mod
     out = np.zeros(3, dtype=np.int32, order="F")
     sdfg(arr=arr, out=out)
     np.testing.assert_array_equal(out, [-800, 0, 500])
+
+
+def test_deferred_shape_component_with_deeper_allocation_than_literal_reads_right_entry(tmp_path: Path):
+    """Reproducer (spcl/dace-fortran#26): ICON allocates ``start_block(min_rlcell:)`` = -8 but the kernel's deepest
+    literal subscript is -6, which proves only ``lbound <= -6``; folding the offset to -6 read entry ``rl - 2``."""
+    src = """
+module m
+  type t_cells
+    integer, allocatable :: start_block(:)
+  end type
+contains
+  subroutine k(c, rl, out_lit, out_sym)
+    implicit none
+    type(t_cells), intent(in) :: c
+    integer, intent(in) :: rl
+    integer, intent(out) :: out_lit, out_sym
+    out_lit = c%start_block(-6)     ! deepest literal = -6
+    out_sym = c%start_block(rl)
+  end subroutine k
+end module m
+"""
+    sdfg_dir = tmp_path / "sdfg"
+    sdfg_dir.mkdir(parents=True, exist_ok=True)
+    sdfg = build_sdfg(src, sdfg_dir, name="read_member", entry="m::k").build()
+    sdfg.validate()
+
+    # The caller allocated start_block(-8:5) and set start_block(i) = 100 + i,
+    # so the buffer handed to the SDFG starts at the real lower bound -8.
+    start_block = np.asfortranarray(np.array([100 + i for i in range(-8, 6)], dtype=np.int32))
+    out_lit = np.zeros(1, dtype=np.int32, order="F")
+    out_sym = np.zeros(1, dtype=np.int32, order="F")
+    # The literal -6 only proves lbound <= -6, so the offset must stay an argument the caller binds.
+    assert "offset_c_start_block_d0" in sdfg.arglist()
+
+    sdfg(
+        c_start_block=start_block,
+        c_start_block_d0=np.int64(start_block.size),
+        offset_c_start_block_d0=np.int64(-8),
+        rl=np.int32(3),
+        out_lit=out_lit,
+        out_sym=out_sym,
+    )
+
+    # start_block(-6) = 94 and start_block(3) = 103; folding the offset to
+    # -6 instead reads start_block(-8) = 92 and start_block(1) = 101.
+    actual = (int(out_lit[0]), int(out_sym[0]))
+    assert actual == (94, 103), (
+        f"start_block(-6), start_block(3) should be (94, 103) with lbound -8; got {actual} -- "
+        f"a -2 shift on both means lbound was folded to -6"
+    )
 
 
 if __name__ == "__main__":

@@ -58,6 +58,14 @@ _MEMBER_REF_EXPR = re.compile(r"[A-Za-z_]\w*(?:\s*%\s*[A-Za-z_]\w*)+(?:\[[^\]]*\
 _SYNTH_SCALAR_PREFIXES = ("__sc_", "__al_", "__brk_", "__brkc_")
 
 
+def record_offset_default(builder: SDFGBuilder, sym_name: str, lb: str) -> None:
+    """Record the default of a free lower bound ``"?<lit>"``: a literal subscript proves only ``lbound <= lit``
+    (spcl/dace-fortran#26), so the offset stays free and a direct ``sdfg()`` call falls back to ``lit``."""
+    s = lb.strip()
+    if s.startswith("?") and s[1:].lstrip("-").isdigit():
+        builder.offset_defaults[sym_name] = int(s[1:])
+
+
 def _is_synth_scalar(name: str) -> bool:
     """True for a bridge-minted synthetic scalar / symbol (see
     :data:`_SYNTH_SCALAR_PREFIXES`), lazily declared by ``auto_declare_synth``."""
@@ -738,7 +746,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
     # references the symbols in memlet subsets.
     def _offset_value(s: str) -> int | str | None:
         s = s.strip()
-        if s == "?" or not s:
+        if s.startswith("?") or not s:
             # Unresolved lower bound -- left free ON PURPOSE for a dummy
             # deferred-shape ALLOCATABLE/POINTER whose bound is set by the
             # caller's ALLOCATE/association (e.g. ICON's ``end_block(min_rl:)``,
@@ -785,6 +793,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                     sdfg.add_symbol(sym_name, dace.int64)
                 lb = spec.lower_bounds[d] if d < len(spec.lower_bounds) else "1"
                 builder.offset_values[sym_name] = _offset_value(lb)
+                record_offset_default(builder, sym_name, lb)
             continue
         if v.role == "section_alias":
             # Trivial section slice  --  no SDFG descriptor, no offset
@@ -1015,6 +1024,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 if offset not in sdfg.symbols:
                     sdfg.add_symbol(offset, dace.int64)
             builder.offset_values[sym_name] = offset
+            record_offset_default(builder, sym_name, lb)
 
     # Scalars that are the TARGET of a scalar POINTER rebind (``tmp => x``)
     # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind

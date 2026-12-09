@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Audit probes for offset-propagation corners not yet covered.
 
 Each test targets a Fortran shape the bridge's lower-bound inference *could*
@@ -14,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dace_fortran.builder.auto_dim_symbols import AutoDimSDFG
 from tests._util import build_sdfg
 
 
@@ -21,9 +24,14 @@ def _build(src: str, tmp_path: Path, entry: str):
     """Compile ``src`` to a built SDFG."""
     d = tmp_path / "sdfg"
     d.mkdir(parents=True, exist_ok=True)
-    sdfg = build_sdfg(src, d, name=entry.split("P")[-1], entry=entry).build()
+    sdfg = build_sdfg(src, d, name=entry.rsplit("P", 1)[-1], entry=entry).build()
     sdfg.validate()
     return sdfg
+
+
+def sym_free_with_default(sdfg: AutoDimSDFG, sym: str) -> int | None:
+    """The default of offset ``sym`` when it is a call argument (not baked into the SDFG), else ``None``."""
+    return sdfg.fortran_offset_defaults.get(sym) if sym in sdfg.arglist() else None
 
 
 def test_two_level_inlined_callee_literal(tmp_path: Path):
@@ -58,10 +66,8 @@ subroutine two_outer(arr, out)
 end subroutine two_outer
 """
     sdfg = _build(src, tmp_path, "two_outer")
-    assert dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0") == -4, (
-        f"2-level inline literal should propagate -4; got "
-        f"{dict(getattr(sdfg, '_fortran_offset_values', sdfg.constants)).get('offset_arr_d0')}"
-    )
+    # A literal subscript proves only lbound <= -4 (#26): the offset stays a call argument that defaults to -4.
+    assert sym_free_with_default(sdfg, "offset_arr_d0") == -4
     arr = np.asfortranarray(np.array([10, 20, 30, 40, 50], dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")
     sdfg(arr=arr, out=out, arr_d0=np.int64(5))
@@ -142,10 +148,8 @@ subroutine read_member(p, out)
 end subroutine read_member
 """
     sdfg = _build(src, tmp_path, "read_member")
-    assert dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_p_tbl_d0") == -7, (
-        f"struct allocatable member literal -7 should specialise; got "
-        f"{dict(getattr(sdfg, '_fortran_offset_values', sdfg.constants)).get('offset_p_tbl_d0')}"
-    )
+    # A literal subscript proves only lbound <= -7 (#26): the offset stays a call argument that defaults to -7.
+    assert sym_free_with_default(sdfg, "offset_p_tbl_d0") == -7
     # p_tbl(-7..5): 13 elements
     tbl = np.asfortranarray(np.array([(i - 7) for i in range(13)], dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")
@@ -168,10 +172,8 @@ subroutine computed_dummy(arr, out)
 end subroutine computed_dummy
 """
     sdfg = _build(src, tmp_path, "computed_dummy")
-    assert dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0") == -5, (
-        f"PARAMETER arithmetic should fold to literal -5; got "
-        f"{dict(getattr(sdfg, '_fortran_offset_values', sdfg.constants)).get('offset_arr_d0')}"
-    )
+    # A literal subscript proves only lbound <= -5 (#26): the offset stays a call argument that defaults to -5.
+    assert sym_free_with_default(sdfg, "offset_arr_d0") == -5
     # arr(lb-1) = arr(-5); buffer arr(-5..5), 11 elements, offset -5 -> arr(-5) reads buf[0]
     arr = np.asfortranarray(np.array([777] + [0] * 10, dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")

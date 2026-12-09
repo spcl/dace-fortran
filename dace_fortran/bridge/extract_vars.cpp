@@ -2942,19 +2942,14 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         // callee's bind_c_shim (one ``_lb`` per dim of a dynamic member) so an
         // SDFG-to-SDFG velocity call stays slot-for-slot.
         //
-        // EXCEPTION -- a SUB-1 literal subscript, NEGATIVE *or* ZERO (ICON's
-        // ``end_block(-10)`` and 0-based ``arr(0)``): unlike ``arr(1)``,
-        // ``arr(-10)`` / ``arr(0)`` is valid ONLY if ``lbound <= that literal``,
-        // so it IS a sound static lower-bound constraint.  A direct ``sdfg()`` /
-        // bindings caller cannot recover the run-time bound (both default the
-        // free offset to 1, giving ``arr[-11]`` / ``arr[-1]`` -- an out-of-bounds
-        // read that SEGVs).  ``inferLowerBoundsFromLiteralAccesses`` (run above)
-        // already folded such dims to the literal; keep that fold and free only
-        // the remaining dims.  A literal >= 1 (``arr(1)``) does NOT reveal the
-        // bound (Fortran ``arr(1)`` addresses index 1 whatever ``lbound`` is) ->
-        // free it.  ABI-wise the marshal (commit 9bf289a) mints the ``_lb`` slot
-        // for a concrete offset < 1 the same as for a free offset, so preserving
-        // zero keeps the callback ABI slot-for-slot.
+        // A SUB-1 literal subscript, NEGATIVE *or* ZERO (ICON's ``end_block(-10)``,
+        // 0-based ``arr(0)``), is valid only if ``lbound <= literal``: a bound, not
+        // the bound (spcl/dace-fortran#26).  Such a dim stays free with the literal
+        // as its default ("?<lit>"): bindings pass ``lbound(arr, dim)``, and a
+        // direct ``sdfg()`` call defaults to the literal instead of 1 (which would
+        // read ``arr[-11]`` and SEGV).  A literal >= 1 (``arr(1)``) says nothing
+        // about the bound -> plain free.  Either way the marshal (commit 9bf289a)
+        // mints the ``_lb`` slot, so the callback ABI is unchanged.
         auto isSubOneLiteral = [](const std::string& s) -> bool {
           if (s.empty()) return false;
           bool const neg = s.front() == '-';
@@ -2968,8 +2963,14 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
           return true;
         };
         for (int d = 0; d < v.rank; ++d) {
-          bool const keepSubOneFold = d < static_cast<int>(v.lower_bounds.size()) && isSubOneLiteral(v.lower_bounds[d]);
-          if (keepSubOneFold) continue;
+          // A sub-1 literal only proves ``lbound <= literal`` (ICON allocates
+          // ``start_block(min_rlcell:)`` = -8 but reads at most -6): keep the dim
+          // free and carry the literal as the default ("?-6"), so bindings bind
+          // the real lbound and a direct ``sdfg()`` call still gets a safe bound.
+          if (d < static_cast<int>(v.lower_bounds.size()) && isSubOneLiteral(v.lower_bounds[d])) {
+            v.lower_bounds[d] = "?" + v.lower_bounds[d];
+            continue;
+          }
           if (d < static_cast<int>(v.lower_bounds.size()))
             v.lower_bounds[d] = "?";
           else

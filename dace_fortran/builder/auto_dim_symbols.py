@@ -38,6 +38,7 @@ class AutoDimSDFG(dace.SDFG):
     The annotated attributes are the sidecars ``SDFGBuilder.build`` stashes for the binding emitter."""
 
     _fortran_offset_values: dict[str, int]
+    fortran_offset_defaults: dict[str, int]
     _fortran_interface_raw: Any
     _flatten_plan_raw: Any
 
@@ -58,8 +59,9 @@ class AutoDimSDFG(dace.SDFG):
                 # Defaults to Fortran's 1-based lower bound (access lowers to
                 # ``arr[idx - offset]``); non-default bounds (e.g. ICON's
                 # ``end_block(min_rl:)``) are passed explicitly by the bindings
-                # emitter via ``lbound``.  A default of 0 would read every such array off by one.
-                kwargs[sym] = 1
+                # emitter via ``lbound``.  A default of 0 would read every such array off by one.  A dim read at a
+                # sub-1 literal defaults to that literal (the deepest bound the kernel proves, see #26).
+                kwargs[sym] = self.fortran_offset_defaults.get(sym, 1)
             else:
                 arr = m.group("arr")
                 if arr in self._touched_arrays():
