@@ -1131,6 +1131,18 @@ class SDFGBuilder:
         _binding_keep = {
             f for e in (_plan_raw.get("entries") or []) for f in (e.get("recipe", {}).get("flat_names") or [])
         }
+        # The entry's own dummies are the caller ABI, and a module global's storage is
+        # imported by the binding: both stay arguments even when no dataflow node names
+        # them.  Everything else with no reference is dead (an inlined callee's OPTIONAL
+        # left absent by every call folds its PRESENT guard to 0).
+        _binding_keep |= {
+            self.dace_name_map.get(a["name"], a["name"]) for a in (self._fortran_interface_raw or {}).get("args") or []
+        }
+        _binding_keep |= {
+            self.dace_name_map.get(v.fortran_name, v.fortran_name)
+            for v in self.variables
+            if v.module_origin_mod or v.aos_origin_mod
+        }
         prune_unused_arrays(sdfg, binding_names=_binding_keep)
         self._define_local_symbols_at_entry(sdfg)
         self._attach_frozen_signature(sdfg)
