@@ -87,7 +87,7 @@ contains
     character(*), intent(in)                  :: name
     integer, intent(inout)                    :: ndiff
     real(wp), intent(inout)                   :: maxabs
-    integer  :: i, j, k, nloc
+    integer  :: i, j, k, nloc, jlo, jhi, klo, khi
     real(wp) :: d, mloc
 
     if (.not. associated(x) .and. .not. associated(y)) return
@@ -99,11 +99,19 @@ contains
 
     nloc = 0
     mloc = 0.0_wp
+    jlo = huge(jlo)
+    jhi = -huge(jhi)
+    klo = huge(klo)
+    khi = -huge(khi)
     do k = lbound(x, 3), ubound(x, 3)
       do j = lbound(x, 2), ubound(x, 2)
         do i = lbound(x, 1), ubound(x, 1)
           if (transfer(x(i, j, k), 1_i8) /= transfer(y(i, j, k), 1_i8)) then
             nloc = nloc + 1
+            jlo = min(jlo, j)
+            jhi = max(jhi, j)
+            klo = min(klo, k)
+            khi = max(khi, k)
             d = abs(x(i, j, k) - y(i, j, k))
             if (d > maxabs) maxabs = d
             if (d > mloc) mloc = d
@@ -113,6 +121,9 @@ contains
     end do
     if (nloc > 0) then
       write (error_unit, '(A,I0,A,ES12.5)') "  DIFF "//trim(name)//": ", nloc, " elements differ (bit-level); max|delta|=", mloc
+      ! Where the differences sit: ICON orders halo points last, so a halo-only bug shows as high blocks.
+      write (error_unit, '(A,4(I0,A))') "    levels ", jlo, ":", jhi, ", blocks ", klo, ":", khi, &
+        " of "//trim(name)
       ndiff = ndiff + nloc
     end if
   end subroutine cmp_ptr3

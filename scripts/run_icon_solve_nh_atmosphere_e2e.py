@@ -161,8 +161,8 @@ def _make_experiment(icon_src: Path, build_dir: Path, exp_name: str, grid_dir: P
     return exp_dst
 
 
-def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks: int) -> Path:
-    """Run the labelled ICON binary on the experiment; returns the experiments dir."""
+def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks: int) -> tuple[Path, int]:
+    """Run the labelled ICON binary on the experiment; returns its log and exit code."""
     icon_bin = (build_dir / "bin" / f"icon.{label}").resolve()
 
     exp_dir = build_dir / "experiments" / exp_name
@@ -225,7 +225,7 @@ def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks
 
     if exp_dir.exists():
         shutil.move(exp_dir, exp_label_dir)
-    return log
+    return log, rc
 
 
 #: Output variables whose values are dominated by the dycore and are compared
@@ -241,7 +241,8 @@ def _check_diff_log(log: Path) -> tuple[int, int]:
     pattern = re.compile(r"\[diff\] solve_nh TOTAL:\s*(\d+)")
     calls = 0
     bad = 0
-    with open(log) as f:
+    # A rank that aborts can leave non-UTF-8 bytes (a corrupted heap's backtrace) in the log.
+    with open(log, errors="replace") as f:
         for line in f:
             m = pattern.search(line)
             if m:
@@ -418,8 +419,11 @@ def main() -> int:
         _make_experiment(icon_src, dace_build, args.exp, grid_dir)
 
         # 6. Run both binaries.
-        _run_icon("stock", stock_build, icon_src, args.exp, args.nranks)
-        dace_log = _run_icon("dace", dace_build, icon_src, args.exp, args.nranks)
+        _, stock_rc = _run_icon("stock", stock_build, icon_src, args.exp, args.nranks)
+        dace_log, dace_rc = _run_icon("dace", dace_build, icon_src, args.exp, args.nranks)
+        if stock_rc or dace_rc:
+            print(f"ERROR: ICON run failed (stock rc={stock_rc}, dace rc={dace_rc})", file=sys.stderr)
+            return 1
 
         # 7. Verify the patched run matches the stock run.
         if args.diff_driver:

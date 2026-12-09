@@ -19,9 +19,8 @@ does not:
   * ``test_mpi_waitall_covers_all_requests`` (structural) +
     ``test_mpi_waitall_ring_delivers`` (numeric) -- ``MPI_Waitall`` over a request
     ARRAY now waits on EVERY posted request.  The bridge preserves each ``reqs(k)``
-    slot (dispatch.cpp ``mpiRequestSlotExtent``) and sizes the shared
-    ``_mpireq_reqs`` transient to the array extent, so the Waitall's request memlet
-    covers all requests and the receives complete.  (Previously all ``reqs(k)``
+    slot (dispatch.cpp ``mpiRequestSlot``) and the Waitall count, so the Waitall's
+    request memlet covers all requests and the receives complete.  (Previously all ``reqs(k)``
     collapsed onto one slot, Waitall waited on 1, and the receives were silently
     dropped -- the solve_nh halo-exchange bug.  See
     memory/project_mpi_waitall_request_array_collapse_bug.md.)
@@ -151,11 +150,11 @@ def test_dual_typed_nonblocking_ring(tmp_path: Path):
 def test_mpi_waitall_covers_all_requests(tmp_path: Path):
     """MPI_Waitall over ``reqs(1:2)`` waits on BOTH posted requests (structural).
 
-    Regression for the request-array collapse bug.  The bridge now preserves each
-    ``reqs(k)`` slot (dispatch.cpp ``mpiRequestSlotExtent``) and sizes the shared
-    ``_mpireq_reqs`` transient to the array extent, so each isend/irecv writes a
-    distinct slot and the ``Waitall`` node's ``_request`` memlet covers every
-    posted request -- emitting ``MPI_Waitall(count, ...)``.  Before the fix the
+    Regression for the request-array collapse bug.  The bridge preserves each
+    ``reqs(k)`` slot (dispatch.cpp ``mpiRequestSlot``) and the Waitall count, so
+    each isend/irecv writes a distinct Fortran handle and the ``Waitall`` node's
+    ``_request`` memlet covers every posted request -- emitting
+    ``MPI_Waitall(count, ...)``.  Before the fix the
     memlet covered 1 element (last writer wins) and the receives were silently
     dropped."""
     sdfg = build_sdfg(_WAITALL_RING, tmp_path / "waitall", name="waitall", entry="waitall_mod::waitall_ring").build()

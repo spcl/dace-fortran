@@ -1,6 +1,7 @@
 // Copyright 2026 ETH Zurich and the dace-fortran authors.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ast_helpers.h carries cross-TU API + thread-local state shared by ast/*.cpp.
+#include <cctype>
 #include <functional>
 #include <iomanip>
 #include <map>
@@ -16,6 +17,7 @@
 #include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1148,46 +1150,21 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
   return n;
 }
 
-/// Slot index (1-based) + declared extent of an MPI request argument so the emitter can size the shared _mpireq_<base>
-/// transient and address the right slot; without it every reqs(k) collapses onto _mpireq_reqs[0] and MPI_Waitall
-/// silently drops receives.
-static std::pair<std::string, std::string> mpiRequestSlotExtent(mlir::Value reqVal) {
-  std::string slot = "1";
-  mlir::Value base = reqVal;
+/// Slot index (1-based) of an MPI request argument ``reqs(k)`` so the emitter writes the request handle into
+/// ``reqs[k-1]``; "1" for a scalar request.
+static std::string mpiRequestSlot(mlir::Value reqVal) {
   if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(reqVal.getDefiningOp())) {
     auto idxs = dg.getIndices();
-    if (idxs.size() == 1) slot = buildExpr(idxs[0], 0);
-    base = dg.getMemref();
+    if (idxs.size() == 1) return buildExpr(idxs[0], 0);
   }
-  std::string extent = "1";
-  mlir::Type ty = base.getType();
-  for (int i = 0; i < 4; ++i) {
-    if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(ty)) {
-      ty = refTy.getEleTy();
-      continue;
-    }
-    if (auto boxTy = mlir::dyn_cast<fir::BaseBoxType>(ty)) {
-      ty = boxTy.getEleTy();
-      continue;
-    }
-    if (auto heapTy = mlir::dyn_cast<fir::HeapType>(ty)) {
-      ty = heapTy.getEleTy();
-      continue;
-    }
-    break;
-  }
-  if (auto seqTy = mlir::dyn_cast<fir::SequenceType>(ty)) {
-    auto shape = seqTy.getShape();
-    if (shape.size() == 1 && shape[0] != fir::SequenceType::getUnknownExtent()) extent = std::to_string(shape[0]);
-  }
-  return {slot, extent};
+  return "1";
 }
 
 /// Builds an mpicall ASTNode for MPI point-to-point. call_args: send/recv=[buffer,partner,tag],
 /// isend/irecv=[buffer,partner,tag,request], wait=[request], +trailing comm if non-default (opaque(MPI_Comm) _comm
 /// connector). ABI: send(buf,count,dt,dest,tag,comm,ierr), recv(buf,count,dt,src,tag,comm,status,ierr), isend/irecv add
-/// request before ierr, wait(request,status,ierr). count/datatype/status/ierr not modelled (derived from buffer memlet
-/// / MPI_STATUS_IGNORE).
+/// request before ierr, wait(request,status,ierr). datatype/status/ierr not modelled (derived from the buffer /
+/// MPI_STATUS_IGNORE); count is the buffer memlet, or options mpi_buf_start + mpi_count for an element actual.
 
 // The value stored into alloca ``ref`` (definition further down); recovers the value written into a materialised
 // by-value scalar.
@@ -1271,6 +1248,17 @@ static std::string traceMpiCountExpr(mlir::Value ref) {
   return std::string{};
 }
 
+/// A runtime MPI count (Waitall's count, an element actual's count): a literal, else the named variable it reads, else
+/// its stored expression. The literal goes first: its by-value temp would otherwise name a compiler temporary.
+static std::string mpiCountName(mlir::Value ref) {
+  std::string const expr = traceMpiCountExpr(ref);
+  if (!expr.empty() && llvm::all_of(expr, [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
+    return expr;
+  std::string const decl = traceToDecl(ref);
+  if (!decl.empty() && !llvm::StringRef(decl).starts_with("__")) return decl;
+  return expr;
+}
+
 /// DaCe-0-based subset string for a collective-buffer operand (Fortran section offset + optional MPI count); empty =>
 /// whole array (emitter's _buf_memlet fallback). Pass countOp only when count IS the buffer's element extent
 /// (bcast/allreduce); alltoall's count is PER-RANK so pass null there.
@@ -1344,21 +1332,19 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   if (mpiOp == "mpi_wait") {
     if (args.empty()) throw std::runtime_error("MPI mpi_wait: no request argument");
     n.call_args = {resolve(args[0], "request")};
+    n.options["mpi_req_slot"] = mpiRequestSlot(args[0]);
     return n;
   }
 
   if (mpiOp == "mpi_waitall") {
-    // MPI_Waitall(count, array_of_requests, array_of_statuses, ierr): threads completion through the per-request-name
-    // opaque transient (same as mpi_wait); count/statuses not modelled (dataflow token + __mpi_order chain order the
-    // waitall after its producers).
+    // MPI_Waitall(count, array_of_requests, array_of_statuses, ierr): the requests are the Fortran INTEGER handles the
+    // isend/irecv producers wrote; statuses are ignored.
     if (args.size() < 2) throw std::runtime_error("MPI mpi_waitall: expected (count, requests, ...)");
     n.call_args = {resolve(args[1], "requests")};
-    // Waits on ``count`` (args[0]) requests; emitter reads _mpireq_<base>[0:count] so MPI_Waitall gets the real count,
-    // not a collapsed 1. Unnamed by-ref literal count -> buildExpr renders "?" and the emitter falls back to the
-    // emitted post count.
-    std::string const reqCount = traceToDecl(args[0]);
-    n.options["mpi_req_count"] = reqCount.empty() ? buildExpr(args[0], 0) : reqCount;
-    n.options["mpi_req_extent"] = mpiRequestSlotExtent(args[1]).second;
+    // Waits on ``count`` (args[0]) requests: a named count (ICON's p_irequest) or a folded literal.
+    std::string const reqCount = mpiCountName(args[0]);
+    if (reqCount.empty()) throw std::runtime_error("MPI mpi_waitall: cannot resolve the request count");
+    n.options["mpi_req_count"] = reqCount;
     return n;
   }
 
@@ -1532,13 +1518,23 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   // not the whole array. Parallel to the first three call_args; the request/comm tail carries no subset.
   n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), mpiScalarElementSubset(args[3]),
                         mpiScalarElementSubset(args[4])};
+  // An element actual (ICON ``p_irecv(recv_buf(1, irs), ..., p_count=icount)``) starts the message at that element
+  // and spans ``count`` elements by sequence association: hand the emitter the 0-based start and the count, which
+  // it turns into the buffer subset (both may be runtime values, so they cannot be folded into a subset here).
+  // A literal count gives a flat count subset that drops the element's start, so the element actual replaces it.
+  if (std::string const elem = mpiScalarElementSubset(args[0]); !elem.empty()) {
+    std::string const count = mpiCountName(args[1]);
+    if (count.empty())
+      throw std::runtime_error("MPI " + mpiOp + ": cannot resolve the count of an element-actual buffer");
+    n.call_arg_subsets[0].clear();
+    n.options["mpi_buf_start"] = elem;
+    n.options["mpi_count"] = count;
+  }
   if (mpiOp == "mpi_isend" || mpiOp == "mpi_irecv") {
     if (args.size() < 7) throw std::runtime_error("MPI " + mpiOp + ": expected a request argument");
     n.call_args.push_back(resolve(args[6], "request"));
-    // Preserves the request slot reqs(k) so this isend/irecv writes to _mpireq_<base>[k-1], not slot 0.
-    auto se = mpiRequestSlotExtent(args[6]);
-    n.options["mpi_req_slot"] = se.first;
-    n.options["mpi_req_extent"] = se.second;
+    // The request slot reqs(k): this isend/irecv writes its handle to reqs[k-1], not slot 0.
+    n.options["mpi_req_slot"] = mpiRequestSlot(args[6]);
   }
   if (!isDefault) n.call_args.push_back(commName);
   return n;
