@@ -136,7 +136,6 @@ CPP_KEYWORDS = frozenset(
         "xor_eq",
     }
 )
-#: How many offending sites, use sites per symbol, and characters of each a post-build check error lists.
 SYMPY_RESERVED_NAMES = frozenset({"test", "doctest", "im", "re", "ln", "limit"})
 RESERVED_DACE_NAMES = SYMPY_RESERVED_NAMES | CPP_KEYWORDS
 

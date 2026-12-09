@@ -232,12 +232,12 @@ def test_kind_convert_recipe_rendering():
     assert "st%x(i1) = real(st_x_d(i1), kind=c_float)" in "\n".join(out_lines)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
-
-
 def test_fortran_scalar_type_rejects_an_unknown_dtype():
     """An unmapped dtype must not silently become a double."""
     assert fortran_scalar_type("int64") == "integer(c_int64_t)"
     with pytest.raises(ValueError, match="float16"):
         fortran_scalar_type("float16")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
