@@ -73,11 +73,6 @@ __all__ = [
 ]
 
 
-def _find_flang() -> str:
-    """Locate a flang for any supported LLVM major, or raise a clear error."""
-    return require_flang()
-
-
 def _flang_intrinsic_modules_path(flang_bin: str) -> Path | None:
     """Locate the LLVM-flang intrinsic-modules directory shipped beside ``flang_bin``.
 
@@ -204,7 +199,7 @@ def _emit_hlfir(
         )
     )
     hlfir = out_dir / f"{name}.hlfir"
-    cmd = [_find_flang(), "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-I", str(out_dir)]
+    cmd = [require_flang(), "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-I", str(out_dir)]
     intrinsic_path = _flang_intrinsic_modules_path(cmd[0])
     if intrinsic_path is not None:
         cmd += ["-fintrinsic-modules-path", str(intrinsic_path)]

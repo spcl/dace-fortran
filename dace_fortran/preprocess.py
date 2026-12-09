@@ -790,15 +790,6 @@ _EXTERNAL_DECL_RE = re.compile(
 
 # ``SUBROUTINE``/``FUNCTION`` scope opener -- synthesised ``USE`` lines are
 # inserted right after it, stacking with any imports already present.
-_SCOPE_OPEN_RE = re.compile(
-    r"^\s*(?:RECURSIVE\s+|PURE\s+|ELEMENTAL\s+|IMPURE\s+)*"
-    r"(?:SUBROUTINE|FUNCTION|REAL\s*FUNCTION|"
-    r"INTEGER\s*FUNCTION|LOGICAL\s*FUNCTION|"
-    r"DOUBLE\s+PRECISION\s+FUNCTION|"
-    r"(?:REAL|INTEGER|LOGICAL|COMPLEX|CHARACTER)\s*\(\s*[^)]*\)\s+FUNCTION)\s+"
-    r"([A-Za-z]\w*)",
-    re.IGNORECASE,
-)
 
 
 def _index_procedures_in_modules(search_dirs: Sequence[str | Path]) -> dict[str, str]:
@@ -885,7 +876,7 @@ def replace_external_with_modules(source: str, *, search_dirs: Sequence[str | Pa
     cur_open = None
     for i, raw in enumerate(lines):
         code = _code_of(raw)
-        if _SCOPE_OPEN_RE.match(code):
+        if _PROC_OPEN_RE.match(code):
             if cur_open is not None:
                 scopes.append((cur_open, i))
             cur_open = i
@@ -1072,7 +1063,7 @@ def rewrite_string_enum_to_integer(source: str) -> tuple:
     cur_name = None
     for i, raw in enumerate(lines):
         code = _code_of(raw)
-        m = _SCOPE_OPEN_RE.match(code)
+        m = _PROC_OPEN_RE.match(code)
         if m:
             if cur_open is not None:
                 scopes.append((cur_open, i, cur_name))
