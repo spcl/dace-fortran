@@ -132,7 +132,9 @@ def section_alias_slab(builder: SDFGBuilder, ctx: Ctx, name: str) -> tuple[str, 
     v = builder.arrays.get(name)
     if v is None or v.role != "section_alias":
         return None
-    src_desc = ctx.sdfg.arrays[v.view_source]
+    src_desc = ctx.sdfg.arrays.get(v.view_source)
+    if src_desc is None:
+        raise NotImplementedError(f"section alias {name!r} chains through {v.view_source!r}, which is itself an alias")
     known = set(ctx.sdfg.symbols) | set(ctx.sdfg.arrays)
 
     def extent(src_dim: int, dummy_dim: int) -> str:
@@ -995,6 +997,8 @@ def emit_mpi(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowReg
     # source slab.
     slab = section_alias_slab(builder, ctx, buffer)
     if slab is not None:
+        if n.call_arg_subsets and n.call_arg_subsets[0]:
+            raise NotImplementedError(f"indexed use of the section-alias dummy {buffer!r} as an MPI buffer")
         buffer = slab[0]
     bdesc = ctx.sdfg.arrays[buffer]
     bptr = dace.pointer(bdesc.dtype)
