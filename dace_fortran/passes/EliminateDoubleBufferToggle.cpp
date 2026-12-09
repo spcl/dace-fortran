@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // EliminateDoubleBufferToggle.cpp  --  unroll a constant-trip loop that
 // reassigns a double-buffer time-level toggle, substituting the toggle away.

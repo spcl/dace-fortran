@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // LowerFirLogicalOps.cpp  --  Lower fir.logical_and/or and fir.eqv/neqv to i1 arithmetic.
 // ============================================================================

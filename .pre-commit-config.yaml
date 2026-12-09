@@ -61,7 +61,7 @@ repos:
     entry: uv run --no-sync python scripts/check_headers.py --fix
     language: system
     require_serial: true
-    files: '\.py$'
+    files: '\.(py|cpp|h)$'
   - id: dace-fortran-large-files
     name: block files > 500 KiB
     entry: uv run --no-sync python scripts/check_large_files.py
