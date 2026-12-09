@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
-# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
 import math
 import operator
