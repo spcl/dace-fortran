@@ -22,12 +22,21 @@ def _read_only_transient(sdfg: dace.SDFG, name: str, shape: list, dtype=dace.flo
     state.add_edge(access, None, tasklet, name, dace.Memlet(f"{name}[0]"))
 
 
+def _zinit_tasklets(sdfg: dace.SDFG, name: str) -> list:
+    """The zero-init tasklets ``zero_init_unwritten_transients`` added for ``name``."""
+    return [
+        n
+        for s in sdfg.states()
+        for n in s.nodes()
+        if isinstance(n, dace.nodes.Tasklet) and n.label.startswith(f"zinit_{name}")
+    ]
+
+
 def test_zero_init_writes_an_unwritten_transient() -> None:
     sdfg = dace.SDFG("unwritten")
     _read_only_transient(sdfg, "tmp", [4])
     zero_init_unwritten_transients(sdfg, {})
-    init = [s for s in sdfg.states() if any(getattr(n, "label", "").startswith("zinit_tmp") for n in s.nodes())]
-    assert init, "expected a zinit tasklet for the producer-less transient"
+    assert _zinit_tasklets(sdfg, "tmp"), "expected a zinit tasklet for the producer-less transient"
 
 
 def test_zero_init_leaves_a_written_transient_alone() -> None:
@@ -38,7 +47,7 @@ def test_zero_init_leaves_a_written_transient_alone() -> None:
     access = state.add_access("tmp")
     state.add_edge(writer, "_out", access, None, dace.Memlet("tmp[0]"))
     zero_init_unwritten_transients(sdfg, {})
-    assert not [s for s in sdfg.states() if any(getattr(n, "label", "").startswith("zinit_tmp") for n in s.nodes())]
+    assert not _zinit_tasklets(sdfg, "tmp")
 
 
 def test_zero_init_skips_a_static_zero_extent() -> None:
@@ -50,7 +59,7 @@ def test_zero_init_marks_an_empty_array_with_setzero() -> None:
     sdfg = dace.SDFG("empty")
     _read_only_transient(sdfg, "tmp", [0])
     zero_init_unwritten_transients(sdfg, {})
-    reads = [n for s in sdfg.states() for n in s.nodes() if getattr(n, "data", None) == "tmp"]
+    reads = [n for s in sdfg.states() for n in s.nodes() if isinstance(n, dace.nodes.AccessNode) and n.data == "tmp"]
     assert reads and all(n.setzero for n in reads)
 
 

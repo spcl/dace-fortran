@@ -47,7 +47,7 @@ def zero_init_transient(state: SDFGState, name: str, desc: Data) -> None:
     add_whole_array_fill(state, name, desc.shape, "0", label=f"zinit_{name}")
 
 
-def zero_init_unwritten_transients(sdfg: SDFG, value_symbol_provenance: dict) -> None:
+def zero_init_unwritten_transients(sdfg: SDFG, value_symbol_provenance: dict[str, tuple[str, str]]) -> None:
     """Explicitly zero-initialise every transient that is read but never
     written anywhere in the SDFG, via a dedicated entry state.
 

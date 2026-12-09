@@ -377,10 +377,6 @@ def test_drift_detection_extra_free_symbol():
         fs.verify_against(sdfg)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
-
-
 def test_drift_detection_rank_change():
     sdfg = dace.SDFG("compute")
     sdfg.add_symbol("m", dace.int64)
@@ -393,3 +389,7 @@ def test_drift_detection_rank_change():
     with pytest.raises(SignatureDriftError) as exc:
         fs.verify_against(sdfg)
     assert "rank" in str(exc.value)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
