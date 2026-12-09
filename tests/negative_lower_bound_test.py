@@ -522,6 +522,76 @@ end module m
     )
 
 
+def test_direct_call_omitting_offset_uses_literal_default(tmp_path: Path):
+    """A direct ``sdfg()`` call that omits ``offset_<arr>_d0`` still indexes correctly: a sub-1 literal
+    subscript leaves the offset free with the literal as its default (#26), not the 1-based default that
+    would read ``arr[-4]`` for ``arr(-3)``."""
+    src = """
+module omit_off_mod
+contains
+subroutine read_mixed(arr, i, out)
+  implicit none
+  integer, allocatable, intent(in) :: arr(:)
+  integer, intent(in) :: i
+  integer, intent(out) :: out(2)
+  out(1) = arr(-3)   ! proves lbound <= -3; -3 becomes the offset default
+  out(2) = arr(i)    ! symbolic: keeps the offset free
+end subroutine read_mixed
+end module omit_off_mod
+"""
+    sdfg_dir = tmp_path / "sdfg"
+    sdfg_dir.mkdir(parents=True, exist_ok=True)
+    sdfg = build_sdfg(src, sdfg_dir, name="read_mixed", entry="omit_off_mod::read_mixed").build()
+    sdfg.validate()
+    assert "offset_arr_d0" in sdfg.arglist()
+    assert sdfg.fortran_offset_defaults.get("offset_arr_d0") == -3
+
+    # Buffer covers arr(-3:5) with value 100+index, so the default -3 maps arr(-3) to buf[0].
+    arr = np.asfortranarray(np.array([100 + i for i in range(-3, 6)], dtype=np.int32))
+    out = np.zeros(2, dtype=np.int32, order="F")
+    sdfg(arr=arr, i=np.int32(2), out=out)  # offset_arr_d0 omitted
+    np.testing.assert_array_equal(out, [97, 102])
+
+
+def test_authoritative_alloc_bound_deeper_than_literal_is_not_freed(tmp_path: Path):
+    """An authoritative ``ALLOCATE(arr(-8:5))`` lower bound must survive a shallower literal read
+    (``arr(-6)``): the literal only proves ``lbound <= -6``, so it must neither fold the bound to -6 nor
+    turn the exact -8 into a free offset whose default the literal could shadow."""
+    src = """
+module auth_lb_mod
+contains
+subroutine read_alloc(arr, rl, out_lit, out_sym)
+  implicit none
+  integer, allocatable, intent(inout) :: arr(:)
+  integer, intent(in) :: rl
+  integer, intent(out) :: out_lit, out_sym
+  allocate(arr(-8:5))
+  out_lit = arr(-6)
+  out_sym = arr(rl)
+end subroutine read_alloc
+end module auth_lb_mod
+"""
+    sdfg_dir = tmp_path / "sdfg"
+    sdfg_dir.mkdir(parents=True, exist_ok=True)
+    sdfg = build_sdfg(src, sdfg_dir, name="read_alloc", entry="auth_lb_mod::read_alloc").build()
+    sdfg.validate()
+    # lowerBoundsFromAllocSite is authoritative: -8, not the deepest literal -6, and it stays exact
+    # (a free offset would let a caller-supplied or default bound shadow it).
+    assert dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0") == -8, (
+        f"expected offset_arr_d0 = -8 from ALLOCATE(arr(-8:5)); got "
+        f"{dict(getattr(sdfg, '_fortran_offset_values', sdfg.constants)).get('offset_arr_d0')}"
+    )
+    assert "offset_arr_d0" not in sdfg.arglist()
+
+    arr = np.asfortranarray(np.array([100 + i for i in range(-8, 6)], dtype=np.int32))
+    out_lit = np.zeros(1, dtype=np.int32, order="F")
+    out_sym = np.zeros(1, dtype=np.int32, order="F")
+    sdfg(arr=arr, rl=np.int32(3), out_lit=out_lit, out_sym=out_sym)
+    # arr(-6) = 94, arr(3) = 103; a -6 fold would give 92 / 101.
+    actual = (int(out_lit[0]), int(out_sym[0]))
+    assert actual == (94, 103), f"arr(-6), arr(3) should be (94, 103) with lbound -8; got {actual}"
+
+
 if __name__ == "__main__":
     import pytest
 

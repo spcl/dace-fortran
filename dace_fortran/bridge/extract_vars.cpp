@@ -2874,6 +2874,10 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // bounds) stays authoritative via the ``lbs[d] != "1"`` guard
     // inside the heuristic.
     bool const plainShapeOp = op.getShape() && mlir::isa_and_nonnull<fir::ShapeOp>(op.getShape().getDefiningOp());
+    // Snapshot before the heuristic: the deferred-shape fallback below must tell a
+    // literal INFERRED here from an authoritative bound (ALLOCATE site, lb hint, ...)
+    // that merely happens to be sub-1 -- only the former may be freed (#26).
+    std::vector<std::string> const lowerBoundsBeforeInference = v.lower_bounds;
     if (!plainShapeOp)
       inferLowerBoundsFromLiteralAccesses(op, v.lower_bounds, v.rank, writeCache, designatesByDecl, dgLitCache);
 
@@ -2963,15 +2967,25 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
           return true;
         };
         for (int d = 0; d < v.rank; ++d) {
-          // A sub-1 literal only proves ``lbound <= literal`` (ICON allocates
-          // ``start_block(min_rlcell:)`` = -8 but reads at most -6): keep the dim
-          // free and carry the literal as the default ("?-6"), so bindings bind
-          // the real lbound and a direct ``sdfg()`` call still gets a safe bound.
-          if (d < static_cast<int>(v.lower_bounds.size()) && isSubOneLiteral(v.lower_bounds[d])) {
-            v.lower_bounds[d] = "?" + v.lower_bounds[d];
+          bool const hasLb = d < static_cast<int>(v.lower_bounds.size());
+          // Did literal inference produce this dim's value?  It only ever lowers a
+          // default "1", so a change means the sub-1 literal is a proved BOUND.
+          std::string const before = d < static_cast<int>(lowerBoundsBeforeInference.size())
+                                         ? lowerBoundsBeforeInference[d]
+                                         : std::string("1");
+          bool const fromLiteralInference = hasLb && v.lower_bounds[d] != before;
+          if (hasLb && isSubOneLiteral(v.lower_bounds[d])) {
+            // A sub-1 literal only proves ``lbound <= literal`` (ICON allocates
+            // ``start_block(min_rlcell:)`` = -8 but reads at most -6).  When it was
+            // INFERRED, keep the dim free and carry the literal as the default
+            // ("?-6"): bindings bind the real lbound and a direct ``sdfg()`` call
+            // still gets a safe bound.  An AUTHORITATIVE sub-1 bound (ALLOCATE
+            // site, lb hint, ...) is exact -- keep it, or freeing it would let the
+            // literal default shadow the true bound for a direct caller.
+            if (fromLiteralInference) v.lower_bounds[d] = "?" + v.lower_bounds[d];
             continue;
           }
-          if (d < static_cast<int>(v.lower_bounds.size()))
+          if (hasLb)
             v.lower_bounds[d] = "?";
           else
             v.lower_bounds.emplace_back("?");
