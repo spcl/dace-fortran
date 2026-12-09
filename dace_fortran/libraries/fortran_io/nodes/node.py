@@ -74,3 +74,8 @@ class FortranIONode(nodes.LibraryNode):
             count = "*".join(str(s) for s in subset.size_exact()) or "1"
             items.append(IoItem(conn, desc, count, is_value))
         return items
+
+
+def c_string(text: str) -> str:
+    """Render ``text`` as a C string literal body (escaping ``\\`` and ``"``)."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')

@@ -9,7 +9,8 @@ import networkx as nx
 import numpy as np
 from fparser.two.utils import Base, walk
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
+
 from . import analysis, types, utils
 
 #: An ``EQUIVALENCE (a, b)`` set relates two objects.

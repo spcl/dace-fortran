@@ -11,7 +11,8 @@ import numpy as np
 from fparser.two.Fortran2008 import Type_Declaration_Stmt
 from fparser.two.utils import Base, walk
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
+
 from . import analysis, types, utils
 
 #: A ``CASE (low:high)`` value range has at most its two bounds.

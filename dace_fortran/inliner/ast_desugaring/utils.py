@@ -10,7 +10,7 @@ import fparser.two.Fortran2003 as f03
 from fparser.api import get_reader
 from fparser.two.utils import Base, BlockBase
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
 
 # Type Aliases for common node groupings
 # Represents program entry points like the main program, subroutines, and functions.

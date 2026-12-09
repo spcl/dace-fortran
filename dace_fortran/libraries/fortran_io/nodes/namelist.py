@@ -20,10 +20,9 @@ from dace.sdfg.nodes import LibraryNode
 from dace.transformation.transformation import ExpandTransformation
 
 from dace_fortran.dace_types import library_node
+from dace_fortran.libraries.fortran_io import environments
 
-from .. import environments
-from .node import FortranIONode, fio_type
-from .write import c_string
+from .node import FortranIONode, c_string, fio_type
 
 
 @dace.library.expansion
