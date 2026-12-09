@@ -245,6 +245,16 @@ class FrozenSignature:
                     f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
                     f"dtype {a.dtype!r} in snapshot but {live_dtype!r} now"
                 )
+            live_rank = (
+                len(live_arglist[a.sdfg_name].shape)
+                if isinstance(live_arglist[a.sdfg_name], (dace.data.Array, dace.data.View))
+                else 0
+            )
+            if live_rank != a.rank:
+                raise SignatureDriftError(
+                    f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
+                    f"rank {a.rank} in snapshot but {live_rank} now"
+                )
 
         if live_fs != snap_fs:
             raise SignatureDriftError(

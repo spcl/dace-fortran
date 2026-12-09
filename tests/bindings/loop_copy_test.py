@@ -7,6 +7,7 @@ import pytest
 
 from dace_fortran.bindings import FlattenRecipe
 from dace_fortran.bindings.loop_copy import (
+    fortran_scalar_type,
     render_alias_calls,
     render_aos_alloc_pack_in,
     render_aos_alloc_pack_out,
@@ -231,3 +232,10 @@ def test_kind_convert_recipe_rendering():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_fortran_scalar_type_rejects_an_unknown_dtype():
+    """An unmapped dtype must not silently become a double."""
+    assert fortran_scalar_type("int64") == "integer(c_int64_t)"
+    with pytest.raises(ValueError, match="float16"):
+        fortran_scalar_type("float16")

@@ -76,7 +76,12 @@ def _free_shape_symbols(iface: OriginalInterface) -> list[str]:
         if any(s in ("?", "*", ":") for s in a.shape):
             continue  # dynamic -- per-dim extent args cover it
         for entry in a.shape:
-            for ident in _SHAPE_IDENT_RE.findall(str(entry)):
+            text = str(entry)
+            for match in _SHAPE_IDENT_RE.finditer(text):
+                ident = match.group(0)
+                # ``size(b)``: the callee is an intrinsic, not an extent symbol.
+                if text[match.end() :].lstrip().startswith("("):
+                    continue
                 if ident in scalar_dummies or ident in seen:
                     continue
                 seen.add(ident)

@@ -244,7 +244,7 @@ def emit_tasklet(
     # keeps the connector order the one this code built rather than a hash order.
     in_c = connectors(
         [
-            *(f"_in_{sc}" for sc in r_scl),
+            *(f"_in_{sc}" for sc in sorted(r_scl)),
             *(f"_in_{nm}_{i}" for nm, acs in reads_by_name.items() for i in range(len(acs))),
         ]
     )
@@ -582,7 +582,7 @@ def emit_complex_component_assign(
     in_conns = connectors(
         [
             "_in_z",
-            *(f"_in_{sc}" for sc in r_scl),
+            *(f"_in_{sc}" for sc in sorted(r_scl)),
             *(f"_in_{nm}_{i}" for nm, acs in reads_by_name.items() for i in range(len(acs))),
         ]
     )

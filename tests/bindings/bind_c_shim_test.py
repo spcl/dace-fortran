@@ -600,3 +600,14 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_emit_shim_intrinsic_in_static_extent_not_forwarded(tmp_path: Path):
+    """``a(size(b))`` forwards ``b`` as an extent but never the intrinsic ``size`` as a C arg."""
+    iface = OriginalInterface(
+        entry="kern",
+        args=(OriginalArg(name="a", fortran_type="real(c_double)", rank=1, shape=("size(b)",), intent="in"),),
+    )
+    text = emit_bind_c_shim(iface, str(tmp_path / "kern_c.f90")).read_text()
+    assert "integer(c_int), value :: b" in text
+    assert "integer(c_int), value :: size" not in text

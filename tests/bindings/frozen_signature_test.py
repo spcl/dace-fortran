@@ -379,3 +379,17 @@ def test_drift_detection_extra_free_symbol():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_drift_detection_rank_change():
+    sdfg = dace.SDFG("compute")
+    sdfg.add_symbol("m", dace.int64)
+    sdfg.add_symbol("n", dace.int64)
+    # Same names and dtypes, but "a" lost a dimension: the wrapper would c_loc a pointer the callee reads as rank 2.
+    sdfg.add_array("a", shape=(dace.symbol("n"),), dtype=dace.float64, transient=False)
+    sdfg.add_array("b", shape=(dace.symbol("n"), dace.symbol("m")), dtype=dace.float64, transient=False)
+
+    fs = _demo_signature()
+    with pytest.raises(SignatureDriftError) as exc:
+        fs.verify_against(sdfg)
+    assert "rank" in str(exc.value)
