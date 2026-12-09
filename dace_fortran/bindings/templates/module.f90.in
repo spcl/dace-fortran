@@ -19,6 +19,5 @@ contains
 
 {wrapper_body}
 
-{finalize_body}
 
 end module {entry}_dace_bindings
