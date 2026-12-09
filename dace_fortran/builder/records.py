@@ -109,3 +109,47 @@ VarLike: TypeAlias = VarRecord
 AccessLike: TypeAlias = AccessRecord
 #: A statement node: bridge-produced or emitter-synthesised.
 NodeLike: TypeAlias = NodeRecord
+
+
+def global_is_baked_constant(v: VarLike) -> bool:
+    """Mirror of the ``hlfir-preserve-mutable-globals`` rule on the
+    Python side.  A module-level Fortran global is "baked" (becomes a
+    compile-time constant in the SDFG) iff the caller has no symbol to
+    bind it -- which is exactly two cases:
+
+    * PARAMETER constants -- flang marks them with the ``EC`` separator
+      before the variable name (``_QM<mod>EC<var>`` / ``_QM<mod>F<func>EC<var>``).
+    * Function-scope locals declared with a source-level initialiser
+      (``real :: bob = 1`` inside a subroutine) -- flang marks the
+      enclosing scope with an uppercase ``F`` segment after the
+      leading ``_Q`` (``_QF<func>E<var>`` / ``_QM<mod>F<func>E<var>``).
+
+    Every other module-level initialised global is a caller-overridable
+    default (LU ``dt``, a config lookup table the caller may override)
+    and surfaces as a kwarg on the SDFG signature.
+
+    Flang lowercases every Fortran identifier; an uppercase ``F`` or
+    ``EC`` after ``_Q`` is therefore always a scope / attribute marker
+    and never coincides with a module / function / variable name.
+    """
+    mangled = v.mangled_name or ""
+    if not mangled.startswith("_Q"):
+        return False
+    # Flang's synthetic literal-pool globals back every array / string
+    # literal in the source.  Two prefixes:
+    #
+    #   _QQro.<shape>x<dtype>.<counter>     -- array literal read-only data
+    #                                          (see ``_register_constants``
+    #                                          docstring and
+    #                                          ``bridge/extract_vars.h``
+    #                                          line 45 / 118)
+    #   _QQclX<hex>                         -- character literal decoded
+    #                                          inline in ``bridge/ast/
+    #                                          dispatch.cpp`` line 835
+    #
+    # Neither carries a Fortran-source symbol the caller could bind --
+    # always bake.
+    if mangled.startswith(("_QQro", "_QQcl")):
+        return True
+    tail = mangled[2:]
+    return "EC" in tail or "F" in tail
