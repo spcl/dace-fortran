@@ -46,15 +46,18 @@ def test_section_actual_into_explicit_shape_dummy(tmp_path: Path):
     from dace.libraries.comm.nodes.isend import Isend
 
     sdfg = build_sdfg(_SRC, tmp_path / "sdfg", name="section_actual", entry="run").build()
-    buffers = [
-        edge.data.data
+    edges = [
+        edge
         for state in sdfg.states()
         for node in state.nodes()
         if isinstance(node, Isend)
         for edge in state.in_edges(node)
         if edge.dst_conn == "_buffer"
     ]
-    assert buffers == ["sbuf"], f"expected the Isend buffer wired to sbuf, got {buffers}"
+    assert len(edges) == 1, f"expected one Isend buffer edge, got {len(edges)}"
+    assert edges[0].data.data == "sbuf"
+    # The column index must survive: the slab is sbuf[0:n, k-1], not the whole buffer.
+    assert "k" in str(edges[0].data.subset), f"column index lost: {edges[0].data.subset}"
 
 
 #: An indexed use of the section dummy: the element subscript must not be dropped.
