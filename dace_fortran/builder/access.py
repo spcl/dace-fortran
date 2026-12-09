@@ -15,6 +15,7 @@ import re
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from dace_fortran.builder.names import DACE_NAME_PREFIX, SYMPY_RESERVED_NAMES
 from dace_fortran.builder.records import AccessLike, ComplexAliasSpec, NodeLike, SyntheticAccess, SyntheticVar
 
 if TYPE_CHECKING:
@@ -350,10 +351,7 @@ def _reserved_rewrite(name: str) -> str:
     """Map a single identifier to its ``program_<name>`` form when it
     collides with a sympy attribute (``im`` -> ``sympy.im`` is a
     ``FunctionClass``; arithmetic against a ``Symbol`` then fails).
-    See ``builder.__init__.SYMPY_RESERVED_NAMES`` for the full set.
-    Imported lazily to avoid a circular import at module load."""
-    from dace_fortran.builder import DACE_NAME_PREFIX, SYMPY_RESERVED_NAMES
-
+    See :data:`dace_fortran.builder.names.SYMPY_RESERVED_NAMES` for the full set."""
     if name in SYMPY_RESERVED_NAMES:
         return DACE_NAME_PREFIX + name
     return name

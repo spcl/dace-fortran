@@ -62,12 +62,12 @@ from dace_fortran.builder.context import Ctx
 from dace_fortran.builder.descriptors import (
     DTYPE,
     add_descriptors,
-    emit_declare_transient,
     sdfg_name,
 )
 from dace_fortran.builder.emit_cfg import (
     emit_assign,
     emit_cond,
+    emit_declare_transient,
     emit_loop,
     emit_symbol_init,
     emit_while,
@@ -89,7 +89,8 @@ from dace_fortran.builder.emit_library import (
     emit_unsupported_libcall,
 )
 from dace_fortran.builder.emit_tasklet import add_whole_array_fill, emit_scalar_assign
-from dace_fortran.builder.records import NodeLike, VarLike
+from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES
+from dace_fortran.builder.records import NodeLike, VarLike, global_is_baked_constant
 from dace_fortran.dace_types import connectors
 from dace_fortran.entry_names import split_qualified_entry
 
@@ -415,187 +416,10 @@ MULTI_FILE_PIPELINE = (
     "sccp,canonicalize,cse,lower-arith-minmax"
 )
 
-# Sympy module-level attributes that turn user-source identifiers into
-# parser hazards.  ``test`` / ``doctest`` are ``LazyFunction`` wrappers
-# that fail sympify with ``cannot sympify object of type LazyFunction``
-# whenever a string referencing them is parsed (interstate-edge
-# expressions, memlet subsets, etc.).
-#
-# Sympy also exposes a family of *FunctionClass* attributes  --  ``im``
-# (imaginary part), ``re`` (real part), ``N`` (numeric eval), etc. --
-# whose names commonly appear as Fortran scalars (QE uses ``im`` as a
-# band-index loop counter).  A memlet subset string ``(im + start) - 1``
-# becomes ``sympy.im + Symbol("start") - 1`` after parse, which fails
-# with ``unsupported operand type(s) for +: 'FunctionClass' and
-# 'Symbol'``.  Renaming any matching SDFG entry to ``program_<name>``
-# keeps the parsed expression on plain Symbols.
-#
-# Restricted to ``im`` / ``re`` / ``ln`` (sympy's imaginary-part,
-# real-part and natural-log ``FunctionClass``  --  the sympy-attribute
-# clashes we've actually seen raise; ``ln`` is the QE ``xclib_dft_is``
-# string length, whose loop condition ``i <= ln`` fails the same way in
-# ``loop_analysis.get_loop_end``).  Other reserved names like ``S`` /
-# ``N`` / ``zeta`` / ``gamma`` shadow without raising and are common
-# Fortran physics-variable names, so renaming them would break
-# user-side bindings interfaces that key on the original name.
-#
-# C++ keywords are reserved too, for containers only: generated code declares
-# every container by its name, and ``INTEGER :: new`` (QE h_psi) would be
-# ``int new;``. Subset strings are rewritten for the sympy names alone, as they
-# also hold casts and operators spelled like C++ keywords (``int``, ``and``).
-#
-# The bridge renames any matching Fortran identifier to ``program_<name>``
-# at the SDFG layer; the binding emitter restores the original name on
-# the Python wrapper.
-_CPP_KEYWORDS = frozenset(
-    {
-        "alignas",
-        "alignof",
-        "and",
-        "and_eq",
-        "asm",
-        "auto",
-        "bitand",
-        "bitor",
-        "bool",
-        "break",
-        "case",
-        "catch",
-        "char",
-        "char8_t",
-        "char16_t",
-        "char32_t",
-        "class",
-        "compl",
-        "concept",
-        "const",
-        "consteval",
-        "constexpr",
-        "constinit",
-        "const_cast",
-        "continue",
-        "co_await",
-        "co_return",
-        "co_yield",
-        "decltype",
-        "default",
-        "delete",
-        "do",
-        "double",
-        "dynamic_cast",
-        "else",
-        "enum",
-        "explicit",
-        "export",
-        "extern",
-        "false",
-        "float",
-        "for",
-        "friend",
-        "goto",
-        "if",
-        "inline",
-        "int",
-        "long",
-        "mutable",
-        "namespace",
-        "new",
-        "noexcept",
-        "not",
-        "not_eq",
-        "nullptr",
-        "operator",
-        "or",
-        "or_eq",
-        "private",
-        "protected",
-        "public",
-        "register",
-        "reinterpret_cast",
-        "requires",
-        "return",
-        "short",
-        "signed",
-        "sizeof",
-        "static",
-        "static_assert",
-        "static_cast",
-        "struct",
-        "switch",
-        "template",
-        "this",
-        "thread_local",
-        "throw",
-        "true",
-        "try",
-        "typedef",
-        "typeid",
-        "typename",
-        "union",
-        "unsigned",
-        "using",
-        "virtual",
-        "void",
-        "volatile",
-        "wchar_t",
-        "while",
-        "xor",
-        "xor_eq",
-    }
-)
 #: How many offending sites, use sites per symbol, and characters of each a post-build check error lists.
 _MAX_REPORTED_SITES = 5
 _MAX_REPORTED_USE_SITES = 3
 _MAX_REPORTED_TEXT = 160
-
-SYMPY_RESERVED_NAMES = frozenset({"test", "doctest", "im", "re", "ln", "limit"})
-RESERVED_DACE_NAMES = SYMPY_RESERVED_NAMES | _CPP_KEYWORDS
-
-DACE_NAME_PREFIX = "program_"
-
-
-def global_is_baked_constant(v: VarLike) -> bool:
-    """Mirror of the ``hlfir-preserve-mutable-globals`` rule on the
-    Python side.  A module-level Fortran global is "baked" (becomes a
-    compile-time constant in the SDFG) iff the caller has no symbol to
-    bind it -- which is exactly two cases:
-
-    * PARAMETER constants -- flang marks them with the ``EC`` separator
-      before the variable name (``_QM<mod>EC<var>`` / ``_QM<mod>F<func>EC<var>``).
-    * Function-scope locals declared with a source-level initialiser
-      (``real :: bob = 1`` inside a subroutine) -- flang marks the
-      enclosing scope with an uppercase ``F`` segment after the
-      leading ``_Q`` (``_QF<func>E<var>`` / ``_QM<mod>F<func>E<var>``).
-
-    Every other module-level initialised global is a caller-overridable
-    default (LU ``dt``, a config lookup table the caller may override)
-    and surfaces as a kwarg on the SDFG signature.
-
-    Flang lowercases every Fortran identifier; an uppercase ``F`` or
-    ``EC`` after ``_Q`` is therefore always a scope / attribute marker
-    and never coincides with a module / function / variable name.
-    """
-    mangled = v.mangled_name or ""
-    if not mangled.startswith("_Q"):
-        return False
-    # Flang's synthetic literal-pool globals back every array / string
-    # literal in the source.  Two prefixes:
-    #
-    #   _QQro.<shape>x<dtype>.<counter>     -- array literal read-only data
-    #                                          (see ``_register_constants``
-    #                                          docstring and
-    #                                          ``bridge/extract_vars.h``
-    #                                          line 45 / 118)
-    #   _QQclX<hex>                         -- character literal decoded
-    #                                          inline in ``bridge/ast/
-    #                                          dispatch.cpp`` line 835
-    #
-    # Neither carries a Fortran-source symbol the caller could bind --
-    # always bake.
-    if mangled.startswith(("_QQro", "_QQcl")):
-        return True
-    tail = mangled[2:]
-    return "EC" in tail or "F" in tail
 
 
 def reject_unlowered_expressions(sdfg: SDFG) -> None:
