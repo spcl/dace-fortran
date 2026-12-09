@@ -496,6 +496,11 @@ class SymbolBlocks(NamedTuple):
     late: list[str]
 
 
+def is_buffer_derived(s: str, buffer_names: Collection[str]) -> bool:
+    """Whether ``s`` reads a buffer in ``buffer_names`` (word match)."""
+    return any(re.search(r"\b" + re.escape(b) + r"\b", s) for b in buffer_names)
+
+
 def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str]) -> SymbolBlocks:
     """Split symbol-population lines into ``(early, late)`` by buffer dependency.
 
@@ -507,9 +512,6 @@ def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str])
     shears the block (true-branch late, bare else/end if early -> orphaned ELSE,
     uncompilable Fortran). A block goes late iff any of its lines needs a buffer.
     """
-
-    def _buffer_derived(s: str) -> bool:
-        return any(re.search(r"\b" + re.escape(b) + r"\b", s) for b in buffer_names)
 
     blocks, i = [], 0
     while i < len(sym_lines):
@@ -523,8 +525,8 @@ def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str])
         else:
             blocks.append([sym_lines[i]])
             i += 1
-    early = [ln for blk in blocks if not any(_buffer_derived(ln) for ln in blk) for ln in blk]
-    late = [ln for blk in blocks if any(_buffer_derived(ln) for ln in blk) for ln in blk]
+    early = [ln for blk in blocks if not any(is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
+    late = [ln for blk in blocks if any(is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
     return SymbolBlocks(early, late)
 
 
@@ -617,13 +619,10 @@ def build_wrapper_body(
     if plan is not None:
         _buffer_names |= {f for e in plan.entries for f in e.recipe.flat_names}
 
-    def _buffer_derived(rhs: str) -> bool:
-        # RHS reads size/lbound of a buffer this wrapper allocates below.
-        return any(re.search(r"\b" + re.escape(b) + r"\b", rhs) for b in _buffer_names)
-
+    # RHS reads size/lbound of a buffer this wrapper allocates below.
     early_syms, late_syms = partition_symbol_blocks(sym_lines, _buffer_names)
-    early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not _buffer_derived(r)]
-    late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if _buffer_derived(r)]
+    early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not is_buffer_derived(r, _buffer_names)]
+    late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if is_buffer_derived(r, _buffer_names)]
     if early_syms or early_extra:
         body.append("")
         body.append("    ! ----- Symbol population (input-derived; before allocates) -----")

@@ -14,6 +14,7 @@ import ast
 import re
 from collections import Counter
 from collections.abc import Collection, Sequence
+from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -178,10 +179,7 @@ def _rewrite_section_aliases_in_expr(builder: SDFGBuilder, expr: str) -> str:
     if not section_dummies:
         return expr
 
-    def resolver(n):
-        return resolve_object_member(builder, n)
-
-    matches = list(find_array_subscripts(expr, builder.arrays, resolver))
+    matches = list(find_array_subscripts(expr, builder.arrays, partial(resolve_object_member, builder)))
     if not matches:
         return expr
     out = expr
@@ -421,10 +419,7 @@ def _fortran_subs_to_dace(expr: str, builder: SDFGBuilder) -> str:
     if "[" not in expr:
         return expr
 
-    def resolver(n):
-        return resolve_object_member(builder, n)
-
-    matches = list(find_array_subscripts(expr, builder.arrays, resolver))
+    matches = list(find_array_subscripts(expr, builder.arrays, partial(resolve_object_member, builder)))
     if not matches:
         return expr
     out = []

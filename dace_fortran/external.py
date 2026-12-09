@@ -487,17 +487,17 @@ def apply_external_functions(
       so the call is dropped (no node).  ``ignore`` is a subset of don't-inline.
 
     Validation (no duplicate names, no name in both lists) runs first via
-    :func:`dace_fortran.external_functions.validate`, so an inconsistent policy
+    :func:`dace_fortran.external_functions.validate_registry`, so an inconsistent policy
     is rejected before any registration mutates the registry.
 
     :param external_functions: procedures to emit as external calls.
     :param do_not_emit: procedure names whose calls are dropped entirely.
     """
-    from dace_fortran.external_functions import validate
+    from dace_fortran.external_functions import validate_registry
 
     external_functions = list(external_functions)
     do_not_emit = list(do_not_emit)
-    validate(external_functions, do_not_emit)
+    validate_registry(external_functions, do_not_emit)
     for f in external_functions:
         keep_external(f.name, c_name=f.symbol, libraries=(f.library,) if f.library else ())
     for name in do_not_emit:

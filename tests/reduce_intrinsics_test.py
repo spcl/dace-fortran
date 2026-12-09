@@ -1,6 +1,7 @@
 """Whole-array scalar reductions -> DaCe ``standard.Reduce`` library node: sum/product/
 minval/maxval each lower through Flang's HLFIR reduce op, matching the gfortran/f2py reference.
-"""
+
+Legacy edge cases live in tests/intrinsic_sum_test.py -- do not merge."""
 
 from pathlib import Path
 

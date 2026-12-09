@@ -1,4 +1,6 @@
-"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_minmaxval_test.py."""
+"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_minmaxval_test.py.
+
+HLFIR-lowering pin; legacy edge cases live in tests/baseline_intrinsic_min_test.py -- do not merge."""
 
 import numpy as np
 

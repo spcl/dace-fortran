@@ -5,6 +5,10 @@ name: ICON Atmosphere solve_nh integration
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
 env:
   OMPI_MCA_rmaps_base_oversubscribe: "1"
   PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"

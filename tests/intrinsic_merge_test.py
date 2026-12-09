@@ -1,4 +1,6 @@
-"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_merge_test.py."""
+"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_merge_test.py.
+
+Legacy-behavior anchor; the FaCe-native lowering is pinned by tests/merge_intrinsic_test.py -- do not merge."""
 
 import numpy as np
 

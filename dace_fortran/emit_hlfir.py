@@ -4,7 +4,7 @@
 build's ``compile_commands.json`` (or an explicit ``--source`` list)
 so the user need not wire flang into their build by hand.  CLI usage
 and flags are in :func:`main`'s argparse help; the README's
-*Building an SDFG from a real project* section is the walkthrough.
+*Building an SDFG* section is the walkthrough.
 
 Two file-list sources, mutually exclusive:
 

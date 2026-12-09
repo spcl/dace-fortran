@@ -3,7 +3,8 @@
 # CPU build with DaCe-generated `libvelocity_inner_wrap.so` linked in.
 # fp64 only -- mixed precision is NOT enabled.
 #
-# Run from an out-of-source build directory inside the ICON checkout:
+# Run from an out-of-source build directory (inside the ICON checkout, or anywhere
+# with $ICON_SRC pointing at it):
 #
 #   cd $ICON_SRC
 #   mkdir -p build/dace_cpu && cd build/dace_cpu
@@ -31,7 +32,10 @@ script_dir=$(cd "$(dirname "$0")"; pwd)
 # shellcheck source=icon_link_patch.sh
 # shellcheck disable=SC1091
 source "${script_dir}/icon_link_patch.sh"
-icon_dir=$(cd ../..; pwd)
+# The build directory may be outside the ICON source tree (e.g. a CI scratch dir),
+# so the source root must come from $ICON_SRC when set (same as configure_icon_solve_nh_cpu.sh,
+# which additionally isolates one binding .mod -- lane-specific, not shared).
+icon_dir=${ICON_SRC:-$(cd ../..; pwd)}
 echo "[configure_icon_dace_cpu] icon_dir = ${icon_dir}"
 
 DACE_LIBS_DIR=${DACE_LIBS_DIR-}

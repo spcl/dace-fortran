@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 ETH Zurich and the HPCAgent-Bench authors.
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Patch release vX.Y.Z -> vX.Y.(Z+1) of this repository's PyPI package, from a clean main that equals origin/main and
 # passed CI. It bumps [project] version in pyproject.toml (and relocks), adds a CHANGELOG.md section listing the
@@ -120,8 +120,12 @@ on_pypi() { [[ "$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/
 upload() { TWINE_USERNAME="${TWINE_USER}" TWINE_PASSWORD="${TWINE_TOKEN}" uvx twine upload --non-interactive "$@"; }
 name="$(project name)"
 old="$(project version)"
-[[ "${old}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "version '${old}' is not X.Y.Z"
-new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+[[ "${old}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([ab][0-9]+)?$ ]] || die "version '${old}' is not X.Y.Z[abN]"
+if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
+    new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]%[0-9]*}$((10#${BASH_REMATCH[4]#[ab]} + 1))"
+else
+    new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+fi
 tag="v${new}"
 # A release made with --github-only reaches PyPI on the next run without it: exactly the dists its GitHub release
 # carries, before anything new is released.

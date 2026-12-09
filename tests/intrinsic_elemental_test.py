@@ -1,4 +1,6 @@
-"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_elemental_test.py."""
+"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_elemental_test.py.
+
+Legacy-behavior anchor; the HLFIR lowering is pinned by tests/elemwise_intrinsics_test.py -- do not merge."""
 
 import numpy as np
 
