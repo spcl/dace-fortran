@@ -1,4 +1,5 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Cross-file API for HLFIR AST extraction: thread-local state, cross-TU function declarations, and the NoSubscriptGuard
 // helper, shared by every ast/*.cpp and bridge/extract_ast.cpp. Globals are inline thread_local so the C++17

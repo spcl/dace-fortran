@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // VersionShapeScalars.cpp  --  SSA-version a straight-line reassigned scalar
 // that is used as an array shape.
