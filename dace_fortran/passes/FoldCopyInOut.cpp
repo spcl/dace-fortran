@@ -1,4 +1,4 @@
-// Copyright 2026 ETH Zurich and the dace-fortran authors.
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // FoldCopyInOut.cpp  --  fold ``hlfir.copy_in`` / ``hlfir.copy_out`` pairs.
@@ -73,9 +73,7 @@
 //       handed straight to a CALL argument has no alias declare for any of those
 //       to reparent onto, so it alias-folds to the source box
 //       (``tryFoldCallArgument``) -- scoped to whole boxes, since a bare address
-//       cannot carry strides to the callee anyway.  The one section it takes is
-//       an MPI point-to-point buffer: the bridge lowers the section itself and
-//       the emitter does the copy-in / copy-out (``emit_library.emit_mpi_op``).
+//       cannot carry strides to the callee anyway.
 // ============================================================================
 
 #include "bridge/trace_utils.h"
@@ -282,8 +280,6 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
       dispatchNonSectionSource(cin);
       return;
     }
-    // A section handed straight to an MPI point-to-point call (no alias declare).
-    if (tryFoldCallArgument(cin)) return;
     SectionShape sec;
     if (!parseSection(srcDg, sec)) return;
     // Stride-1 only: a strided triplet needs ``+ (j-1)*stride``, not ``+ (lo-1)``.
@@ -413,26 +409,6 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
     return true;
   }
 
-  /// True when every call ``v`` reaches (through ``fir.convert``) is an MPI point-to-point routine.  The bridge
-  /// lowers those from the section itself: the emitter packs a strided Send / Recv buffer into a contiguous
-  /// transient (the copy-in / copy-out this pair did) and rejects a strided Isend / Irecv, whose temporary would
-  /// die before the request completes.
-  static bool onlyFeedsMpiPointToPoint(mlir::Value v) {
-    for (auto* u : v.getUsers()) {
-      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(u)) {
-        if (!onlyFeedsMpiPointToPoint(cv.getResult())) return false;
-        continue;
-      }
-      auto call = mlir::dyn_cast<fir::CallOp>(u);
-      if (!call || !call.getCallee()) return false;
-      llvm::StringRef name = call.getCallee()->getRootReference().getValue();
-      name.consume_front("_QP");
-      std::string const low = name.lower();
-      if (low != "mpi_send" && low != "mpi_recv" && low != "mpi_isend" && low != "mpi_irecv") return false;
-    }
-    return true;
-  }
-
   /// Why ``tryFoldCallArgument`` declined a pair, surfaced in the reject
   /// diagnostic: without it the error only says the fold failed, not what shape
   /// it actually saw, which is the one thing needed to extend the fold.
@@ -469,9 +445,11 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
   bool tryFoldCallArgument(hlfir::CopyInOp cin) {
     mlir::Value const src = cin.getVar();
     // A section source may be strided; only a whole box is contiguous by
-    // construction (an MPI point-to-point call lowers the section itself).
-    // Same for a rebox that slices one.
-    bool const section = static_cast<bool>(src.getDefiningOp<hlfir::DesignateOp>());
+    // construction.  Same for a rebox that slices one.
+    if (src.getDefiningOp<hlfir::DesignateOp>()) {
+      noteBail(cin, "source is a designate section");
+      return false;
+    }
     if (auto rb = src.getDefiningOp<fir::ReboxOp>())
       if (rb.getSlice()) {
         noteBail(cin, "source is a sliced rebox");
@@ -499,10 +477,6 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
     }
     if (!boxAddr) {
       noteBail(cin, "no fir.box_addr reads the copy");
-      return false;
-    }
-    if (section && !onlyFeedsMpiPointToPoint(boxAddr.getResult())) {
-      noteBail(cin, "source is a designate section");
       return false;
     }
     if (!onlyFeedsCalls(boxAddr.getResult())) {

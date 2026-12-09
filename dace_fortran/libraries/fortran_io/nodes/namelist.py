@@ -14,16 +14,15 @@ from typing import Any, cast
 
 import dace.library
 import dace.properties
-from dace import SDFG, SDFGState, dtypes
+from dace import SDFG, SDFGState
 from dace.sdfg import nodes
 from dace.sdfg.nodes import LibraryNode
 from dace.transformation.transformation import ExpandTransformation
 
 from dace_fortran.dace_types import library_node
+from dace_fortran.libraries.fortran_io import environments
 
-from .. import environments
-from .node import FortranIONode, fio_type
-from .write import c_string
+from .node import FortranIONode, c_string, io_tasklet, transfer_line
 
 
 @dace.library.expansion
@@ -44,22 +43,11 @@ class ExpandNamelistReadFortranIO(ExpandTransformation):
         lines = [
             f'int _h = dace_nml_open("{path}", {len(node.filename.encode())}, "{group}", {len(node.group.encode())});'
         ]
-        for (conn, desc, count, is_value), member in zip(items, node.members, strict=False):
-            suffix, ctype = fio_type(desc.dtype)
+        for item, member in zip(items, node.members, strict=False):
             name_arg = f'"{c_string(member)}", {len(member.encode())}'
-            if is_value:
-                lines.append(f"dace_nml_get_{suffix}(_h, {name_arg}, ({ctype} *)&{conn});")
-            else:
-                lines.append(f"dace_nml_get_{suffix}_arr(_h, {name_arg}, ({ctype} *){conn}, {count});")
+            lines.append(transfer_line("dace_nml_get", "_h", item, extra=f", {name_arg}"))
         lines.append("dace_nml_close(_h);")
-        return nodes.Tasklet(
-            node.name,
-            node.in_connectors,
-            node.out_connectors,
-            "\n".join(lines),
-            language=dtypes.Language.CPP,
-            side_effects=True,
-        )
+        return io_tasklet(node, lines)
 
 
 @library_node

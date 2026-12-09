@@ -133,7 +133,9 @@ def section_alias_slab(builder: SDFGBuilder, ctx: Ctx, name: str) -> tuple[str, 
     v = builder.arrays.get(name)
     if v is None or v.role != "section_alias":
         return None
-    src_desc = ctx.sdfg.arrays[v.view_source]
+    src_desc = ctx.sdfg.arrays.get(v.view_source)
+    if src_desc is None:
+        raise NotImplementedError(f"section alias {name!r} chains through {v.view_source!r}, which is itself an alias")
     known = set(ctx.sdfg.symbols) | set(ctx.sdfg.arrays)
 
     def extent(src_dim: int, dummy_dim: int) -> str:
@@ -1088,6 +1090,13 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         return
 
     buffer, partner, tag = n.call_args[0], rank_operand(n.call_args[1]), rank_operand(n.call_args[2])
+    # An inlined dummy bound to a trivial section (``sbuf(:, k)``) has no descriptor: a whole-buffer use is its
+    # source slab.
+    slab = section_alias_slab(builder, ctx, buffer)
+    if slab is not None:
+        if n.call_arg_subsets and n.call_arg_subsets[0]:
+            raise NotImplementedError(f"indexed use of the section-alias dummy {buffer!r} as an MPI buffer")
+        buffer = slab[0]
     bdesc = ctx.sdfg.arrays[buffer]
     # ``_dest`` / ``_src`` / ``_tag`` route through the subset-aware ``_buf_memlet``
     # so an indexed operand (``mpi_send(buf, n, dt, neighbors(i), tag, comm)``)
@@ -1095,7 +1104,7 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     # ``call_arg_subsets[1]`` / ``[2]``; an empty subset keeps the whole scalar.
     partner_memlet = _buf_memlet(partner, 1)
     tag_memlet = _buf_memlet(tag, 2)
-    buf_memlet = _buf_memlet(buffer, 0)
+    buf_memlet = Memlet(data=buffer, subset=slab[1]) if slab is not None else _buf_memlet(buffer, 0)
     # Fortran copy-in/copy-out: a non-contiguous section goes through a contiguous temporary,
     # so DaCe never needs an MPI derived datatype (MPI_Type_vector).
     from dace.libraries.comm.utils import is_access_contiguous

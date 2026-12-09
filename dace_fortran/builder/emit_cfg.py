@@ -34,7 +34,7 @@ from dace_fortran.builder.access import (
     resolve_object_member_expr,
 )
 from dace_fortran.builder.context import Ctx
-from dace_fortran.builder.descriptors import auto_declare_synth, is_character_data
+from dace_fortran.builder.descriptors import auto_declare_synth, declare_synth_array, is_character_data
 from dace_fortran.builder.emit_tasklet import assign_reads_array, emit_complex_component_assign, emit_tasklet
 from dace_fortran.builder.records import AccessLike, NodeLike, SyntheticNode, SyntheticVar
 
@@ -277,8 +277,6 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         # staged read-modify-write on the complex source's element, setting
         # component ``c`` (re/im).  No descriptor / no View -- handled wholly
         # in a tasklet with ``.real()`` / ``.imag()``.
-        from dace_fortran.builder.emit_tasklet import emit_complex_component_assign
-
         ctx.flush(builder, region)
         ctx.ensure(region)
         emit_complex_component_assign(builder, ctx.cur, n, builder.nid(), ctx.iter_map)
@@ -1169,6 +1167,53 @@ def _stage_cond_scalar(
     return StagedCondition(nxt, sym)
 
 
+def _dedupe_cond_accesses(accesses: Sequence[AccessLike] | None) -> list[AccessLike]:
+    """Deduplicated condition accesses, source order preserved.
+
+    Drops repeat ``(array, subscripts, direction)`` entries so one access
+    stages one connector.
+    """
+    deduped: list[AccessLike] = []
+    if accesses:
+        seen_acc = set()
+        for ac in accesses:
+            key = (ac.array_name, tuple(ac.index_exprs), ac.is_read)
+            if key in seen_acc:
+                continue
+            seen_acc.add(key)
+            deduped.append(ac)
+    return deduped
+
+
+def _rewrite_out_scalar_refs(builder: SDFGBuilder, cond: str) -> str:
+    """Rewrite ``intent(out/inout)`` scalars as ``name[0]`` in ``cond``.
+
+    Those scalars live in length-1 backing arrays on the SDFG, so the
+    interstate condition must read element 0.
+    """
+    for nm, v in builder.scalars.items():
+        if v.intent in ("out", "inout"):
+            cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
+    return cond
+
+
+def _cond_access_counts_match(cond: str, cond_array_reads: Sequence[AccessLike], builder: SDFGBuilder) -> bool:
+    """True when every array read in ``cond`` has exactly one access entry.
+
+    Compares textual occurrences of array names against access counts; a
+    mismatch means the access list does not cover the expression, so the
+    tasklet lift is unsafe.
+    """
+    text_occ: Counter[str] = Counter()
+    for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
+        if tok in builder.arrays:
+            text_occ[tok] += 1
+    access_count: Counter[str] = Counter()
+    for ac in cond_array_reads:
+        access_count[ac.array_name] += 1
+    return not any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
+
+
 def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     """Fortran ``DO WHILE``  --  lifted by ``lift-cf-to-scf`` into scf.while
     and extracted as ``kind="while"``.  Emit a DaCe LoopRegion whose
@@ -1192,35 +1237,16 @@ def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowR
     # free symbols.  The scalar-``[0]`` rewrite for inout scalars
     # is skipped on the lift path (would survive past the rewriter
     # and surface as ``_in_<nm>[0]`` against a scalar connector).
-    cond_accesses = []
-    if n.accesses:
-        seen_acc = set()
-        for ac in n.accesses:
-            key = (ac.array_name, tuple(ac.index_exprs), ac.is_read)
-            if key in seen_acc:
-                continue
-            seen_acc.add(key)
-            cond_accesses.append(ac)
+    cond_accesses = _dedupe_cond_accesses(n.accesses)
     cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
     will_lift = bool(cond_array_reads)
-    if will_lift:
-        text_occ: Counter[str] = Counter()
-        for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
-            if tok in builder.arrays:
-                text_occ[tok] += 1
-        access_count: Counter[str] = Counter()
-        for ac in cond_array_reads:
-            access_count[ac.array_name] += 1
-        mismatched = any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
-        if mismatched:
-            will_lift = False
+    if will_lift and not _cond_access_counts_match(cond, cond_array_reads, builder):
+        will_lift = False
     if not will_lift:
         # Legacy path: rewrite intent(out)/inout scalars to ``nm[0]``
         # so the LoopRegion's condition_expr reads the size-1
         # backing array's element 0.
-        for nm, v in builder.scalars.items():
-            if v.intent in ("out", "inout"):
-                cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
+        cond = _rewrite_out_scalar_refs(builder, cond)
 
     if will_lift and not _is_trivial_bound(cond, builder):
         # Lift an array-dependent loop condition into a SCALAR transient;
@@ -1254,34 +1280,15 @@ def _prepare_cond_expr(
     accesses = n.accesses
     will_lift = bool(accesses) and any(ac.is_read and ac.array_name in builder.arrays for ac in accesses)
     if not will_lift:
-        for nm, v in builder.scalars.items():
-            if v.intent in ("out", "inout"):
-                cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
+        cond = _rewrite_out_scalar_refs(builder, cond)
 
     if _is_trivial_bound(cond, builder):
         return StagedCondition(pre, cond)
 
-    cond_accesses = []
-    if accesses:
-        seen_acc = set()
-        for ac in accesses:
-            key = (ac.array_name, tuple(ac.index_exprs), ac.is_read)
-            if key in seen_acc:
-                continue
-            seen_acc.add(key)
-            cond_accesses.append(ac)
+    cond_accesses = _dedupe_cond_accesses(accesses)
     cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
-    if cond_array_reads:
-        text_occ: Counter[str] = Counter()
-        for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
-            if tok in builder.arrays:
-                text_occ[tok] += 1
-        access_count: Counter[str] = Counter()
-        for ac in cond_array_reads:
-            access_count[ac.array_name] += 1
-        mismatched = any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
-        if mismatched:
-            cond_array_reads = []
+    if cond_array_reads and not _cond_access_counts_match(cond, cond_array_reads, builder):
+        cond_array_reads = []
     if cond_array_reads:
         sym = f"if_cond_{builder.nid()}"
         pre, cond = _stage_cond_scalar(builder, ctx, region, pre, sym, cond, cond_accesses)
@@ -1372,3 +1379,47 @@ def emit_cond(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
     # The ConditionalBlock is itself the "current" control-flow node;
     # subsequent statements get a fresh state edge-connected to it.
     ctx.cur = cond_block
+
+
+def emit_declare_transient(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
+    """Handler for ASTNode kind=\"declare_transient\".
+
+    Reads ``n.target`` (name), ``n.expr`` (dtype as string), and shape
+    from ``n.accesses[0].index_exprs`` (one string per dim).  Calls
+    ``declare_synth_array`` to register the SDFG descriptor.
+
+    Resolves ``<src>_d<N>`` shape placeholders against the source array's
+    actual SDFG descriptor: the bridge emits these for synthesised
+    transients derived from a known source (e.g. a transpose-of-A
+    transient picked up by ``MATMUL(A, TRANSPOSE(B))``) but doesn't
+    have access to the source's already-registered symbolic shape.
+    Without this rewrite the transient would carry a fresh symbol like
+    ``b_d1`` that is symbolically distinct from ``b.shape[1]`` and the
+    downstream lib node's same-dim validation rejects the mismatch.
+    """
+    shape = list(n.accesses[0].index_exprs) if n.accesses else []
+    resolved = []
+    for entry in shape:
+        s = str(entry)
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)_d(\d+)", s)
+        if m:
+            src, dim = m.group(1), int(m.group(2))
+            if src in ctx.sdfg.arrays:
+                desc = ctx.sdfg.arrays[src]
+                if 0 <= dim < len(desc.shape):
+                    resolved.append(desc.shape[dim])
+                    continue
+        resolved.append(entry)
+
+    for i, entry in enumerate(resolved):
+        if not isinstance(entry, str):
+            continue
+        reads_data = "[" in entry or any(
+            nm in builder.scalars and nm not in builder.symbols for nm in re.findall(r"\b[A-Za-z_]\w*\b", entry)
+        )
+        if reads_data:
+            # An extent read from data (``SUM(deeq(ih, 1 : nh(nt), ...))``'s ``nh[nt]``) is staged into a symbol:
+            # a shape and the subsets over it may name only symbols.
+            sym = _hoist_bound_to_symbol(ctx, region, builder, _fortran_subs_to_dace(entry, builder), "extent")
+            resolved[i] = sym or entry
+    declare_synth_array(builder, n.target, resolved, n.expr or "int32", ctx)

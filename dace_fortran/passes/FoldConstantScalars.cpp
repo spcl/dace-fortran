@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // FoldConstantScalars.cpp  --  Replace loads from a scalar alloca with a
 // single constant store by that constant, then erase the dead memory.

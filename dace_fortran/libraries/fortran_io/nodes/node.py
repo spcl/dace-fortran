@@ -74,3 +74,35 @@ class FortranIONode(nodes.LibraryNode):
             count = "*".join(str(s) for s in subset.size_exact()) or "1"
             items.append(IoItem(conn, desc, count, is_value))
         return items
+
+
+def c_string(text: str) -> str:
+    """Render ``text`` as a C string literal body (escaping ``\\`` and ``"``)."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def transfer_line(verb: str, handle: str, item: IoItem, const: str = "", extra: str = "") -> str:
+    """Render one ``dace_fio_*``/``dace_nml_*`` transfer call for ``item``.
+
+    Scalar/single-element items pass ``&conn``; arrays pass ``conn, count``.
+    ``verb`` is the wrapper prefix (e.g. ``"dace_fio_read"``), ``handle`` the open
+    handle (``_u``/``_h``), ``const`` the pointer const qualifier (``""`` or
+    ``"const "``), and ``extra`` any handle-suffixed args (the namelist member
+    name and length, else ``""``).
+    """
+    suffix, ctype = fio_type(item.descriptor.dtype)
+    if item.is_value:
+        return f"{verb}_{suffix}({handle}{extra}, ({const}{ctype} *)&{item.connector});"
+    return f"{verb}_{suffix}_arr({handle}{extra}, ({const}{ctype} *){item.connector}, {item.elements});"
+
+
+def io_tasklet(node: FortranIONode, lines: list[str]) -> nodes.Tasklet:
+    """Build the final C++ ``Tasklet`` for an I/O expansion from ``lines``."""
+    return nodes.Tasklet(
+        node.name,
+        node.in_connectors,
+        node.out_connectors,
+        "\n".join(lines),
+        language=dtypes.Language.CPP,
+        side_effects=True,
+    )

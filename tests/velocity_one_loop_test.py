@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build + e2e binding + numerical-correctness test for a single velocity-tendencies
 loop nest.  Source: ``velocity_one_loop.f90`` -- one DO jb/jk/je nest extracted from
 ICON ``velocity_tendencies`` (upstream line 444-449), same struct-dummy shapes
@@ -60,28 +62,6 @@ def _make_inputs(nproma: int, nlev: int, nblks_e: int, rng: np.random.Generator)
         kw[f"offset_{nm}_d1"] = np.int64(1)
         kw[f"offset_{nm}_d2"] = np.int64(1)
     return kw
-
-
-def test_velocity_one_loop_builds_and_calls(tmp_path: Path):
-    """Build + e2e call check.  Does NOT verify numerical correctness."""
-    src = _SRC_PATH.read_text()
-    sdfg_dir = tmp_path / "sdfg"
-    sdfg_dir.mkdir(parents=True, exist_ok=True)
-    sdfg = build_sdfg(
-        src,
-        sdfg_dir,
-        name="velocity_one_loop",
-        entry="mo_velocity_one::one_loop_nest",
-    ).build()
-    sdfg.validate()
-
-    nproma, nlev, nblks_e = 8, 5, 3
-    rng = np.random.default_rng(0)
-    kw = _make_inputs(nproma, nlev, nblks_e, rng)
-
-    sdfg(**kw)
-    assert np.all(np.isfinite(kw["p_diag_vn_ie"]))
-    assert np.all(np.isfinite(kw["z_kin_hor_e"]))
 
 
 def test_velocity_one_loop_numerical(tmp_path: Path):

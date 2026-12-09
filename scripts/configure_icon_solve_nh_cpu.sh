@@ -19,6 +19,9 @@ set -eu
 unset CDPATH
 
 script_dir=$(cd "$(dirname "$0")"; pwd)
+# shellcheck source=icon_link_patch.sh
+# shellcheck disable=SC1091
+source "${script_dir}/icon_link_patch.sh"
 # The build directory may be outside the ICON source tree (e.g. a CI scratch dir),
 # so the source root must come from $ICON_SRC when set.
 icon_dir=${ICON_SRC:-$(cd ../..; pwd)}
@@ -111,24 +114,9 @@ if test -n "${DACE_LIBS_DIR}"; then
   # --no-as-needed keeps them live under Ubuntu's default --as-needed because
   # the only references to solve_nh_dace_icon live in a single object file that
   # ld may process before the libs.
-  link_old='$(silent_FCLD)$(FC) -o $@ $(make_FCFLAGS) $(FCFLAGS) $(ICON_FCFLAGS) $(LDFLAGS) $(link_files) $(shell . ./collect.extra-libs) $(LIBS)'
   cpp_so="${DACE_LIBS_DIR}/_sdfg_build/dacecache/build/libsolve_nh.so"
-  link_new="${link_old} -Wl,--no-as-needed ${DACE_LIBS_DIR}/libsolve_nh_fortran.so ${cpp_so} -Wl,-rpath,${cpp_so%/*} -Wl,-rpath,${DACE_LIBS_DIR}"
-  if grep -qF -- "${link_old}" icon.mk; then
-    if grep -qF -- "${link_new}" icon.mk; then
-      echo "[configure_icon_solve_nh_cpu] icon.mk link rule already DaCe-patched"
-    else
-      python3 - "${link_old}" "${link_new}" <<'PYEOF'
-import pathlib, sys
-p = pathlib.Path("icon.mk")
-src = p.read_text()
-old, new = sys.argv[1], sys.argv[2]
-assert old in src
-p.write_text(src.replace(old, new))
-PYEOF
-      echo "[configure_icon_solve_nh_cpu] icon.mk link rule patched to append DaCe solve_nh libs"
-    fi
-  else
+  link_suffix=" -Wl,--no-as-needed ${DACE_LIBS_DIR}/libsolve_nh_fortran.so ${cpp_so} -Wl,-rpath,${DACE_LIBS_DIR} -Wl,-rpath,${cpp_so%/*}"
+  if ! icon_patch_link_line "${link_suffix}" "configure_icon_solve_nh_cpu" "DaCe solve_nh libs"; then
     echo "WARNING: icon.mk link-line anchor not found; ICON did not produce a recognised link rule." >&2
     echo "         The solve_nh DaCe library will NOT be linked into bin/icon." >&2
   fi

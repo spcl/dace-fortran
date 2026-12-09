@@ -15,7 +15,6 @@ from dace_fortran.bindings.block_builders import (
     Downcasts,
     assemble_module,
     build_c_interface,
-    build_finalize,
     build_handle_state,
     build_wrapper_body,
     build_wrapper_head,
@@ -86,7 +85,6 @@ def emit_bindings(
         "wrapper_tail": build_wrapper_tail(
             frozen, iface, plan, dace_arglist, enum_maps=enum_maps, init_symbols=init_symbols
         ),
-        "finalize": build_finalize(iface),
     }
     blocks = splice_acc_staging(blocks, iface.entry, acc_residency, directive)
     out_file.write_text(assemble_module(iface, frozen, blocks, plan, downcasts))

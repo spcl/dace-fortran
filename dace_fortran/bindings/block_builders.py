@@ -29,7 +29,6 @@ from dace_fortran.bindings.fortran_interface import (
 )
 from dace_fortran.bindings.frozen_signature import FrozenArg, FrozenArgKind, FrozenSignature, ModuleOrigin
 from dace_fortran.bindings.loop_copy import (
-    fortran_scalar_type,
     render_alias_calls,
     render_aos_alloc_pack_in,
     render_aos_alloc_pack_out,
@@ -366,7 +365,7 @@ def build_wrapper_head(
     max_loop_rank = 0
     for entry in live_entries(frozen, plan):
         r = entry.recipe
-        ftype = fortran_scalar_type(r.scratch_dtype)
+        ftype = fortran_c_type(r.scratch_dtype)
         # Rank-0 member takes no array spec -- ``real :: x()`` is invalid Fortran.
         shape_dims = ("(" + ", ".join(":" for _ in range(r.rank)) + ")") if r.rank > 0 else ""
         if r.aliasable:
@@ -381,7 +380,7 @@ def build_wrapper_head(
                 scratch_lines.append(f"    {ftype}, allocatable, target :: {flat}{shape_dims}")
 
     for dt in sorted(guard_scratch_dtypes):
-        flat_ptr_lines.append(f"    {fortran_scalar_type(dt)}, target :: {_presence_scratch_name(dt)}(1)")
+        flat_ptr_lines.append(f"    {fortran_c_type(dt)}, target :: {_presence_scratch_name(dt)}(1)")
 
     # A free symbol that's also a frozen arg must use that arg's C type (e.g.
     # int64 extents) -- a hardcoded integer(c_int) local mismatches the bind(c) dummy.
@@ -992,18 +991,6 @@ def splice_acc_staging(
 
 
 # ---------------------------------------------------------------------------
-# Finalize subroutine
-# ---------------------------------------------------------------------------
-
-
-def build_finalize(iface: OriginalInterface) -> str:
-    """Placeholder -- the finalize subroutine is baked into wrapper_call.f90.in
-    and emitted with the main wrapper tail. Kept as a named function for API symmetry."""
-    del iface  # unused
-    return ""
-
-
-# ---------------------------------------------------------------------------
 # Module assembler
 # ---------------------------------------------------------------------------
 
@@ -1084,7 +1071,6 @@ def assemble_module(
         c_interface=blocks["c_interface"],
         handle_state=blocks["handle_state"],
         wrapper_body=wrapper_body,
-        finalize_body=blocks["finalize"],
     )
     # gfortran rejects identifiers over 63 chars; rename any such name uniquely.
     return _shorten_long_idents(module_src)

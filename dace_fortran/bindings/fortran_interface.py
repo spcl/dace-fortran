@@ -172,7 +172,12 @@ def build_auto_interface(raw: dict, entry: str) -> OriginalInterface:
             nested_name = m.get("struct_name") or ""
             # Nested derived-type member: declared type(<nested>), consistent with a top-level derived-type arg;
             # bind_c_shim follows struct_name to recurse.
-            fortran_type = f"type({nested_name})" if nested_name else FORTRAN_C_TYPE.get(m["dtype"], "??")
+            if nested_name:
+                fortran_type = f"type({nested_name})"
+            elif m["dtype"]:
+                fortran_type = fortran_c_type(m["dtype"])
+            else:
+                fortran_type = "??"
             members.append(
                 Member(
                     name=m["name"],

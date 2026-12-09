@@ -234,9 +234,6 @@ class FFTInterpolatePure(xf.ExpandTransformation):
         in_size = 1
         for d in in_shape:
             in_size = in_size * d
-        out_size = 1
-        for d in out_shape:
-            out_size = out_size * d
 
         sdfg.add_transient("__inp_c", in_shape, complex_dtype)
         sdfg.add_transient("__inp_spec", in_shape, complex_dtype)
@@ -245,8 +242,6 @@ class FFTInterpolatePure(xf.ExpandTransformation):
 
         st_init = sdfg.add_state("s_init")
         st_fft = sdfg.add_state_after(st_init, "s_fft")
-        st_ifft_state = None
-        st_finalize = None
 
         # 1. Zero the padded spectrum.
         zero_ivars = [f"i{d}" for d in range(rank)]
