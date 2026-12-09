@@ -241,15 +241,3 @@ def test_fortran_c_type_rejects_an_unknown_dtype():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
-    """An unmapped dtype must not silently become a double."""
-    assert fortran_c_type("int64") == "integer(c_int64_t)"
-    with pytest.raises(ValueError, match="float16"):
-<<<<<<< HEAD
-        fortran_scalar_type("float16")
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
-=======
-        fortran_c_type("float16")
->>>>>>> 6034126 (bindings, fortran_io: one dtype mapper and one home for c_string)
