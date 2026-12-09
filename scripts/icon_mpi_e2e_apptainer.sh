@@ -19,8 +19,10 @@ read -r -a ranks <<< "${ranks[*]}"
 jobs=${JOBS:-$(nproc)}
 mkdir -p "$work"
 
+# osc=ucx: ICON asks for MPI_THREAD_MULTIPLE; on its grid-reading window osc/rdma declines and pt2pt refuses that
+# thread level, so MPI_Win_create aborts with MPI_ERR_WIN in stock and DaCe ICON alike (ault 933346, 933582).
 apptainer exec --cleanenv --bind "$PWD" --bind "$work" \
-  --env "OMPI_MCA_rmaps_base_mapping_policy=core,OMPI_MCA_hwloc_base_binding_policy=core" \
+  --env "OMPI_MCA_rmaps_base_mapping_policy=core,OMPI_MCA_hwloc_base_binding_policy=core,OMPI_MCA_osc=ucx" \
   --env "OMPI_MCA_hwloc_base_report_bindings=1,OMP_NUM_THREADS=1,MPICC=mpicc,UV_CACHE_DIR=$work/uv-cache" \
   "$sif" bash -euo pipefail -c '
     work=$1; jobs=$2; shift 2
