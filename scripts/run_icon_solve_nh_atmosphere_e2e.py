@@ -7,9 +7,9 @@ Workflow (mirrors ``run_icon_e2e.sh`` for velocity, adapted to ``solve_nh``):
 
   1. Build a stock ICON atmosphere binary (unpatched) for reference.
   2. Lower the ``solve_nh`` translation unit to an SDFG and emit
-     ``libsolve_nh.so`` + the ``solve_nh_dace_icon`` wrapper.
+     ``libsolve_nh_fortran.so`` + the ``solve_nh_dace_icon`` wrapper.
   3. Patch ``mo_solve_nonhydro.f90`` to dispatch to ``solve_nh_dace_icon``.
-  4. Configure + build the patched ICON, linking ``libsolve_nh.so``.
+  4. Configure + build the patched ICON, linking ``libsolve_nh_fortran.so``.
   5. Run both binaries on the EXCLAIM aquaplanet R02B04 experiment with
      ``pinit_seed=0`` and 2-3 MPI ranks.
   6. Compare selected dycore output fields in the generated NetCDF files.
@@ -310,6 +310,11 @@ def main() -> int:
         "--release", action="store_true", help="Use -O3 for the solve_nh binding (default -O0 for bit-exactness)."
     )
     ap.add_argument(
+        "--real-source",
+        action="store_true",
+        help="Lower the run's own ICON mo_solve_nonhydro.f90 (default: the pre-merged single-TU checkpoint).",
+    )
+    ap.add_argument(
         "--skip-stock", action="store_true", help="Skip the stock reference run (use existing stock binary)."
     )
     ap.add_argument(
@@ -332,7 +337,7 @@ def main() -> int:
         "--dace-libs-dir",
         type=Path,
         default=None,
-        help="Directory with an existing libsolve_nh.so + .mod files.  Overrides the default work-dir location.",
+        help="Directory with an existing libsolve_nh_fortran.so + .mod files.  Overrides the default work-dir location.",
     )
     args = ap.parse_args()
 
@@ -379,7 +384,8 @@ def main() -> int:
                     "--out-dir",
                     str(dace_libs_dir),
                 ]
-                + (["--release"] if args.release else []),
+                + (["--release"] if args.release else [])
+                + (["--real-source"] if args.real_source else []),
                 cwd=_DACE_FORTRAN,
             )
         else:

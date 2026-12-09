@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Module-level array-of-structs (AoS) global with an allocatable component,
 marshalled through the generated Fortran binding.
 
@@ -375,9 +377,9 @@ def test_alloc_inside_module_global_e2e(tmp_path):
     assert meta.intent == "inout"
     assert meta.is_written is True
     assert meta.global_alloc_inside is True
-    # Binding must NOT copy the (unallocated) host global in, but MUST write back.
+    # Binding allocates the global when the host's is unallocated, and MUST write back.
     text = binding.read_text()
-    assert "kernel-allocated, no copy-in" in text
+    assert "kernel-allocated, host unallocated on entry" in text
     assert "gbuf__mod = gbuf" in text
 
     sdfg_lib, ref_lib = _link_pair(_SRC_ALLOC, "make_g", _DRIVER_ALLOC, _REF_DRIVER_ALLOC, so_path, binding, tmp_path)
@@ -464,6 +466,76 @@ def test_alloc_inside_global_sized_by_module_scalar_e2e(tmp_path):
 
     assert _run(ref_lib.run_fill_g_ref) == 20.0
     assert _run(sdfg_lib.run_fill_g) == 20.0
+
+
+# A kernel-allocated global the HOST already allocated and filled (ICON mo_mpi p_request: the kernel only
+# reallocates it to grow it). The binding must copy the live host data in, not allocate it from its own,
+# still unset, size symbol (ault 933615: "Error allocating 18327311469907586508 bytes").
+_SRC_ALLOC_LIVE = """
+module g_live_mod
+  implicit none
+  integer, allocatable :: req(:)
+contains
+  subroutine bump(n)
+    integer, intent(in) :: n
+    if (.not. allocated(req)) allocate(req(n))
+    req(1) = req(1) + 1
+  end subroutine bump
+end module g_live_mod
+"""
+
+_DRIVER_ALLOC_LIVE = """
+subroutine run_bump(out) bind(c, name='run_bump')
+  use iso_c_binding
+  use g_live_mod, only: req
+  use bump_dace_bindings, only: bump_dace, bump_dace_finalize
+  implicit none
+  integer(c_int), intent(out) :: out(4)
+  if (allocated(req)) deallocate(req)
+  allocate(req(3))
+  req = [5, 6, 7]
+  call bump_dace(8)
+  call bump_dace_finalize()
+  out(1:3) = req
+  out(4) = size(req)
+end subroutine run_bump
+"""
+
+_REF_DRIVER_ALLOC_LIVE = """
+subroutine run_bump_ref(out) bind(c, name='run_bump_ref')
+  use iso_c_binding
+  use g_live_mod, only: req, bump
+  implicit none
+  integer(c_int), intent(out) :: out(4)
+  if (allocated(req)) deallocate(req)
+  allocate(req(3))
+  req = [5, 6, 7]
+  call bump(8)
+  out(1:3) = req
+  out(4) = size(req)
+end subroutine run_bump_ref
+"""
+
+
+def test_kernel_allocated_global_keeps_the_hosts_live_data(tmp_path):
+    """Host allocated req(3) = [5, 6, 7]; the kernel skips its allocate and bumps req(1): req becomes
+    [6, 6, 7] and keeps size 3."""
+    import ctypes
+
+    import numpy as np
+
+    _builder, _sdfg, so_path, binding = _build_module(_SRC_ALLOC_LIVE, "bump", "g_live_mod::bump", tmp_path)
+    sdfg_lib, ref_lib = _link_pair(
+        _SRC_ALLOC_LIVE, "bump", _DRIVER_ALLOC_LIVE, _REF_DRIVER_ALLOC_LIVE, so_path, binding, tmp_path
+    )
+
+    def _run(fn):
+        out = np.zeros(4, dtype=np.int32)
+        fn(out.ctypes.data_as(ctypes.c_void_p))
+        return out.tolist()
+
+    assert _run(ref_lib.run_bump_ref) == [6, 6, 7, 3]
+    assert _run(sdfg_lib.run_bump) == [6, 6, 7, 3]
 
 
 # ---------------------------------------------------------------------------

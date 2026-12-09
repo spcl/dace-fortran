@@ -1,6 +1,8 @@
 #!/bin/bash
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Hardcoded ICON configure for the Ubuntu / GCC / OpenMPI / system-NetCDF
-# CPU build with the DaCe-generated ``libsolve_nh.so`` linked in.
+# CPU build with the DaCe-generated ``libsolve_nh_fortran.so`` linked in.
 #
 # Run from an out-of-source build directory inside the ICON checkout:
 #
@@ -104,14 +106,14 @@ if test -n "${DACE_LIBS_DIR}"; then
   # Append the DaCe solve_nh libraries to the FINAL ICON link rule in icon.mk
   # so they come AFTER ${link_files} (which provides the ICON module symbols
   # the .so's shim forwards reference).  Two artifacts are required:
-  #   * libsolve_nh.so           - the Fortran wrapper + bind(c) shim
+  #   * libsolve_nh_fortran.so       - the Fortran wrapper + bind(c) shim
   #   * _sdfg_build/dacecache/build/libsolve_nh.so - the C++ SDFG implementation
   # --no-as-needed keeps them live under Ubuntu's default --as-needed because
   # the only references to solve_nh_dace_icon live in a single object file that
   # ld may process before the libs.
   link_old='$(silent_FCLD)$(FC) -o $@ $(make_FCFLAGS) $(FCFLAGS) $(ICON_FCFLAGS) $(LDFLAGS) $(link_files) $(shell . ./collect.extra-libs) $(LIBS)'
   cpp_so="${DACE_LIBS_DIR}/_sdfg_build/dacecache/build/libsolve_nh.so"
-  link_new="${link_old} -Wl,--no-as-needed ${DACE_LIBS_DIR}/libsolve_nh.so ${cpp_so} -Wl,-rpath,${DACE_LIBS_DIR} -Wl,-rpath,${cpp_so%/*}"
+  link_new="${link_old} -Wl,--no-as-needed ${DACE_LIBS_DIR}/libsolve_nh_fortran.so ${cpp_so} -Wl,-rpath,${cpp_so%/*} -Wl,-rpath,${DACE_LIBS_DIR}"
   if grep -qF -- "${link_old}" icon.mk; then
     if grep -qF -- "${link_new}" icon.mk; then
       echo "[configure_icon_solve_nh_cpu] icon.mk link rule already DaCe-patched"
@@ -137,7 +139,7 @@ echo "[configure_icon_solve_nh_cpu] configure done.  Run: make -j 8"
 if test -n "${DACE_LIBS_DIR}"; then
   echo ""
   echo "ICON will link against:"
-  echo "  ${DACE_LIBS_DIR}/libsolve_nh.so"
+  echo "  ${DACE_LIBS_DIR}/libsolve_nh_fortran.so"
   echo "  ${DACE_LIBS_DIR}/_sdfg_build/dacecache/build/libsolve_nh.so"
   echo ""
   echo "Don't forget to patch"

@@ -300,6 +300,9 @@ def build_fortran_library(
         )
 
     so_path = out_dir_path / f"lib{name}.so"
+    # A file named like the SDFG library's SONAME (lib<sdfg>.so) shadows it for an executable that links both.
+    if so_path.name == f"lib{sdfg.name}.so":
+        so_path = out_dir_path / f"lib{name}_fortran.so"
     # Copy and patch prelude sources in the build dir so module arrays used by
     # the binding carry TARGET; the originals are left untouched.
     patched_preludes: list[Path] = []
