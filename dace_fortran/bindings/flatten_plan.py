@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-from dace_fortran.bindings._json_io import JsonRoundTrip
+from dace_fortran.bindings.json_io import JsonRoundTrip
 
 
 @dataclass(frozen=True, slots=True)

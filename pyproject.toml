@@ -29,9 +29,6 @@ classifiers = [
 ]
 keywords = ["fortran", "flang", "hlfir", "mlir", "dace", "frontend", "dataflow"]
 
-[project.scripts]
-dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
-
 dependencies = [
     # fparser AST single-TU inliner (dace_fortran.fparser_inliner).  >0.2
     # carries the Fortran2003-before-Fortran2008 import ordering needed
@@ -42,6 +39,9 @@ dependencies = [
     "networkx",
     "numpy",
 ]
+
+[project.scripts]
+dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 
 # The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
 # users stay on dace-fortran<2.

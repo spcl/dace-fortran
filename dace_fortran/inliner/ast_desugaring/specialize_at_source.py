@@ -631,7 +631,7 @@ def _resolve_target_callee(
     return target_defs.get(procname.string.lower())
 
 
-def _inline_named(
+def inline_named(
     ast: f03.Program,
     targets: Iterable[str],
     *,
@@ -676,7 +676,7 @@ def inline_named_functions(ast: f03.Program, targets: Iterable[str]) -> int:
     # call parses as a ``Function_Reference``.  Walk both; ``_resolve_target_callee``
     # admits only references that resolve to a TARGET function, so an array index
     # (name resolves to a variable, not a target) is never touched.
-    return _inline_named(
+    return inline_named(
         ast,
         targets,
         ref_types=(f03.Function_Reference, f03.Part_Ref),
@@ -695,7 +695,7 @@ def inline_named_subprograms(ast: f03.Program, targets: Iterable[str]) -> int:
     ``sync_patch_array_mult_f3din_dp`` -> ``sync_patch_array_mult_mixprec`` chain)
     is fully flattened.
     """
-    return _inline_named(
+    return inline_named(
         ast,
         targets,
         ref_types=f03.Call_Stmt,

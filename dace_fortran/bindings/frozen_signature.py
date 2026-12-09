@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import dace
 from dace.data import Data
 
-from dace_fortran.bindings._json_io import JsonRoundTrip
+from dace_fortran.bindings.json_io import JsonRoundTrip
 
 if TYPE_CHECKING:
     from dace import SDFG

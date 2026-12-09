@@ -263,18 +263,11 @@ def _enum_args(iface: OriginalInterface, enum_maps: dict) -> dict:
     return {a: m for a, m in enum_maps.items() if a.lower() in iface_names}
 
 
-def _mangled(stem: str, *, prefix: str = "", suffix: str = "") -> str:
-    """A wrapper-local name in the reserved namespace (``dace_``/``presence_`` prefixes,
-    ``__`` suffixes) -- the bridge owns that namespace, so this can't collide with
-    user kernel variables."""
-    return f"{prefix}{stem}{suffix}"
-
-
 def _enum_local_name(arg_name: str) -> str:
     """Local INTEGER scratch name for an enum-mapped CHARACTER dummy. Uses the
     dace_enum_<arg> prefix -- the dace_ namespace is reserved for bridge-emitted
     identifiers, so this can't collide with user kernel variables."""
-    return _mangled(arg_name, prefix="dace_enum_")
+    return f"dace_enum_{arg_name}"
 
 
 def _enum_literal_case_clause(literal: str) -> str:
@@ -291,7 +284,7 @@ def _optional_local_name(sdfg_name: str) -> str:
     """Wrapper-local holding a forwarded OPTIONAL outer dummy's data. Referencing
     an absent optional directly is undefined, so this local is set from the actual
     when present(), else a degenerate zero, keeping the SDFG's storage always valid."""
-    return _mangled(sdfg_name, suffix="__opt")
+    return f"{sdfg_name}__opt"
 
 
 def _optional_array_dummy(fa: FrozenArg) -> bool:
@@ -321,7 +314,7 @@ def _optional_outer_dummies(frozen: FrozenSignature, iface: OriginalInterface) -
 def _optional_absent_scratch(sdfg_name: str) -> str:
     """Degenerate target an ABSENT optional array's pointer local aliases, so the
     SDFG always receives valid storage for a region it never enters."""
-    return _mangled(sdfg_name, suffix="__optabs")
+    return f"{sdfg_name}__optabs"
 
 
 def build_wrapper_head(
@@ -504,7 +497,7 @@ class SymbolBlocks(NamedTuple):
     late: list[str]
 
 
-def _is_buffer_derived(s: str, buffer_names: Collection[str]) -> bool:
+def is_buffer_derived(s: str, buffer_names: Collection[str]) -> bool:
     """Whether ``s`` reads a buffer in ``buffer_names`` (word match)."""
     return any(re.search(r"\b" + re.escape(b) + r"\b", s) for b in buffer_names)
 
@@ -533,8 +526,8 @@ def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str])
         else:
             blocks.append([sym_lines[i]])
             i += 1
-    early = [ln for blk in blocks if not any(_is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
-    late = [ln for blk in blocks if any(_is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
+    early = [ln for blk in blocks if not any(is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
+    late = [ln for blk in blocks if any(is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
     return SymbolBlocks(early, late)
 
 
@@ -629,8 +622,8 @@ def build_wrapper_body(
 
     # RHS reads size/lbound of a buffer this wrapper allocates below.
     early_syms, late_syms = partition_symbol_blocks(sym_lines, _buffer_names)
-    early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not _is_buffer_derived(r, _buffer_names)]
-    late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if _is_buffer_derived(r, _buffer_names)]
+    early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not is_buffer_derived(r, _buffer_names)]
+    late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if is_buffer_derived(r, _buffer_names)]
     if early_syms or early_extra:
         body.append("")
         body.append("    ! ----- Symbol population (input-derived; before allocates) -----")
@@ -1138,7 +1131,7 @@ def _sym_from_array_extent(
 def _module_symbol_alias(sym: str) -> str:
     """Local rename for a module-sourced free symbol's import -- avoids a name
     clash with the wrapper's own local <sym> (passed by value to the SDFG)."""
-    return _mangled(sym, suffix="__mod")
+    return f"{sym}__mod"
 
 
 def _module_members(frozen: FrozenSignature, plan: FlattenPlan | None) -> dict[str, str]:
@@ -1328,7 +1321,7 @@ def _guarded_copy_out(lines: list[str], guard: str, recipe: FlattenRecipe) -> li
 def _presence_scratch_name(dtype: str) -> str:
     """Wrapper-local length-1 target array an ABSENT member's flat POINTER remaps
     onto, so c_loc(<flat>) stays a defined reference."""
-    return _mangled(dtype, prefix="presence_scratch_")
+    return f"presence_scratch_{dtype}"
 
 
 def _entry_presence_guard(iface: OriginalInterface, base: str) -> str:

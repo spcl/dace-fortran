@@ -359,7 +359,7 @@ def _local_kind_bindings(source: str) -> dict:
     other forms (intrinsics) fall through to the alias-substitution path.
     """
     out: dict = {}
-    for code in _scan_code_lines(source):
+    for code in scan_code_lines(source):
         m = _PARAM_BIND_RE.search(code)
         if m:
             out.setdefault(m.group(1).lower(), int(m.group(2)))
@@ -483,35 +483,35 @@ _MODULE_OPEN_RE = re.compile(r"^\s*module\s+(?!procedure\b|subroutine\b|function
 #: bare/``END <name>`` form: block constructs (``END IF``, ``END DO``, ...),
 #: ``END TYPE`` (derived-type definitions sit in the collected spec part), and
 #: the program-unit keywords closed by their own explicit form.
-_NON_PROC_END_WORDS = (
+NON_PROC_END_WORDS = (
     "INTERFACE|IF|DO|SELECT|WHERE|FORALL|ASSOCIATE|BLOCK|CRITICAL|ENUM|TEAM|"
     "SUBMODULE|PROCEDURE|TYPE|CLASS|PROGRAM|BLOCKDATA"
 )
 #: A procedure end: ``END SUBROUTINE`` / ``END FUNCTION`` (optionally naming
 #: the procedure), or bare ``END`` / ``END <name>`` (legal pre-F2008 style).
 #: A name that is really a block-construct closer never matches.
-_PROC_END_ANY_RE = re.compile(
+PROC_END_ANY_RE = re.compile(
     r"^\s*END"
     r"(?:\s*(?:SUBROUTINE|FUNCTION)(?:\s+[A-Za-z]\w*)?"
-    r"|\s+(?!(?:SUBROUTINE|FUNCTION|MODULE|" + _NON_PROC_END_WORDS + r")\b)[A-Za-z]\w*)?"
+    r"|\s+(?!(?:SUBROUTINE|FUNCTION|MODULE|" + NON_PROC_END_WORDS + r")\b)[A-Za-z]\w*)?"
     r"\s*$",
     re.IGNORECASE,
 )
-_MODULE_END_STRICT_RE = re.compile(r"^\s*end\s+module(\s+[A-Za-z]\w*)?\s*$", re.IGNORECASE)
-#: Bare ``END`` / ``END <name>`` with a non-keyword name (shared with :data:`_PROC_END_ANY_RE`).
-_BARE_END_RE = re.compile(
-    r"^\s*END(?:\s+((?!(?:SUBROUTINE|FUNCTION|MODULE|" + _NON_PROC_END_WORDS + r")\b)[A-Za-z]\w*))?\s*$",
+MODULE_END_STRICT_RE = re.compile(r"^\s*end\s+module(\s+[A-Za-z]\w*)?\s*$", re.IGNORECASE)
+#: Bare ``END`` / ``END <name>`` with a non-keyword name (shared with :data:`PROC_END_ANY_RE`).
+BARE_END_RE = re.compile(
+    r"^\s*END(?:\s+((?!(?:SUBROUTINE|FUNCTION|MODULE|" + NON_PROC_END_WORDS + r")\b)[A-Za-z]\w*))?\s*$",
     re.IGNORECASE,
 )
 
 
-def _is_module_end(code: str, modname: str) -> bool:
+def is_module_end(code: str, modname: str) -> bool:
     """Whether ``code`` closes module ``modname``: ``END MODULE [name]``, or bare
     ``END`` / ``END <modname>`` (pre-F2008 style).  Any other named end (a block
     closer, a contained procedure's ``END SUBROUTINE``) is not a module end."""
-    if _MODULE_END_STRICT_RE.match(code):
+    if MODULE_END_STRICT_RE.match(code):
         return True
-    m = _BARE_END_RE.match(code)
+    m = BARE_END_RE.match(code)
     if m is None:
         return False
     return m.group(1) is None or m.group(1).lower() == modname
@@ -529,7 +529,7 @@ def _code_of(line: str) -> str:
     return "".join(code)
 
 
-def _scan_code_lines(source: str) -> Iterator[str]:
+def scan_code_lines(source: str) -> Iterator[str]:
     """The code portion of each line of ``source`` (comments/strings blanked)."""
     for raw in source.splitlines():
         yield _code_of(raw)
@@ -614,9 +614,9 @@ def _module_blocks(text: str) -> Iterator[ModuleBlock]:
                 in_iface = max(0, in_iface - 1)
             elif in_iface == 0 and _PROC_OPEN_RE.match(c):
                 depth += 1
-            elif in_iface == 0 and depth > 0 and _PROC_END_ANY_RE.match(c):
+            elif in_iface == 0 and depth > 0 and PROC_END_ANY_RE.match(c):
                 depth -= 1
-            elif depth == 0 and _is_module_end(c, name):
+            elif depth == 0 and is_module_end(c, name):
                 break
             i += 1
         end = min(i, n - 1)
@@ -631,7 +631,7 @@ def _used_modules(text: str) -> list:
     ``text`` (intrinsic modules excluded).
     """
     seen, out = set(), []
-    for code in _scan_code_lines(text):
+    for code in scan_code_lines(text):
         m = _USE_RE.match(code)
         if not m:
             continue
@@ -658,7 +658,7 @@ _PROC_OPEN_RE = re.compile(
 #: ``END SUBROUTINE`` / ``END FUNCTION`` (optionally naming the procedure); bare
 #: ``END`` and ``END <name>`` also close the procedure (legal pre-F2008 style).
 #: A name that is really a block-construct closer (``END IF``, ...) never matches.
-_PROC_END_RE = _PROC_END_ANY_RE
+_PROC_END_RE = PROC_END_ANY_RE
 
 #: A ``CONTAINS`` line opening a scope's internal-subprogram part.
 _CONTAINS_RE = re.compile(r"^\s*CONTAINS\b", re.IGNORECASE)

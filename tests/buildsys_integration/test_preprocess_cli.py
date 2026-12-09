@@ -1,3 +1,6 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Coverage for the build-system-facing preprocess CLI: a fresh subprocess running
 ``python -m dace_fortran.preprocess_cli`` -- the single integration point
 ``cmake/DaceFortran.cmake`` and ``autotools/dace_fortran.m4`` both rely on."""
@@ -290,13 +293,12 @@ def test_warn_when_rewrite_external_without_search_dir(tmp_path):
 
 
 def test_console_script_entry_point_resolves():
-    """``[project.scripts] dace-fortran-preprocess`` names an importable callable."""
+    """``[project.scripts] dace-fortran-preprocess`` names an importable callable and sits in its own table."""
     with open(Path(__file__).resolve().parents[2] / "pyproject.toml", "rb") as fh:
-        table = tomllib.load(fh)["project"]["scripts"]
-    target = table["dace-fortran-preprocess"]
-    modname, _, funcname = target.partition(":")
-    assert modname and funcname, f"entry point {target!r} is not module:attr"
-    assert callable(getattr(importlib.import_module(modname), funcname))
+        project = tomllib.load(fh)["project"]
+    assert "dependencies" in project and "dependencies" not in project["scripts"]
+    modname, _, funcname = project["scripts"]["dace-fortran-preprocess"].partition(":")
+    assert callable(vars(importlib.import_module(modname))[funcname])
 
 
 if __name__ == "__main__":

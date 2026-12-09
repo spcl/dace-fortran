@@ -184,7 +184,7 @@ class ClassLocals(NamedTuple):
     names: list[str]
 
 
-def _class_decl_pairs(scope: f03.Base, stmt_type: type, decl_type: type, base: str) -> list[tuple]:
+def class_decl_pairs(scope: f03.Base, stmt_type: type, decl_type: type, base: str) -> list[tuple]:
     """``[(stmt, [names])]`` for each ``CLASS(base), ... :: ...`` statement under ``scope``."""
     out = []
     for stmt in walk(scope, stmt_type):
@@ -202,7 +202,7 @@ def _class_locals(spec: f03.Specification_Part, base: str) -> list[ClassLocals]:
     """``(decl, [names])`` for each ``CLASS(base), ... :: ...`` declaration in ``spec``."""
     return [
         ClassLocals(decl, names)
-        for decl, names in _class_decl_pairs(spec, f03.Type_Declaration_Stmt, f03.Entity_Decl, base)
+        for decl, names in class_decl_pairs(spec, f03.Type_Declaration_Stmt, f03.Entity_Decl, base)
     ]
 
 
@@ -318,7 +318,7 @@ def _component_slots(program: f03.Program, base: str) -> list[ComponentSlots]:
     """``(component_stmt, [names])`` for each ``CLASS(base), ... :: ...`` *component*."""
     return [
         ComponentSlots(comp, names)
-        for comp, names in _class_decl_pairs(program, f03.Data_Component_Def_Stmt, f03.Component_Decl, base)
+        for comp, names in class_decl_pairs(program, f03.Data_Component_Def_Stmt, f03.Component_Decl, base)
     ]
 
 
@@ -1024,7 +1024,7 @@ class EntityType(NamedTuple):
     derived: DerivedDeclaration | None
 
 
-def _derived_type_name(ts: f03.Base) -> str | None:
+def derived_type_name(ts: f03.Base) -> str | None:
     """The declared type name of a ``TYPE(t)``/``CLASS(t)`` spec, else ``None``."""
     if isinstance(ts, f03.Declaration_Type_Spec) and ts.children[0] in ("TYPE", "CLASS"):
         return str(ts.children[1])
@@ -1041,7 +1041,7 @@ def _lookup_entity_type(scope: f03.Base, name: str) -> EntityType:
             if name_l not in {str(e.children[0]).lower() for e in walk(decl, f03.Entity_Decl)}:
                 continue
             ts = decl.children[0]
-            tname = _derived_type_name(ts)
+            tname = derived_type_name(ts)
             if tname is not None:
                 return EntityType(True, DerivedDeclaration(DerivedKind(ts.children[0]), tname))
             return EntityType(True, None)
@@ -1066,7 +1066,7 @@ def _component_type(dtds: dict, type_name: str, comp: str) -> str | None:
         comps = {str(cd.children[0]).lower() for cd in walk(cdef, f03.Component_Decl)}
         if comp.lower() in comps:
             ts = cdef.children[0]
-            tname = _derived_type_name(ts)
+            tname = derived_type_name(ts)
             if tname is not None:
                 return tname.lower()
             return None
