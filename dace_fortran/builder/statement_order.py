@@ -48,24 +48,50 @@ def descendants(state: SDFGState, source: nodes.Node) -> set[nodes.Node]:
     return seen
 
 
-def completion_anchor(state: SDFGState, node: nodes.Node) -> nodes.Node:
-    """Node whose completion implies ``node`` has run (a scope stands for its whole body)."""
-    if not isinstance(node, nodes.EntryNode):
-        return node
-    exit_node = state.exit_node(node)
-    if exit_node is None:
-        raise ValueError(f"scope entry {node} has no exit node in state {state.label}")
-    return exit_node
-
-
-def start_anchor(state: SDFGState, node: nodes.Node) -> nodes.Node:
-    """Node whose start implies ``node`` has not run yet (a scope stands for its whole body)."""
+def scope_end(state: SDFGState, node: nodes.Node, *, forward: bool) -> nodes.Node:
+    """The scope end standing for ``node``'s whole body: the exit node going forward
+    (completion implies ``node`` ran), the entry node going backward."""
+    if forward:
+        if not isinstance(node, nodes.EntryNode):
+            return node
+        exit_node = state.exit_node(node)
+        if exit_node is None:
+            raise ValueError(f"scope entry {node} has no exit node in state {state.label}")
+        return exit_node
     if not isinstance(node, nodes.ExitNode):
         return node
     entry_node = state.entry_node(node)
     if entry_node is None:
         raise ValueError(f"scope exit {node} has no entry node in state {state.label}")
     return entry_node
+
+
+def completion_anchor(state: SDFGState, node: nodes.Node) -> nodes.Node:
+    """Node whose completion implies ``node`` has run (a scope stands for its whole body)."""
+    return scope_end(state, node, forward=True)
+
+
+def start_anchor(state: SDFGState, node: nodes.Node) -> nodes.Node:
+    """Node whose start implies ``node`` has not run yet (a scope stands for its whole body)."""
+    return scope_end(state, node, forward=False)
+
+
+def walk_through(
+    state: SDFGState, node: nodes.Node, *, forward: bool, seen: set[int] | None = None
+) -> list[nodes.Node]:
+    """Anchor ``node`` past any intervening AccessNodes, following ``out_edges`` forward
+    or ``in_edges`` backward (an aliased write anchors on the tasklet, not on the view)."""
+    seen = {id(node)} if seen is None else seen
+    anchors = []
+    edges = state.out_edges(node) if forward else state.in_edges(node)
+    for edge in edges:
+        other = edge.dst if forward else edge.src
+        if not isinstance(other, nodes.AccessNode):
+            anchors.append(scope_end(state, other, forward=forward))
+        elif id(other) not in seen:
+            seen.add(id(other))
+            anchors.extend(walk_through(state, other, forward=forward, seen=seen))
+    return anchors or [node]
 
 
 def store_anchors(state: SDFGState, node: nodes.Node, seen: set[int] | None = None) -> list[nodes.Node]:
@@ -75,16 +101,7 @@ def store_anchors(state: SDFGState, node: nodes.Node, seen: set[int] | None = No
     ``p => a``, lowered as ``tasklet -> p -> a``) anchors on the tasklet, not on the view: an
     edge into the view would leave the tasklet itself free to float above the earlier access.
     """
-    seen = {id(node)} if seen is None else seen
-    anchors = []
-    for edge in state.in_edges(node):
-        source = edge.src
-        if not isinstance(source, nodes.AccessNode):
-            anchors.append(start_anchor(state, source))
-        elif id(source) not in seen:
-            seen.add(id(source))
-            anchors.extend(store_anchors(state, source, seen))
-    return anchors or [node]
+    return walk_through(state, node, forward=False, seen=seen)
 
 
 def load_anchors(state: SDFGState, node: nodes.Node, seen: set[int] | None = None) -> list[nodes.Node]:
@@ -94,16 +111,7 @@ def load_anchors(state: SDFGState, node: nodes.Node, seen: set[int] | None = Non
     reader.  Intervening AccessNodes (a source -> view link) are walked through for the same
     reason ``store_anchors`` walks back through them.
     """
-    seen = {id(node)} if seen is None else seen
-    anchors = []
-    for edge in state.out_edges(node):
-        sink = edge.dst
-        if not isinstance(sink, nodes.AccessNode):
-            anchors.append(completion_anchor(state, sink))
-        elif id(sink) not in seen:
-            seen.add(id(sink))
-            anchors.extend(load_anchors(state, sink, seen))
-    return anchors or [node]
+    return walk_through(state, node, forward=True, seen=seen)
 
 
 class SkippedEdge(NamedTuple):

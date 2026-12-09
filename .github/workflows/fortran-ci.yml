@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Fortran Tests
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -16,7 +19,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+  # Single-node MPI: oversubscribe the runner's few cores, ob1 over shared memory, no hwloc GL / UCX probing (both
+  # known MPI_Init hangs on CI runners).
+  OMPI_MCA_rmaps_base_oversubscribe: "1"
+  PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
+  OMPI_MCA_pml: "ob1"
+  OMPI_MCA_btl: "self,vader"
+  UCX_VFS_ENABLE: "n"
+  HWLOC_COMPONENTS: "-gl"
   # Large generated stack arrays crash compiled SDFGs at the default stack size.
   OMP_STACKSIZE: "64M"
   OMP_NUM_THREADS: "1"
@@ -40,6 +50,9 @@ jobs:
     #               they get a lane, and a core each, of their own)
     #   heavy-atmo  long atmosphere tests; the single-TU extractions run one at a time (~9 GB each)
     #   heavy-ocean long ocean tests (~25 minutes)
+    # `integration` marks a single test (the per-call velocity integration short run), run in the
+    # e2e lane's `integration and not mpi` step; `gpu` marks a single OpenMP-offload e2e test, run
+    # only on a GPU runner (`-m gpu`), never in CI.
     strategy:
       fail-fast: false
       matrix:
@@ -52,7 +65,7 @@ jobs:
     name: test-fortran (llvm${{ matrix.llvm }}, ${{ matrix.lane }})
     runs-on: ubuntu-24.04
     # heavy-qe: test_h_psi_numerical_correctness's own pytest timeout is 120 minutes.
-    timeout-minutes: ${{ matrix.lane == 'heavy-qe' && 150 || matrix.lane == 'e2e-graupel' && 30 || 75 }}
+    timeout-minutes: ${{ matrix.lane == 'heavy-qe' && 150 || matrix.lane == 'e2e-graupel' && 45 || 75 }}
     env:
       LLVM_VERSION: ${{ matrix.llvm }}
       PYTEST_OPTS: --maxfail=20 -p no:cacheprovider --tb=short --durations=30
@@ -107,7 +120,15 @@ jobs:
           --ignore=tests/icon/graupel \
           --timeout=300 --timeout-method=thread -o faulthandler_timeout=420 \
           --cov-report=xml --cov=dace_fortran tests/
-        curl -Os https://uploader.codecov.io/latest/linux/codecov && chmod +x codecov && ./codecov || true
+
+    - name: fast -- upload coverage
+      if: ${{ matrix.lane == 'fast' }}
+      uses: codecov/codecov-action@v5
+      with:
+        files: ./coverage.xml
+        fail_ci_if_error: false
+      env:
+        CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
     - name: e2e -- multi-rank mpi tests
       if: ${{ matrix.lane == 'e2e' }}

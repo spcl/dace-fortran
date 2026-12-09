@@ -15,16 +15,13 @@ from dace import data, dtypes
 from dace.sdfg import SDFG
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 
+from dace_fortran.demote_symbols import enclosing_loops
+
 
 def _outermost_loop(block: ControlFlowBlock) -> LoopRegion | None:
     """The outermost ``LoopRegion`` of ``block``'s own SDFG that contains it (the block itself included)."""
-    outermost = None
-    region: ControlFlowBlock | None = block
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            outermost = region
-        region = region.parent_graph
-    return outermost
+    loops = enclosing_loops(block)
+    return loops[-1] if loops else None
 
 
 def place_loop_local_arrays_on_stack(sdfg: SDFG) -> None:

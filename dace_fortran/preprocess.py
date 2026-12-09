@@ -18,7 +18,7 @@ backend picks:
 * ``preprocess_fortran`` -- ``IF (intvar)`` -> ``IF (intvar /= 0)``.
   flang-new-21 rejects bare INTEGER as an IF condition; legacy ECRAD /
   CloudSC / ICON code ships this shape.  Opt-in
-  (``compile_to_hlfir(..., preprocess=True)``).
+  (``preprocess_fortran_source(..., if_intvar=True)``).
 
 SED-style text rewrites, not a Fortran parser -- deliberately narrow
 (single-identifier IF guards; powers with a primary base only) and brittle
@@ -359,8 +359,8 @@ def _local_kind_bindings(source: str) -> dict:
     other forms (intrinsics) fall through to the alias-substitution path.
     """
     out: dict = {}
-    for raw in source.splitlines():
-        m = _PARAM_BIND_RE.search(_code_of(raw))
+    for code in scan_code_lines(source):
+        m = _PARAM_BIND_RE.search(code)
         if m:
             out.setdefault(m.group(1).lower(), int(m.group(2)))
     return out
@@ -479,7 +479,42 @@ _USE_RE = re.compile(r"^\s*use\b\s*(?:,\s*intrinsic\s*)?(?:::)?\s*([A-Za-z]\w*)"
 # ``module <name>`` opener -- excludes ``module procedure``/``subroutine``/
 # ``function`` and ``submodule (...)``.
 _MODULE_OPEN_RE = re.compile(r"^\s*module\s+(?!procedure\b|subroutine\b|function\b)([A-Za-z]\w*)\s*$", re.IGNORECASE)
-_MODULE_END_RE = re.compile(r"^\s*end\s*module\b", re.IGNORECASE)
+#: Words that close something other than a procedure and must never match the
+#: bare/``END <name>`` form: block constructs (``END IF``, ``END DO``, ...),
+#: ``END TYPE`` (derived-type definitions sit in the collected spec part), and
+#: the program-unit keywords closed by their own explicit form.
+NON_PROC_END_WORDS = (
+    "INTERFACE|IF|DO|SELECT|WHERE|FORALL|ASSOCIATE|BLOCK|CRITICAL|ENUM|TEAM|"
+    "SUBMODULE|PROCEDURE|TYPE|CLASS|PROGRAM|BLOCKDATA"
+)
+#: A procedure end: ``END SUBROUTINE`` / ``END FUNCTION`` (optionally naming
+#: the procedure), or bare ``END`` / ``END <name>`` (legal pre-F2008 style).
+#: A name that is really a block-construct closer never matches.
+PROC_END_ANY_RE = re.compile(
+    r"^\s*END"
+    r"(?:\s*(?:SUBROUTINE|FUNCTION)(?:\s+[A-Za-z]\w*)?"
+    r"|\s+(?!(?:SUBROUTINE|FUNCTION|MODULE|" + NON_PROC_END_WORDS + r")\b)[A-Za-z]\w*)?"
+    r"\s*$",
+    re.IGNORECASE,
+)
+MODULE_END_STRICT_RE = re.compile(r"^\s*end\s+module(\s+[A-Za-z]\w*)?\s*$", re.IGNORECASE)
+#: Bare ``END`` / ``END <name>`` with a non-keyword name (shared with :data:`PROC_END_ANY_RE`).
+BARE_END_RE = re.compile(
+    r"^\s*END(?:\s+((?!(?:SUBROUTINE|FUNCTION|MODULE|" + NON_PROC_END_WORDS + r")\b)[A-Za-z]\w*))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_module_end(code: str, modname: str) -> bool:
+    """Whether ``code`` closes module ``modname``: ``END MODULE [name]``, or bare
+    ``END`` / ``END <modname>`` (pre-F2008 style).  Any other named end (a block
+    closer, a contained procedure's ``END SUBROUTINE``) is not a module end."""
+    if MODULE_END_STRICT_RE.match(code):
+        return True
+    m = BARE_END_RE.match(code)
+    if m is None:
+        return False
+    return m.group(1) is None or m.group(1).lower() == modname
 
 
 def _code_of(line: str) -> str:
@@ -492,6 +527,12 @@ def _code_of(line: str) -> str:
         for i in range(s, min(e, cut)):
             code[i] = " "
     return "".join(code)
+
+
+def scan_code_lines(source: str) -> Iterator[str]:
+    """The code portion of each line of ``source`` (comments/strings blanked)."""
+    for raw in source.splitlines():
+        yield _code_of(raw)
 
 
 #: Non-Fortran preamble line carried with the next ``MODULE`` opener (cpp
@@ -563,7 +604,20 @@ def _module_blocks(text: str) -> Iterator[ModuleBlock]:
         while start > last_end and _PREAMBLE_LINE_RE.match(lines[start - 1]):
             start -= 1
         i += 1
-        while i < n and not _MODULE_END_RE.match(_code_of(lines[i].rstrip("\r\n"))):
+        depth = 0
+        in_iface = 0
+        while i < n:
+            c = _code_of(lines[i].rstrip("\r\n"))
+            if _INTERFACE_OPEN_RE.match(c):
+                in_iface += 1
+            elif _INTERFACE_END_RE.match(c):
+                in_iface = max(0, in_iface - 1)
+            elif in_iface == 0 and _PROC_OPEN_RE.match(c):
+                depth += 1
+            elif in_iface == 0 and depth > 0 and PROC_END_ANY_RE.match(c):
+                depth -= 1
+            elif depth == 0 and is_module_end(c, name):
+                break
             i += 1
         end = min(i, n - 1)
         # Balance cpp conditionals split across the block boundary (see _balance_cpp).
@@ -577,8 +631,8 @@ def _used_modules(text: str) -> list:
     ``text`` (intrinsic modules excluded).
     """
     seen, out = set(), []
-    for raw in text.splitlines():
-        m = _USE_RE.match(_code_of(raw))
+    for code in scan_code_lines(text):
+        m = _USE_RE.match(code)
         if not m:
             continue
         nm = m.group(1).lower()
@@ -601,8 +655,10 @@ _PROC_OPEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: ``END SUBROUTINE`` / ``END FUNCTION`` (optionally naming the procedure).
-_PROC_END_RE = re.compile(r"^\s*END\s*(?:SUBROUTINE|FUNCTION)\b", re.IGNORECASE)
+#: ``END SUBROUTINE`` / ``END FUNCTION`` (optionally naming the procedure); bare
+#: ``END`` and ``END <name>`` also close the procedure (legal pre-F2008 style).
+#: A name that is really a block-construct closer (``END IF``, ...) never matches.
+_PROC_END_RE = PROC_END_ANY_RE
 
 #: A ``CONTAINS`` line opening a scope's internal-subprogram part.
 _CONTAINS_RE = re.compile(r"^\s*CONTAINS\b", re.IGNORECASE)
@@ -726,9 +782,9 @@ def merge_used_modules(
     """
     from pathlib import Path
 
-    from dace_fortran.external_functions import dont_inline_names, validate
+    from dace_fortran.external_functions import dont_inline_names, validate_registry
 
-    validate(external_functions, do_not_emit)
+    validate_registry(external_functions, do_not_emit)
     dont_inline = dont_inline_names(external_functions, do_not_emit)
 
     in_source = {nm for nm, _ in _module_blocks(source)}

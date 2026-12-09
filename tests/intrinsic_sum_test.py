@@ -1,4 +1,7 @@
-"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_sum_test.py."""
+"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_sum_test.py.
+
+Legacy-behavior anchor (incl. edge cases like 0-size reductions); the HLFIR
+lowering itself is pinned by tests/reduce_intrinsics_test.py -- do not merge."""
 
 import numpy as np
 

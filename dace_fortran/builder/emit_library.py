@@ -1385,8 +1385,7 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
             ctx.sdfg.add_symbol(sym, ctx.sdfg.arrays[data].dtype)
             promotions[sym] = expr
             return _ds.symbol(sym)
-        ctx.sdfg.add_symbol(name, dace.float64)
-        return _ds.symbol(name)
+        raise NotImplementedError(f"{routine}: scalar argument {name!r} names no symbol or scalar")
 
     def _apply_promotions() -> None:
         """Stage any pending scalar promotions on the BLAS state's inbound edge."""

@@ -5,7 +5,8 @@ Builds ``elemwise_sin(a, b, n)`` through the HLFIR frontend: flang lowers
 into a nested loop/assign AST, and the emitter produces a ``LoopRegion`` tasklet
 ``_out_b = sin(_in_a_0) + (2.0 * _in_a_1)``.  Reference compiled via gfortran +
 ``numpy.f2py``; both run on seeded random input, matched to ``1e-12``.
-"""
+
+HLFIR-lowering pin; the legacy port is tests/intrinsic_elemental_test.py -- do not merge."""
 
 from pathlib import Path
 

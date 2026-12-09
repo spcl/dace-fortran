@@ -438,18 +438,27 @@ def _directive(keyword: str, names: Sequence[str], indent: str) -> list:
     return [f"{indent}!$ACC {keyword}({name}) ASYNC({ACC_QUEUE})" for name in names]
 
 
+def render_update_call(
+    names: Sequence[str], *, omp_direction: str, acc_directive: str, indent: str, directive: Directive
+) -> list:
+    """One update direction's directive lines (OpenMP spelled out, OpenACC via :func:`_directive`)."""
+    if directive is Directive.OPENMP:
+        return [f"{indent}!$omp target update {omp_direction}({name})" for name in names]
+    return _directive(acc_directive, names, indent)
+
+
 def render_pre_call(plan: AccTransferPlan, indent: str = "  ", directive: Directive = Directive.OPENACC) -> list:
     """Directive lines between the entry timer read and the SDFG call."""
-    if directive is Directive.OPENMP:
-        return [f"{indent}!$omp target update from({name})" for name in plan.update_host]
-    return _directive("UPDATE HOST", plan.update_host, indent)
+    return render_update_call(
+        plan.update_host, omp_direction="from", acc_directive="UPDATE HOST", indent=indent, directive=directive
+    )
 
 
 def render_post_call(plan: AccTransferPlan, indent: str = "  ", directive: Directive = Directive.OPENACC) -> list:
     """Directive lines between the SDFG call and the exit sync."""
-    if directive is Directive.OPENMP:
-        return [f"{indent}!$omp target update to({name})" for name in plan.update_device]
-    return _directive("UPDATE DEVICE", plan.update_device, indent)
+    return render_update_call(
+        plan.update_device, omp_direction="to", acc_directive="UPDATE DEVICE", indent=indent, directive=directive
+    )
 
 
 def render_host_data_open(plan: AccTransferPlan, indent: str = "  ", directive: Directive = Directive.OPENACC) -> list:

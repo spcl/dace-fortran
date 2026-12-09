@@ -499,9 +499,12 @@ DTYPE = {
 
 
 def dt(s: str) -> dace.typeclass:
-    """Map a Fortran type string to its DaCe ``typeclass`` (default ``float64``)."""
+    """Map a Fortran type string to its DaCe ``typeclass`` (unknown strings raise)."""
     # ``dace.float64`` & co. are declared as array classes for annotations; at runtime they are typeclasses.
-    return cast(dace.typeclass, DTYPE.get(s, dace.float64))
+    try:
+        return cast(dace.typeclass, DTYPE[s])
+    except KeyError:
+        raise NotImplementedError(f"unsupported Fortran dtype {s!r}: no DaCe typeclass mapping") from None
 
 
 def sdfg_name(builder: SDFGBuilder) -> str:

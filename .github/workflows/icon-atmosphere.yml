@@ -7,6 +7,10 @@ name: ICON Atmosphere solve_nh integration
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
 env:
   OMP_STACKSIZE: "64M"
   OMP_NUM_THREADS: "1"

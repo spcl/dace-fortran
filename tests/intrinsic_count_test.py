@@ -1,4 +1,7 @@
-"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_count_test.py."""
+"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_count_test.py.
+
+Legacy-behavior anchor; the HLFIR lowering and node expansion are pinned by
+tests/count_intrinsic_test.py (and count_library_node_test.py) -- do not merge."""
 
 import numpy as np
 import pytest
