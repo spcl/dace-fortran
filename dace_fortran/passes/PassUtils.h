@@ -1,44 +1,11 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// PassUtils.h  --  shared tiny helpers deduplicated from the HLFIR passes.
-// ============================================================================
-// Four inline helpers, each taken from the most capable existing per-pass
-// copy and shared here so the passes agree on one implementation:
-//
-//   * ``peelFirConverts``     --  peel ``fir.convert`` chains (the union of
-//       ``LowerAllocateSource::peelConverts``,
-//       ``EliminateDoubleBufferToggle::peelConvert`` and
-//       ``MarkBoundsRemapViews::peelConverts``: null-safe like the latter,
-//       unbounded like the former two).
-//   * ``foldConstIntMinimal``  --  minimal constant folder
-//       (``arith.constant`` via ``m_ConstantInt`` so ``index`` constants
-//       fold too, through ``fir.convert`` / ``arith.addi`` / ``subi`` /
-//       ``muli``), taken from ``EliminateDoubleBufferToggle::foldConstInt``.
-//       The wider folders (``RewriteSequenceAssociation::traceConstIndex``
-//       with ``divsi`` / ``select`` / ``cmp`` / globals / single-store
-//       allocas, ``FoldCopyInOut::traceConstIndex``, ``traceConstInt`` in
-//       ``bridge/trace_utils.h``) are intentionally richer and stay where
-//       they are.
-//   * ``unwrapFIRWrappers``   --  peel ``fir.box`` / ``fir.class`` (via the
-//       common ``fir::BaseBoxType`` base) / ``fir.ref`` / ``fir.heap`` /
-//       ``fir.pointer`` down to the innermost element type.  Unifies
-//       ``PruneNeverAllocatedMemberDeref::unwrapAllWrappers``,
-//       ``FlattenStructs::unwrapOne`` + ``unwrapAll`` and
-//       ``FlattenStructs::peelMemberWrappers`` (whose ``ClassType`` +
-//       ``BoxType`` split is exactly ``BaseBoxType``).
-//       ``FoldAssumedRankQueries::peelToArray`` (stops at the array, never
-//       descends into it) and the ``isSimpleScalar`` / member predicates
-//       are intentionally different and stay where they are.
-//   * ``toIndexValue``        --  convert an integer SSA value to ``index``
-//       with ``fir.convert``, passing through values already of ``index``
-//       type so no redundant convert is emitted.  Unifies the guarded
-//       per-pass ``toIndex`` lambdas in ``FlattenStructs`` (x4),
-//       ``RewriteSequenceAssociation`` (x2) and ``RewritePointerAssigns``
-//       (x1); ``RaggedAos``' unguarded convert is upgraded to the guarded
-//       form (a redundant ``index`` -> ``index`` convert is a no-op, so
-//       the upgrade only removes ops).
-// ============================================================================
+// PassUtils.h -- shared helpers deduplicated from the HLFIR passes.
+// Each is the most capable existing copy: peelFirConverts (null-safe, unbounded),
+// foldConstIntMinimal (index constants, addi/subi/muli), unwrapFIRWrappers
+// (box/class/ref/heap/pointer) and toIndexValue (guarded).  Pass-specific variants
+// that intentionally differ stay in their passes.
+
 #pragma once
 
 #include <cstdint>
