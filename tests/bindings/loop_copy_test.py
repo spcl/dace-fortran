@@ -6,8 +6,8 @@ Each renderer tested in isolation: single recipe in, list of Fortran lines out.
 import pytest
 
 from dace_fortran.bindings import FlattenRecipe
+from dace_fortran.bindings.fortran_interface import fortran_c_type
 from dace_fortran.bindings.loop_copy import (
-    fortran_scalar_type,
     render_alias_calls,
     render_aos_alloc_pack_in,
     render_aos_alloc_pack_out,
@@ -232,12 +232,24 @@ def test_kind_convert_recipe_rendering():
     assert "st%x(i1) = real(st_x_d(i1), kind=c_float)" in "\n".join(out_lines)
 
 
-def test_fortran_scalar_type_rejects_an_unknown_dtype():
+def test_fortran_c_type_rejects_an_unknown_dtype():
     """An unmapped dtype must not silently become a double."""
-    assert fortran_scalar_type("int64") == "integer(c_int64_t)"
+    assert fortran_c_type("int64") == "integer(c_int64_t)"
     with pytest.raises(ValueError, match="float16"):
+        fortran_c_type("float16")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
+    """An unmapped dtype must not silently become a double."""
+    assert fortran_c_type("int64") == "integer(c_int64_t)"
+    with pytest.raises(ValueError, match="float16"):
+<<<<<<< HEAD
         fortran_scalar_type("float16")
 
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+=======
+        fortran_c_type("float16")
+>>>>>>> 6034126 (bindings, fortran_io: one dtype mapper and one home for c_string)

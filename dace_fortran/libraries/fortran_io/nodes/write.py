@@ -21,12 +21,7 @@ from dace.transformation.transformation import ExpandTransformation
 from dace_fortran.dace_types import library_node
 from dace_fortran.libraries.fortran_io import environments
 
-from .node import FortranIONode, fio_type
-
-
-def c_string(text: str) -> str:
-    """Render ``text`` as a C string literal body (escaping ``\\`` and ``"``)."""
-    return text.replace("\\", "\\\\").replace('"', '\\"')
+from .node import FortranIONode, c_string, fio_type
 
 
 @dace.library.expansion
