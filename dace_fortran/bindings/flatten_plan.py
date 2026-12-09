@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-from dace_fortran.bindings.json_io import JsonRoundTrip
+from dace_fortran.bindings.serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,20 +82,12 @@ class FlattenRecipe:
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (tuple fields become lists)."""
-        d = asdict(self)
-        d["flat_names"] = list(self.flat_names)
-        d["read_exprs"] = list(self.read_exprs)
-        d["shape_exprs"] = list(self.shape_exprs)
-        return d
+        return tuples_to_lists(asdict(self), "flat_names", "read_exprs", "shape_exprs")
 
     @classmethod
     def from_dict(cls, d: dict) -> FlattenRecipe:
         """Rebuild from a :meth:`to_dict` mapping (lists back to tuples)."""
-        d = dict(d)
-        d["flat_names"] = tuple(d.get("flat_names", []))
-        d["read_exprs"] = tuple(d.get("read_exprs", []))
-        d["shape_exprs"] = tuple(d.get("shape_exprs", []))
-        return cls(**d)
+        return cls(**lists_to_tuples(dict(d), "flat_names", "read_exprs", "shape_exprs"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +174,7 @@ class SyntheticGlobal:
 
 
 @dataclass(frozen=True, slots=True)
-class FlattenPlan(JsonRoundTrip):
+class FlattenPlan:
     """All unpacks ``hlfir-flatten-structs`` performed for one entry
     subroutine.  One entry per flattened outer dummy; untouched
     scalars/plain-arrays don't appear.
@@ -212,6 +204,15 @@ class FlattenPlan(JsonRoundTrip):
             entries=tuple(FlattenEntry.from_dict(e) for e in d.get("entries", [])),
             synthetic_globals=tuple(SyntheticGlobal.from_dict(s) for s in d.get("synthetic_globals", [])),
         )
+
+    def to_json(self, path: str) -> None:
+        """Write the plan to ``path`` as indented JSON."""
+        dump_json(self.to_dict(), path)
+
+    @classmethod
+    def from_json(cls, path: str) -> FlattenPlan:
+        """Load a plan previously written by :meth:`to_json`."""
+        return cls.from_dict(load_json(path))
 
 
 # ---------------------------------------------------------------------------

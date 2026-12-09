@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import dace
 from dace.data import Data
 
-from dace_fortran.bindings.json_io import JsonRoundTrip
+from dace_fortran.bindings.serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -126,22 +126,20 @@ class FrozenArg:
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (``shape`` tuple becomes a list)."""
-        d = asdict(self)
-        d["shape"] = list(self.shape)
+        d = tuples_to_lists(asdict(self), "shape")
         d["kind"] = self.kind.value
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> FrozenArg:
         """Rebuild from a :meth:`to_dict` mapping (list back to tuple)."""
-        d = dict(d)
-        d["shape"] = tuple(d.get("shape", []))
+        d = lists_to_tuples(dict(d), "shape")
         d["kind"] = FrozenArgKind(d["kind"])
         return cls(**d)
 
 
 @dataclass(frozen=True, slots=True)
-class FrozenSignature(JsonRoundTrip):
+class FrozenSignature:
     """Full snapshot of one entry subroutine's SDFG signature.
 
     ``args`` order matches ``__program_<entry>``'s C params: data args
@@ -176,41 +174,52 @@ class FrozenSignature(JsonRoundTrip):
 
         Also the on-SDFG storage form -- see :func:`attach_to_sdfg`.
         """
-        return {
+        d: dict = {
             "entry": self.entry,
             "mangled": self.mangled,
             "args": [a.to_dict() for a in self.args],
-            "free_symbols": list(self.free_symbols),
-            "size_symbols": list(self.size_symbols),
+            "free_symbols": self.free_symbols,
+            "size_symbols": self.size_symbols,
             "schema_version": self.schema_version,
             "module_symbol_origins": {k: list(v) for k, v in self.module_symbol_origins.items()},
             "module_symbol_members": dict(self.module_symbol_members),
             "user_comm_source": self.user_comm_source,
         }
+        return tuples_to_lists(d, "free_symbols", "size_symbols")
 
     @classmethod
     def from_dict(cls, d: dict) -> FrozenSignature:
         """Rebuild from a :meth:`to_dict` mapping (lists back to tuples)."""
+        d = lists_to_tuples(dict(d), "free_symbols", "size_symbols")
         return cls(
             entry=d["entry"],
             mangled=d["mangled"],
             args=tuple(FrozenArg.from_dict(a) for a in d["args"]),
-            free_symbols=tuple(d.get("free_symbols", [])),
-            size_symbols=tuple(d.get("size_symbols", [])),
+            free_symbols=d["free_symbols"],
+            size_symbols=d["size_symbols"],
             schema_version=d.get("schema_version", 1),
             module_symbol_origins={k: ModuleOrigin(*v) for k, v in d.get("module_symbol_origins", {}).items()},
             module_symbol_members=dict(d.get("module_symbol_members", {})),
             user_comm_source=d.get("user_comm_source"),
         )
 
+    def to_json(self, path: str) -> None:
+        """Write the snapshot to ``path`` as indented JSON."""
+        dump_json(self.to_dict(), path)
+
+    @classmethod
+    def from_json(cls, path: str) -> FrozenSignature:
+        """Load a snapshot previously written by :meth:`to_json`."""
+        return cls.from_dict(load_json(path))
+
     # ----- Drift check -------------------------------------------------
 
     def verify_against(self, sdfg: SDFG) -> None:
         """Compare live ``sdfg.arglist()`` + free symbols against this
         snapshot; raise ``SignatureDriftError`` on divergence (arg name
-        set/order, dtype per arg, free-symbol set).
+        set/order, dtype and rank per arg, free-symbol set).
 
-        Doesn't check dimensionality past order/dtype -- symbolic shapes
+        Doesn't check the shape expressions themselves -- symbolic shapes
         may canonicalise; codegen catches concrete mismatches later.
         """
         live_arglist = sdfg.arglist()
@@ -231,11 +240,18 @@ class FrozenSignature(JsonRoundTrip):
         for a in self.args:
             if a.sdfg_name in snap_fs or a.sdfg_name not in live_arglist:
                 continue
-            live_dtype = dtype_string(live_arglist[a.sdfg_name])
+            live_desc = live_arglist[a.sdfg_name]
+            live_dtype = dtype_string(live_desc)
             if live_dtype != a.dtype:
                 raise SignatureDriftError(
                     f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
                     f"dtype {a.dtype!r} in snapshot but {live_dtype!r} now"
+                )
+            live_rank = len(live_desc.shape) if isinstance(live_desc, (dace.data.Array, dace.data.View)) else 0
+            if live_rank != a.rank:
+                raise SignatureDriftError(
+                    f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
+                    f"rank {a.rank} in snapshot but {live_rank} now"
                 )
 
         if live_fs != snap_fs:

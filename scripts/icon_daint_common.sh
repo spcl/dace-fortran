@@ -10,6 +10,10 @@
 
 ICON_DAINT_SCRIPTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")"; pwd)
 ICON_DAINT_REPO_DIR=$(cd "${ICON_DAINT_SCRIPTS_DIR}/.."; pwd)
+# Shared icon.mk link-line patching skeleton (anchor + python replace).
+# shellcheck source=icon_link_patch.sh
+# shellcheck disable=SC1091
+source "${ICON_DAINT_SCRIPTS_DIR}/icon_link_patch.sh"
 # Every ICON source patch both lanes carry, repo-relative, applied idempotently
 # in order.  Each patch file exists exactly once in the repo -- the pinit guard
 # is the copy the icon e2e tests already use, deliberately NOT duplicated here.
@@ -239,24 +243,9 @@ icon_daint_check_config_log() {
 # which ld then cannot find (job 4479047).
 icon_daint_patch_icon_mk() {
   test -n "${DACE_LIBS_DIR}" || return 0
-  local link_old link_new
-  link_old='$(silent_FCLD)$(FC) -o $@ $(make_FCFLAGS) $(FCFLAGS) $(ICON_FCFLAGS) $(LDFLAGS) $(link_files) $(shell . ./collect.extra-libs) $(LIBS)'
-  link_new="${link_old} -L${DACE_LIBS_DIR} -Wl,-rpath,${DACE_LIBS_DIR} -Wl,--no-as-needed -lvelocity_inner_wrap"
-  if grep -qF -- "${link_old}" icon.mk; then
-    if grep -qF -- "${link_new}" icon.mk; then
-      echo "[${ICON_DAINT_LANE}] icon.mk link rule already DaCe-patched"
-    else
-      python3 - "${link_old}" "${link_new}" <<'PYEOF'
-import pathlib, sys
-p = pathlib.Path("icon.mk")
-src = p.read_text()
-old, new = sys.argv[1], sys.argv[2]
-assert old in src
-p.write_text(src.replace(old, new))
-PYEOF
-      echo "[${ICON_DAINT_LANE}] icon.mk link rule patched to append libvelocity_inner_wrap.so"
-    fi
-  else
+  local link_suffix
+  link_suffix=" -L${DACE_LIBS_DIR} -Wl,-rpath,${DACE_LIBS_DIR} -Wl,--no-as-needed -lvelocity_inner_wrap"
+  if ! icon_patch_link_line "${link_suffix}" "${ICON_DAINT_LANE}" "libvelocity_inner_wrap.so"; then
     echo "WARNING: icon.mk link-line anchor not found; ICON did not produce a recognised link rule." >&2
     echo "         The DaCe library will NOT be linked into bin/icon." >&2
   fi

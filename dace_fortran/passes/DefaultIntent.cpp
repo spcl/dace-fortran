@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // DefaultIntent.cpp  --  Fill in ``intent_inout`` for dummies that lack an
 // intent.

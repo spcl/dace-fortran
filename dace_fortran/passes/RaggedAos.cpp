@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // RaggedAos.cpp  --  runtime-sized ALLOCATABLE members of an array of records.
 // ============================================================================
@@ -40,6 +42,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
+#include "passes/PassUtils.h"
 #include "passes/ragged_aos.h"
 
 namespace hlfir_bridge {
@@ -364,11 +367,10 @@ class Bounder {
         mlir::Value const ub = pure(loop.getUpperBound(), b, map);
         if (!lb || !ub || !b) return lb && ub ? load.getResult() : mlir::Value{};
         auto loc = load.getLoc();
-        auto idxTy = b->getIndexType();
-        auto toIndex = [&](mlir::Value x) { return b->create<fir::ConvertOp>(loc, idxTy, x).getResult(); };
         mlir::Value const one = b->create<mlir::arith::ConstantIndexOp>(loc, 1);
         mlir::Value const zero = b->create<mlir::arith::ConstantIndexOp>(loc, 0);
-        mlir::Value const span = b->create<mlir::arith::SubIOp>(loc, toIndex(ub), toIndex(lb));
+        mlir::Value const span =
+            b->create<mlir::arith::SubIOp>(loc, toIndexValue(*b, loc, ub), toIndexValue(*b, loc, lb));
         mlir::Value const trips = b->create<mlir::arith::AddIOp>(loc, span, one);
         mlir::Value const count = b->create<mlir::arith::MaxSIOp>(loc, trips, zero);
         return b->create<fir::ConvertOp>(loc, load.getType(), count).getResult();

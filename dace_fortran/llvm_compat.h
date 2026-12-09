@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // llvm_compat.h  --  LLVM-major-version shims for the bridge (LLVM 22 and 23).
 // ============================================================================

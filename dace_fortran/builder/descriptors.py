@@ -18,12 +18,15 @@ from typing import TYPE_CHECKING, Any, cast
 import dace
 from dace import SDFG
 
-from dace_fortran.builder.access import apply_reserved, resolve_object_member_expr
-from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike
+from dace_fortran.builder.access import (
+    apply_reserved,
+    cc_alias_view_spec,
+    resolve_object_member,
+    resolve_object_member_expr,
+)
+from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
 
 if TYPE_CHECKING:
-    from dace.sdfg.state import ControlFlowRegion
-
     from dace_fortran.builder import SDFGBuilder
     from dace_fortran.builder.context import Ctx
 
@@ -453,8 +456,6 @@ def scan_object_aliases(builder: SDFGBuilder) -> None:
     # member.  A lone missing name never forms such a cluster, so a genuinely
     # missing NUMERIC descriptor still surfaces loudly at emit rather than being
     # silently swallowed here.
-    from dace_fortran.builder.access import resolve_object_member
-
     sinks = {t for t in non_desc_targets if "_" in t and resolve_object_member(builder, t) is None}
     prefix_sinks: dict = {}
     for t in sinks:
@@ -763,8 +764,6 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             # bridge's invalid float-of-complex view.  The source->view linking
             # memlet (``acc`` / ``ensure_view_writeback_link``) carries the
             # slab; ``qg(c, i)`` lowers to ``qg[i-1].real()/.imag()`` in emit.
-            from dace_fortran.builder.access import cc_alias_view_spec
-
             spec = cc_alias_view_spec(builder, v.fortran_name)
             vdims = [_dim(s) for s in spec.shape]
             sdfg.add_view(
@@ -956,8 +955,6 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             # transient backed by ``add_constant`` data; every other
             # intent-empty global is a caller kwarg (non-transient
             # (1,)-Array surfacing on the SDFG signature).
-            from dace_fortran.builder import global_is_baked_constant
-
             transient = v.intent == "" and global_is_baked_constant(v)
             # An inlined-callee dummy bound to an unrepresentable struct-
             # component section (AoS-global ``becxx(ikq)%k``) is the kernel's
@@ -1150,51 +1147,6 @@ def declare_synth_array(builder: SDFGBuilder, name: str, shape: Sequence[Any], d
         if sym_name not in ctx.sdfg.symbols:
             ctx.sdfg.add_symbol(sym_name, dace.int64)
         builder.offset_values[sym_name] = 1
-
-
-def emit_declare_transient(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Handler for ASTNode kind=\"declare_transient\".
-
-    Reads ``n.target`` (name), ``n.expr`` (dtype as string), and shape
-    from ``n.accesses[0].index_exprs`` (one string per dim).  Calls
-    ``declare_synth_array`` to register the SDFG descriptor.
-
-    Resolves ``<src>_d<N>`` shape placeholders against the source array's
-    actual SDFG descriptor: the bridge emits these for synthesised
-    transients derived from a known source (e.g. a transpose-of-A
-    transient picked up by ``MATMUL(A, TRANSPOSE(B))``) but doesn't
-    have access to the source's already-registered symbolic shape.
-    Without this rewrite the transient would carry a fresh symbol like
-    ``b_d1`` that is symbolically distinct from ``b.shape[1]`` and the
-    downstream lib node's same-dim validation rejects the mismatch.
-    """
-    shape = list(n.accesses[0].index_exprs) if n.accesses else []
-    resolved = []
-    for entry in shape:
-        s = str(entry)
-        m = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)_d(\d+)", s)
-        if m:
-            src, dim = m.group(1), int(m.group(2))
-            if src in ctx.sdfg.arrays:
-                desc = ctx.sdfg.arrays[src]
-                if 0 <= dim < len(desc.shape):
-                    resolved.append(desc.shape[dim])
-                    continue
-        resolved.append(entry)
-    from dace_fortran.builder.emit_cfg import _fortran_subs_to_dace, _hoist_bound_to_symbol
-
-    for i, entry in enumerate(resolved):
-        if not isinstance(entry, str):
-            continue
-        reads_data = "[" in entry or any(
-            nm in builder.scalars and nm not in builder.symbols for nm in re.findall(r"\b[A-Za-z_]\w*\b", entry)
-        )
-        if reads_data:
-            # An extent read from data (``SUM(deeq(ih, 1 : nh(nt), ...))``'s ``nh[nt]``) is staged into a symbol:
-            # a shape and the subsets over it may name only symbols.
-            sym = _hoist_bound_to_symbol(ctx, region, builder, _fortran_subs_to_dace(entry, builder), "extent")
-            resolved[i] = sym or entry
-    declare_synth_array(builder, n.target, resolved, n.expr or "int32", ctx)
 
 
 def auto_declare_synth(builder: SDFGBuilder, name: str, ctx: Ctx) -> None:

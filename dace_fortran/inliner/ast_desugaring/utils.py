@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-
-# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 from copy import deepcopy
 from typing import NamedTuple, Union
 
@@ -13,7 +10,7 @@ import fparser.two.Fortran2003 as f03
 from fparser.api import get_reader
 from fparser.two.utils import Base, BlockBase
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
 
 # Type Aliases for common node groupings
 # Represents program entry points like the main program, subroutines, and functions.

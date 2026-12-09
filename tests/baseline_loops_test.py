@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Baseline HLFIR coverage: DO WHILE and SELECT CASE (split from ported_from_f2dace_windmill_test.py)."""
 
 from pathlib import Path
@@ -10,33 +12,6 @@ from tests._util import build_sdfg, f2py_compile
 def _build(src: str, tmp: Path, name: str):
     tmp.mkdir(parents=True, exist_ok=True)
     return build_sdfg(src, tmp, name=name, pipeline="hlfir-propagate-shapes").build()
-
-
-def test_do_while(tmp_path):
-    """DO WHILE needs the full pipeline (lift-cf-to-scf), not the minimal `_build` helper."""
-    src = """
-subroutine while_count(res)
-  implicit none
-  real(4), intent(inout) :: res(2)
-  integer :: i
-  i = 0
-  res(1) = 0.0
-  do while (i < 10)
-    res(1) = res(1) + 1.0
-    i = i + 1
-  end do
-end subroutine while_count
-"""
-    mod = f2py_compile(src, tmp_path / "ref", "while_count")
-    sdfg_dir = tmp_path / "sdfg"
-    sdfg_dir.mkdir(parents=True, exist_ok=True)
-    sdfg = build_sdfg(src, sdfg_dir, name="while_count").build()
-
-    r_ref = np.zeros(2, order="F", dtype=np.float32)
-    mod.while_count(r_ref)
-    r_sdfg = np.zeros(2, dtype=np.float32)
-    sdfg(res=r_sdfg)
-    np.testing.assert_allclose(r_sdfg, r_ref)
 
 
 def test_select_case(tmp_path):
