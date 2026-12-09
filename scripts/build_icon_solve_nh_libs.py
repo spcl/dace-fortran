@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Standalone driver: build the DaCe-backed ``libsolve_nh.so``
+"""Standalone driver: build the DaCe-backed ``libsolve_nh_fortran.so``
 (and ICON-side wrapper) that a patched ICON atmosphere model links against.
 
 Lifts the build steps out of ``tests/icon/full/test_dycore_from_icon_source.py``
@@ -10,7 +10,8 @@ and ``test_icon_solve_nh_swap.py`` so they can be run outside ``pytest``.
 Two SDFG sources are supported:
 
 * ``--single-tu`` (default): the pre-merged single-file checkpoint
-  ``tests/icon/atmosphere/solve_nonhydro_inlined_single_tu.f90``.  It carries
+  ``tests/icon/atmosphere/solve_nonhydro_inlined_velocity_single_tu.f90``, the
+  whole dycore step with ``velocity_tendencies`` inlined.  It carries
   stub modules whose type layouts match ICON's real types, so the generated
   binding can be linked into the real model.  This path is fast and stable
   enough for CI.
@@ -253,16 +254,17 @@ def build_solve_nh_sdfg(icon_src: Path, icon_build: Path, sdfg_dir: Path):
         dace_fortran.clear_external_registry()
 
 
-_SINGLE_TU = _DACE_FORTRAN / "tests" / "icon" / "atmosphere" / "solve_nonhydro_inlined_single_tu.f90"
+_SINGLE_TU = _DACE_FORTRAN / "tests" / "icon" / "atmosphere" / "solve_nonhydro_inlined_velocity_single_tu.f90"
 
 
 def build_solve_nh_sdfg_single_tu(sdfg_dir: Path):
     """Lower the pre-merged single-file ``solve_nonhydro`` checkpoint to an SDFG.
 
     The checkpoint contains stub modules used only during DaCe lowering.  The
-    generated binding is compiled against ICON's real module files, and
-    ``velocity_tendencies`` / halo-exchange procedures are kept as externals that
-    resolve at ICON link time.
+    generated binding is compiled against ICON's real module files.  The
+    checkpoint inlines ``velocity_tendencies`` and the halo exchange, so the SDFG
+    is the whole step: the other solve_nh checkpoints leave ``velocity_tendencies``
+    an empty stub, which lowers to nothing and leaves the advection tendencies stale.
     """
     # HLFIR emission with flang uses the *original* single-TU; the stub modules
     # are not compiled into the binding library because their type definitions
@@ -283,7 +285,7 @@ _POLYMORPHIC_MEMBERS = {
 def build_solve_nh_binding(
     icon_src: Path, icon_build: Path, out_dir: Path, release: bool = False, single_tu: bool = True
 ):
-    """Build ``libsolve_nh.so`` from either the single-TU checkpoint or real source.
+    """Build ``libsolve_nh_fortran.so`` from either the single-TU checkpoint or real source.
 
     The output directory receives the .so, the .mod
     (``solve_nh_dace_bindings.mod``), and the wrapper source.
@@ -361,7 +363,7 @@ def main():
         required=True,
         help="Build dir of the ICON CONFIGURATION this lib will be linked into.",
     )
-    ap.add_argument("--out-dir", type=Path, required=True, help="Where libsolve_nh.so + .mod files go.")
+    ap.add_argument("--out-dir", type=Path, required=True, help="Where libsolve_nh_fortran.so + .mod files go.")
     ap.add_argument("--release", action="store_true", help="Use -O3 -fno-fast-math -ffp-contract=off instead of -O0.")
     ap.add_argument(
         "--single-tu",
