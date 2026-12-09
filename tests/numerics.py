@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared double-compare harness for bridge numerics tests.
 
 Each check builds a gfortran/f2py reference, asserts the reference matches a

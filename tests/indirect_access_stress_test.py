@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tests._numerics import check_bridge
+from tests.numerics import check_bridge
 
 # ---------------------------------------------------------------------------
 # 1-level gather: B(i) = A(idx(i))

@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Shared icon.mk link-line patching skeleton for the ICON DaCe configure scripts.
 #
 # Sourced by scripts/configure_icon_dace_cpu.sh,
