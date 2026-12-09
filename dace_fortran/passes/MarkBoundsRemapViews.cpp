@@ -101,6 +101,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 #define DEBUG_TYPE "mark-bounds-remap-views"
@@ -115,31 +116,13 @@ namespace {
 /// (a) skip index-rewriting and (b) emit an SDFG ``View`` node.
 constexpr llvm::StringLiteral kBoundsRemapViewAttr = "hlfir_bridge.bounds_remap_view";
 
-/// Walk ``v`` through any number of ``fir.convert`` ops and return
-/// the underlying value.  flang routes ``arith.constant 1 : i64``
-/// through ``fir.convert : (i64) -> index`` before passing it to
-/// ``shape_shift`` operands; the LB-equals-1 check must see through
-/// this otherwise valid rebinds look like shifted ones.
-mlir::Value peelConverts(mlir::Value v) {
-  for (int hops = 0; v && hops < 8; ++hops) {
-    auto* def = v.getDefiningOp();
-    if (!def) return v;
-    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def)) {
-      v = cv.getValue();
-      continue;
-    }
-    return v;
-  }
-  return v;
-}
-
 /// Return ``true`` if ``v`` resolves (through any ``fir.convert``
 /// chain) to a constant integer equal to ``1``.  ``1`` is the
 /// natural Fortran default lower bound; rebinds whose explicit LB
 /// reduces to ``1`` represent no actual index shift and are safe
 /// to treat as views.
 bool isConstantOne(mlir::Value v) {
-  v = peelConverts(v);
+  v = peelFirConverts(v);
   if (!v) return false;
   auto cst = mlir::dyn_cast_or_null<mlir::arith::ConstantOp>(v.getDefiningOp());
   if (!cst) return false;

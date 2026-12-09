@@ -207,6 +207,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 #include "passes/ragged_aos.h"
 #include "passes/shallow_alias.h"
@@ -218,29 +219,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // Type helpers
 // ---------------------------------------------------------------------------
-
-/// Strip one layer of fir.box / fir.class / fir.ref / fir.heap /
-/// fir.pointer.  ``fir.box<T>`` and ``fir.class<T>`` share the
-/// ``fir::BaseBoxType`` base  --  peeling either via that common base
-/// lets monomorphic CLASS declares flatten through the same rewrite
-/// path as non-polymorphic TYPE declares.  Surviving virtual
-/// dispatch is caught by ``hlfir-reject-polymorphism``, not here.
-mlir::Type unwrapOne(mlir::Type t) {
-  if (auto x = mlir::dyn_cast<fir::BaseBoxType>(t)) return x.getEleTy();
-  if (auto x = mlir::dyn_cast<fir::ReferenceType>(t)) return x.getEleTy();
-  if (auto x = mlir::dyn_cast<fir::HeapType>(t)) return x.getEleTy();
-  if (auto x = mlir::dyn_cast<fir::PointerType>(t)) return x.getEleTy();
-  return t;
-}
-
-/// Walk through every wrapper until we hit a non-wrapper.
-mlir::Type unwrapAll(mlir::Type t) {
-  for (;;) {
-    auto inner = unwrapOne(t);
-    if (inner == t) return t;
-    t = inner;
-  }
-}
 
 bool isSimpleScalar(mlir::Type t) {
   if (t.isF32() || t.isF64()) return true;
@@ -340,7 +318,7 @@ bool isFlatMemberType(mlir::Type t) {
 fir::RecordType peelToRecord(mlir::Type declaredTy, bool& outerIsArray, llvm::SmallVectorImpl<int64_t>& outerShape) {
   outerIsArray = false;
   outerShape.clear();
-  auto peeled = unwrapAll(declaredTy);
+  auto peeled = unwrapFIRWrappers(declaredTy);
   if (auto seq = mlir::dyn_cast<fir::SequenceType>(peeled)) {
     outerIsArray = true;
     for (auto d : seq.getShape()) outerShape.push_back(d);
@@ -900,38 +878,11 @@ std::string extractIntent(std::optional<fir::FortranVariableFlagsEnum> flagsOpt)
   return "";
 }
 
-/// Peel the descriptor wrappers a struct member's declared type may
-/// carry before its array / scalar core.  A POINTER or ALLOCATABLE
-/// array member is typed ``fir.box<fir.ptr<fir.array<...>>>`` (or
-/// ``fir.heap`` for ALLOCATABLE); a CLASS member adds ``fir.class``.
-/// ``memberRank`` / ``memberElementType`` need the core
-/// ``fir.array<...>`` (or scalar) underneath, not the box  --  without
-/// peeling, every deferred-shape struct member looks rank-0 and the
-/// flatten plan emits a scalar ``c_f_pointer`` alias for what is
-/// really a multidimensional array.
-mlir::Type peelMemberWrappers(mlir::Type t) {
-  for (;;) {
-    if (auto x = mlir::dyn_cast<fir::ClassType>(t)) {
-      t = x.getEleTy();
-    } else if (auto x = mlir::dyn_cast<fir::BoxType>(t)) {
-      t = x.getEleTy();
-    } else if (auto x = mlir::dyn_cast<fir::ReferenceType>(t)) {
-      t = x.getEleTy();
-    } else if (auto x = mlir::dyn_cast<fir::HeapType>(t)) {
-      t = x.getEleTy();
-    } else if (auto x = mlir::dyn_cast<fir::PointerType>(t)) {
-      t = x.getEleTy();
-    } else {
-      return t;
-    }
-  }
-}
-
 /// Element type of a member  --  unwraps any descriptor wrappers and
 /// fir.array to its element, or returns the scalar itself.  Used to
 /// pick the recipe dtype.
 mlir::Type memberElementType(mlir::Type memTy) {
-  mlir::Type core = peelMemberWrappers(memTy);
+  mlir::Type core = unwrapFIRWrappers(memTy);
   if (auto seq = mlir::dyn_cast<fir::SequenceType>(core)) return seq.getEleTy();
   return core;
 }
@@ -940,7 +891,7 @@ mlir::Type memberElementType(mlir::Type memTy) {
 /// ALLOCATABLE / CLASS descriptor wrappers first so deferred-shape
 /// array members report their true rank.
 int memberRank(mlir::Type memTy) {
-  mlir::Type core = peelMemberWrappers(memTy);
+  mlir::Type core = unwrapFIRWrappers(memTy);
   if (auto seq = mlir::dyn_cast<fir::SequenceType>(core)) return seq.getShape().size();
   return 0;
 }
@@ -2405,8 +2356,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     func.walk([&](hlfir::AssignOp op) {
       auto src = op.getRhs();
       auto dst = op.getLhs();
-      bool const srcIsRec = mlir::isa<fir::RecordType>(unwrapAll(src.getType()));
-      bool const dstIsRec = mlir::isa<fir::RecordType>(unwrapAll(dst.getType()));
+      bool const srcIsRec = mlir::isa<fir::RecordType>(unwrapFIRWrappers(src.getType()));
+      bool const dstIsRec = mlir::isa<fir::RecordType>(unwrapFIRWrappers(dst.getType()));
       if (srcIsRec || dstIsRec) targets.push_back(op);
     });
     for (auto op : targets) decomposeStructAssign(op);
@@ -2443,7 +2394,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     auto buildLeafDesignate = [&](mlir::Value base, const FlatLeaf& leaf) -> mlir::Value {
       mlir::Value cur = base;
       for (auto& component : leaf.path) {
-        auto curRec = mlir::dyn_cast<fir::RecordType>(unwrapAll(cur.getType()));
+        auto curRec = mlir::dyn_cast<fir::RecordType>(unwrapFIRWrappers(cur.getType()));
         if (!curRec) return {};
         mlir::Type fieldTy;
         for (auto& p : curRec.getTypeList()) {
@@ -2816,13 +2767,10 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           // dim.  Result type mirrors the original member designate's
           // (``ref<array<N x T>>``).
           auto idxTy = sb.getIndexType();
-          auto toIndex = [&](mlir::Value v) -> mlir::Value {
-            return v.getType() == idxTy ? v : sb.create<fir::ConvertOp>(loc, idxTy, v).getResult();
-          };
           llvm::SmallVector<mlir::Value, 8> indices;
           llvm::SmallVector<bool, 4> trip;
           for (auto v : site.elemDg.getIndices()) {
-            indices.push_back(toIndex(v));
+            indices.push_back(toIndexValue(sb, loc, v));
             trip.push_back(false);
           }
           llvm::SmallVector<mlir::Value, 2> shapeDims;
@@ -3258,7 +3206,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         // (b) direct load of a SCALAR allocatable / class struct box
         // (``class(t),allocatable :: p`` -> ``p%n``): rank 0, no element index.
         ld = l;
-        elemRec = mlir::dyn_cast<fir::RecordType>(unwrapAll(l.getResult().getType()));
+        elemRec = mlir::dyn_cast<fir::RecordType>(unwrapFIRWrappers(l.getResult().getType()));
       } else {
         return;
       }
@@ -3388,9 +3336,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           llvm::SmallVector<mlir::Value, 4> elemIdx;
           if (site.elemDg)  // null for a rank-0 scalar-struct member
             elemIdx.assign(site.elemDg.getIndices().begin(), site.elemDg.getIndices().end());
-          auto toIndex = [&](mlir::OpBuilder& sb, mlir::Value vv) -> mlir::Value {
-            return vv.getType() == idxTy ? vv : sb.create<fir::ConvertOp>(sloc, idxTy, vv).getResult();
-          };
           if (!leafIsBox) {
             // Scalar / static-array leaf: replace the member designate.
             mlir::OpBuilder sb(site.innerDg);
@@ -3400,7 +3345,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
               llvm::SmallVector<mlir::Value, 8> indices;
               llvm::SmallVector<bool, 4> trip;
               for (auto vv : elemIdx) {
-                indices.push_back(toIndex(sb, vv));
+                indices.push_back(toIndexValue(sb, sloc, vv));
                 trip.push_back(false);
               }
               llvm::SmallVector<mlir::Value, 2> shapeDims;
@@ -3444,7 +3389,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
             llvm::SmallVector<mlir::Value, 8> indices;
             llvm::SmallVector<bool, 4> trip;
             for (auto vv : elemIdx) {
-              indices.push_back(toIndex(sb, vv));
+              indices.push_back(toIndexValue(sb, sloc, vv));
               trip.push_back(false);
             }
             auto c1 = sb.create<mlir::arith::ConstantOp>(sloc, idxTy, sb.getIndexAttr(1));
@@ -5045,14 +4990,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           if (inner.getIndices().empty()) continue;
 
           mlir::OpBuilder b(inner);
-          auto idxTy = b.getIndexType();
-          auto toIndex = [&](mlir::Value v) {
-            if (v.getType() == idxTy) return v;
-            return b.create<fir::ConvertOp>(inner.getLoc(), idxTy, v).getResult();
-          };
           llvm::SmallVector<mlir::Value, 4> mergedIdx;
-          for (auto v : outerIdx) mergedIdx.push_back(toIndex(v));
-          for (auto v : inner.getIndices()) mergedIdx.push_back(toIndex(v));
+          for (auto v : outerIdx) mergedIdx.push_back(toIndexValue(b, inner.getLoc(), v));
+          for (auto v : inner.getIndices()) mergedIdx.push_back(toIndexValue(b, inner.getLoc(), v));
 
           // Build the new designate.  Result type stays
           // the inner designate's result type (element ref).
@@ -5192,17 +5132,13 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         mlir::OpBuilder b(op);
         auto loc = op.getLoc();
         auto idxTy = b.getIndexType();
-        auto toIndex = [&](mlir::Value v) {
-          if (v.getType() == idxTy) return v;
-          return b.create<fir::ConvertOp>(loc, idxTy, v).getResult();
-        };
         auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
         auto cBound = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(sectionBound));
 
         llvm::SmallVector<mlir::Value, 6> indices;
         llvm::SmallVector<bool, 4> tripletFlags;
         for (auto v : parent.getIndices()) {
-          indices.push_back(toIndex(v));
+          indices.push_back(toIndexValue(b, loc, v));
           tripletFlags.push_back(false);
         }
         indices.push_back(c1.getResult());
@@ -6043,9 +5979,9 @@ std::vector<ShallowAliasInfo> computeShallowAliasReport(mlir::ModuleOp module) {
   std::vector<ShallowAliasInfo> out;
   llvm::StringSet<> seen;
   auto consider = [&](mlir::Type t) {
-    mlir::Type p = unwrapAll(t);
+    mlir::Type p = unwrapFIRWrappers(t);
     while (auto seq = mlir::dyn_cast<fir::SequenceType>(p))
-      p = unwrapAll(seq.getEleTy());  // peel array-of-record to the record
+      p = unwrapFIRWrappers(seq.getEleTy());  // peel array-of-record to the record
     auto rec = mlir::dyn_cast<fir::RecordType>(p);
     if (!rec || !seen.insert(rec.getName()).second) return;
     ShallowAlias const sa = analyzeShallowAlias(rec);

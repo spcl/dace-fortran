@@ -44,6 +44,7 @@
 #include <map>
 #include <optional>
 
+#include "PassUtils.h"
 #include "Passes.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
@@ -61,40 +62,6 @@
 namespace hlfir_bridge {
 namespace {
 
-/// Peel ``fir.convert`` chains and return the underlying value.
-mlir::Value peelConvert(mlir::Value v) {
-  while (auto c = v.getDefiningOp<fir::ConvertOp>()) v = c.getValue();
-  return v;
-}
-
-/// Fold a value to a constant integer through ``arith.constant`` /
-/// ``arith.addi`` / ``arith.subi`` / ``arith.muli`` / ``fir.convert`` over
-/// constant operands.  Returns nullopt if it does not reduce to a constant.
-std::optional<int64_t> foldConstInt(mlir::Value v) {
-  if (!v) return std::nullopt;
-  llvm::APInt ap;
-  if (mlir::matchPattern(v, mlir::m_ConstantInt(&ap))) return ap.getSExtValue();
-  auto* def = v.getDefiningOp();
-  if (!def) return std::nullopt;
-  if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def)) return foldConstInt(cv.getValue());
-  if (auto add = mlir::dyn_cast<mlir::arith::AddIOp>(def)) {
-    auto a = foldConstInt(add.getLhs());
-    auto b = foldConstInt(add.getRhs());
-    if (a && b) return *a + *b;
-  }
-  if (auto sub = mlir::dyn_cast<mlir::arith::SubIOp>(def)) {
-    auto a = foldConstInt(sub.getLhs());
-    auto b = foldConstInt(sub.getRhs());
-    if (a && b) return *a - *b;
-  }
-  if (auto mul = mlir::dyn_cast<mlir::arith::MulIOp>(def)) {
-    auto a = foldConstInt(mul.getLhs());
-    auto b = foldConstInt(mul.getRhs());
-    if (a && b) return *a * *b;
-  }
-  return std::nullopt;
-}
-
 /// Evaluate an ``arith.cmpi`` whose operands fold to constants.
 std::optional<bool> evalCmpi(mlir::Value cond) {
   auto cmp = cond.getDefiningOp<mlir::arith::CmpIOp>();
@@ -104,8 +71,8 @@ std::optional<bool> evalCmpi(mlir::Value cond) {
     if (mlir::matchPattern(cond, mlir::m_ConstantInt(&ap))) return ap != 0;
     return std::nullopt;
   }
-  auto l = foldConstInt(cmp.getLhs());
-  auto r = foldConstInt(cmp.getRhs());
+  auto l = foldConstIntMinimal(cmp.getLhs());
+  auto r = foldConstIntMinimal(cmp.getRhs());
   if (!l || !r) return std::nullopt;
   using P = mlir::arith::CmpIPredicate;
   switch (cmp.getPredicate()) {
@@ -288,7 +255,7 @@ struct EliminateDoubleBufferTogglePass
 
   /// Trace an array-of-records element index back to its declared scalar slot.
   static mlir::Value indexSlot(mlir::Value idx) {
-    idx = peelConvert(idx);
+    idx = peelFirConverts(idx);
     if (auto ld = idx.getDefiningOp<fir::LoadOp>()) {
       mlir::Value m = ld.getMemref();
       while (auto dg = m.getDefiningOp<hlfir::DesignateOp>()) m = dg.getMemref();
@@ -370,9 +337,9 @@ struct EliminateDoubleBufferTogglePass
   }
 
   void unrollLoop(fir::DoLoopOp loop, const llvm::DenseSet<mlir::Value>& toggleSlots) {
-    auto lo = foldConstInt(loop.getLowerBound());
-    auto hi = foldConstInt(loop.getUpperBound());
-    auto step = foldConstInt(loop.getStep());
+    auto lo = foldConstIntMinimal(loop.getLowerBound());
+    auto hi = foldConstIntMinimal(loop.getUpperBound());
+    auto step = foldConstIntMinimal(loop.getStep());
     if (!lo || !hi || !step || *step == 0) {
       loop.emitError(
           "double-buffer toggle is reassigned inside a loop whose "
@@ -391,7 +358,7 @@ struct EliminateDoubleBufferTogglePass
     auto& body = loop.getRegion().front();
     for (mlir::Operation& op : body) {
       if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
-        mlir::Value const v = peelConvert(st.getValue());
+        mlir::Value const v = peelFirConverts(st.getValue());
         for (auto ba : body.getArguments())
           if (v == ba) tracked.insert(st.getMemref());
       }
