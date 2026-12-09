@@ -137,10 +137,6 @@ CPP_KEYWORDS = frozenset(
     }
 )
 #: How many offending sites, use sites per symbol, and characters of each a post-build check error lists.
-_MAX_REPORTED_SITES = 5
-_MAX_REPORTED_USE_SITES = 3
-_MAX_REPORTED_TEXT = 160
-
 SYMPY_RESERVED_NAMES = frozenset({"test", "doctest", "im", "re", "ln", "limit"})
 RESERVED_DACE_NAMES = SYMPY_RESERVED_NAMES | CPP_KEYWORDS
 

@@ -14,12 +14,15 @@ from dace_fortran.bindings.flatten_plan import (
     strip_index_args,
     substitute_indices,
 )
-from dace_fortran.bindings.fortran_interface import FORTRAN_C_TYPE
+from dace_fortran.bindings.fortran_interface import fortran_c_type
 
 
 def fortran_scalar_type(dtype: str) -> str:
-    """Map a DaCe dtype string to its Fortran iso_c_binding form."""
-    return FORTRAN_C_TYPE.get(dtype, "real(c_double)")
+    """Map a DaCe dtype string to its Fortran iso_c_binding form.
+
+    :raises ValueError: for a dtype with no Fortran counterpart.
+    """
+    return fortran_c_type(dtype)
 
 
 def _loop_index_names(rank: int) -> tuple[str, ...]:

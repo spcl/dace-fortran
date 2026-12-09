@@ -218,9 +218,9 @@ class FrozenSignature:
     def verify_against(self, sdfg: SDFG) -> None:
         """Compare live ``sdfg.arglist()`` + free symbols against this
         snapshot; raise ``SignatureDriftError`` on divergence (arg name
-        set/order, dtype per arg, free-symbol set).
+        set/order, dtype and rank per arg, free-symbol set).
 
-        Doesn't check dimensionality past order/dtype -- symbolic shapes
+        Doesn't check the shape expressions themselves -- symbolic shapes
         may canonicalise; codegen catches concrete mismatches later.
         """
         live_arglist = sdfg.arglist()
@@ -241,11 +241,18 @@ class FrozenSignature:
         for a in self.args:
             if a.sdfg_name in snap_fs or a.sdfg_name not in live_arglist:
                 continue
-            live_dtype = dtype_string(live_arglist[a.sdfg_name])
+            live_desc = live_arglist[a.sdfg_name]
+            live_dtype = dtype_string(live_desc)
             if live_dtype != a.dtype:
                 raise SignatureDriftError(
                     f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
                     f"dtype {a.dtype!r} in snapshot but {live_dtype!r} now"
+                )
+            live_rank = len(live_desc.shape) if isinstance(live_desc, (dace.data.Array, dace.data.View)) else 0
+            if live_rank != a.rank:
+                raise SignatureDriftError(
+                    f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
+                    f"rank {a.rank} in snapshot but {live_rank} now"
                 )
 
         if live_fs != snap_fs:
