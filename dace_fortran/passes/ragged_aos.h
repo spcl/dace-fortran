@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // ragged_aos.h  --  runtime-sized ALLOCATABLE members of an array of records.
 // ============================================================================

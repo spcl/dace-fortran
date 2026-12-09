@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // extract_ast.h -- builds a recursive statement tree for a Fortran subroutine.
 
 #pragma once

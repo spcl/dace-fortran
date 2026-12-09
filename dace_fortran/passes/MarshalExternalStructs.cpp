@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // MarshalExternalStructs.cpp  --  expand struct args of external calls to
 // per-member arguments, for deep-copy SoA<->AoS marshalling.

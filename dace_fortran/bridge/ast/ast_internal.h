@@ -1,4 +1,5 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Internal cross-TU decls for HLFIR AST extraction; bodies in ast/*.cpp, public API in ast_helpers.h.
 #pragma once
 

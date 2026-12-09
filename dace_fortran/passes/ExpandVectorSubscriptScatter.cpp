@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // ExpandVectorSubscriptScatter.cpp  --  replace hlfir.region_assign with
 // elemental_addr destination (Fortran array-based scatter) by an explicit DO

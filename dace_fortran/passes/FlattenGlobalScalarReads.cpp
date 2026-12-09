@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // FlattenGlobalScalarReads.cpp  --  Rewrite read-only scalar-member reads of a
 //                                    module-global struct into reads of a

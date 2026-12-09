@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Translation-unit headers.  ``ast_helpers.h`` carries the cross-TU
 // API + thread-local state shared with the other ``ast/*.cpp`` files.
 #include <functional>

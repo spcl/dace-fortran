@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
-# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
 import math
 import operator
@@ -18,7 +16,8 @@ import fparser.two.Fortran2008 as f08
 import numpy as np
 from fparser.two.utils import Base, BinaryOpBase, NoMatchError, UnaryOpBase, walk
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
+
 from . import optimizations, types, utils
 
 # Namespace for anonymous interfaces
