@@ -1,4 +1,5 @@
-/* Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved. */
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 /* C prototypes for the shipped iso_c_binding Fortran I/O wrappers
  * (``dace_fortran_io.f90``).  The fortran_io library nodes expand to C++
  * tasklets that call these; ``dace_fio_open`` returns a fresh unit the

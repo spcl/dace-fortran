@@ -55,6 +55,7 @@ from fparser.two.utils import Base, FortranSyntaxError, walk
 
 from dace_fortran.entry_names import resolve_entry_name
 from dace_fortran.external_functions import ExternalFunction, dont_inline_names, validate
+from dace_fortran.inliner import ast_utils
 from dace_fortran.inliner.ast_desugaring import (
     analysis,
     cleanup,
@@ -870,15 +871,7 @@ def _external_noop_specs(ast: f03.Program, names: Iterable[str]) -> list[types.S
 def _function_result_name(fn: f03.Function_Stmt) -> str:
     """The name of a function's result variable: the ``RESULT(name)`` suffix
     when present, else the function's own name."""
-    suffix = atmost_one(children_of_type(fn, f03.Suffix))
-    if suffix is not None:
-        result = atmost_one(children_of_type(suffix, f03.Name))
-        if result is not None:
-            return result.string
-    name = utils.find_name_of_stmt(fn)
-    if name is None:
-        raise ValueError(f"function statement without a name: {fn}")
-    return name
+    return ast_utils.function_result_name(fn)
 
 
 #: ``/group/ obj, obj, ...`` segment of a ``NAMELIST`` statement.

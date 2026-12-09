@@ -37,6 +37,7 @@ from typing import NamedTuple, Union
 from fparser.two import Fortran2003 as f03
 from fparser.two.utils import walk
 
+from dace_fortran.inliner import ast_utils
 from dace_fortran.inliner.ast_desugaring import analysis, pruning, types, utils
 from dace_fortran.inliner.ast_desugaring.monomorphize import parse_program
 from dace_fortran.inliner.ast_utils import children_of_type
@@ -69,10 +70,7 @@ def _subprogram_of(stmt: f03.Base) -> f03.Base | None:
 
 def _dummy_arg_names(sub_stmt: f03.Base) -> list[str]:
     """The dummy-argument names of a Subroutine_Stmt / Function_Stmt, in order."""
-    dal = next(children_of_type(sub_stmt, (f03.Dummy_Arg_List, f03.Dummy_Arg_Name_List)), None)
-    if dal is None:
-        return []
-    return [str(c) for c in dal.children]
+    return ast_utils.dummy_arg_names_of_stmt(sub_stmt)
 
 
 #: A keyword-argument NAME position: ``(kw =`` or ``, kw =`` (but not ``==``).  The
@@ -506,12 +504,7 @@ def _inline_one_call(call: f03.Call_Stmt, callee_sub: f03.Base, counter: int) ->
 def _function_result_name(func_stmt: f03.Function_Stmt) -> str:
     """The result variable name of a Function_Stmt: the ``RESULT(name)`` suffix
     when present, else the function's own name."""
-    suffix = next(iter(children_of_type(func_stmt, f03.Suffix)), None)
-    if suffix is not None:
-        nm = next(iter(children_of_type(suffix, f03.Name)), None)
-        if nm is not None:
-            return str(nm)
-    return utils.find_name_of_stmt(func_stmt) or ""
+    return ast_utils.function_result_name(func_stmt, on_missing="empty")
 
 
 def _enclosing_exec_stmt(node: f03.Base) -> f03.Base | None:

@@ -39,19 +39,15 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
 
 namespace {
 
-mlir::Value peelConverts(mlir::Value v) {
-  while (auto cv = v.getDefiningOp<fir::ConvertOp>()) v = cv.getValue();
-  return v;
-}
-
 std::optional<int64_t> constInt(mlir::Value v) {
-  if (auto c = peelConverts(v).getDefiningOp<mlir::arith::ConstantOp>())
+  if (auto c = peelFirConverts(v).getDefiningOp<mlir::arith::ConstantOp>())
     if (auto attr = mlir::dyn_cast<mlir::IntegerAttr>(c.getValue())) return attr.getInt();
   return std::nullopt;
 }
@@ -75,8 +71,8 @@ mlir::Value declaredExtent(mlir::Value source, unsigned dim) {
 /// the copy's lower bound then.
 std::optional<int64_t> allocatedLowerBound(mlir::Value lb) {
   if (std::optional<int64_t> const c = constInt(lb)) return c;
-  auto dims = peelConverts(lb).getDefiningOp<fir::BoxDimsOp>();
-  if (!dims || peelConverts(lb) != dims.getResult(0)) return std::nullopt;
+  auto dims = peelFirConverts(lb).getDefiningOp<fir::BoxDimsOp>();
+  if (!dims || peelFirConverts(lb) != dims.getResult(0)) return std::nullopt;
   std::optional<int64_t> const dim = constInt(dims.getDim());
   auto load = dims.getVal().getDefiningOp<fir::LoadOp>();
   auto decl = load ? load.getMemref().getDefiningOp<hlfir::DeclareOp>() : hlfir::DeclareOp{};
@@ -129,8 +125,8 @@ struct LowerAllocateSourcePass
   }
 
   static mlir::LogicalResult lower(fir::CallOp call) {
-    mlir::Value const boxRef = peelConverts(call.getArgs()[0]);
-    mlir::Value const source = peelConverts(call.getArgs()[1]);
+    mlir::Value const boxRef = peelFirConverts(call.getArgs()[0]);
+    mlir::Value const source = peelFirConverts(call.getArgs()[1]);
     auto boxTy = mlir::dyn_cast<fir::BoxType>(fir::dyn_cast_ptrEleTy(boxRef.getType()));
     auto heapTy = boxTy ? mlir::dyn_cast<fir::HeapType>(boxTy.getEleTy()) : fir::HeapType{};
     auto seqTy = heapTy ? mlir::dyn_cast<fir::SequenceType>(heapTy.getEleTy()) : fir::SequenceType{};
@@ -144,7 +140,8 @@ struct LowerAllocateSourcePass
     llvm::SmallVector<fir::CallOp, 4> setBounds(rank);
     for (mlir::Operation* op = call->getPrevNode(); op; op = op->getPrevNode()) {
       auto sb = mlir::dyn_cast<fir::CallOp>(op);
-      if (!sb || calleeName(sb) != "_FortranAAllocatableSetBounds" || peelConverts(sb.getArgs()[0]) != boxRef) continue;
+      if (!sb || calleeName(sb) != "_FortranAAllocatableSetBounds" || peelFirConverts(sb.getArgs()[0]) != boxRef)
+        continue;
       std::optional<int64_t> const dim = constInt(sb.getArgs()[1]);
       if (!dim || *dim < 0 || *dim >= rank || setBounds[*dim]) continue;
       setBounds[*dim] = sb;

@@ -56,6 +56,10 @@ def _shape_literal(shape: Sequence[str]) -> str:
     return "[" + ", ".join(str(s) for s in shape) + "]"
 
 
+#: Intrinsics that may appear in a static extent (``a(size(b))``); never forwarded as C args.
+_SHAPE_INTRINSICS = frozenset({"size", "shape", "len", "kind", "lbound", "ubound", "max", "min", "abs", "int", "real"})
+
+
 def _free_shape_symbols(iface: OriginalInterface) -> list[str]:
     """Identifiers a flat array dummy's static shape references that
     aren't scalar dummy args -- module vars the kernel used for extents
@@ -76,7 +80,12 @@ def _free_shape_symbols(iface: OriginalInterface) -> list[str]:
         if any(s in ("?", "*", ":") for s in a.shape):
             continue  # dynamic -- per-dim extent args cover it
         for entry in a.shape:
-            for ident in _SHAPE_IDENT_RE.findall(str(entry)):
+            text = str(entry)
+            for match in _SHAPE_IDENT_RE.finditer(text):
+                ident = match.group(0)
+                # ``size(b)``: the callee is an intrinsic, not an extent symbol.
+                if ident.lower() in _SHAPE_INTRINSICS and text[match.end() :].lstrip().startswith("("):
+                    continue
                 if ident in scalar_dummies or ident in seen:
                     continue
                 seen.add(ident)
