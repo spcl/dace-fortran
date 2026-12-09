@@ -54,7 +54,9 @@ subroutine main(d)
   d(i + 1) = 5.5 + ptr_patch%w(3, 3, 3)
 end subroutine main
 """
-    build_sdfg(src, tmp_path, name="main", entry="main").build()
+    sdfg = build_sdfg(src, tmp_path, name="main", entry="main").build()
+    sdfg.validate()
+    assert sdfg.name.startswith("main")
 
 
 if __name__ == "__main__":

@@ -15,9 +15,10 @@ expressions stand for the N loop indices the copy nest declares;
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import asdict, dataclass, field
+
+from dace_fortran.bindings._json_io import JsonRoundTrip
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +182,7 @@ class SyntheticGlobal:
 
 
 @dataclass(frozen=True, slots=True)
-class FlattenPlan:
+class FlattenPlan(JsonRoundTrip):
     """All unpacks ``hlfir-flatten-structs`` performed for one entry
     subroutine.  One entry per flattened outer dummy; untouched
     scalars/plain-arrays don't appear.
@@ -211,17 +212,6 @@ class FlattenPlan:
             entries=tuple(FlattenEntry.from_dict(e) for e in d.get("entries", [])),
             synthetic_globals=tuple(SyntheticGlobal.from_dict(s) for s in d.get("synthetic_globals", [])),
         )
-
-    def to_json(self, path: str) -> None:
-        """Write the plan to ``path`` as indented JSON."""
-        with open(path, "w") as fh:
-            json.dump(self.to_dict(), fh, indent=2)
-
-    @classmethod
-    def from_json(cls, path: str) -> FlattenPlan:
-        """Load a plan previously written by :meth:`to_json`."""
-        with open(path) as fh:
-            return cls.from_dict(json.load(fh))
 
 
 # ---------------------------------------------------------------------------

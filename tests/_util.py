@@ -11,7 +11,6 @@ from dace_fortran.llvm_toolchain import flang_names, intrinsic_modules_path
 from dace_fortran.preprocess import MergeEngine
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_HLFIR_DIR = _REPO_ROOT / "dace" / "frontend" / "hlfir"
 
 # CPU flags for every DUT built for a bit-exact differential against a gfortran reference.
 # -march=native so the vectorizer sees the real ISA; -fno-math-errno + -fno-trapping-math so libm

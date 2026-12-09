@@ -15,13 +15,14 @@ dict this rides in and never reads it -- the contract is dace-fortran-only.
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import dace
 from dace.data import Data
+
+from dace_fortran.bindings._json_io import JsonRoundTrip
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -140,7 +141,7 @@ class FrozenArg:
 
 
 @dataclass(frozen=True, slots=True)
-class FrozenSignature:
+class FrozenSignature(JsonRoundTrip):
     """Full snapshot of one entry subroutine's SDFG signature.
 
     ``args`` order matches ``__program_<entry>``'s C params: data args
@@ -201,17 +202,6 @@ class FrozenSignature:
             module_symbol_members=dict(d.get("module_symbol_members", {})),
             user_comm_source=d.get("user_comm_source"),
         )
-
-    def to_json(self, path: str) -> None:
-        """Write the snapshot to ``path`` as indented JSON."""
-        with open(path, "w") as fh:
-            json.dump(self.to_dict(), fh, indent=2)
-
-    @classmethod
-    def from_json(cls, path: str) -> FrozenSignature:
-        """Load a snapshot previously written by :meth:`to_json`."""
-        with open(path) as fh:
-            return cls.from_dict(json.load(fh))
 
     # ----- Drift check -------------------------------------------------
 

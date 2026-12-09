@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from dace_fortran.builder.records import AccessLike, ComplexAliasSpec, NodeLike, SyntheticAccess, SyntheticVar
@@ -579,10 +580,9 @@ def indirect_exprs_in(builder: SDFGBuilder, exprs: Iterable[str]) -> list[Indire
         if not isinstance(expr, str) or "[" not in expr:
             return
 
-        def resolver(n):
-            return resolve_object_member(builder, n)
-
-        for start, end, arr, parts in find_array_subscripts(expr, builder.arrays, resolver):
+        for start, end, arr, parts in find_array_subscripts(
+            expr, builder.arrays, partial(resolve_object_member, builder)
+        ):
             # Recurse into each part FIRST so inner indirections come ahead of
             # the enclosing one.
             for part in parts:
@@ -658,11 +658,10 @@ def materialize_indirect_view_sources(builder: SDFGBuilder, state: SDFGState, in
     recorded instance and ``get_view_edge`` resolves against it.
     """
 
-    def resolver(n):
-        return resolve_object_member(builder, n)
-
     for expr in indirect_syms:
-        for _start, _end, arr, _parts in find_array_subscripts(expr, builder.arrays, resolver):
+        for _start, _end, arr, _parts in find_array_subscripts(
+            expr, builder.arrays, partial(resolve_object_member, builder)
+        ):
             v = builder.arrays.get(arr)
             if v is not None and v.role == "view_alias":
                 acc(builder, state, arr)
@@ -831,10 +830,7 @@ def indirect_to_dace(builder: SDFGBuilder, expr: str, iter_map: dict, indirect_s
     if not isinstance(expr, str) or "[" not in expr:
         return expr
 
-    def resolver(n):
-        return resolve_object_member(builder, n)
-
-    matches = list(find_array_subscripts(expr, builder.arrays, resolver))
+    matches = list(find_array_subscripts(expr, builder.arrays, partial(resolve_object_member, builder)))
     # Single full-string match -- the typical inline-indirection shape.
     if len(matches) == 1:
         start, end, arr, parts = matches[0]
@@ -902,13 +898,11 @@ def build_memlet_index(
         # exact-match early-return below still catches the pure-indirect case
         # (``ikidx[...]`` with no surrounding arithmetic).
         if "[" in expr and indirect_syms:
-
-            def resolver(n):
-                return resolve_object_member(builder, n)
-
             while True:
                 replaced = False
-                for sub_start, sub_end, _arr, _parts in find_array_subscripts(expr, builder.arrays, resolver):
+                for sub_start, sub_end, _arr, _parts in find_array_subscripts(
+                    expr, builder.arrays, partial(resolve_object_member, builder)
+                ):
                     sub = expr[sub_start:sub_end]
                     if sub in indirect_syms:
                         expr = expr[:sub_start] + indirect_syms[sub] + expr[sub_end:]

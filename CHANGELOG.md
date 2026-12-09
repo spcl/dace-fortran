@@ -3,7 +3,11 @@
 
 # Changelog
 
-All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release.
+All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release
+(unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
+whose CI is green).
+
+## Unreleased
 
 ## 2.0.0a5 (2026-12-03)
 

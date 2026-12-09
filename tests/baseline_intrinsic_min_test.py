@@ -1,4 +1,7 @@
-"""Baseline HLFIR coverage: MIN intrinsic with mixed scalar/array reads.  Split out of ``ported_from_f2dace_windmill_test.py``."""
+"""Baseline HLFIR coverage: MIN intrinsic with mixed scalar/array reads.  Split out of ``ported_from_f2dace_windmill_test.py``.
+
+Legacy-behavior anchor (incl. the 0-size MINVAL(dt) edge case); the HLFIR lowering
+is pinned by tests/intrinsic_minmaxval_test.py -- do not merge."""
 
 from pathlib import Path
 

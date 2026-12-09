@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Whole-SDFG optimization recipes for Fortran frontend output.
 
-``optimize`` is the end-to-end parallelization pipeline:
+``optimize`` is the end-to-end parallelization pipeline (see the body of
+:func:`optimize` for the exact order):
 
     specialize -> len1-to-scalar -> short-loop-unroll -> unique-loop-iterators -> scalar-fission
       -> simplify -> state-fusion-extended -> demote-non-structural-symbols -> scalar-fission
-      -> order-free-reductions -> loop2map -> state-fusion-extended -> mapfusion -> map-collapse
-      -> mapfusion -> make-transients-persistent -> bind-omp-thread-count
+      -> order-free-reductions -> loop2map -> parallelize-under-constraint -> state-fusion-extended
+      -> move-if-into-map -> inline-sdfg -> propagate-memlets -> mapfusion -> prune-connectors
+      -> inline-sdfg -> map-collapse -> mapfusion -> bind-omp-thread-count -> make-transients-persistent
 
 ``scalar_fission`` runs unconditionally, BEFORE simplify (it splits scalar-carried loop bodies so
 the loop can map downstream): LoopToMap needs it in general, not just CloudSC. ``specialize``

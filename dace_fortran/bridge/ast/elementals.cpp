@@ -20,8 +20,8 @@
 namespace hlfir_bridge {
 
 // Reduction + elemental-libcall builders (buildReduceNode, buildElementalCountLibcall, buildSelectCaseChain,
-// resolveExtent + helpers). Included verbatim into extract_ast.cpp -- must NOT be added to the build's compile list
-// (CMakeLists.txt omits it).
+// resolveExtent + helpers). Compiled as its own TU (see the core library in CMakeLists.txt), sharing
+// extraction state via ast_helpers.h.
 ASTNode buildReduceNode(hlfir::AssignOp assign, mlir::Operation* redOp, std::string_view wcr,
                         std::string_view identity) {
   ASTNode n;

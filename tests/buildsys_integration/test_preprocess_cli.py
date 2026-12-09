@@ -2,9 +2,13 @@
 ``python -m dace_fortran.preprocess_cli`` -- the single integration point
 ``cmake/DaceFortran.cmake`` and ``autotools/dace_fortran.m4`` both rely on."""
 
+import importlib
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+import tomllib
 
 
 def _run_cli(*argv: str, expect_rc: int = 0) -> tuple:
@@ -283,6 +287,16 @@ def test_warn_when_rewrite_external_without_search_dir(tmp_path):
     assert "no-op" in stderr.lower() or "search-dir" in stderr.lower(), (
         f"expected a search-dir warning, got stderr:\n{stderr}"
     )
+
+
+def test_console_script_entry_point_resolves():
+    """``[project.scripts] dace-fortran-preprocess`` names an importable callable."""
+    with open(Path(__file__).resolve().parents[2] / "pyproject.toml", "rb") as fh:
+        table = tomllib.load(fh)["project"]["scripts"]
+    target = table["dace-fortran-preprocess"]
+    modname, _, funcname = target.partition(":")
+    assert modname and funcname, f"entry point {target!r} is not module:attr"
+    assert callable(getattr(importlib.import_module(modname), funcname))
 
 
 if __name__ == "__main__":

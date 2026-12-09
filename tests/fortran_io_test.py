@@ -109,6 +109,34 @@ def test_write_read_roundtrip_i64(tmp_path):
     np.testing.assert_array_equal(r0, a0)
 
 
+def test_write_read_roundtrip_3d(tmp_path):
+    """A 3-D array round-trips element-for-element like the 2-D case."""
+    path = str(tmp_path / "vals_3d.txt")
+    shapes = [[2, 2, 2]]
+    a0 = np.arange(1.0, 9.0, dtype=np.float64).reshape(2, 2, 2)
+
+    _write_sdfg(path, shapes, dace.float64, "_3d")(a0=a0.copy())
+
+    r0 = np.zeros((2, 2, 2), dtype=np.float64)
+    _read_sdfg(path, shapes, dace.float64, "_3d")(a0=r0)
+
+    np.testing.assert_allclose(r0, a0)
+
+
+def test_write_read_roundtrip_zero_size(tmp_path):
+    """A zero-size array round-trips: no values transfer, the file stays empty."""
+    path = str(tmp_path / "vals_empty.txt")
+    shapes = [[0]]
+    a0 = np.zeros(0, dtype=np.float64)
+
+    _write_sdfg(path, shapes, dace.float64, "_empty")(a0=a0.copy())
+
+    r0 = np.zeros(0, dtype=np.float64)
+    _read_sdfg(path, shapes, dace.float64, "_empty")(a0=r0)
+
+    np.testing.assert_allclose(r0, a0)
+
+
 def test_read_array_spans_multiple_lines(tmp_path):
     """A single array read consumes a list-directed sequence across records:
     one ``dace_fio_read_f64_arr`` for n values reads as many lines as needed."""

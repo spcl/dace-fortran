@@ -23,10 +23,14 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Compilers",
 ]
 keywords = ["fortran", "flang", "hlfir", "mlir", "dace", "frontend", "dataflow"]
+
+[project.scripts]
+dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 
 dependencies = [
     # fparser AST single-TU inliner (dace_fortran.fparser_inliner).  >0.2
@@ -118,8 +122,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Spack recipes star-import the package DSL by spack's own convention.
-"spack/**/package.py" = ["F403", "F405"]
+
 # The MPI / stack environment has to be in place before mpi4py and dace are imported.
 "tests/conftest.py" = ["E402"]
 
@@ -170,7 +173,6 @@ dace_fortran = [
 [tool.pytest.ini_options]
 markers = [
     "long: Slow test (tens of minutes: ICON built from source, ICON-O / atmosphere single-TU extractions, the full QE h_psi build); the CI heavy lanes run it.",
-    "sequential: Test must be run sequentially (select with '-m \"sequential\"')",
     "mpi: Multi-rank MPI test, run under mpirun (select with '-m \"mpi\"')",
     "integration: ICON orig-vs-binding bit-exact integration test (per-call duplicate-data, short run)",
     "e2e: Production kernel through the full parallelization pipeline, built with and without it on seeded inputs: pre- vs post-optimize bit-exact, and against the gfortran/f2py reference",

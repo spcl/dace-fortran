@@ -54,7 +54,7 @@ from fparser.two.parser import ParserFactory
 from fparser.two.utils import Base, FortranSyntaxError, walk
 
 from dace_fortran.entry_names import resolve_entry_name
-from dace_fortran.external_functions import ExternalFunction, dont_inline_names, validate
+from dace_fortran.external_functions import ExternalFunction, dont_inline_names, validate_registry
 from dace_fortran.inliner.ast_desugaring import (
     analysis,
     cleanup,
@@ -839,7 +839,7 @@ def _resolve_dont_inline_names(external_functions: Iterable[ExternalFunction], d
     an external call) and ``do_not_emit`` (don't-inline + the bridge DROPs the
     call).  The inliner treats both the same -- it only needs the *names* not to
     inline -- so this returns their validated union (:func:`dont_inline_names`)."""
-    validate(external_functions, do_not_emit)
+    validate_registry(external_functions, do_not_emit)
     return dont_inline_names(external_functions, do_not_emit)
 
 
@@ -865,20 +865,6 @@ def _external_noop_specs(ast: f03.Program, names: Iterable[str]) -> list[types.S
         if nm in targets or any(nm.startswith(t + "_") for t in targets):
             specs.append(spec)
     return specs
-
-
-def _function_result_name(fn: f03.Function_Stmt) -> str:
-    """The name of a function's result variable: the ``RESULT(name)`` suffix
-    when present, else the function's own name."""
-    suffix = atmost_one(children_of_type(fn, f03.Suffix))
-    if suffix is not None:
-        result = atmost_one(children_of_type(suffix, f03.Name))
-        if result is not None:
-            return result.string
-    name = utils.find_name_of_stmt(fn)
-    if name is None:
-        raise ValueError(f"function statement without a name: {fn}")
-    return name
 
 
 #: ``/group/ obj, obj, ...`` segment of a ``NAMELIST`` statement.
@@ -1012,7 +998,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
             # still bind: replace the emptied body with `<result> = .FALSE.`
             # instead of leaving the LOGICAL result undefined.
             if isinstance(fn, f03.Function_Stmt) and fnspec[-1].lower() in cfg.make_return_false:
-                result = _function_result_name(fn)
+                result = utils.function_result_name(fn)
                 end = fn.parent.children[-1]  # End_Function_Stmt stays last
                 utils.replace_node(end, (f03.Execution_Part(get_reader(f"{result} = .FALSE.\n")), end))
         if noop_missed:

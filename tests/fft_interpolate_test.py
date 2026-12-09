@@ -7,11 +7,15 @@ node and verifies the output matches a numpy reference produced by the
 same pipeline (FFT in numpy, zero-pad / truncate the spectrum, IFFT).
 """
 
+import ctypes.util
+
 import dace
 import numpy as np
 import pytest
 
 from dace_fortran.libraries.fft.nodes import FFTInterpolate
+
+pytestmark = pytest.mark.skipif(ctypes.util.find_library("fftw3") is None, reason="libfftw3 not installed")
 
 
 def _numpy_reference(x, nout, dtype_kind):

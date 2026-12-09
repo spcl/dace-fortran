@@ -466,7 +466,7 @@ def build_sdfg_from_project(
     The ``compile_commands.json`` artefact comes from the project's
     own build (``cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON``, or
     ``bear -- make`` for autotools / plain-make builds like ICON);
-    see the README's *Building an SDFG from a real project* section.
+    see the README's *Building an SDFG* section.
 
     :param compile_commands: path to the build's ``compile_commands.json``.
     :param entry: the Fortran name of the target procedure (``solve_nh`` /

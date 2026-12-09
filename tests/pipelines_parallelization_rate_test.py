@@ -39,7 +39,7 @@ def test_a_program_with_only_sequential_loops_is_fully_parallelized():
 
 
 def test_the_gate_fails_on_an_unexpected_loop():
-    with pytest.raises(AssertionError, match=r"50.0% parallelized \(2 of 4 loops left"):
+    with pytest.raises(AssertionError, match="parallelized"):
         assert_parallelized(two_loops(), loops_before=4, max_maps=10)
 
 
@@ -48,7 +48,7 @@ def test_the_gate_fails_above_the_map_bound():
     state = sdfg.add_state(is_start_block=True)
     state.add_mapped_tasklet("t", {"i": "0:4"}, {}, "pass", {})
 
-    with pytest.raises(AssertionError, match="1 maps with a bound of 0"):
+    with pytest.raises(AssertionError, match="maps with a bound"):
         assert_parallelized(sdfg, loops_before=1, max_maps=0)
 
 

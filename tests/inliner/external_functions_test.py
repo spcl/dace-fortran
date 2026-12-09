@@ -6,7 +6,7 @@ anywhere."""
 
 import pytest
 
-from dace_fortran.external_functions import ExternalFunction, dont_inline_names, validate
+from dace_fortran.external_functions import ExternalFunction, dont_inline_names, validate_registry
 
 
 def test_defaults_symbol_is_name():
@@ -49,17 +49,17 @@ def test_dont_inline_names_empty():
 
 
 def test_validate_accepts_clean_policy():
-    validate([ExternalFunction("a"), ExternalFunction("b")], ["c", "d"])  # must not raise
+    validate_registry([ExternalFunction("a"), ExternalFunction("b")], ["c", "d"])  # must not raise
 
 
 def test_validate_rejects_duplicate_emit_name():
     with pytest.raises(ValueError, match="duplicate"):
-        validate([ExternalFunction("a"), ExternalFunction("A")], [])  # case-insensitive dupe
+        validate_registry([ExternalFunction("a"), ExternalFunction("A")], [])  # case-insensitive dupe
 
 
 def test_validate_rejects_name_in_both_lists():
     with pytest.raises(ValueError, match="both"):
-        validate([ExternalFunction("sync_patch_array")], ["Sync_Patch_Array"])
+        validate_registry([ExternalFunction("sync_patch_array")], ["Sync_Patch_Array"])
 
 
 if __name__ == "__main__":
