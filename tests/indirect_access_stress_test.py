@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tests._util import build_sdfg, f2py_compile
+from tests._numerics import check_bridge
 
 # ---------------------------------------------------------------------------
 # 1-level gather: B(i) = A(idx(i))
@@ -41,17 +41,16 @@ def test_indirect_1l_gather(tmp_path: Path):
     a = np.asfortranarray(rng.standard_normal(n, dtype=np.float64))
     idx = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
 
-    # Reference (f2py turns ``intent(out) :: b`` into a return value).
-    mod = f2py_compile(_1L_GATHER_SRC, tmp_path / "ref", "k_1l_gather_ref")
-    b_ref = mod.k_1l_gather(a, idx)
-    b_expected = a[idx - 1]
-    np.testing.assert_array_equal(b_ref, b_expected)
-
-    # SDFG
-    sdfg = build_sdfg(_1L_GATHER_SRC, tmp_path, name="k_1l_gather").build()
     b_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, idx=idx, b=b_sdfg, n=n)
-    np.testing.assert_array_equal(b_sdfg, b_ref)
+    check_bridge(
+        tmp_path,
+        _1L_GATHER_SRC,
+        routine="k_1l_gather",
+        ref_args=(a, idx),
+        expected=a[idx - 1],
+        sdfg_args={"a": a, "idx": idx, "b": b_sdfg, "n": n},
+        out="b",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -81,16 +80,18 @@ def test_indirect_1l_scatter(tmp_path: Path):
     # Permutation so each idx(i) is unique and the scatter is bijective.
     idx = np.asfortranarray((rng.permutation(n) + 1).astype(np.int32))
 
-    mod = f2py_compile(_1L_SCATTER_SRC, tmp_path / "ref", "k_1l_scatter_ref")
-    c_ref = mod.k_1l_scatter(a, idx)
     c_expected = np.zeros(n, dtype=np.float64)
     c_expected[idx - 1] = a
-    np.testing.assert_array_equal(c_ref, c_expected)
-
-    sdfg = build_sdfg(_1L_SCATTER_SRC, tmp_path, name="k_1l_scatter").build()
     c_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, idx=idx, c=c_sdfg, n=n)
-    np.testing.assert_array_equal(c_sdfg, c_ref)
+    check_bridge(
+        tmp_path,
+        _1L_SCATTER_SRC,
+        routine="k_1l_scatter",
+        ref_args=(a, idx),
+        expected=c_expected,
+        sdfg_args={"a": a, "idx": idx, "c": c_sdfg, "n": n},
+        out="c",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -119,15 +120,16 @@ def test_indirect_2l_nested_gather(tmp_path: Path):
     idx1 = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
     idx2 = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
 
-    mod = f2py_compile(_2L_GATHER_SRC, tmp_path / "ref", "k_2l_gather_ref")
-    b_ref = mod.k_2l_gather(a, idx1, idx2)
-    b_expected = a[idx1[idx2 - 1] - 1]
-    np.testing.assert_array_equal(b_ref, b_expected)
-
-    sdfg = build_sdfg(_2L_GATHER_SRC, tmp_path, name="k_2l_gather").build()
     b_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, idx1=idx1, idx2=idx2, b=b_sdfg, n=n)
-    np.testing.assert_array_equal(b_sdfg, b_ref)
+    check_bridge(
+        tmp_path,
+        _2L_GATHER_SRC,
+        routine="k_2l_gather",
+        ref_args=(a, idx1, idx2),
+        expected=a[idx1[idx2 - 1] - 1],
+        sdfg_args={"a": a, "idx1": idx1, "idx2": idx2, "b": b_sdfg, "n": n},
+        out="b",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -157,15 +159,16 @@ def test_indirect_3l_nested_gather(tmp_path: Path):
     idx2 = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
     idx3 = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
 
-    mod = f2py_compile(_3L_GATHER_SRC, tmp_path / "ref", "k_3l_gather_ref")
-    b_ref = mod.k_3l_gather(a, idx1, idx2, idx3)
-    b_expected = a[idx1[idx2[idx3 - 1] - 1] - 1]
-    np.testing.assert_array_equal(b_ref, b_expected)
-
-    sdfg = build_sdfg(_3L_GATHER_SRC, tmp_path, name="k_3l_gather").build()
     b_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, idx1=idx1, idx2=idx2, idx3=idx3, b=b_sdfg, n=n)
-    np.testing.assert_array_equal(b_sdfg, b_ref)
+    check_bridge(
+        tmp_path,
+        _3L_GATHER_SRC,
+        routine="k_3l_gather",
+        ref_args=(a, idx1, idx2, idx3),
+        expected=a[idx1[idx2[idx3 - 1] - 1] - 1],
+        sdfg_args={"a": a, "idx1": idx1, "idx2": idx2, "idx3": idx3, "b": b_sdfg, "n": n},
+        out="b",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -201,19 +204,22 @@ def test_indirect_3l_nested_scatter(tmp_path: Path):
     idx2 = np.asfortranarray(p2)
     idx3 = np.asfortranarray(p3)
 
-    mod = f2py_compile(_3L_SCATTER_SRC, tmp_path / "ref", "k_3l_scatter_ref")
-    c_ref = mod.k_3l_scatter(a, idx1, idx2, idx3)
     # Compute expected by hand: c[idx1[idx2[idx3[i]-1]-1]-1] = a[i].
     c_expected = np.zeros(n, dtype=np.float64)
     for i in range(n):
         j = idx1[idx2[idx3[i] - 1] - 1] - 1
         c_expected[j] = a[i]
-    np.testing.assert_array_equal(c_ref, c_expected)
 
-    sdfg = build_sdfg(_3L_SCATTER_SRC, tmp_path, name="k_3l_scatter").build()
     c_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, idx1=idx1, idx2=idx2, idx3=idx3, c=c_sdfg, n=n)
-    np.testing.assert_array_equal(c_sdfg, c_ref)
+    check_bridge(
+        tmp_path,
+        _3L_SCATTER_SRC,
+        routine="k_3l_scatter",
+        ref_args=(a, idx1, idx2, idx3),
+        expected=c_expected,
+        sdfg_args={"a": a, "idx1": idx1, "idx2": idx2, "idx3": idx3, "c": c_sdfg, "n": n},
+        out="c",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -243,15 +249,16 @@ def test_indirect_3d_gather(tmp_path: Path):
     iy = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
     iz = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
 
-    mod = f2py_compile(_3D_GATHER_SRC, tmp_path / "ref", "k_3d_gather_ref")
-    b_ref = mod.k_3d_gather(a, ix, iy, iz)
-    b_expected = np.array([a[ix[i] - 1, iy[i] - 1, iz[i] - 1] for i in range(n)])
-    np.testing.assert_array_equal(b_ref, b_expected)
-
-    sdfg = build_sdfg(_3D_GATHER_SRC, tmp_path, name="k_3d_gather").build()
     b_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, ix=ix, iy=iy, iz=iz, b=b_sdfg, n=n)
-    np.testing.assert_array_equal(b_sdfg, b_ref)
+    check_bridge(
+        tmp_path,
+        _3D_GATHER_SRC,
+        routine="k_3d_gather",
+        ref_args=(a, ix, iy, iz),
+        expected=np.array([a[ix[i] - 1, iy[i] - 1, iz[i] - 1] for i in range(n)]),
+        sdfg_args={"a": a, "ix": ix, "iy": iy, "iz": iz, "b": b_sdfg, "n": n},
+        out="b",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -284,15 +291,16 @@ def test_indirect_6d_gather(tmp_path: Path):
     i4 = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
     i5 = np.asfortranarray(rng.integers(1, n + 1, size=n, dtype=np.int32))
 
-    mod = f2py_compile(_6D_GATHER_SRC, tmp_path / "ref", "k_6d_gather_ref")
-    b_ref = mod.k_6d_gather(a, i1, i2, i3, i4, i5)
-    b_expected = np.array([a[i, i1[i] - 1, i2[i] - 1, i3[i] - 1, i4[i] - 1, i5[i] - 1] for i in range(n)])
-    np.testing.assert_array_equal(b_ref, b_expected)
-
-    sdfg = build_sdfg(_6D_GATHER_SRC, tmp_path, name="k_6d_gather").build()
     b_sdfg = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(a=a, i1=i1, i2=i2, i3=i3, i4=i4, i5=i5, b=b_sdfg, n=n)
-    np.testing.assert_array_equal(b_sdfg, b_ref)
+    check_bridge(
+        tmp_path,
+        _6D_GATHER_SRC,
+        routine="k_6d_gather",
+        ref_args=(a, i1, i2, i3, i4, i5),
+        expected=np.array([a[i, i1[i] - 1, i2[i] - 1, i3[i] - 1, i4[i] - 1, i5[i] - 1] for i in range(n)]),
+        sdfg_args={"a": a, "i1": i1, "i2": i2, "i3": i3, "i4": i4, "i5": i5, "b": b_sdfg, "n": n},
+        out="b",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -326,17 +334,20 @@ def test_indirect_6d_scatter(tmp_path: Path):
     i4 = np.asfortranarray((rng.permutation(n) + 1).astype(np.int32))
     i5 = np.asfortranarray((rng.permutation(n) + 1).astype(np.int32))
 
-    mod = f2py_compile(_6D_SCATTER_SRC, tmp_path / "ref", "k_6d_scatter_ref")
-    c_ref = mod.k_6d_scatter(a, i1, i2, i3, i4, i5)
     c_expected = np.zeros((n, n, n, n, n, n), dtype=np.float64, order="F")
     for i in range(n):
         c_expected[i1[i] - 1, i2[i] - 1, i3[i] - 1, i4[i] - 1, i5[i] - 1, i] = a[i]
-    np.testing.assert_array_equal(c_ref, c_expected)
 
-    sdfg = build_sdfg(_6D_SCATTER_SRC, tmp_path, name="k_6d_scatter").build()
     c_sdfg = np.zeros((n, n, n, n, n, n), dtype=np.float64, order="F")
-    sdfg(a=a, i1=i1, i2=i2, i3=i3, i4=i4, i5=i5, c=c_sdfg, n=n)
-    np.testing.assert_array_equal(c_sdfg, c_ref)
+    check_bridge(
+        tmp_path,
+        _6D_SCATTER_SRC,
+        routine="k_6d_scatter",
+        ref_args=(a, i1, i2, i3, i4, i5),
+        expected=c_expected,
+        sdfg_args={"a": a, "i1": i1, "i2": i2, "i3": i3, "i4": i4, "i5": i5, "c": c_sdfg, "n": n},
+        out="c",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -376,25 +387,36 @@ def test_indirect_icon4_minimal_repro(tmp_path: Path):
     mask = np.asfortranarray(rng.integers(0, 2, size=nlev, dtype=np.int32))
     jb = 2
 
-    mod = f2py_compile(_ICON4_REPRO_SRC, tmp_path / "ref", "icon4_repro_ref")
-    out_ref = mod.icon4_repro(vn, iqidx, iqblk, mask, nproma=nproma, nlev=nlev, nblks=nblks, jb=jb)
+    # Hand expectation mirroring the Fortran body (mask gate + indirect gather).
+    out_expected = np.zeros((nproma, nlev), dtype=np.float64, order="F")
+    for jk in range(nlev):
+        if mask[jk] != 0:
+            for je in range(nproma):
+                out_expected[je, jk] = vn[iqidx[je, jb - 1] - 1, jk, iqblk[je, jb - 1] - 1]
 
-    sdfg = build_sdfg(_ICON4_REPRO_SRC, tmp_path, name="icon4_repro").build()
     out_sdfg = np.zeros((nproma, nlev), dtype=np.float64, order="F")
-    sdfg(
-        vn=vn,
-        iqidx=iqidx,
-        iqblk=iqblk,
-        mask=mask,
-        out=out_sdfg,
-        nproma=nproma,
-        nlev=nlev,
-        nblks=nblks,
-        jb=jb,
-        jk=0,
-        je=0,
+    check_bridge(
+        tmp_path,
+        _ICON4_REPRO_SRC,
+        routine="icon4_repro",
+        ref_args=(vn, iqidx, iqblk, mask),
+        ref_kwargs={"nproma": nproma, "nlev": nlev, "nblks": nblks, "jb": jb},
+        expected=out_expected,
+        sdfg_args={
+            "vn": vn,
+            "iqidx": iqidx,
+            "iqblk": iqblk,
+            "mask": mask,
+            "out": out_sdfg,
+            "nproma": nproma,
+            "nlev": nlev,
+            "nblks": nblks,
+            "jb": jb,
+            "jk": 0,
+            "je": 0,
+        },
+        out="out",
     )
-    np.testing.assert_array_equal(out_sdfg, out_ref)
 
 
 if __name__ == "__main__":

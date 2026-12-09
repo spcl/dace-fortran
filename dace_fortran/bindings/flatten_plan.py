@@ -15,9 +15,10 @@ expressions stand for the N loop indices the copy nest declares;
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import asdict, dataclass, field
+
+from dace_fortran.bindings._serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,20 +82,12 @@ class FlattenRecipe:
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (tuple fields become lists)."""
-        d = asdict(self)
-        d["flat_names"] = list(self.flat_names)
-        d["read_exprs"] = list(self.read_exprs)
-        d["shape_exprs"] = list(self.shape_exprs)
-        return d
+        return tuples_to_lists(asdict(self), "flat_names", "read_exprs", "shape_exprs")
 
     @classmethod
     def from_dict(cls, d: dict) -> FlattenRecipe:
         """Rebuild from a :meth:`to_dict` mapping (lists back to tuples)."""
-        d = dict(d)
-        d["flat_names"] = tuple(d.get("flat_names", []))
-        d["read_exprs"] = tuple(d.get("read_exprs", []))
-        d["shape_exprs"] = tuple(d.get("shape_exprs", []))
-        return cls(**d)
+        return cls(**lists_to_tuples(dict(d), "flat_names", "read_exprs", "shape_exprs"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,14 +207,12 @@ class FlattenPlan:
 
     def to_json(self, path: str) -> None:
         """Write the plan to ``path`` as indented JSON."""
-        with open(path, "w") as fh:
-            json.dump(self.to_dict(), fh, indent=2)
+        dump_json(self.to_dict(), path)
 
     @classmethod
     def from_json(cls, path: str) -> FlattenPlan:
         """Load a plan previously written by :meth:`to_json`."""
-        with open(path) as fh:
-            return cls.from_dict(json.load(fh))
+        return cls.from_dict(load_json(path))
 
 
 # ---------------------------------------------------------------------------

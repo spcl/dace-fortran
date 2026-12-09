@@ -1167,6 +1167,53 @@ def _stage_cond_scalar(
     return StagedCondition(nxt, sym)
 
 
+def _dedupe_cond_accesses(accesses: Sequence[AccessLike] | None) -> list[AccessLike]:
+    """Deduplicated condition accesses, source order preserved.
+
+    Drops repeat ``(array, subscripts, direction)`` entries so one access
+    stages one connector.
+    """
+    deduped: list[AccessLike] = []
+    if accesses:
+        seen_acc = set()
+        for ac in accesses:
+            key = (ac.array_name, tuple(ac.index_exprs), ac.is_read)
+            if key in seen_acc:
+                continue
+            seen_acc.add(key)
+            deduped.append(ac)
+    return deduped
+
+
+def _rewrite_out_scalar_refs(builder: SDFGBuilder, cond: str) -> str:
+    """Rewrite ``intent(out/inout)`` scalars as ``name[0]`` in ``cond``.
+
+    Those scalars live in length-1 backing arrays on the SDFG, so the
+    interstate condition must read element 0.
+    """
+    for nm, v in builder.scalars.items():
+        if v.intent in ("out", "inout"):
+            cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
+    return cond
+
+
+def _cond_access_counts_match(cond: str, cond_array_reads: Sequence[AccessLike], builder: SDFGBuilder) -> bool:
+    """True when every array read in ``cond`` has exactly one access entry.
+
+    Compares textual occurrences of array names against access counts; a
+    mismatch means the access list does not cover the expression, so the
+    tasklet lift is unsafe.
+    """
+    text_occ: Counter[str] = Counter()
+    for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
+        if tok in builder.arrays:
+            text_occ[tok] += 1
+    access_count: Counter[str] = Counter()
+    for ac in cond_array_reads:
+        access_count[ac.array_name] += 1
+    return not any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
+
+
 def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     """Fortran ``DO WHILE``  --  lifted by ``lift-cf-to-scf`` into scf.while
     and extracted as ``kind="while"``.  Emit a DaCe LoopRegion whose
@@ -1190,35 +1237,16 @@ def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowR
     # free symbols.  The scalar-``[0]`` rewrite for inout scalars
     # is skipped on the lift path (would survive past the rewriter
     # and surface as ``_in_<nm>[0]`` against a scalar connector).
-    cond_accesses = []
-    if n.accesses:
-        seen_acc = set()
-        for ac in n.accesses:
-            key = (ac.array_name, tuple(ac.index_exprs), ac.is_read)
-            if key in seen_acc:
-                continue
-            seen_acc.add(key)
-            cond_accesses.append(ac)
+    cond_accesses = _dedupe_cond_accesses(n.accesses)
     cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
     will_lift = bool(cond_array_reads)
-    if will_lift:
-        text_occ: Counter[str] = Counter()
-        for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
-            if tok in builder.arrays:
-                text_occ[tok] += 1
-        access_count: Counter[str] = Counter()
-        for ac in cond_array_reads:
-            access_count[ac.array_name] += 1
-        mismatched = any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
-        if mismatched:
-            will_lift = False
+    if will_lift and not _cond_access_counts_match(cond, cond_array_reads, builder):
+        will_lift = False
     if not will_lift:
         # Legacy path: rewrite intent(out)/inout scalars to ``nm[0]``
         # so the LoopRegion's condition_expr reads the size-1
         # backing array's element 0.
-        for nm, v in builder.scalars.items():
-            if v.intent in ("out", "inout"):
-                cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
+        cond = _rewrite_out_scalar_refs(builder, cond)
 
     if will_lift and not _is_trivial_bound(cond, builder):
         # Lift an array-dependent loop condition into a SCALAR transient;
@@ -1252,34 +1280,15 @@ def _prepare_cond_expr(
     accesses = n.accesses
     will_lift = bool(accesses) and any(ac.is_read and ac.array_name in builder.arrays for ac in accesses)
     if not will_lift:
-        for nm, v in builder.scalars.items():
-            if v.intent in ("out", "inout"):
-                cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
+        cond = _rewrite_out_scalar_refs(builder, cond)
 
     if _is_trivial_bound(cond, builder):
         return StagedCondition(pre, cond)
 
-    cond_accesses = []
-    if accesses:
-        seen_acc = set()
-        for ac in accesses:
-            key = (ac.array_name, tuple(ac.index_exprs), ac.is_read)
-            if key in seen_acc:
-                continue
-            seen_acc.add(key)
-            cond_accesses.append(ac)
+    cond_accesses = _dedupe_cond_accesses(accesses)
     cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
-    if cond_array_reads:
-        text_occ: Counter[str] = Counter()
-        for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
-            if tok in builder.arrays:
-                text_occ[tok] += 1
-        access_count: Counter[str] = Counter()
-        for ac in cond_array_reads:
-            access_count[ac.array_name] += 1
-        mismatched = any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
-        if mismatched:
-            cond_array_reads = []
+    if cond_array_reads and not _cond_access_counts_match(cond, cond_array_reads, builder):
+        cond_array_reads = []
     if cond_array_reads:
         sym = f"if_cond_{builder.nid()}"
         pre, cond = _stage_cond_scalar(builder, ctx, region, pre, sym, cond, cond_accesses)
