@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any, cast
 import dace
 from dace import SDFG
 
-from dace_fortran.builder.access import apply_reserved, resolve_object_member_expr
+from dace_fortran.builder.access import (
+    apply_reserved,
+    cc_alias_view_spec,
+    resolve_object_member,
+    resolve_object_member_expr,
+)
 from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
 
 if TYPE_CHECKING:
@@ -451,8 +456,6 @@ def scan_object_aliases(builder: SDFGBuilder) -> None:
     # member.  A lone missing name never forms such a cluster, so a genuinely
     # missing NUMERIC descriptor still surfaces loudly at emit rather than being
     # silently swallowed here.
-    from dace_fortran.builder.access import resolve_object_member
-
     sinks = {t for t in non_desc_targets if "_" in t and resolve_object_member(builder, t) is None}
     prefix_sinks: dict = {}
     for t in sinks:
@@ -758,8 +761,6 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             # bridge's invalid float-of-complex view.  The source->view linking
             # memlet (``acc`` / ``ensure_view_writeback_link``) carries the
             # slab; ``qg(c, i)`` lowers to ``qg[i-1].real()/.imag()`` in emit.
-            from dace_fortran.builder.access import cc_alias_view_spec
-
             spec = cc_alias_view_spec(builder, v.fortran_name)
             vdims = [_dim(s) for s in spec.shape]
             sdfg.add_view(
