@@ -46,15 +46,17 @@ end module outer_mod
 
 def test_inlined_callee_propagates_negative_literal(tmp_path: Path):
     """Literal ``-5`` passed to an inlined callee, stashed into a local, then indexed:
-    inference must trace the ``fir.load``/store chain to recover ``-5`` for ``offset_arr_d0``."""
+    inference must trace the ``fir.load``/store chain to recover ``-5`` as the default of the
+    free ``offset_arr_d0`` symbol (a literal only proves ``lbound <= -5``, see #26)."""
     sdfg_dir = tmp_path / "sdfg"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(_SRC, sdfg_dir, name="outer", entry="outer_mod::outer").build()
     sdfg.validate()
 
-    inferred_offset = dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0")
+    assert "offset_arr_d0" in sdfg.arglist(), f"expected a free offset_arr_d0; arglist: {list(sdfg.arglist())}"
+    inferred_offset = sdfg.fortran_offset_defaults.get("offset_arr_d0")
     assert inferred_offset == -5, (
-        f"expected offset_arr_d0 == -5 (literal propagated through "
+        f"expected offset_arr_d0 to default to -5 (literal propagated through "
         f"inlined subroutine + load/store chain); got {inferred_offset}.  "
         f"This is the bridge gap identified in velocity_full bisection."
     )

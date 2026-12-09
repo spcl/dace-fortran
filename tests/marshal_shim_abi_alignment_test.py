@@ -296,20 +296,23 @@ def _neg_lb_outer_marshal_args(tmp_path):
         clear_external_registry()
 
 
-def test_neg_lbound_member_lb_slot_marshalled_with_folded_literal(tmp_path):
-    """A neg-folded member lower bound is marshalled as its ``_lb`` slot. ``end_block(-10,
-    jb)`` folds ``offset_p_edges_end_block_d0`` to literal ``-10`` (commit 9bf289a). Two
-    facets: LITERAL -- the marshal forwards the folded lb as ``(int)(-10)`` (pre-fix skipped
-    non-free offsets); COUNT PARITY -- with it forwarded, outer arg count == inner slot
-    count (a dropped ``_lb`` reproduces the capstone's 925-vs-921 desync at toy scale)."""
+def test_neg_lbound_member_lb_slot_marshalled_with_free_literal_default(tmp_path):
+    """A neg-literal-bounded member is marshalled as its ``_lb`` slot. ``end_block(-10,
+    jb)`` leaves ``offset_p_edges_end_block_d0`` free with default ``-10`` (a literal only
+    proves ``lbound <= -10``, see #26). Two facets: LITERAL -- the marshal forwards the
+    free symbol as ``(int)(offset_p_edges_end_block_d0)``; COUNT PARITY -- with it
+    forwarded, outer arg count == inner slot count (a dropped ``_lb`` reproduces the
+    capstone's 925-vs-921 desync at toy scale)."""
     inner_slots = _neg_lb_inner_shim_slots(tmp_path)
     outer_args = _neg_lb_outer_marshal_args(tmp_path)
 
     # Precondition: inner shim mints a dim-0 _lb slot for the dynamic end_block member.
     assert "p_edges_end_block_lb0" in inner_slots, f"inner shim did not mint end_block dim-0 lb slot:\n{inner_slots}"
 
-    # LITERAL: the folded -10 lower bound rides as the member's dim-0 _lb slot.
-    assert "(int)(-10)" in outer_args, f"neg-folded end_block lower bound not marshalled as an _lb slot:\n{outer_args}"
+    # LITERAL: the literal-bounded free offset rides as the member's dim-0 _lb slot.
+    assert "(int)(offset_p_edges_end_block_d0)" in outer_args, (
+        f"end_block lower bound not marshalled as an _lb slot:\n{outer_args}"
+    )
 
     # COUNT PARITY: outer marshal lines up slot-for-slot with the inner shim.
     assert len(outer_args) == len(inner_slots), (
