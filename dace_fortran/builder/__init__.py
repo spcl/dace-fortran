@@ -57,7 +57,6 @@ from dace_fortran.build_bridge import hb
 from dace_fortran.builder.auto_dim_symbols import AutoDimSDFG
 from dace_fortran.builder.context import Ctx
 from dace_fortran.builder.descriptors import (
-    DTYPE,
     add_descriptors,
     sdfg_name,
 )
@@ -638,8 +637,6 @@ class SDFGBuilder:
                           control-flow conditions (pass 2b-2d of extract_vars).
         self.scalars     --  {name: VarInfo} for remaining scalars.
     """
-
-    DTYPE = DTYPE
 
     __slots__ = (
         "_fortran_interface_raw",
