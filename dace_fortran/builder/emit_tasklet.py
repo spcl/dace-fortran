@@ -18,9 +18,11 @@ from dace import Memlet
 from dace_fortran.builder.access import (
     acc,
     build_memlet_index,
+    cc_alias_view_spec,
     get_access,
     indirect_host,
     rename_iters,
+    resolve_full_dim_markers,
     resolve_object_member,
     resolve_object_member_expr,
     resolve_section_alias,
@@ -68,8 +70,6 @@ def _view_link_spec(builder: SDFGBuilder, state: SDFGState, target: str) -> View
     read-link and write-back paths agree on the same subsets."""
     v: VarLike | None
     if target in builder.complex_component_aliases:
-        from dace_fortran.builder.access import cc_alias_view_spec
-
         v = cc_alias_view_spec(builder, target)
     else:
         v = builder.arrays.get(target)
@@ -91,8 +91,6 @@ def _view_link_spec(builder: SDFGBuilder, state: SDFGState, target: str) -> View
         src_dims = [str(d) for d in state.parent.arrays[src].shape]
         src_subset = ", ".join(f"0:{d}" for d in src_dims)
     else:
-        from dace_fortran.builder.access import resolve_full_dim_markers
-
         src_shape = [str(d) for d in state.parent.arrays[src].shape]
         src_subset = ", ".join(resolve_full_dim_markers(v.view_subset, src_shape))
     view_dims = [str(d) for d in state.parent.arrays[target].shape]
