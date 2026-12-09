@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: Fortran Tests
 
 on:
@@ -15,14 +17,6 @@ concurrency:
 
 env:
   CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-  # Single-node MPI: oversubscribe the runner's few cores, ob1 over shared memory, no hwloc GL / UCX probing (both
-  # known MPI_Init hangs on CI runners).
-  OMPI_MCA_rmaps_base_oversubscribe: "1"
-  PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
-  OMPI_MCA_pml: "ob1"
-  OMPI_MCA_btl: "self,vader"
-  UCX_VFS_ENABLE: "n"
-  HWLOC_COMPONENTS: "-gl"
   # Large generated stack arrays crash compiled SDFGs at the default stack size.
   OMP_STACKSIZE: "64M"
   OMP_NUM_THREADS: "1"
@@ -68,6 +62,8 @@ jobs:
 
     # tests/_cache.py keeps the f2py reference builds and the generated-code warning verdicts here, each under a digest
     # of its source, flags and toolchain, so a restored entry is exactly what a rebuild would produce.
+    - name: Single-node Open MPI environment (mpi.env)
+      run: grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
     - name: Restore the test reference cache
       uses: actions/cache@v4
       with:

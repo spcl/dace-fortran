@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: ICON Atmosphere solve_nh integration
 
 # Replaces ICON's solve_nh dycore with the DaCe-generated binding and runs a short EXCLAIM aquaplanet R02B04
@@ -6,12 +8,6 @@ on:
   workflow_dispatch:
 
 env:
-  OMPI_MCA_rmaps_base_oversubscribe: "1"
-  PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
-  OMPI_MCA_pml: "ob1"
-  OMPI_MCA_btl: "self,vader"
-  UCX_VFS_ENABLE: "n"
-  HWLOC_COMPONENTS: "-gl"
   OMP_STACKSIZE: "64M"
   OMP_NUM_THREADS: "1"
   OPENBLAS_NUM_THREADS: "1"
@@ -28,6 +24,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    - name: Single-node Open MPI environment (mpi.env)
+      run: grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
     - uses: ./.github/actions/setup
       with:
         llvm: "22"
