@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-from dace_fortran.bindings._serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
+from dace_fortran.bindings.serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
 
 
 @dataclass(frozen=True, slots=True)

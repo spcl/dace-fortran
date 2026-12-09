@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import dace
 from dace.data import Data
 
-from dace_fortran.bindings._serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
+from dace_fortran.bindings.serde import dump_json, lists_to_tuples, load_json, tuples_to_lists
 
 if TYPE_CHECKING:
     from dace import SDFG
