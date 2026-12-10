@@ -171,6 +171,21 @@ def test_targets_of_different_extents_keep_their_own_extents(tmp_path):
     np.testing.assert_array_equal(w_out, w + (1000 + np.arange(1, 7))[None, :, None])
     np.testing.assert_array_equal(z_out, z + (2000 + np.arange(1, 4))[None, :, None])
 
+    # The final copy-outs iterate over the shared concat domain and mask each
+    # target's tail. Exercise those guards after loop-to-map and map fusion too.
+    from dace_fortran.pipelines import optimize
+
+    optimize(
+        sdfg,
+        verify_inputs={"w": w, "z": z, "nf": np.int32(2), "sizes": np.zeros(2, dtype=np.int32)},
+    )
+    w_out, z_out = w.copy(order="F"), z.copy(order="F")
+    sizes.fill(0)
+    sdfg(w=w_out, z=z_out, nf=np.int32(2), sizes=sizes)
+    assert sizes.tolist() == [6, 3]
+    np.testing.assert_array_equal(w_out, w + (1000 + np.arange(1, 7))[None, :, None])
+    np.testing.assert_array_equal(z_out, z + (2000 + np.arange(1, 4))[None, :, None])
+
 
 # Reproducer: ICON solve_nh build, ``no source for the free symbol 'recv3_dp_d0'`` (ault 933834)
 # Reproducer: copy-out at the end of the ``IF (PRESENT(r1))`` block lost the exchange loop's writes (ault 933837)

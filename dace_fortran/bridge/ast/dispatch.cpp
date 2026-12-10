@@ -1151,11 +1151,18 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
 }
 
 /// Slot index (1-based) of an MPI request argument ``reqs(k)`` so the emitter writes the request handle into
-/// ``reqs[k-1]``; "1" for a scalar request.
+/// ``reqs[k-1]``; "1" for a scalar request. Multi-index requests and unresolvable indices throw instead of
+/// silently defaulting (a wrong slot hangs or corrupts handles).
 static std::string mpiRequestSlot(mlir::Value reqVal) {
   if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(reqVal.getDefiningOp())) {
     auto idxs = dg.getIndices();
-    if (idxs.size() == 1) return buildExpr(idxs[0], 0);
+    if (idxs.size() != 1)
+      throw std::runtime_error("MPI request: multi-index request array is not supported (must be reqs(k))");
+    std::string const slot = buildExpr(idxs[0], 0);
+    if (slot.empty() || slot == "?" || slot.find("?") != std::string::npos ||
+        slot.find("assoc_scalar") != std::string::npos)
+      throw std::runtime_error("MPI request: cannot resolve the request slot index");
+    return slot;
   }
   return "1";
 }
@@ -1261,8 +1268,10 @@ static std::string mpiCountName(mlir::Value ref) {
 
 /// DaCe-0-based subset string for a collective-buffer operand (Fortran section offset + optional MPI count); empty =>
 /// whole array (emitter's _buf_memlet fallback). Pass countOp only when count IS the buffer's element extent
-/// (bcast/allreduce); alltoall's count is PER-RANK so pass null there.
-static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value countOp) {
+/// (bcast/allreduce); alltoall's count is PER-RANK so pass null there. Section + count ignores the count on
+/// purpose only when the caller also records mpi_count options (see setSectionCountOptions); whole-array +
+/// unrecoverable count throws instead of silently marshalling the whole array.
+static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value countOp, const std::string& mpiOp) {
   // A Fortran array SECTION already carries offset+extent as clean symbolic bounds -- prefer it over the count arg's
   // materialised scalar.
   if (hlfir::DesignateOp sec = traceSectionDesignate(bufOp)) {
@@ -1274,13 +1283,36 @@ static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value countOp
     }
     if (!joined.empty()) return joined;
   }
-  // Whole-array buffer with an explicit count -> "0:count"; empty when not cleanly recoverable, emitter marshals the
-  // full declared extent.
+  // Whole-array buffer with an explicit count -> "0:count"; throw when not cleanly recoverable instead of
+  // silently marshalling the full declared extent. Uses mpiCountName so dummy-arg counts (``n``) resolve via
+  // traceToDecl, while opaque computed counts still throw.
   if (countOp) {
-    std::string const count = traceMpiCountExpr(countOp);
+    std::string const count = mpiCountName(countOp);
     if (!count.empty()) return "0:" + count;
+    throw std::runtime_error("MPI " + mpiOp + ": cannot resolve the count of a whole-array buffer");
   }
   return std::string{};
+}
+
+/// Record a section buffer's counted prefix (``count`` elements from its first element) in ``opts`` so the emitter
+/// can limit packing and the buffer memlet alike. Mirrors the point-to-point tail: single-triplet sections narrow
+/// that dimension, multi-triplet sections are explicitly unsupported (no silent wrong extent).
+static void setSectionCountOptions(hlfir::DesignateOp sec, mlir::Value countRef, const std::string& mpiOp, ASTNode& n) {
+  std::string const count = mpiCountName(countRef);
+  if (count.empty()) throw std::runtime_error("MPI " + mpiOp + ": cannot resolve the count of a section buffer");
+  n.options["mpi_count"] = count;
+  int tripletDim = -1;
+  int tripletCount = 0;
+  auto const flags = sec.getIsTriplet();
+  for (size_t d = 0; d < flags.size(); ++d) {
+    if (!flags[d]) continue;
+    tripletDim = static_cast<int>(d);
+    ++tripletCount;
+  }
+  if (tripletCount == 1)
+    n.options["mpi_count_dim"] = std::to_string(tripletDim);
+  else if (tripletCount > 1)
+    n.options["mpi_count_unsupported"] = "multiple triplet dimensions";
 }
 
 /// DaCe-0-based subset of a SCALAR-ELEMENT point-to-point operand (``neighbors(i)`` -> ``(i) - 1``) so the
@@ -1357,8 +1389,8 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.call_args = {sendbuf, recvbuf};
     // Section offset only -> 0-based subset; alltoall count is PER-RANK (buffer holds count*comm_size elements) so it's
     // NOT folded in -- Alltoall derives per-rank count from buffer_size/comm_size itself.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}),
-                          collectiveBufferSubset(args[3], mlir::Value{})};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}, mpiOp),
+                          collectiveBufferSubset(args[3], mlir::Value{}, mpiOp)};
     // comm decoding -- same rule as send/recv.  Append on a runtime/user comm.
     std::string const commName = traceToDecl(args[6]);
     std::string const low = llvm::StringRef(commName).lower();
@@ -1394,9 +1426,14 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const recvbuf = resolve(args[1], "recvbuf");
     std::string const op = traceToDecl(args[4]);  // MPI_MAX / MPI_MIN / MPI_SUM / ...
     n.call_args = {sendbuf, recvbuf, op};
-    // Section offset + Fortran count -> 0-based buffer subsets (op arg carries no subset); empty => whole-array
-    // fallback.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2]), collectiveBufferSubset(args[1], args[2]), ""};
+    // Section offset + Fortran count -> 0-based buffer subsets (op arg carries no subset); empty => whole-array.
+    // Section + count also records mpi_count options so the emitter narrows instead of silently over-transferring.
+    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2], mpiOp),
+                          collectiveBufferSubset(args[1], args[2], mpiOp), ""};
+    if (auto sec = traceSectionDesignate(args[0]))
+      setSectionCountOptions(sec, args[2], mpiOp, n);
+    else if (auto sec1 = traceSectionDesignate(args[1]))
+      setSectionCountOptions(sec1, args[2], mpiOp, n);
     std::string const c = commArg(args[5]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1409,9 +1446,9 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const buffer = resolve(args[0], "buffer");
     std::string const root = resolve(args[3], "root");
     n.call_args = {buffer, root};
-    // Section offset + Fortran count -> 0-based buffer subset (root arg carries no subset); empty => whole-array
-    // fallback.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), ""};
+    // Section offset + Fortran count -> 0-based buffer subset (root arg carries no subset); empty => whole-array.
+    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1], mpiOp), ""};
+    if (auto sec = traceSectionDesignate(args[0])) setSectionCountOptions(sec, args[1], mpiOp, n);
     std::string const c = commArg(args[4]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1452,7 +1489,10 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.call_args = {errorcode};  // "" when the errorcode is a literal
     if (errorcode.empty()) {
       std::string const lit = traceMpiCountExpr(args[1]);
-      n.options["mpi_errorcode"] = lit.empty() ? "1" : lit;
+      if (lit.empty())
+        throw std::runtime_error(
+            "MPI mpi_abort: cannot resolve the errorcode argument (must be a variable or literal)");
+      n.options["mpi_errorcode"] = lit;
     }
     std::string const c = commArg(args[0]);
     if (!c.empty()) n.call_args.push_back(c);
@@ -1467,8 +1507,9 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
                    resolve(args[5], "displs"), resolve(args[7], "root")};
     // Send/recv buffers keep any section offset; per-rank counts live in recvcounts/displs so no whole-buffer count
     // folding. Root may be an array element (rare) -> element subset.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}),
-                          collectiveBufferSubset(args[3], mlir::Value{}), "", "", mpiScalarElementSubset(args[7])};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}, mpiOp),
+                          collectiveBufferSubset(args[3], mlir::Value{}, mpiOp), "", "",
+                          mpiScalarElementSubset(args[7])};
     std::string const c = commArg(args[8]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1479,8 +1520,9 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     if (args.size() < 8)
       throw std::runtime_error("MPI mpi_gather: unexpected argument count " + std::to_string(args.size()));
     n.call_args = {resolve(args[0], "sendbuf"), resolve(args[3], "recvbuf"), resolve(args[6], "root")};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), collectiveBufferSubset(args[3], mlir::Value{}),
-                          mpiScalarElementSubset(args[6])};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1], mpiOp),
+                          collectiveBufferSubset(args[3], mlir::Value{}, mpiOp), mpiScalarElementSubset(args[6])};
+    if (auto sec = traceSectionDesignate(args[0])) setSectionCountOptions(sec, args[1], mpiOp, n);
     std::string const c = commArg(args[7]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1492,8 +1534,12 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
       throw std::runtime_error("MPI mpi_reduce: unexpected argument count " + std::to_string(args.size()));
     std::string const op = traceToDecl(args[4]);  // MPI_SUM / MPI_MAX / ... handle name
     n.call_args = {resolve(args[0], "sendbuf"), resolve(args[1], "recvbuf"), op, resolve(args[5], "root")};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2]), collectiveBufferSubset(args[1], args[2]), "",
-                          mpiScalarElementSubset(args[5])};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2], mpiOp),
+                          collectiveBufferSubset(args[1], args[2], mpiOp), "", mpiScalarElementSubset(args[5])};
+    if (auto sec = traceSectionDesignate(args[0]))
+      setSectionCountOptions(sec, args[2], mpiOp, n);
+    else if (auto sec1 = traceSectionDesignate(args[1]))
+      setSectionCountOptions(sec1, args[2], mpiOp, n);
     std::string const c = commArg(args[6]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1516,8 +1562,12 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   n.call_args = {buf, partner, tag};
   // Renders an indexed scalar dest/src/tag (``neighbors(i)``) as an element subset so the memlet reads element [i-1],
   // not the whole array. Parallel to the first three call_args; the request/comm tail carries no subset.
-  n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), mpiScalarElementSubset(args[3]),
+  n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1], mpiOp), mpiScalarElementSubset(args[3]),
                         mpiScalarElementSubset(args[4])};
+  // A section carries its full extent in the subset, but MPI transfers only
+  // ``count`` elements from its first element. Keep the counted dimension so
+  // the emitter can limit packing and the MPI node's buffer memlet alike.
+  if (auto sec = traceSectionDesignate(args[0])) setSectionCountOptions(sec, args[1], mpiOp, n);
   // An element actual (ICON ``p_irecv(recv_buf(1, irs), ..., p_count=icount)``) starts the message at that element
   // and spans ``count`` elements by sequence association: hand the emitter the 0-based start and the count, which
   // it turns into the buffer subset (both may be runtime values, so they cannot be folded into a subset here).
@@ -2646,16 +2696,14 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                                    "or struct member).");
         }
       }
-      // Elemental-inlined bodies use the fir.do_loop block arg directly as the hlfir.designate index (no
-      // store->alloca->load). traceLoopIter returns "" for that shape; push the block arg onto indexStack() with a
-      // synthetic name so resolveIndex() can recover it.
+      // Elemental-inlined bodies and pass-generated guards use the fir.do_loop block arg directly (no
+      // store->alloca->load). Always map it to the loop iterator, including when traceLoopIter found the alloca name.
       static thread_local int kDoLoopIterCounter = 0;
-      bool pushedBlockArg = false;
       auto& loopBlock = doLoop.getRegion().front();
-      if (n.loop_iter.empty() && loopBlock.getNumArguments() > 0) {
-        n.loop_iter = "_doit_" + std::to_string(kDoLoopIterCounter++);
+      bool const pushedBlockArg = loopBlock.getNumArguments() > 0;
+      if (pushedBlockArg) {
+        if (n.loop_iter.empty()) n.loop_iter = "_doit_" + std::to_string(kDoLoopIterCounter++);
         indexStack().emplace_back(loopBlock.getArgument(0), n.loop_iter);
-        pushedBlockArg = true;
       }
       n.children = buildAST(loopBlock);
       if (pushedBlockArg) indexStack().pop_back();

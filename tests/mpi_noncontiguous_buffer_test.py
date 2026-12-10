@@ -63,6 +63,52 @@ end subroutine
 end module
 """
 
+COUNTED_ROW_PAIR = (
+    ROW_PAIR.replace("m, n, dst, src, tag", "m, n, k, dst, src, tag")
+    .replace("a(1, 1:n), n,", "a(1, 1:n), k,")
+    .replace("b(2, 1:n), n,", "b(2, 1:n), k,")
+)
+COUNTED_ROW_RING = (
+    ROW_RING.replace("m, n, me, dst, src, tag", "m, n, k, me, dst, src, tag")
+    .replace("a(1, 1:n), n,", "a(1, 1:n), k,")
+    .replace("b(2, 1:n), n,", "b(2, 1:n), k,")
+)
+ZERO_ROW_PAIR = ROW_PAIR.replace("1:n), n, MPI_DOUBLE_PRECISION", "1:n), 0, MPI_DOUBLE_PRECISION")
+
+COUNTED_CONTIGUOUS_NONBLOCK_RING = """
+module counted_nonblock_mod
+contains
+subroutine counted_nonblock(a, b, n, k, dst, src, tag)
+  implicit none
+  integer, intent(in) :: n, k, dst, src, tag
+  real(8), intent(in) :: a(n)
+  real(8), intent(inout) :: b(n)
+  integer :: ierr, recv_req, send_req
+  integer, parameter :: MPI_COMM_WORLD=0, MPI_DOUBLE_PRECISION=17, MPI_STATUS_IGNORE=-1
+  external :: MPI_Isend, MPI_Irecv, MPI_Wait
+  call mpi_irecv(b(1:n), k, MPI_DOUBLE_PRECISION, src, tag, MPI_COMM_WORLD, recv_req, ierr)
+  call mpi_isend(a(1:n), k, MPI_DOUBLE_PRECISION, dst, tag, MPI_COMM_WORLD, send_req, ierr)
+  call mpi_wait(recv_req, MPI_STATUS_IGNORE, ierr)
+  call mpi_wait(send_req, MPI_STATUS_IGNORE, ierr)
+end subroutine
+end module
+"""
+
+MULTI_TRIPLET_SEND = """
+module multi_triplet_mod
+contains
+subroutine multi_triplet(a, m, n, dst, tag)
+  implicit none
+  integer, intent(in) :: m, n, dst, tag
+  real(8), intent(in) :: a(m, m, n)
+  integer :: ierr
+  integer, parameter :: MPI_COMM_WORLD=0, MPI_DOUBLE_PRECISION=17
+  external :: MPI_Send
+  call mpi_send(a(1:2, 1:2, 1), 4, MPI_DOUBLE_PRECISION, dst, tag, MPI_COMM_WORLD, ierr)
+end subroutine
+end module
+"""
+
 ROW_ISEND = """
 module row_isend_mod
 contains
@@ -86,7 +132,9 @@ def built_row_pair(tmp_path: Path) -> dace.SDFG:
 
 
 def buffer_memlets(sdfg: dace.SDFG) -> list[dace.Memlet]:
-    """Memlets on the ``_buffer`` connectors of every Send and Recv node."""
+    """Memlets on the ``_buffer`` connectors of every point-to-point transfer node."""
+    from dace.libraries.comm.nodes.irecv import Irecv
+    from dace.libraries.comm.nodes.isend import Isend
     from dace.libraries.comm.nodes.recv import Recv
     from dace.libraries.comm.nodes.send import Send
 
@@ -94,7 +142,7 @@ def buffer_memlets(sdfg: dace.SDFG) -> list[dace.Memlet]:
         e.data
         for state in sdfg.states()
         for node in state.nodes()
-        if isinstance(node, (Send, Recv))
+        if isinstance(node, (Send, Recv, Isend, Irecv))
         for e in state.all_edges(node)
         if "_buffer" in (e.src_conn, e.dst_conn)
     ]
@@ -111,6 +159,61 @@ def test_row_buffers_are_contiguous_packed_transients(tmp_path: Path):
     assert all(name.startswith("__mpi_pack_") for name in names), f"buffers are not packed: {names}"
     strided = [m for m in memlets if not is_access_contiguous(m, sdfg.arrays[m.data])]
     assert not strided, f"non-contiguous MPI buffer memlets: {strided}"
+
+
+def test_count_limits_packed_buffers_and_copies(tmp_path: Path):
+    """A row section with count ``k`` packs, transfers, and unpacks exactly ``k`` elements."""
+    sdfg = build_sdfg(
+        COUNTED_ROW_PAIR, tmp_path / "counted_row_pair", name="counted_row_pair", entry="row_pair_mod::row_pair"
+    ).build()
+    copies = [e.data for state in sdfg.states() for e in state.edges() if e.data.other_subset is not None]
+    assert len(copies) == 2, f"expected the original send pack and receive unpack edges, got {copies}"
+    volumes = [m.subset.num_elements_exact() for m in buffer_memlets(sdfg)]
+    volumes += [subset.num_elements_exact() for m in copies for subset in (m.subset, m.other_subset)]
+    assignments = {
+        name: str(value) for edge in sdfg.all_interstate_edges() for name, value in edge.data.assignments.items()
+    }
+    assert volumes and all(assignments.get(str(volume)) == "k" for volume in volumes), volumes
+
+
+def test_zero_count_moves_no_row_elements(tmp_path: Path):
+    """A zero count leaves zero-sized direct memlets and creates no pack/unpack temporary."""
+    sdfg = build_sdfg(
+        ZERO_ROW_PAIR, tmp_path / "zero_row_pair", name="zero_row_pair", entry="row_pair_mod::row_pair"
+    ).build()
+    memlets = buffer_memlets(sdfg)
+    assert {m.data for m in memlets} == {"a", "b"}
+    assert [m.subset.num_elements_exact() for m in memlets] == [0, 0]
+    assert not [e for state in sdfg.states() for e in state.edges() if e.data.other_subset is not None]
+
+
+def test_count_limits_contiguous_nonblocking_buffers(tmp_path: Path):
+    """Contiguous ``Isend``/``Irecv`` sections use their explicit count without a temporary."""
+    sdfg = build_sdfg(
+        COUNTED_CONTIGUOUS_NONBLOCK_RING,
+        tmp_path / "counted_nonblock",
+        name="counted_nonblock",
+        entry="counted_nonblock_mod::counted_nonblock",
+    ).build()
+    memlets = buffer_memlets(sdfg)
+    assert {m.data for m in memlets} == {"a", "b"}
+    volumes = [m.subset.num_elements_exact() for m in memlets]
+    assignments = {
+        name: str(value) for edge in sdfg.all_interstate_edges() for name, value in edge.data.assignments.items()
+    }
+    assert len(volumes) == 2
+    assert all(assignments.get(str(volume)) == "k" for volume in volumes), volumes
+
+
+def test_multi_triplet_section_is_rejected(tmp_path: Path):
+    """More than one triplet has no unique dimension to limit; never silently transfer the whole section."""
+    with pytest.raises(NotImplementedError, match="multiple triplet dimensions"):
+        build_sdfg(
+            MULTI_TRIPLET_SEND,
+            tmp_path / "multi_triplet",
+            name="multi_triplet",
+            entry="multi_triplet_mod::multi_triplet",
+        ).build()
 
 
 def test_row_exchange_emits_no_derived_datatype(tmp_path: Path):
@@ -154,3 +257,48 @@ def test_row_sent_to_the_right_arrives_in_row_two_from_the_left(tmp_path: Path):
 
     np.testing.assert_array_equal(b[1, :], 100 * left + np.arange(1, n + 1, dtype=np.float64))
     np.testing.assert_array_equal(np.delete(b, 1, axis=0), np.full((m - 1, n), -1.0))
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize(
+    ("source", "entry"),
+    [
+        (COUNTED_ROW_RING, "row_ring_mod::row_ring"),
+        (COUNTED_CONTIGUOUS_NONBLOCK_RING, "counted_nonblock_mod::counted_nonblock"),
+    ],
+)
+def test_counted_prefix_arrives_and_suffix_is_untouched(tmp_path: Path, source: str, entry: str):
+    """The explicit count limits blocking and nonblocking sections, including count zero."""
+    from dace.sdfg import utils
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    rank, size = comm.Get_rank(), comm.Get_size()
+    assert size >= 2, "row exchange needs >= 2 ranks (mpirun --oversubscribe -n 2 ...)"
+
+    nonblocking = source == COUNTED_CONTIGUOUS_NONBLOCK_RING
+
+    def build():
+        s = build_sdfg(source, tmp_path / "counted", entry=entry).build()
+        s.name = "mpi_counted_nonblock" if nonblocking else "mpi_counted_row_ring"
+        return s
+
+    func = utils.distributed_compile(build_on_root(comm, build, broadcast=False), comm)
+    m, n = 4, 6
+    left, right = (rank - 1) % size, (rank + 1) % size
+    values = 100 * rank + np.arange(1, n + 1)
+    expected = 100 * left + np.arange(1, n + 1, dtype=np.float64)
+    a = np.array(values, dtype=np.float64) if nonblocking else np.full((m, n), -9.0, dtype=np.float64, order="F")
+    if not nonblocking:
+        a[0, :] = values
+    for k in (0, 3):
+        b = np.full(a.shape, -1.0, dtype=np.float64, order="F")
+        if nonblocking:
+            func(a=a, b=b, n=n, k=k, dst=right, src=left, tag=7 + k)
+            assert np.array_equal(b[:k], expected[:k])
+            assert np.array_equal(b[k:], np.full(n - k, -1.0))
+        else:
+            func(a=a, b=b, m=m, n=n, k=k, me=rank, dst=right, src=left, tag=7 + k)
+            assert np.array_equal(b[1, :k], expected[:k])
+            assert np.array_equal(b[1, k:], np.full(n - k, -1.0))
+            assert np.array_equal(np.delete(b, 1, axis=0), np.full((m - 1, n), -1.0))

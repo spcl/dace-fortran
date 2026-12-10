@@ -500,6 +500,10 @@ DTYPE = {
 
 def dt(s: str) -> dace.typeclass:
     """Map a Fortran type string to its DaCe ``typeclass`` (unknown strings raise)."""
+    # An assumed-length CHARACTER dummy retains only its first byte for the
+    # stripped character-runtime plumbing; character data itself is not modelled.
+    if s.startswith("!fir.boxchar<"):
+        return cast(dace.typeclass, DTYPE["uint8"])
     # ``dace.float64`` & co. are declared as array classes for annotations; at runtime they are typeclasses.
     try:
         return cast(dace.typeclass, DTYPE[s])
@@ -660,9 +664,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         # view dim spans the whole source dim, so take the source's extent.
         if v.role == "view_alias" and ":" in syms and v.view_source in builder.arrays:
             src_syms = builder.arrays[v.view_source].shape_symbols
-            src_dims = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
+            source_dim_indices = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
             src_ext = [f"{v.view_source}_d{i}" if s == "?" else s for i, s in enumerate(src_syms)]
-            syms = [src_ext[src_dims[d]] if s == ":" else s for d, s in enumerate(syms)]
+            syms = [src_ext[source_dim_indices[d]] if s == ":" else s for d, s in enumerate(syms)]
         for dim, s in enumerate(syms):
             if s == "?":
                 syms[dim] = f"{v.fortran_name}_d{dim}"
@@ -1027,7 +1031,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         a.view_source for a in builder.arrays.values() if a.role == "view_alias" and a.view_source in builder.scalars
     }
     for v in builder.scalars.values():
-        if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype):
+        # A polymorphic object has no value descriptor; only its flattened
+        # numeric members participate in the SDFG.
+        if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype) or v.dtype.startswith("!fir.class<"):
             continue
         if v.fortran_name in scalar_view_sources and v.fortran_name not in sdfg.arrays:
             # length-1 Array view source (see note above).  Local target ->
