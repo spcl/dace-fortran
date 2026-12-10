@@ -3269,12 +3269,31 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               for (auto it = levels.rbegin(); it != levels.rend(); ++it)
                 for (auto& s : *it) aosElemIdx.push_back(s);
             }
-            // Lower bound of source dim ``d`` as the offset symbol a memlet subtracts, empty for the default 1.
+            // Literal lower bounds the source declare's shape operand carries (empty for a deferred shape).
             auto const sourceLbs = sec.getMemref().getDefiningOp<hlfir::DeclareOp>()
                                        ? declareLowerBounds(sec.getMemref().getDefiningOp<hlfir::DeclareOp>())
                                        : std::vector<std::optional<int64_t>>{};
+            // Offset of source dim ``d`` in the uniform ``index - offset``
+            // form every memlet uses (``access.py::build_memlet_index``).
+            // Empty ONLY when the source declare's shape proves the
+            // Fortran-default lower bound 1.  A deferred-shape ALLOCATABLE /
+            // POINTER declare carries no shape operand, so
+            // ``declareLowerBounds`` is empty there -- but an empty list
+            // proves nothing: the bound is set by the caller's ALLOCATE, or
+            // recovered from an in-TU ALLOCATE site / literal access by the
+            // lower-bound pass above.  Reference the offset symbol so the
+            // slab subtracts that recovery (or the caller binding), never a
+            // baked 1; a constant offset still specializes away, a free one
+            // stays on the signature (spcl/dace-fortran#26).
             auto sourceOffset = [&](size_t d) -> std::string {
-              if (d >= sourceLbs.size() || sourceLbs[d] == 1) return {};
+              if (d < sourceLbs.size()) {
+                if (sourceLbs[d] == 1) return {};
+                return "offset_" + srcName + "_d" + std::to_string(d);
+              }
+              // AoS-component flattening prepends the record dims, so this
+              // dim index doesn't line up with the flat source's; leave that
+              // path's existing rendering untouched.
+              if (baseIsComponent) return {};
               return "offset_" + srcName + "_d" + std::to_string(d);
             };
             for (bool const triplet : triplets) {
