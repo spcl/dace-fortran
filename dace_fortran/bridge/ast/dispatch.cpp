@@ -1243,6 +1243,14 @@ static std::string traceMpiCountExpr(mlir::Value ref) {
   if (auto* d = ref.getDefiningOp())
     if (auto assoc = mlir::dyn_cast<hlfir::AssociateOp>(d)) val = assoc.getSource();
   if (auto c = traceConstInt(val)) return std::to_string(*c);
+  // Pre-pipeline inline compute (e.g. a ``k*k+1`` actual): render the peeled
+  // expression directly -- it holds the same value the callee receives.
+  // Rejected when unrenderable so no "?" leaks into a subset.
+  {
+    std::string const e = buildIndexExpr(val, 0);
+    if (!e.empty() && e != "?" && e.find('?') == std::string::npos && e.find("assoc_scalar") == std::string::npos)
+      return e;
+  }
   // Post-pipeline: the by-value temp is a materialised __assoc_scalar_N written once -- render the stored value's
   // expression.
   if (mlir::Value const stored = ioStoredValue(ref)) {
@@ -1257,20 +1265,34 @@ static std::string traceMpiCountExpr(mlir::Value ref) {
 
 /// A runtime MPI count (Waitall's count, an element actual's count): a literal, else the named variable it reads, else
 /// its stored expression. The literal goes first: its by-value temp would otherwise name a compiler temporary.
+/// A result containing ``?`` (unrenderable subexpression, e.g. a call) counts as unrecoverable: callers fail
+/// explicitly on empty rather than leaking ``?`` into a subset.
 static std::string mpiCountName(mlir::Value ref) {
+  auto const failClosed = [](const std::string& s) {
+    return s.empty() || s == "?" || s.find('?') != std::string::npos;
+  };
   std::string const expr = traceMpiCountExpr(ref);
   if (!expr.empty() && llvm::all_of(expr, [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
     return expr;
   std::string const decl = traceToDecl(ref);
-  if (!decl.empty() && !llvm::StringRef(decl).starts_with("__")) return decl;
-  return expr;
+  // Compiler temps (f__assoc_scalar_N / __assoc_scalar_N) are not SDFG
+  // symbols and must never stand in for the count -- reject them like "?".
+  if (!decl.empty() && !llvm::StringRef(decl).starts_with("__") && decl.find("assoc_scalar") == std::string::npos &&
+      !failClosed(decl))
+    return decl;
+  return failClosed(expr) ? std::string{} : expr;
 }
+
+/// Rank of a whole-array buffer operand's array type, or -1 when not statically
+/// knowable. Defined below; declared here for collectiveBufferSubset.
+static int wholeArrayRank(mlir::Value bufOp);
 
 /// DaCe-0-based subset string for a collective-buffer operand (Fortran section offset + optional MPI count); empty =>
 /// whole array (emitter's _buf_memlet fallback). Pass countOp only when count IS the buffer's element extent
 /// (bcast/allreduce); alltoall's count is PER-RANK so pass null there. Section + count ignores the count on
-/// purpose only when the caller also records mpi_count options (see setSectionCountOptions); whole-array +
-/// unrecoverable count throws instead of silently marshalling the whole array.
+/// purpose only when the caller also records mpi_count options (see setSectionCountOptions); an unrecoverable
+/// whole-array count falls back to the whole array because the bridge cannot tell a section-alias dummy (whose
+/// emitter-side slab check fires precisely) from a genuine whole array.
 static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value countOp, const std::string& mpiOp) {
   // A Fortran array SECTION already carries offset+extent as clean symbolic bounds -- prefer it over the count arg's
   // materialised scalar.
@@ -1283,15 +1305,71 @@ static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value countOp
     }
     if (!joined.empty()) return joined;
   }
-  // Whole-array buffer with an explicit count -> "0:count"; throw when not cleanly recoverable instead of
-  // silently marshalling the full declared extent. Uses mpiCountName so dummy-arg counts (``n``) resolve via
-  // traceToDecl, while opaque computed counts still throw.
+  // Whole-array buffer with an explicit count -> "0:count", but only for rank-1
+  // buffers: a flat 1-D subset on a multi-dim array is rank-invalid downstream
+  // (InvalidSDFGEdgeError on the e2e solve_nh halo exchange). Multi-dim
+  // whole-array buffers with an unrecoverable count fall back to the whole
+  // array (as before #28): the count is expected to cover it, as in the
+  // halo-exchange pattern sync_sbuf(:, :) with count sync_cnt == size.
+  // Uses mpiCountName so dummy-arg counts (``n``) still resolve via
+  // traceToDecl.
   if (countOp) {
     std::string const count = mpiCountName(countOp);
-    if (!count.empty()) return "0:" + count;
-    throw std::runtime_error("MPI " + mpiOp + ": cannot resolve the count of a whole-array buffer");
+    if (count.empty()) return std::string{};
+    if (wholeArrayRank(bufOp) == 1) return "0:" + count;
+    return std::string{};
   }
   return std::string{};
+}
+
+/// Rank of a whole-array buffer operand's array type, or -1 when not statically
+/// knowable (boxed/deferred shapes without a visible SequenceType). Peels the
+/// ref/box/heap/pointer wrappers the same way peelToSequence does.
+static int wholeArrayRank(mlir::Value bufOp) {
+  mlir::Value v = bufOp;
+  for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
+    auto* d = v.getDefiningOp();
+    if (!d) break;
+    if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+      mlir::Type t = dc.getResult(0).getType();
+      for (bool peeled = true; peeled;) {
+        peeled = false;
+        if (auto b = mlir::dyn_cast<fir::BoxType>(t)) {
+          t = b.getEleTy();
+          peeled = true;
+        } else if (auto r = mlir::dyn_cast<fir::ReferenceType>(t)) {
+          t = r.getEleTy();
+          peeled = true;
+        } else if (auto h = mlir::dyn_cast<fir::HeapType>(t)) {
+          t = h.getEleTy();
+          peeled = true;
+        } else if (auto p = mlir::dyn_cast<fir::PointerType>(t)) {
+          t = p.getEleTy();
+          peeled = true;
+        }
+      }
+      if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) return static_cast<int>(seq.getShape().size());
+      return -1;
+    }
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+      v = cv.getValue();
+      continue;
+    }
+    if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
+      v = ba.getVal();
+      continue;
+    }
+    if (auto rb = mlir::dyn_cast<fir::ReboxOp>(d)) {
+      v = rb.getBox();
+      continue;
+    }
+    if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+      v = ld.getMemref();
+      continue;
+    }
+    break;
+  }
+  return -1;
 }
 
 /// Record a section buffer's counted prefix (``count`` elements from its first element) in ``opts`` so the emitter
@@ -1489,7 +1567,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.call_args = {errorcode};  // "" when the errorcode is a literal
     if (errorcode.empty()) {
       std::string const lit = traceMpiCountExpr(args[1]);
-      if (lit.empty())
+      if (lit.empty() || lit == "?" || lit.find('?') != std::string::npos)
         throw std::runtime_error(
             "MPI mpi_abort: cannot resolve the errorcode argument (must be a variable or literal)");
       n.options["mpi_errorcode"] = lit;

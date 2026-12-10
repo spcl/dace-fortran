@@ -268,7 +268,8 @@ end module sym_idx_mod
 def test_dummy_arg_allocatable_literal_negative_index(tmp_path: Path):
     """Dummy-arg deferred-shape allocatable with literal negative indices,
     mirroring ICON velocity_tendencies' flattened ``start_block(-10)`` reads;
-    literal-index inference sets ``offset_arr_d0`` without bindings-layer involvement."""
+    literals never become the bound (issue #26): the offset stays free and the
+    caller binds the true lb."""
     src = """
 module read_dummy_mod
 contains
@@ -286,16 +287,15 @@ end module read_dummy_mod
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(src, sdfg_dir, name="read_dummy", entry="read_dummy_mod::read_dummy").build()
     sdfg.validate()
-    assert dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0") == -3, (
-        f"expected offset_arr_d0 == -3 (most-negative literal); "
-        f"got {dict(getattr(sdfg, '_fortran_offset_values', sdfg.constants)).get('offset_arr_d0')}"
+    assert "offset_arr_d0" in sdfg.arglist(), (
+        f"expected offset_arr_d0 to be free on SDFG signature; arglist: {list(sdfg.arglist().keys())}"
     )
 
     # Buffer is 1-based numpy; SDFG reads at arr[N-(-3)]=arr[N+3], so for
     # N in [-3,5] buf[0]=arr(-3)=-30, buf[3]=arr(0)=0, buf[8]=arr(5)=50.
     arr = np.asfortranarray(np.array([(i - 3) * 10 for i in range(9)], dtype=np.int32))
     out = np.zeros(3, dtype=np.int32, order="F")
-    sdfg(arr=arr, out=out)
+    sdfg(arr=arr, out=out, offset_arr_d0=np.int64(-3))
     np.testing.assert_array_equal(out, [-30, 0, 50])
 
 

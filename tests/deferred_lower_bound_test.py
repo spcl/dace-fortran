@@ -30,14 +30,22 @@ subroutine k(arr, out)
 end subroutine k
 """
 
-# In-TU constant allocation beats any literal seen in the body.
+# In-TU constant allocation beats any literal seen in the body. The allocation
+# bound (-11) differs from the deepest literal touched (-10), so only the
+# alloc-site bound reads correctly.
 _ALLOC_SITE_SRC = """
 subroutine k2(out)
   implicit none
   real(8), allocatable :: arr(:)
-  real(8), intent(out) :: out
-  allocate(arr(-13:7))
-  out = arr(-10) * 2.0d0
+  real(8), intent(out) :: out(3)
+  integer :: i
+  allocate(arr(-11:7))
+  do i = -11, 7
+    arr(i) = i * 10
+  end do
+  out(1) = arr(-10)
+  out(2) = arr(-8)
+  out(3) = arr(5)
   deallocate(arr)
 end subroutine k2
 """
@@ -54,22 +62,17 @@ end subroutine k5
 """
 
 
-def _offsets_of(sdfg):
-    return dict(getattr(sdfg, "_fortran_offset_values", {}))
-
-
 def test_literal_mismatch_keeps_free_offset(tmp_path: Path):
-    """Allocation (-13:7) vs deepest literal (-10): the offset must stay free,
-    and a run bound to the true lb must match the numpy reference. The old
-    fold (offset == -10) reads three slots low."""
+    """Allocation (-13:7) vs deepest literal (-10): the offset must stay free
+    (bound by the caller), and a run bound to the true lb must match the numpy
+    reference. The old fold (offset == -10) reads three slots low."""
     sdfg_dir = tmp_path / "sdfg"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(_NEG_LIT_SRC, sdfg_dir, name="k", entry="k").build()
     sdfg.validate()
 
-    consts = _offsets_of(sdfg)
-    assert "offset_arr_d0" not in consts or consts["offset_arr_d0"] is None, (
-        f"offset_arr_d0 must stay free (true bound lives with the caller), got: {consts.get('offset_arr_d0')!r}"
+    assert "offset_arr_d0" in sdfg.arglist(), (
+        f"offset_arr_d0 must stay free on the SDFG signature; arglist: {list(sdfg.arglist().keys())}"
     )
 
     # lb == -13: Fortran arr(-10) is the 4th element (0-based 3).
@@ -112,16 +115,17 @@ def test_direct_call_without_offset_raises(tmp_path: Path):
 
 
 def test_alloc_site_beats_literal(tmp_path: Path):
-    """In-TU ``allocate(arr(-13:7))`` is authoritative: the offset must be the
-    constant -13 even though the body only touches -10."""
+    """In-TU ``allocate(arr(-11:7))`` is authoritative even though the body only
+    touches -10 and deeper: a run must read the alloc-site bound, not the
+    deepest literal (-10 would shift every read one slot low)."""
     sdfg_dir = tmp_path / "sdfg"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(_ALLOC_SITE_SRC, sdfg_dir, name="k2", entry="k2").build()
     sdfg.validate()
 
-    consts = _offsets_of(sdfg)
-    assert consts.get("offset_arr_d0") is not None, "in-TU allocation bound was not recovered"
-    assert int(consts["offset_arr_d0"]) == -13, f"allocation bound lost, got: {consts.get('offset_arr_d0')!r}"
+    out = np.zeros(3)
+    sdfg(out=out)
+    np.testing.assert_array_equal(out, [-100, -80, 50])
 
 
 def test_positive_literal_keeps_lb_one(tmp_path: Path):

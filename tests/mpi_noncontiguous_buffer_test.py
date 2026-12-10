@@ -231,6 +231,105 @@ def test_strided_row_isend_is_rejected_at_build(tmp_path: Path):
         build_sdfg(ROW_ISEND, tmp_path / "row_isend", name="row_isend", entry="row_isend_mod::row_isend").build()
 
 
+_WHOLE_2D_COUNT = """
+module whole2d_mod
+contains
+subroutine whole2d(a, n1, n2, dst, tag)
+  implicit none
+  integer, intent(in) :: n1, n2, dst, tag
+  real(8), intent(in) :: a(n1, n2)
+  integer :: ierr, cnt
+  integer, parameter :: MPI_COMM_WORLD=0, MPI_DOUBLE_PRECISION=17
+  external :: MPI_Send
+  cnt = n1 * n2
+  call mpi_send(a, cnt, MPI_DOUBLE_PRECISION, dst, tag, MPI_COMM_WORLD, ierr)
+end subroutine
+end module whole2d_mod
+"""
+
+_WHOLE_2D_OPAQUE_COUNT = """
+module whole2d_opaque_mod
+contains
+subroutine whole2d_opaque(a, n1, n2, dst, tag)
+  implicit none
+  integer, intent(in) :: n1, n2, dst, tag
+  real(8), intent(in) :: a(n1, n2)
+  integer :: ierr
+  integer, parameter :: MPI_COMM_WORLD=0, MPI_DOUBLE_PRECISION=17
+  external :: MPI_Send, get_n
+  integer :: get_n
+  call mpi_send(a, get_n(), MPI_DOUBLE_PRECISION, dst, tag, MPI_COMM_WORLD, ierr)
+end subroutine
+end module whole2d_opaque_mod
+"""
+
+
+def test_whole_array_count_stays_rank_shaped(tmp_path: Path):
+    """A whole-array 2-D buffer with a full-size count keeps a rank-2 memlet.
+
+    Regression: resolving the count but emitting a flat ``0:count`` subset is
+    rank-invalid on a multi-dim array (InvalidSDFGEdgeError). The bridge only
+    narrows rank-1 whole arrays; anything else stays a whole-array transfer.
+    """
+    sdfg = build_sdfg(_WHOLE_2D_COUNT, tmp_path / "whole_2d", name="whole_2d", entry="whole2d_mod::whole2d").build()
+    sdfg.validate()
+    memlets = buffer_memlets(sdfg)
+    assert len(memlets) == 1, f"expected one Send buffer edge, got {memlets}"
+    assert memlets[0].data == "a", f"whole-array buffer must stay on the array, got {memlets[0].data}"
+    assert len(memlets[0].subset.ranges) == 2, f"2-D buffer needs a rank-2 subset: {memlets[0].subset}"
+
+
+def test_whole_array_opaque_count_stays_whole_array(tmp_path: Path):
+    """A multi-dim whole-array buffer with an unrecoverable count (opaque call
+    result) falls back to a rank-valid whole-array transfer instead of a
+    rank-invalid flat ``0:count`` subset. Like raw MPI this trusts the caller
+    that the count covers the buffer; the rank guard keeps the SDFG valid."""
+    sdfg = build_sdfg(
+        _WHOLE_2D_OPAQUE_COUNT,
+        tmp_path / "whole_2d_opaque",
+        name="whole_2d_opaque",
+        entry="whole2d_opaque_mod::whole2d_opaque",
+    ).build()
+    sdfg.validate()
+    memlets = buffer_memlets(sdfg)
+    assert len(memlets) == 1, f"expected one Send buffer edge, got {memlets}"
+    assert memlets[0].data == "a", f"whole-array buffer must stay on the array, got {memlets[0].data}"
+    assert len(memlets[0].subset.ranges) == 2, f"2-D buffer needs a rank-2 subset: {memlets[0].subset}"
+
+
+_WHOLE_1D_COMPUTED_COUNT = """
+module whole1d_computed_mod
+contains
+subroutine whole1d_computed(a, n, k, dst, tag)
+  implicit none
+  integer, intent(in) :: n, k, dst, tag
+  real(8), intent(in) :: a(n)
+  integer :: ierr
+  integer, parameter :: MPI_COMM_WORLD=0, MPI_DOUBLE_PRECISION=17
+  external :: MPI_Send
+  call mpi_send(a, k * k + 1, MPI_DOUBLE_PRECISION, dst, tag, MPI_COMM_WORLD, ierr)
+end subroutine
+end module whole1d_computed_mod
+"""
+
+
+def test_whole_array_computed_count_narrows_exactly(tmp_path: Path):
+    """A whole-array 1-D buffer with an inline computed count transfers exactly
+    that prefix: the bridge recovers the expression (``k*k+1``) instead of
+    silently sending the whole array or leaking a compiler temporary."""
+    sdfg = build_sdfg(
+        _WHOLE_1D_COMPUTED_COUNT,
+        tmp_path / "whole_1d_computed",
+        name="whole_1d_computed",
+        entry="whole1d_computed_mod::whole1d_computed",
+    ).build()
+    sdfg.validate()
+    memlets = buffer_memlets(sdfg)
+    assert len(memlets) == 1, f"expected one Send buffer edge, got {memlets}"
+    assert len(memlets[0].subset.ranges) == 1, f"1-D buffer needs a rank-1 subset: {memlets[0].subset}"
+    assert "k" in str(memlets[0].subset), f"computed count lost from subset: {memlets[0].subset}"
+
+
 @pytest.mark.mpi
 def test_row_sent_to_the_right_arrives_in_row_two_from_the_left(tmp_path: Path):
     """On every rank, row 2 of ``b`` holds the left neighbour's row 1 and every other row of ``b`` is untouched."""
