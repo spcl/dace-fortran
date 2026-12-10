@@ -2849,33 +2849,19 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       for (size_t dim = 0; dim < v.shape_symbols.size(); ++dim)
         if (v.shape_symbols[dim] == "?") v.shape_symbols[dim] = v.fortran_name + "_d" + std::to_string(dim);
 
-    // Lower-bound inference from literal designate accesses.
-    // Catches ICON's refined-cell-tag pattern (``end_block(-10)``
-    // on a deferred-shape ALLOCATABLE) by walking every
-    // ``hlfir.designate`` rooted at ``op``'s result and taking
-    // the per-dim min of literal-integer indices.  No-op when
-    // every observed literal index is >= 1.  See the inference
-    // function's docstring for the full rationale.
-    // The literal-access heuristic only recovers EXPLICIT negative
-    // lower bounds on deferred-shape ALLOCATABLE/POINTER arrays
-    // (ICON's ``end_block(min_rl:)`` pattern, where
-    // ``resolveLowerBounds`` saw no shape op).  A plain
-    // ``fir.ShapeOp`` declare -- an automatic / explicit-shape
-    // local like ``ZQX(KLON,KLEV,NCLV)`` -- has Fortran-default
-    // lower bound 1 in every dim, which ``resolveLowerBounds``
-    // already returned authoritatively.  Running the heuristic
-    // there lets a mis-traced non-literal subscript (a loop
-    // induction var or a folded PARAMETER pulled through
-    // ``traceConstIntThroughLoad``) poison a known-good bound --
-    // observed as ``offset_zqx_d2 = -999`` from the mixed
-    // ``ZQX(JL,JK,NCLDQV)`` / ``ZQX(JL,JK,JM)`` subscripts, which
-    // turned the write subset into a wild out-of-bounds store.
-    // Skip it for plain-ShapeOp declares; ShapeShiftOp (explicit
-    // bounds) stays authoritative via the ``lbs[d] != "1"`` guard
-    // inside the heuristic.
-    bool const plainShapeOp = op.getShape() && mlir::isa_and_nonnull<fir::ShapeOp>(op.getShape().getDefiningOp());
-    if (!plainShapeOp)
-      inferLowerBoundsFromLiteralAccesses(op, v.lower_bounds, v.rank, writeCache, designatesByDecl, dgLitCache);
+    // No literal-index lower-bound inference (issue #26): a literal
+    // subscript N proves only lbound <= N, never lbound == N. Baking the
+    // per-dim min (e.g. end_block(-10) for a true -13:7 allocation) offsets
+    // every access and breaks at MPI rank counts whose allocation bounds
+    // differ from the deepest literal in this TU. Deferred-shape dummies /
+    // members / globals without an authoritative bound (lb_hint,
+    // Shape/Shift operands, in-TU ALLOCATE site) stay free ("?") and bind
+    // the true lbound at call time; the dummy/global fallback below frees
+    // them. Plain-ShapeOp locals keep their authoritative lb == 1 from
+    // resolveLowerBounds; explicit ShapeShift bounds are never overwritten.
+    (void)writeCache;
+    (void)designatesByDecl;
+    (void)dgLitCache;
 
     // Dummy-arg deferred-shape ALLOCATABLE/POINTER fallback: the
     // declare is a function block-arg, its declared type has no
@@ -2942,34 +2928,15 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         // callee's bind_c_shim (one ``_lb`` per dim of a dynamic member) so an
         // SDFG-to-SDFG velocity call stays slot-for-slot.
         //
-        // EXCEPTION -- a SUB-1 literal subscript, NEGATIVE *or* ZERO (ICON's
-        // ``end_block(-10)`` and 0-based ``arr(0)``): unlike ``arr(1)``,
-        // ``arr(-10)`` / ``arr(0)`` is valid ONLY if ``lbound <= that literal``,
-        // so it IS a sound static lower-bound constraint.  A direct ``sdfg()`` /
-        // bindings caller cannot recover the run-time bound (both default the
-        // free offset to 1, giving ``arr[-11]`` / ``arr[-1]`` -- an out-of-bounds
-        // read that SEGVs).  ``inferLowerBoundsFromLiteralAccesses`` (run above)
-        // already folded such dims to the literal; keep that fold and free only
-        // the remaining dims.  A literal >= 1 (``arr(1)``) does NOT reveal the
-        // bound (Fortran ``arr(1)`` addresses index 1 whatever ``lbound`` is) ->
-        // free it.  ABI-wise the marshal (commit 9bf289a) mints the ``_lb`` slot
-        // for a concrete offset < 1 the same as for a free offset, so preserving
-        // zero keeps the callback ABI slot-for-slot.
-        auto isSubOneLiteral = [](const std::string& s) -> bool {
-          if (s.empty()) return false;
-          bool const neg = s.front() == '-';
-          size_t const i = neg ? 1 : 0;
-          if (i >= s.size()) return false;  // a lone '-' is not a literal
-          for (size_t j = i; j < s.size(); ++j)
-            if (s[j] < '0' || s[j] > '9') return false;  // not a pure integer literal
-          if (neg) return true;                          // any negative is < 1
-          for (size_t j = i; j < s.size(); ++j)
-            if (s[j] != '0') return false;  // a non-negative literal is < 1 only when exactly zero
-          return true;
-        };
+        // No sub-1-literal exception (issue #26): a literal subscript N
+        // proves only lbound <= N, never lbound == N. Keeping a folded
+        // ``end_block(-10)`` for a true -13:7 allocation offsets every
+        // access by 3 and breaks at rank counts whose allocation bounds
+        // differ from this TU's deepest literal. All such dims go free
+        // ("?") and bind the true lbound at call time; a direct ``sdfg()``
+        // call without the offset now throws explicitly (auto_dim_symbols)
+        // instead of SEGVing on a defaulted 1.
         for (int d = 0; d < v.rank; ++d) {
-          bool const keepSubOneFold = d < static_cast<int>(v.lower_bounds.size()) && isSubOneLiteral(v.lower_bounds[d]);
-          if (keepSubOneFold) continue;
           if (d < static_cast<int>(v.lower_bounds.size()))
             v.lower_bounds[d] = "?";
           else
