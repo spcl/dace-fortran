@@ -54,8 +54,18 @@ END MODULE
     nx, ny, nz = 3, 4, 5
     corrected = np.asfortranarray(np.arange(nx * ny * nz, dtype=np.float64).reshape((nx, ny, nz)))
     res = np.zeros(1, dtype=np.float64)
-    # Fortran 1-based (2,3,4) -> 0-based (1,2,3)
-    sdfg(vcut_corrected=corrected, j1=np.int32(2), j2=np.int32(3), j3=np.int32(4), res=res)
+    # Fortran 1-based (2,3,4) -> 0-based (1,2,3); deferred-shape member lower
+    # bounds bind explicitly (1-based here).
+    sdfg(
+        vcut_corrected=corrected,
+        j1=np.int32(2),
+        j2=np.int32(3),
+        j3=np.int32(4),
+        res=res,
+        offset_vcut_corrected_d0=np.int64(1),
+        offset_vcut_corrected_d1=np.int64(1),
+        offset_vcut_corrected_d2=np.int64(1),
+    )
     np.testing.assert_allclose(res[0], corrected[1, 2, 3])
 
 
@@ -107,7 +117,17 @@ END MODULE
     q = np.asarray([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]], dtype=np.float64, order="F")
     fac = np.zeros(ng, dtype=np.float64, order="F")
     # t_cutoff (flattened t%cutoff) is a member of an intent(in) struct: a scalar by value.
-    sdfg(t_corrected=corrected, t_cutoff=100.0, q=q, fac=fac, ng=np.int32(ng))
+    # Deferred-shape member lower bounds bind explicitly (1-based here).
+    sdfg(
+        t_corrected=corrected,
+        t_cutoff=100.0,
+        q=q,
+        fac=fac,
+        ng=np.int32(ng),
+        offset_t_corrected_d0=np.int64(1),
+        offset_t_corrected_d1=np.int64(1),
+        offset_t_corrected_d2=np.int64(1),
+    )
     expected = np.array([corrected[0, 0, 0], corrected[1, 1, 1]])
     np.testing.assert_allclose(fac, expected)
 

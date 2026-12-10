@@ -1755,6 +1755,23 @@ def _build_symbol_assigns(
             flat_guard[flat] = guard
         if r.rank == 0 and len(r.flat_names) == 1 and r.read_exprs:
             scalar_member[r.flat_names[0]] = strip_index_args(r.read_exprs[0])
+    # Flat companion -> leaf member path (``p_patch%cells%end_block``) for
+    # lower-bound offsets. The static struct_types layout backs
+    # _struct_member_sources, but a hand-authored interface may leave it
+    # empty; the bridge's own plan always carries the member path in
+    # read_exprs, so derive it here as the fallback source.
+    flat_member_path: dict[str, str] = {}
+    for entry in plan.entries:
+        # Aliasable only: the flat c_f_pointer-aliases member storage, so the
+        # SDFG indexes it in the member's frame and the offset must be the
+        # member's lbound. Copy-path scratch is 1-based and self-consistent
+        # with the flat lbound, so it keeps the historical behavior.
+        if not entry.recipe.aliasable:
+            continue
+        for flat, read in zip(entry.recipe.flat_names, entry.recipe.read_exprs or (), strict=False):
+            member = strip_index_args(read)
+            if "$i" not in member and member != flat:
+                flat_member_path.setdefault(flat, member)
 
     def _guarded_assign(sym: str, rhs: str, guard: str, absent: str = "0") -> list[str]:
         if not guard:
@@ -1800,6 +1817,18 @@ def _build_symbol_assigns(
         if _OFFSET_SYM_RE.match(sym) and sym in _struct_member_sources:
             # Absent member -> neutral lower bound 1 (never evaluated on the absent branch).
             out.extend(_guarded_assign(sym, _struct_member_sources[sym], _member_sym_guard(sym), absent="1"))
+            continue
+        om = _OFFSET_SYM_RE.match(sym)
+        if om and om.group(1) in flat_member_path:
+            # Same member-path rule from the plan (hand-authored interfaces
+            # lack struct_types): lbound of the MEMBER, never of the 1-based
+            # c_f_pointer flat companion.
+            member = flat_member_path[om.group(1)]
+            out.extend(
+                _guarded_assign(
+                    sym, f"lbound({member}, dim={int(om.group(2)) + 1})", flat_guard.get(om.group(1), ""), absent="1"
+                )
+            )
             continue
         # A deferred-shape MODULE global's lower bound must come from the HOST
         # import, not the wrapper's copy: the copy is an allocatable assigned from

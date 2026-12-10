@@ -1132,7 +1132,11 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     # source slab.
     slab = section_alias_slab(builder, ctx, buffer)
     if slab is not None:
-        if (n.call_arg_subsets and n.call_arg_subsets[0]) or "mpi_buf_start" in _opts:
+        # Only an element-indexed use (mpi_buf_start) is unrepresentable: the
+        # slab covers the whole source column and cannot carry the element
+        # offset. A whole-array use (with or without a count/section subset)
+        # takes the source slab, as before.
+        if "mpi_buf_start" in _opts:
             raise NotImplementedError(f"indexed use of the section-alias dummy {buffer!r} as an MPI buffer")
         buffer = slab[0]
     bdesc = ctx.sdfg.arrays[buffer]
@@ -1167,8 +1171,8 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
             # Explicit over-count guard when both sides are integer literals: count beyond the section extent would
             # read/write out of bounds instead of silently over-transferring. Symbolic over-count stays a documented
             # user precondition (like raw MPI).
-            count_lit = int(count_name) if str(count_name).lstrip("-").isdigit() else None
-            extent_lit = None
+            count_lit: int | None = int(count_name) if count_name.lstrip("-").isdigit() else None
+            extent_lit: int | None = None
             if isinstance(end_orig, int) and isinstance(start, int) and str(stride) == "1":
                 extent_lit = end_orig - start + 1
             if count_lit is not None and extent_lit is not None and count_lit > extent_lit:
@@ -2482,24 +2486,20 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
                     # array before pruning, so the free-value test -- not mere
                     # symbol membership -- is the exact outer<->inner discriminator.
                     #
-                    # A dim whose bound folded to a NEGATIVE literal (ICON's
-                    # ``end_block(-10)``: ``inferLowerBoundsFromLiteralAccesses``
-                    # bakes the sound static lower bound so the direct ``sdfg()``
-                    # path indexes in-bounds) is STILL a genuine dynamic member --
-                    # the inner shim mints its ``_lb`` slot all the same -- so the
-                    # marshal must forward that folded literal, not skip it.  Only
-                    # the value-record 1-based leaf (offset folds to the constant
-                    # ``1``) is extent-only.  So: forward the ``_lb`` slot when the
-                    # offset is free OR a folded sub-1 literal; skip it only for
-                    # the concrete 1-based value-record leaf.
+                    # Forward the ``_lb`` slot for a free offset (unknown caller
+                    # bound, bound via ``lbound`` at call time) or an
+                    # authoritative non-1 constant (e.g. an in-TU
+                    # ``allocate(arr(-13:7))`` bound). A constant ``1``
+                    # (value-record 1-based leaf, Fortran-default lb) is
+                    # extent-only. Folded literals no longer occur (the
+                    # bridge never folds them since issue #26), so a
+                    # non-1 constant here is always authoritative.
                     for s in shape:
                         off = f"offset_{s}"
                         if off in builder.offset_values:
                             ov = builder.offset_values[off]
-                            if ov is None:
-                                call_args_c.append(f"(int)({off})")
-                            elif cast(int, ov) < 1:
-                                call_args_c.append(f"(int)({ov})")
+                            if ov is None or (isinstance(ov, int) and ov != 1):
+                                call_args_c.append(f"(int)({off if ov is None else ov})")
                         call_args_c.append(f"(int)({_sym2c(s)})")
                 call_args_c.append(tok)
             continue
@@ -2621,17 +2621,16 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
             if sig.dynamic_extents_abi and nel == 0 and shape:
                 # One ``int`` per dim for the extent, plus one more ahead of it
                 # for the lower bound whenever the leaf is a genuine dynamic
-                # member -- ``offset_<extent-sym>`` FREE (caller-supplied) OR
-                # folded to a sub-1 literal (a negative ICON refinement bound) --
-                # and NOT a synthesised 1-based value-record SoA field (offset
-                # folds to constant 1).  Same discriminator as the body marshal,
-                # so the arg count matches the inner shim's ``<flat>_lb<i>`` /
-                # ``<flat>_d<i>`` slot pair.
+                # member: a FREE offset (caller-supplied true bound) or an
+                # authoritative non-1 constant (e.g. in-TU allocation) -- and
+                # NOT a synthesised 1-based value-record SoA field. Same
+                # discriminator as the body marshal, so the arg count matches
+                # the inner shim's ``<flat>_lb<i>`` / ``<flat>_d<i>`` slot pair.
                 for s in shape:
                     off = f"offset_{s}"
                     if off in builder.offset_values:
                         ov = builder.offset_values[off]
-                        if ov is None or cast(int, ov) < 1:
+                        if ov is None or (isinstance(ov, int) and ov != 1):
                             decl_types.append("int")
                     decl_types.append("int")
             decl_types.append(f"{ct}*")
