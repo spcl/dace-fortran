@@ -1107,10 +1107,11 @@ llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp lea
             continue;
           }
           // Symbolic record lb (``arr(n:m)``): keep it as the traced name so
-          // descriptors can alias the offset to it; "?" if nothing resolves.
+          // descriptors can alias the offset to it.  If nothing resolves, "?"
+          // keeps the offset FREE and caller-bound -- never a silent 1.
           std::string s = traceToDecl(lb);
           if (s.empty()) s = traceExtentExpr(lb);
-          if (!s.empty()) outer[k] = s;
+          outer[k] = s.empty() ? std::string("?") : s;
         }
       };
       if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(rootDecl.getShape().getDefiningOp()))

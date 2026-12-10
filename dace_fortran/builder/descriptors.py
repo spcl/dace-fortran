@@ -1015,11 +1015,15 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 # ``VarInfo.bounds_remap_source_subset`` / access.py), NOT
                 # here.  An unknown bound stays FREE: never bake 1, which
                 # would silently misindex a non-default remap lb.
-                lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
+                lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
                 builder.offset_values[sym_name] = _offset_value(lb)
                 record_offset_default(builder, sym_name, lb)
                 continue
-            lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
+            # A dim the VarInfo has no bound for is NOT known to be 1-based:
+            # struct-member companions list only the bounds they recovered
+            # (record dims, ...), and a deferred member desc is runtime-bounded.
+            # Keep its offset free and caller-bindable rather than baking 1.
+            lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
             offset = _offset_value(lb)
             if offset is None and v.role == "view_alias" and v.view_subset == [""]:
                 # Whole-array ``p => a`` takes a's bounds: ICON's ``p_pat => p_patch % comm_pat_e`` left

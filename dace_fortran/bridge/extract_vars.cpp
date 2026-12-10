@@ -2001,6 +2001,14 @@ static size_t designateDimCount(hlfir::DesignateOp dg) {
   return trips.empty() ? dg.getIndices().size() : static_cast<size_t>(trips.size());
 }
 
+/// Per-flat-dim lower bounds of the ROOT declare behind ``sec``'s memref
+/// (``hlfir-flatten-structs`` lb_hint, shape_shift / shift, plain shape, or
+/// empty for a deferred shape).
+static std::vector<std::string> sourceRootLowerBounds(hlfir::DesignateOp sec, std::vector<ValueSymbol>* valueSymbols) {
+  hlfir::DeclareOp const srcDecl = rootDeclareOf(sec.getMemref());
+  return srcDecl ? resolveLowerBounds(srcDecl, valueSymbols) : std::vector<std::string>{};
+}
+
 /// Per-source-dim offset terms (``offset_<src>_d<i>``, or "" when the bound is
 /// proved to be the Fortran default 1) for the array ``sec`` ultimately
 /// indexes into, as the uniform ``index - offset`` form every memlet uses.
@@ -2023,8 +2031,7 @@ static std::vector<std::string> sourceOffsetTerms(hlfir::DesignateOp sec, std::v
   std::string const srcName = traceToDecl(sec.getMemref());
   if (srcName.empty()) return out;
   auto const memberLbs = renderShapeLowerBounds(sec.getComponentShape(), valueSymbols);
-  hlfir::DeclareOp const srcDecl = rootDeclareOf(sec.getMemref());
-  auto const rootLbs = srcDecl ? resolveLowerBounds(srcDecl, valueSymbols) : std::vector<std::string>{};
+  auto const rootLbs = sourceRootLowerBounds(sec, valueSymbols);
   for (size_t d = 0; d < rank; ++d) {
     std::string lb;
     if (d < memberLbs.size())
@@ -2103,7 +2110,12 @@ std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
   unsigned dim = 0;         // source dim index (triplet or scalar)
   unsigned tripCursor = 0;  // index into shapeExtents (triplet dims only)
   auto offsetAt = [&](unsigned d) -> std::string {
-    return d < sourceOffsets.size() ? sourceOffsets[d] : std::string();
+    if (d < sourceOffsets.size()) return sourceOffsets[d];
+    // A partially-known offset vector must never silently bake 1 for the
+    // remaining dims -- refuse loudly instead.
+    if (!sourceOffsets.empty())
+      throw std::runtime_error("bounds-remap source has fewer offset terms than the designate's dim count");
+    return std::string();
   };
   for (bool const triplet : triplets) {
     if (triplet && cursor + 2 < secIdx.size()) {
@@ -2817,6 +2829,33 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                     bool const staticExtent = !ext.empty() && ext.find_first_not_of("0123456789") == std::string::npos;
                     mv.lower_bounds.emplace_back(staticExtent ? "1" : "?");
                   }
+                  // The RECORD dims follow the struct declare's own shape
+                  // (``g(-2:1)``), not the Fortran default: a static-extent
+                  // record dim would otherwise bake lb 1 and shift every
+                  // element access by ``lbound-1``.
+                  {
+                    size_t k = 0;
+                    auto take = [&](mlir::Value lbv) {
+                      if (k >= seqExtents.size() || k >= mv.lower_bounds.size()) return;
+                      std::string s;
+                      if (auto c = traceConstInt(lbv))
+                        s = std::to_string(*c);
+                      else
+                        s = traceToDecl(lbv);
+                      if (s.empty()) s = traceExtentExpr(lbv);
+                      // An unrenderable record lb stays FREE and caller-bound,
+                      // never a silently baked 1.
+                      mv.lower_bounds[k] = s.empty() ? "?" : s;
+                      ++k;
+                    };
+                    auto* sdef = op.getShape() ? op.getShape().getDefiningOp() : nullptr;
+                    if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(sdef)) {
+                      auto ops = ss->getOperands();
+                      for (size_t i = 0; i + 1 < ops.size(); i += 2) take(ops[i]);
+                    } else if (auto sf = mlir::dyn_cast_or_null<fir::ShiftOp>(sdef)) {
+                      for (auto lbv : sf->getOperands()) take(lbv);
+                    }
+                  }
                   std::string const dtype = dtypeName(elemTy);
                   if (dtype.empty()) continue;
                   mv.dtype = dtype;
@@ -3498,11 +3537,18 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
             // and offset uniformly by ``build_memlet_index``); subset is the
             // 0-based DaCe form for the view_alias fallback.
             if (!aosElemIdx.empty()) {
+              // The record dims' offsets are the flat source's leading dims:
+              // subtract the real offset when one is known, never a baked 1.
+              auto const rootLbs = sourceRootLowerBounds(sec, value_symbols);
               std::vector<std::string> dm;
               std::vector<std::string> ss;
-              for (auto& e : aosElemIdx) {
+              for (size_t d = 0; d < aosElemIdx.size(); ++d) {
+                auto& e = aosElemIdx[d];
                 dm.push_back(e);
-                ss.push_back("(" + e + ")-1");
+                if (d < rootLbs.size() && rootLbs[d] != "1")
+                  ss.push_back("(" + e + ")-offset_" + srcName + "_d" + std::to_string(d));
+                else
+                  ss.push_back("(" + e + ")-1");
               }
               for (auto& s : dim_map) dm.push_back(s);
               for (auto& s : subset) ss.push_back(s);
