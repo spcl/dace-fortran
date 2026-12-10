@@ -592,9 +592,12 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
 /// side.
 ///
 /// ``directionCopyIn = true``  copies ``target(i...)`` into ``concat(c, i...)``
-/// ``directionCopyIn = false`` copies ``concat(c, i...)`` into ``target(i...)``
+/// ``directionCopyIn = false`` copies ``concat(c, i...)`` into ``target(i...)``.
+/// Final copy-outs use the common concat iteration domain so same-member maps
+/// can fuse; accesses beyond a smaller target's own extents are guarded off.
 void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* insertBefore, hlfir::DeclareOp concatDecl,
-                  int64_t outerC, hlfir::DeclareOp targetDecl, const InnerShape& innerShape, bool directionCopyIn) {
+                  int64_t outerC, hlfir::DeclareOp targetDecl, const InnerShape& innerShape, bool directionCopyIn,
+                  bool commonConcatDomain = false) {
   mlir::OpBuilder::InsertionGuard const g(b);
   b.setInsertionPoint(insertBefore);
   auto c1 = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1)).getResult();
@@ -602,15 +605,40 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
   // subscripts).
   auto outerVal = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(outerC)).getResult();
 
+  fir::ShapeOp concatShape;
+  if (commonConcatDomain) {
+    concatShape = concatDecl.getShape().getDefiningOp<fir::ShapeOp>();
+    assert(concatShape && concatShape.getExtents().size() == innerShape.shape.size() + 1);
+  }
   llvm::SmallVector<mlir::Value, 4> ivs;
   for (size_t d = 0; d < innerShape.shape.size(); ++d) {
-    mlir::Value const hi = extentValue(b, loc, innerShape, d);
+    mlir::Value const hi = commonConcatDomain ? concatShape.getExtents()[d + 1] : extentValue(b, loc, innerShape, d);
     if (!hi) return;
     auto loop = b.create<fir::DoLoopOp>(loc, c1, hi, c1,
                                         /*unordered=*/false,
                                         /*finalCountValue=*/false);
     ivs.push_back(loop.getInductionVar());
     b.setInsertionPointToStart(loop.getBody());
+  }
+
+  if (commonConcatDomain) {
+    mlir::Value inBounds;
+    for (size_t d = 0; d < innerShape.shape.size(); ++d) {
+      if (concatShape.getExtents()[d + 1] == innerShape.extentVals[d]) continue;
+      mlir::Value const own = extentValue(b, loc, innerShape, d);
+      if (!own) return;
+      mlir::Value const within = b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sle, ivs[d], own);
+      inBounds = inBounds ? b.create<mlir::arith::AndIOp>(loc, inBounds, within).getResult() : within;
+    }
+    if (inBounds) {
+      auto ifOp = b.create<fir::IfOp>(loc, inBounds, /*withElseRegion=*/false);
+      mlir::Block& then = ifOp.getThenRegion().front();
+      if (then.empty() || !then.back().hasTrait<mlir::OpTrait::IsTerminator>()) {
+        b.setInsertionPointToEnd(&then);
+        b.create<fir::ResultOp>(loc);
+      }
+      b.setInsertionPoint(then.getTerminator());
+    }
   }
 
   // Designates: full-rank element accesses.  target uses ``ivs`` only;
@@ -1035,23 +1063,35 @@ mlir::Operation* lastConcatUse(const LiveScope& scope, hlfir::DeclareOp concatDe
   return last;
 }
 
-/// Copy the concat back to the target right after ``last``, under the conjunction of the scope's guards.
-void emitCopyOut(mlir::OpBuilder& b, const LiveScope& scope, mlir::Operation* last, hlfir::DeclareOp concatDecl,
-                 const Rebind& r, const InnerShape& shape) {
-  mlir::Operation* at = last->getNextNode();
-  mlir::Location const loc = at->getLoc();
-  if (scope.guards.empty()) {
-    emitCopyLoop(b, loc, at, concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false);
+/// Copy the concat back before ``at`` on the paths where the rebind is still live.  Every entry in
+/// ``superseding`` is a later rebind's guard conjunction: its execution revokes this rebind's copy-out.
+void emitCopyOutAt(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* at, hlfir::DeclareOp concatDecl,
+                   const Rebind& r, const InnerShape& shape, llvm::ArrayRef<mlir::Value> guards,
+                   llvm::ArrayRef<const LiveScope*> superseding = {}, bool commonConcatDomain = false) {
+  if (guards.empty() && superseding.empty()) {
+    emitCopyLoop(b, loc, at, concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false,
+                 commonConcatDomain);
     return;
   }
   mlir::OpBuilder::InsertionGuard const g(b);
   b.setInsertionPoint(at);
-  mlir::Value cond;
-  for (auto guard : scope.guards) {
-    mlir::Value v = guard;
-    if (!availableAtEnd(guard, at->getBlock()))
-      v = b.clone(*guard.getDefiningOp())->getResult(mlir::cast<mlir::OpResult>(guard).getResultNumber());
-    cond = cond ? b.create<mlir::arith::AndIOp>(loc, cond, v).getResult() : v;
+  auto materialize = [&](mlir::Value guard) -> mlir::Value {
+    if (availableAtEnd(guard, at->getBlock())) return guard;
+    return b.clone(*guard.getDefiningOp())->getResult(mlir::cast<mlir::OpResult>(guard).getResultNumber());
+  };
+  auto conjunction = [&](llvm::ArrayRef<mlir::Value> terms) {
+    mlir::Value cond;
+    for (auto guard : terms) {
+      mlir::Value const v = materialize(guard);
+      cond = cond ? b.create<mlir::arith::AndIOp>(loc, cond, v).getResult() : v;
+    }
+    return cond;
+  };
+  mlir::Value cond = conjunction(guards);
+  for (const LiveScope* later : superseding) {
+    mlir::Value const yes = b.create<mlir::arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    mlir::Value const notLater = b.create<mlir::arith::XOrIOp>(loc, conjunction(later->guards), yes);
+    cond = cond ? b.create<mlir::arith::AndIOp>(loc, cond, notLater).getResult() : notLater;
   }
   auto ifOp = b.create<fir::IfOp>(loc, cond, /*withElseRegion=*/false);
   mlir::Block& then = ifOp.getThenRegion().front();
@@ -1059,7 +1099,16 @@ void emitCopyOut(mlir::OpBuilder& b, const LiveScope& scope, mlir::Operation* la
     b.setInsertionPointToEnd(&then);
     b.create<fir::ResultOp>(loc);
   }
-  emitCopyLoop(b, loc, then.getTerminator(), concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false);
+  emitCopyLoop(b, loc, then.getTerminator(), concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false,
+               commonConcatDomain);
+}
+
+/// Copy the concat back right after ``last``.
+void emitCopyOut(mlir::OpBuilder& b, const LiveScope& scope, mlir::Operation* last, hlfir::DeclareOp concatDecl,
+                 const Rebind& r, const InnerShape& shape, llvm::ArrayRef<const LiveScope*> superseding = {}) {
+  mlir::Operation* at = last->getNextNode();
+  emitCopyOutAt(b, at->getLoc(), at, concatDecl, r, shape, scope.guards, superseding,
+                /*commonConcatDomain=*/true);
 }
 
 /// Redirect and synchronise the window's accesses to the concat.  Call after the copy-in is emitted and before the
@@ -1257,13 +1306,60 @@ struct LiftAosPointerRecordsPass
     llvm::SmallVector<TargetWindow, 4> windows(rebinds.size());
     for (size_t i = 0; i < rebinds.size(); ++i) {
       auto& r = rebinds[i];
-      auto it = concatByMember.find(r.memberName);
-      if (it == concatByMember.end()) continue;
+      if (concatByMember.find(r.memberName) == concatByMember.end()) continue;
       scopes[i] = liveScope(r, cand.aosDecl->getBlock(), rebindShapes[i]);
       windows[i] = collectTargetWindow(r, *scopes[i]);
-      emitCopyLoop(b, r.store.getLoc(), r.store, it->second.decl, r.outerIdx, r.targetDecl, rebindShapes[i],
+    }
+
+    // Same-slot rebinds share one concat slot.  Remember their structural order
+    // before deleting the stores; a shape without a common ordered scope cannot
+    // be given sound path-sensitive copy-out guards.
+    llvm::SmallVector<llvm::SmallVector<char, 4>, 4> ordered(rebinds.size());
+    for (auto& row : ordered) row.resize(rebinds.size(), false);
+    for (size_t i = 0; i < rebinds.size(); ++i) {
+      if (!scopes[i]) continue;
+      auto* sink = scopes[i]->levels.back().first;
+      for (size_t j = i + 1; j < rebinds.size(); ++j) {
+        if (!scopes[j] || rebinds[i].memberName != rebinds[j].memberName || rebinds[i].outerIdx != rebinds[j].outerIdx)
+          continue;
+        auto* later = sink->findAncestorOpInBlock(*rebinds[j].store);
+        bool const canOrder =
+            scopes[j]->levels.back().first == sink && later && scopes[i]->levels.back().second->isBeforeInBlock(later);
+        if (!canOrder) {
+          rebinds[j].store->emitError("hlfir-lift-aos-pointer-records: cannot order same-slot rebinds of ``" +
+                                      cand.aosDecl.getUniqName().str() + "(" + std::to_string(rebinds[i].outerIdx) +
+                                      ")%" + rebinds[i].memberName + "`` across their guard scopes");
+          return false;
+        }
+        ordered[i][j] = true;
+      }
+    }
+
+    for (size_t j = 0; j < rebinds.size(); ++j) {
+      if (!scopes[j]) continue;
+      auto& r = rebinds[j];
+      auto it = concatByMember.find(r.memberName);
+      // Flush every earlier target still live on this path before its concat
+      // slot is overwritten by the later target's copy-in.
+      for (size_t i = 0; i < j; ++i) {
+        if (!ordered[i][j]) continue;
+        llvm::SmallVector<const LiveScope*, 2> intervening;
+        bool live = true;
+        for (size_t k = i + 1; k < j; ++k) {
+          if (!ordered[i][k] || !ordered[k][j]) continue;
+          if (scopes[k]->guards.empty()) {
+            live = false;
+            break;
+          }
+          intervening.push_back(&*scopes[k]);
+        }
+        if (live)
+          emitCopyOutAt(b, r.store.getLoc(), r.store, it->second.decl, rebinds[i], rebindShapes[i], scopes[i]->guards,
+                        intervening);
+      }
+      emitCopyLoop(b, r.store.getLoc(), r.store, it->second.decl, r.outerIdx, r.targetDecl, rebindShapes[j],
                    /*directionCopyIn=*/true);
-      scopes[i]->levels.front().second = r.store->getPrevNode();
+      scopes[j]->levels.front().second = r.store->getPrevNode();
       r.store.erase();
     }
 
@@ -1291,10 +1387,22 @@ struct LiftAosPointerRecordsPass
       applyTargetWindow(b, r, windows[i], concatByMember.find(r.memberName)->second.decl, rebindShapes[i]);
     }
 
-    for (size_t i = 0; i < rebinds.size(); ++i)
-      if (scopes[i])
+    for (size_t i = 0; i < rebinds.size(); ++i) {
+      if (!scopes[i]) continue;
+      llvm::SmallVector<const LiveScope*, 2> superseding;
+      bool live = true;
+      for (size_t j = i + 1; j < rebinds.size(); ++j) {
+        if (!ordered[i][j]) continue;
+        if (scopes[j]->guards.empty()) {
+          live = false;
+          break;
+        }
+        superseding.push_back(&*scopes[j]);
+      }
+      if (live)
         emitCopyOut(b, *scopes[i], lastUse[i], concatByMember.find(rebinds[i].memberName)->second.decl, rebinds[i],
-                    rebindShapes[i]);
+                    rebindShapes[i], superseding);
+    }
     eraseDeadAosChain(cand);
     return true;
   }

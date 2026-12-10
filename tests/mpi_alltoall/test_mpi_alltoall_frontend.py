@@ -26,7 +26,8 @@ def test_mpi_alltoall_recognised(tmp_path):
 
     # MPI_COMM_WORLD lowers to a synthetic runtime-communicator scalar, so Alltoall must thread
     # it via _comm like the other collectives. Previously it was dropped and Alltoall always ran on MPI_COMM_WORLD.
-    assert set(alltoall[0].in_connectors) == {"_inbuffer", "_comm"}, (
+    # The __mpi_order token is threaded through every comm node too (thread_mpi_token).
+    assert set(alltoall[0].in_connectors) == {"_inbuffer", "_comm", "_mpi_order_in"}, (
         f"Alltoall must thread the user communicator, got {sorted(alltoall[0].in_connectors)!r}"
     )
 

@@ -520,7 +520,14 @@ std::string cmpfPredStr(mlir::arith::CmpFPredicate p) {
 std::string buildExprWithSubscripts(mlir::Value val, int d) {
   if (d > limits::kBuildExprDepth || !val) return "?";
   auto* def = val.getDefiningOp();
-  if (!def) return "?";
+  if (!def) {
+    // Block args (fir.do_loop induction vars, elemental iters) have no
+    // defining op -- resolve via indexStack() like buildExpr/buildIndexExpr
+    // do, so pass-generated guarded copy-out conditions (iv <= own_extent)
+    // render the loop iterator instead of leaking "?".
+    auto r = resolveIndex(val);
+    return r.empty() ? "?" : r;
+  }
   // A reduction op materialised into a scalar by materialiseCondReductions (Reduce lib-node before the branch) renders
   // as the bare scalar, bypassing the inline-unroll reduction table below.
   if (auto it = kCondReductionScalars.find(def); it != kCondReductionScalars.end()) return it->second;
