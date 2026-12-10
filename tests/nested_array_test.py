@@ -63,7 +63,24 @@ end subroutine main
     # to ``program_test`` on the SDFG side (commit 52bf266f7). Dim symbols
     # indices_d0/d1, test_d0/d1 surface as free SDFG kwargs (column-major stride
     # exprs reference them outside any shape-binding context) -- pass explicitly.
-    sdfg(d=d, program_test=test, indices=indices, indices_d0=3, indices_d1=4, test_d0=3, test_d1=4)
+    sdfg(
+        d=d,
+        program_test=test,
+        indices=indices,
+        indices_d0=3,
+        indices_d1=4,
+        test_d0=3,
+        test_d1=4,
+        # Deferred-shape POINTER dummies: lower bounds bind explicitly (1-based here).
+        # Offset/extent symbols keep the pre-rename Fortran name (only the
+        # colliding array itself becomes program_test).
+        offset_indices_d0=np.int64(1),
+        offset_indices_d1=np.int64(1),
+        offset_indices_d2=np.int64(1),
+        offset_test_d0=np.int64(1),
+        offset_test_d1=np.int64(1),
+        offset_test_d2=np.int64(1),
+    )
     assert np.allclose(d, [42, 5.5, 42, 42])
 
 

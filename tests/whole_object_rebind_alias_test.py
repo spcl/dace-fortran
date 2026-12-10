@@ -89,7 +89,8 @@ def test_whole_object_rebind_live_update_hits_source(tmp_path: Path):
     arr = np.asfortranarray(np.arange(1, n + 1, dtype=np.float64))
     out0 = np.zeros(1, dtype=np.float64)
     original = arr.copy()
-    sdfg(g_arr=arr, n=np.int32(n), out0=out0, g_arr_d0=n)
+    # Deferred-shape member: lower bound binds explicitly (1-based here).
+    sdfg(g_arr=arr, n=np.int32(n), out0=out0, g_arr_d0=n, offset_g_arr_d0=np.int64(1))
 
     # The SOURCE member array was updated through the alias (catches lost update).
     np.testing.assert_allclose(arr, original * 2.0 + 1.0, rtol=1e-12, atol=1e-12)
