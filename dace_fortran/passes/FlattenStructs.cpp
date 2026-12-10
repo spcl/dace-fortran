@@ -1033,6 +1033,22 @@ llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp lea
 
     unsigned const nIdx = cur.getIndices().size();
     if (nIdx) {
+      // Number of DIMENSIONS this designate selects.  A triplet subscript
+      // is three operands (lb, ub, step) for ONE dim, so the shape op's
+      // per-dim lower bounds must be compared against the dim count, not
+      // the operand count -- otherwise a section (``a(2:5)``) looks
+      // rank-mismatched and its shape_shift lb is discarded below.
+      unsigned nDims = nIdx;
+      {
+        auto const trips = cur.getIsTriplet();
+        unsigned operands = 0;
+        unsigned dims = 0;
+        for (bool const t : trips) {
+          operands += t ? 3 : 1;
+          ++dims;
+        }
+        if (!trips.empty() && operands == nIdx) nDims = dims;
+      }
       llvm::SmallVector<std::string, 4> lbs;
       // HLFIR puts the lb-bearing shape op in ``component_shape``
       // when the designate selects an array component (the
@@ -1054,14 +1070,14 @@ llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp lea
         }
       } else {
         // fir.shape (extents only) or no shape operand:
-        // Fortran-default lb 1 for every index this step
+        // Fortran-default lb 1 for every dim this step
         // contributes.
-        lbs.assign(nIdx, "1");
+        lbs.assign(nDims, "1");
       }
-      // Defensive: keep the group width == #indices so the
+      // Defensive: keep the group width == #dims so the
       // outer-first flatten stays dim-aligned even if a shape
       // op's rank disagrees (malformed / sliced IR).
-      if (lbs.size() != nIdx) lbs.assign(nIdx, "1");
+      if (lbs.size() != nDims) lbs.assign(nDims, "1");
       groupsRev.push_back(std::move(lbs));
     }
     cur = mlir::dyn_cast_or_null<hlfir::DesignateOp>(cur.getMemref().getDefiningOp());
