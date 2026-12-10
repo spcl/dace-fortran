@@ -17,7 +17,9 @@ subroutine main(d)
 end subroutine main"""
     sdfg = build_sdfg(src, tmp_path, name="main").build()
     a = np.full([4, 5], 42, order="F", dtype=np.float64)
-    sdfg(d=a)
+    # Deferred-shape dummy: lower bounds bind explicitly (allocate(d(4, 5))
+    # is 1-based, so both offsets are 1).
+    sdfg(d=a, offset_d_d0=np.int64(1), offset_d_d1=np.int64(1))
     assert a[0, 0] == 42
     assert a[1, 0] == 5.5
     assert a[2, 0] == 42

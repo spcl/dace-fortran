@@ -1243,30 +1243,61 @@ static std::string traceMpiCountExpr(mlir::Value ref) {
   if (auto* d = ref.getDefiningOp())
     if (auto assoc = mlir::dyn_cast<hlfir::AssociateOp>(d)) val = assoc.getSource();
   if (auto c = traceConstInt(val)) return std::to_string(*c);
-  // Pre-pipeline inline compute (e.g. a ``k*k+1`` actual): render the peeled
-  // expression directly -- it holds the same value the callee receives.
-  // Rejected when unrenderable so no "?" leaks into a subset.
+  auto renderStored = [&](mlir::Value addr) -> std::string {
+    if (mlir::Value const stored = ioStoredValue(addr)) {
+      if (auto c = traceConstInt(stored)) return std::to_string(*c);
+      auto e = buildIndexExpr(stored, 0);
+      if (!e.empty() && e != "?" && e.find('?') == std::string::npos && e.find("assoc_scalar") == std::string::npos)
+        return e;
+    }
+    return std::string{};
+  };
+  // A single store to the operand resolves to the stored value's expression
+  // (uses only bound dummies/constants); this must win over rendering the
+  // operand itself, which would just name a local that may never become an
+  // SDFG symbol. By-ref call args usually arrive wrapped (converts around
+  // the alloca), so peel to the underlying address as well: exact matching
+  // alone misses the store.
+  if (std::string s = renderStored(ref); !s.empty()) return s;
+  {
+    mlir::Value addr = val;
+    for (int i = 0; i < limits::kConvertChainDepth && addr;) {
+      auto* d = addr.getDefiningOp();
+      if (!d) break;
+      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+        addr = cv.getValue();
+        continue;
+      }
+      if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+        addr = ld.getMemref();
+        continue;
+      }
+      break;
+    }
+    if (addr != val)
+      if (std::string s = renderStored(addr); !s.empty()) return s;
+  }
+  // Pre-pipeline inline compute (e.g. a ``k*k+1`` actual) or a bare dummy
+  // load with no visible store: render the value directly. Rejected when
+  // unrenderable so no "?" leaks into a subset.
   {
     std::string const e = buildIndexExpr(val, 0);
     if (!e.empty() && e != "?" && e.find('?') == std::string::npos && e.find("assoc_scalar") == std::string::npos)
       return e;
-  }
-  // Post-pipeline: the by-value temp is a materialised __assoc_scalar_N written once -- render the stored value's
-  // expression.
-  if (mlir::Value const stored = ioStoredValue(ref)) {
-    if (auto c = traceConstInt(stored)) return std::to_string(*c);
-    auto e = buildIndexExpr(stored, 0);
-    if (!e.empty() && e != "?" && e.find("assoc_scalar") == std::string::npos) return e;
   }
   // A folded ``parameter`` count is a ``fir.global constant``.
   if (auto gc = traceGlobalConstInt(ref)) return std::to_string(*gc);
   return std::string{};
 }
 
-/// A runtime MPI count (Waitall's count, an element actual's count): a literal, else the named variable it reads, else
-/// its stored expression. The literal goes first: its by-value temp would otherwise name a compiler temporary.
-/// A result containing ``?`` (unrenderable subexpression, e.g. a call) counts as unrecoverable: callers fail
-/// explicitly on empty rather than leaking ``?`` into a subset.
+/// A runtime MPI count: a literal, else its renderable expression, else the named
+/// variable it reads. The literal goes first: its by-value temp would otherwise
+/// name a compiler temporary. A renderable expression (e.g. ``(n1 * n2)``)
+/// beats a bare name: the name may be a local never registered as an SDFG
+/// symbol (unbound in codegen), while the expression is built from bound
+/// dummies/constants. A result containing ``?`` (unrenderable subexpression,
+/// e.g. a call) counts as unrecoverable: callers fail explicitly on empty
+/// rather than leaking ``?`` into a subset.
 static std::string mpiCountName(mlir::Value ref) {
   auto const failClosed = [](const std::string& s) {
     return s.empty() || s == "?" || s.find('?') != std::string::npos;
@@ -1274,13 +1305,14 @@ static std::string mpiCountName(mlir::Value ref) {
   std::string const expr = traceMpiCountExpr(ref);
   if (!expr.empty() && llvm::all_of(expr, [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
     return expr;
+  if (!failClosed(expr)) return expr;
   std::string const decl = traceToDecl(ref);
   // Compiler temps (f__assoc_scalar_N / __assoc_scalar_N) are not SDFG
   // symbols and must never stand in for the count -- reject them like "?".
   if (!decl.empty() && !llvm::StringRef(decl).starts_with("__") && decl.find("assoc_scalar") == std::string::npos &&
       !failClosed(decl))
     return decl;
-  return failClosed(expr) ? std::string{} : expr;
+  return std::string{};
 }
 
 /// Rank of a whole-array buffer operand's array type, or -1 when not statically

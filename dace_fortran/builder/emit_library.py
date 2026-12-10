@@ -2486,20 +2486,20 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
                     # array before pruning, so the free-value test -- not mere
                     # symbol membership -- is the exact outer<->inner discriminator.
                     #
-                    # Only a genuinely FREE offset (unknown caller bound, now the
-                    # only sub-1 case since literal folding was removed for
-                    # issue #26) forwards its ``_lb`` slot, via the free
-                    # symbol the caller binds to the true lbound.  A
-                    # value-record 1-based leaf (offset folds to constant
-                    # ``1``) is extent-only.  Forwarding a folded literal
-                    # here would reintroduce the silent wrong-bound bug:
-                    # literals prove lbound <= N, never lbound == N.
+                    # Forward the ``_lb`` slot for a free offset (unknown caller
+                    # bound, bound via ``lbound`` at call time) or an
+                    # authoritative non-1 constant (e.g. an in-TU
+                    # ``allocate(arr(-13:7))`` bound). A constant ``1``
+                    # (value-record 1-based leaf, Fortran-default lb) is
+                    # extent-only. Folded literals no longer occur (the
+                    # bridge never folds them since issue #26), so a
+                    # non-1 constant here is always authoritative.
                     for s in shape:
                         off = f"offset_{s}"
                         if off in builder.offset_values:
                             ov = builder.offset_values[off]
-                            if ov is None:
-                                call_args_c.append(f"(int)({off})")
+                            if ov is None or (isinstance(ov, int) and ov != 1):
+                                call_args_c.append(f"(int)({off if ov is None else ov})")
                         call_args_c.append(f"(int)({_sym2c(s)})")
                 call_args_c.append(tok)
             continue
@@ -2621,16 +2621,16 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
             if sig.dynamic_extents_abi and nel == 0 and shape:
                 # One ``int`` per dim for the extent, plus one more ahead of it
                 # for the lower bound whenever the leaf is a genuine dynamic
-                # member -- ``offset_<extent-sym>`` FREE (caller-supplied
-                # true bound) -- and NOT a synthesised 1-based value-record
-                # SoA field (offset folds to constant 1).  Same discriminator
-                # as the body marshal, so the arg count matches the inner
-                # shim's ``<flat>_lb<i>`` / ``<flat>_d<i>`` slot pair.
+                # member: a FREE offset (caller-supplied true bound) or an
+                # authoritative non-1 constant (e.g. in-TU allocation) -- and
+                # NOT a synthesised 1-based value-record SoA field. Same
+                # discriminator as the body marshal, so the arg count matches
+                # the inner shim's ``<flat>_lb<i>`` / ``<flat>_d<i>`` slot pair.
                 for s in shape:
                     off = f"offset_{s}"
                     if off in builder.offset_values:
                         ov = builder.offset_values[off]
-                        if ov is None:
+                        if ov is None or (isinstance(ov, int) and ov != 1):
                             decl_types.append("int")
                     decl_types.append("int")
             decl_types.append(f"{ct}*")
