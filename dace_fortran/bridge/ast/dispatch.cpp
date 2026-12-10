@@ -152,8 +152,10 @@ static void appendSynthAssign(std::vector<ASTNode>& out, mlir::Value result, mli
   out.push_back(std::move(a));
 }
 // 0-based per-dim DaCe subset strings for a section designate (defined in extract_vars.cpp); feeds a
-// section-reduction's VIEW source.
-std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec);
+// section-reduction's VIEW source.  ``sourceOffsets`` (optional) is one offset term per source dim: when
+// given, the subset is rendered relative to the source's 0-based buffer (``(lo)-off:(hi)-off+1``).
+std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
+                                                      llvm::ArrayRef<std::string> sourceOffsets = {});
 // Lowers a fir.call parked in an scf.while BEFORE region; without this the pure-value guard would silently drop it
 // (fir.call carries no MemoryEffectOpInterface). Defined after the call builders + IoState/FftPlanInfo.
 static void dispatchScfWhileCall(fir::CallOp call, std::vector<ASTNode>& out);

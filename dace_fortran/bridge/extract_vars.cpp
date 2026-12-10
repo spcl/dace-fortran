@@ -587,36 +587,26 @@ std::string allocAliasName(const std::string& fortran, unsigned site) {
   return fortran + "_alloc" + std::to_string(site);
 }
 
-static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl, std::vector<ValueSymbol>* valueSyms) {
+/// Render a shape operand's per-dim lower bounds to their string form:
+/// literal integers, value-symbol / traced declare names, or extent
+/// expressions; ``"?"`` when nothing resolves.  A plain ``fir.shape``
+/// carries extents only -- HLFIR guarantees lbs are omitted iff every dim
+/// is the Fortran default 1, so it is authoritative as all-1.  No shape
+/// operand (deferred shape: ALLOCATABLE / POINTER) yields an empty vector,
+/// which proves nothing about the bound.
+static std::vector<std::string> renderShapeLowerBounds(mlir::Value shape, std::vector<ValueSymbol>* valueSyms) {
   std::vector<std::string> lbs;
-
-  // ``hlfir-flatten-structs`` lb_hint: authoritative per-dim lower
-  // bounds for a synthesised flat companion whose declare carries
-  // only a plain ``fir.shape`` (the nested member's real lb lived on
-  // the rewritten-away designate's ``fir.shape_shift``).  Consulted
-  // before the shape operand so the SequenceType fallback can't
-  // default the dims to 1 (E8).
-  if (auto hint = decl->getAttrOfType<mlir::ArrayAttr>(kLbHintAttr)) {
-    for (auto a : hint) lbs.push_back(mlir::cast<mlir::StringAttr>(a).str());
-    return lbs;
-  }
-
-  auto si = classifyShapeOperand(decl.getShape());
+  auto si = classifyShapeOperand(shape);
   if (si.kind == ShapeOperandInfo::None) return lbs;
-
-  // ``fir.shape``: HLFIR guarantees lbs are omitted iff every dim is
-  // the Fortran default 1 -- authoritative, no tracing needed.
   if (si.kind == ShapeOperandInfo::Shape) {
     lbs.assign(si.rank, "1");
     return lbs;
   }
-
-  // ``fir.shape_shift`` (lb,ext pairs) and ``fir.shift`` (lbs only)
-  // both carry the authoritative explicit per-dim lower bounds for
-  // an assumed-shape / pointer dummy declared with explicit local
-  // bounds (``a(10:,20:)``) -- ``si.lbs`` holds them for both forms.
-  // An automatic array's bound read from an element (ICON's ``kstart_dd3d(p_patch%id)``) is frozen at entry like
-  // its extent: its value-symbol, not the bare array name traceToDecl would give.
+  // ``fir.shape_shift`` (lb,ext pairs) and ``fir.shift`` (lbs only) both
+  // carry explicit per-dim lower bounds.  An automatic array's bound read
+  // from an element (ICON's ``kstart_dd3d(p_patch%id)``) is frozen at entry
+  // like its extent: its value-symbol, not the bare array name traceToDecl
+  // would give.
   auto element = elementValueSymbols(valueSyms);
   for (auto lb : si.lbs) {
     if (auto c = traceConstInt(lb)) {
@@ -629,6 +619,21 @@ static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl, std::v
     }
   }
   return lbs;
+}
+
+static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl, std::vector<ValueSymbol>* valueSyms) {
+  // ``hlfir-flatten-structs`` lb_hint: authoritative per-dim lower
+  // bounds for a synthesised flat companion whose declare carries
+  // only a plain ``fir.shape`` (the nested member's real lb lived on
+  // the rewritten-away designate's ``fir.shape_shift``).  Consulted
+  // before the shape operand so the SequenceType fallback can't
+  // default the dims to 1 (E8).
+  if (auto hint = decl->getAttrOfType<mlir::ArrayAttr>(kLbHintAttr)) {
+    std::vector<std::string> lbs;
+    for (auto a : hint) lbs.push_back(mlir::cast<mlir::StringAttr>(a).str());
+    return lbs;
+  }
+  return renderShapeLowerBounds(decl.getShape(), valueSyms);
 }
 
 /// True iff ``dg``'s memref chain bottoms out at ``decl``'s result.
@@ -1937,19 +1942,120 @@ void prepareExtractionState(mlir::ModuleOp module, const std::string& entry_symb
   buildCollisionSet(module, entryScope);
 }
 
+/// Walk a memref chain to its ROOT ``hlfir.declare`` -- the one whose memref
+/// is storage (a block argument, an allocation / global, or no defining op),
+/// so the lower bounds read off it describe the array being indexed rather
+/// than an inlined alias dummy.  Mirrors the root-storage stop of the
+/// bounds-remap trace below; peels the same wrapper ops.
+static hlfir::DeclareOp rootDeclareOf(mlir::Value v) {
+  hlfir::DeclareOp last;
+  for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
+    v = peelBoxReinterpret(v);
+    auto* d = v.getDefiningOp();
+    if (!d) break;
+    if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+      last = dc;
+      mlir::Value const mem = dc.getMemref();
+      bool root = mlir::isa<mlir::BlockArgument>(mem);
+      if (!root) {
+        auto* md = mem.getDefiningOp();
+        root = !md || mlir::isa<fir::AllocaOp, fir::AllocMemOp, fir::AddrOfOp, fir::ZeroOp>(md);
+      }
+      if (root) return dc;
+      v = mem;
+      continue;
+    }
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
+      v = dg.getMemref();
+      continue;
+    }
+    if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+      v = ld.getMemref();
+      continue;
+    }
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+      v = cv.getValue();
+      continue;
+    }
+    if (auto eb = mlir::dyn_cast<fir::EmboxOp>(d)) {
+      v = eb.getMemref();
+      continue;
+    }
+    if (auto rb = mlir::dyn_cast<fir::ReboxOp>(d)) {
+      v = rb.getBox();
+      continue;
+    }
+    if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
+      v = ba.getVal();
+      continue;
+    }
+    break;
+  }
+  return last;
+}
+
+/// Number of source DIMS a designate selects (a triplet subscript is one dim,
+/// though it carries three operands).
+static size_t designateDimCount(hlfir::DesignateOp dg) {
+  auto const trips = dg.getIsTriplet();
+  return trips.empty() ? dg.getIndices().size() : static_cast<size_t>(trips.size());
+}
+
+/// Per-source-dim offset terms (``offset_<src>_d<i>``, or "" when the bound is
+/// proved to be the Fortran default 1) for the array ``sec`` ultimately
+/// indexes into, as the uniform ``index - offset`` form every memlet uses.
+///
+/// Bounds come from the designate's own component shape when it selects a
+/// struct member (HLFIR carries the member's shape_shift / shift there --
+/// ``tobj%a(2:5)`` -> lb -3), else from the ROOT declare's resolved bounds
+/// (``hlfir-flatten-structs`` lb_hint, shape_shift / shift, plain shape, or
+/// empty for a deferred shape).  An empty result for a dim proves nothing --
+/// a deferred-shape source is bounded by the caller's ALLOCATE -- so that dim
+/// keeps its offset symbol referenced; a constant offset still specializes
+/// away, a free one stays bindable (spcl/dace-fortran#26).
+///
+/// ``rank`` entries are returned (one per source dim of the section).
+/// ``leadingDims`` shifts the source index for an AoS component, whose flat
+/// companion carries the record dims ahead of the member dims.
+static std::vector<std::string> sourceOffsetTerms(hlfir::DesignateOp sec, std::vector<ValueSymbol>* valueSymbols,
+                                                  size_t rank, size_t leadingDims = 0) {
+  std::vector<std::string> out;
+  std::string const srcName = traceToDecl(sec.getMemref());
+  if (srcName.empty()) return out;
+  auto const memberLbs = renderShapeLowerBounds(sec.getComponentShape(), valueSymbols);
+  hlfir::DeclareOp const srcDecl = rootDeclareOf(sec.getMemref());
+  auto const rootLbs = srcDecl ? resolveLowerBounds(srcDecl, valueSymbols) : std::vector<std::string>{};
+  for (size_t d = 0; d < rank; ++d) {
+    std::string lb;
+    if (d < memberLbs.size())
+      lb = memberLbs[d];
+    else if (leadingDims + d < rootLbs.size())
+      lb = rootLbs[leadingDims + d];
+    if (lb == "1") {
+      out.emplace_back();
+      continue;
+    }
+    out.push_back("offset_" + srcName + "_d" + std::to_string(leadingDims + d));
+  }
+  return out;
+}
+
 // Render an ``hlfir.designate`` section's per-dim subset as 0-based DaCe
 // subset strings: ``"lo-1:hi"`` (or ``"lo-1:hi:stride"`` when stride != 1)
 // for a triplet dim, ``"k-1"`` for a scalar-selected dim.  Literal lower
 // bounds fold to a literal ``lo-1``; symbolic ones render ``"(lo)-1"`` so
 // the OFFSET stays expressible (e.g. ``"(c0)-1:c1"`` for ``a(:, c0:c1)``).
-// Returns an empty vector when any bound can't be rendered (the caller
-// falls back to a whole-array link).  Mirrors the inline renderer in the
-// view_alias detection below; surfaced here so the bounds-remap-view rebox
-// trace can carry the source section into the original->view linking
-// memlet (``access.py``).  Uses only file-scope trace helpers
-// (``traceConstInt`` / ``traceExtentExpr`` / ``traceToDecl``).
+// ``sourceOffsets`` (one entry per source dim, empty for lb 1) makes the
+// same render offset-aware: ``"(lo)-off:(hi)-off+1"`` / ``"(k)-off"``, the
+// source's 0-based buffer form.  Returns an empty vector when any bound
+// can't be rendered (the caller falls back to a whole-array link).  Mirrors
+// the inline renderer in the view_alias detection below; surfaced here so
+// the bounds-remap-view rebox trace can carry the source section into the
+// original->view linking memlet (``access.py``).  Uses only file-scope
+// trace helpers (``traceConstInt`` / ``traceExtentExpr`` / ``traceToDecl``).
 // NOLINTNEXTLINE(misc-use-internal-linkage): used cross-TU (forward-declared + called in dispatch.cpp).
-std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec) {
+std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
+                                                      llvm::ArrayRef<std::string> sourceOffsets) {
   auto triplets = sec.getIsTriplet();
   auto secIdx = sec.getIndices();
   std::vector<std::string> subset;
@@ -1994,7 +2100,11 @@ std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec) {
     }
   }
   unsigned cursor = 0;
+  unsigned dim = 0;         // source dim index (triplet or scalar)
   unsigned tripCursor = 0;  // index into shapeExtents (triplet dims only)
+  auto offsetAt = [&](unsigned d) -> std::string {
+    return d < sourceOffsets.size() ? sourceOffsets[d] : std::string();
+  };
   for (bool const triplet : triplets) {
     if (triplet && cursor + 2 < secIdx.size()) {
       std::string const lo = renderBound(secIdx[cursor]);
@@ -2016,20 +2126,33 @@ std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec) {
         subset.push_back(ext.empty() ? std::string(":") : ("0:" + ext));
         cursor += 3;
         ++tripCursor;
+        ++dim;
         continue;
       }
-      std::string s = loC ? std::to_string(*loC - 1) : ("(" + lo + ")-1");
-      s += ":" + hi;
+      std::string const off = offsetAt(dim);
+      std::string s;
+      if (!off.empty()) {
+        s = "(" + lo + ")-" + off + ":(" + hi + ")-" + off + "+1";
+      } else {
+        s = loC ? std::to_string(*loC - 1) : ("(" + lo + ")-1");
+        s += ":" + hi;
+      }
       if (!st.empty() && st != "1" && (!stC || *stC != 1)) s += ":" + st;
       subset.push_back(std::move(s));
       cursor += 3;
       ++tripCursor;
+      ++dim;
     } else if (!triplet && cursor < secIdx.size()) {
       auto kC = traceConstInt(secIdx[cursor]);
       std::string const k = renderBound(secIdx[cursor]);
       if (k.empty()) return {};
-      subset.push_back(kC ? std::to_string(*kC - 1) : ("(" + k + ")-1"));
+      std::string const off = offsetAt(dim);
+      if (!off.empty())
+        subset.push_back("(" + k + ")-" + off);
+      else
+        subset.push_back(kC ? std::to_string(*kC - 1) : ("(" + k + ")-1"));
       cursor += 1;
+      ++dim;
     } else {
       return {};
     }
@@ -3269,13 +3392,14 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               for (auto it = levels.rbegin(); it != levels.rend(); ++it)
                 for (auto& s : *it) aosElemIdx.push_back(s);
             }
-            // Lower bound of source dim ``d`` as the offset symbol a memlet subtracts, empty for the default 1.
-            auto const sourceLbs = sec.getMemref().getDefiningOp<hlfir::DeclareOp>()
-                                       ? declareLowerBounds(sec.getMemref().getDefiningOp<hlfir::DeclareOp>())
-                                       : std::vector<std::optional<int64_t>>{};
+            // Offset of source dim ``d`` in the uniform ``index - offset``
+            // form every memlet uses (``access.py::build_memlet_index``),
+            // from the SOURCE array's real / free bounds (see
+            // sourceOffsetTerms).  AoS-component flattening prepends the
+            // record dims, hence the leading-dim shift.
+            auto const srcOffsets = sourceOffsetTerms(sec, value_symbols, triplets.size(), aosElemIdx.size());
             auto sourceOffset = [&](size_t d) -> std::string {
-              if (d >= sourceLbs.size() || sourceLbs[d] == 1) return {};
-              return "offset_" + srcName + "_d" + std::to_string(d);
+              return d < srcOffsets.size() ? srcOffsets[d] : std::string();
             };
             for (bool const triplet : triplets) {
               if (triplet && cursor + 2 < secIdx.size()) {
@@ -3921,7 +4045,9 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               // has no designate on its memref, so this stays empty and
               // access.py falls back to the whole-array (strides-encoded)
               // link.
-              if (v.bounds_remap_source_subset.empty()) v.bounds_remap_source_subset = renderDesignateSubsetStrings(dg);
+              if (v.bounds_remap_source_subset.empty())
+                v.bounds_remap_source_subset =
+                    renderDesignateSubsetStrings(dg, sourceOffsetTerms(dg, value_symbols, designateDimCount(dg)));
               parent = dg.getMemref();
               continue;
             }
@@ -4048,7 +4174,9 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               // column OFFSET -- rather than all of the parent (a
               // constant-offset read works by luck at offset 0; a
               // variable ``c0`` does not).
-              if (v.bounds_remap_source_subset.empty()) v.bounds_remap_source_subset = renderDesignateSubsetStrings(dg);
+              if (v.bounds_remap_source_subset.empty())
+                v.bounds_remap_source_subset =
+                    renderDesignateSubsetStrings(dg, sourceOffsetTerms(dg, value_symbols, designateDimCount(dg)));
               parent = dg.getMemref();
               continue;
             }
