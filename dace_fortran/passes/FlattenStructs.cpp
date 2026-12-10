@@ -1101,7 +1101,16 @@ llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp lea
       auto fillFrom = [&](mlir::OperandRange ops, size_t stride) {
         for (size_t k = 0; k < outer.size() && k * stride < ops.size(); ++k) {
           if (outer[k] != "1") continue;
-          if (auto c = traceConstInt(ops[k * stride])) outer[k] = std::to_string(*c);
+          mlir::Value const lb = ops[k * stride];
+          if (auto c = traceConstInt(lb)) {
+            outer[k] = std::to_string(*c);
+            continue;
+          }
+          // Symbolic record lb (``arr(n:m)``): keep it as the traced name so
+          // descriptors can alias the offset to it; "?" if nothing resolves.
+          std::string s = traceToDecl(lb);
+          if (s.empty()) s = traceExtentExpr(lb);
+          if (!s.empty()) outer[k] = s;
         }
       };
       if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(rootDecl.getShape().getDefiningOp()))
@@ -1613,6 +1622,42 @@ void appendDesignateSubscripts(hlfir::DesignateOp dg, llvm::SmallVectorImpl<mlir
   }
 }
 
+/// Merge a member designate's component-shape lower bounds into its flat
+/// companion declare's ``lb_hint``, starting at source dim ``at``.
+///
+/// The record dims' hint is stamped when the companion is created; a member's
+/// real lower bound lives only on this designate's component shape
+/// (``tobj(0)%k(2)`` with ``k(-3:5)`` -> -3).  Without it the member dim falls
+/// back to 1 and the memlet reads ``k(2)`` as ``[.., -4]``.
+void mergeMemberLowerBounds(hlfir::DeclareOp flatDecl, hlfir::DesignateOp memberDg, size_t at) {
+  if (!flatDecl) return;
+  auto const si = classifyShapeOperand(memberDg.getComponentShape());
+  if (si.kind == ShapeOperandInfo::None) return;
+  std::vector<std::string> memberLbs;
+  if (si.kind == ShapeOperandInfo::Shape) {
+    memberLbs.assign(si.rank, "1");
+  } else {
+    for (auto lbv : si.lbs) {
+      if (auto c = traceConstInt(lbv)) {
+        memberLbs.push_back(std::to_string(*c));
+        continue;
+      }
+      std::string s = traceToDecl(lbv);
+      if (s.empty()) s = traceExtentExpr(lbv);
+      memberLbs.push_back(s.empty() ? std::string("?") : s);
+    }
+  }
+  if (llvm::all_of(memberLbs, [](const std::string& s) { return s == "1"; })) return;
+  std::vector<std::string> lbs;
+  if (auto hint = flatDecl->getAttrOfType<mlir::ArrayAttr>(hlfir_bridge::kLbHintAttr))
+    for (auto a : hint) lbs.push_back(mlir::cast<mlir::StringAttr>(a).str());
+  if (lbs.size() < at + memberLbs.size()) lbs.resize(at + memberLbs.size(), "1");
+  for (size_t k = 0; k < memberLbs.size(); ++k) lbs[at + k] = memberLbs[k];
+  llvm::SmallVector<mlir::Attribute, 4> hint;
+  for (auto& s : lbs) hint.push_back(mlir::StringAttr::get(flatDecl->getContext(), s));
+  flatDecl->setAttr(hlfir_bridge::kLbHintAttr, mlir::ArrayAttr::get(flatDecl->getContext(), hint));
+}
+
 void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>& memberBase,
                       const llvm::StringSet<>& concatMembers = {}) {
   // The hlfir.designate op prints the component as ``{"name"}`` but stores
@@ -1650,6 +1695,8 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
         }
       if (!parentHasComponent && !parentDg.getIndices().empty()) {
         mlir::OpBuilder rb(dg);
+        auto const parentTrips = parentDg.getIsTriplet();
+        size_t const parentDims = parentTrips.empty() ? parentDg.getIndices().size() : parentTrips.size();
         if (!dg.getIndices().empty()) {
           // Merge the parent outer access with this member access into one
           // flat designate.  Element parent (``A(i)%w(j, k)`` -> ``A_w(i, j,
@@ -1683,6 +1730,7 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
             newOp = rb.create<hlfir::DesignateOp>(dg.getLoc(), dg.getResult().getType(), newBase,
                                                   mlir::ValueRange{mergedIndices});
           }
+          mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, parentDims);
           dg.getResult().replaceAllUsesWith(newOp.getResult());
           dg.erase();
           if (parentDg.getResult().use_empty()) parentDg.erase();
@@ -1735,6 +1783,7 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
                                                    /*shape=*/dg.getShape(),
                                                    /*typeparams=*/mlir::ValueRange{},
                                                    /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
+        mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, parentDims);
         dg.getResult().replaceAllUsesWith(newOp.getResult());
         dg.erase();
         if (parentDg.getResult().use_empty()) parentDg.erase();
@@ -1805,12 +1854,14 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
           newOp = rb.create<hlfir::DesignateOp>(dg.getLoc(), dg.getResult().getType(), newBase,
                                                 mlir::ValueRange{mergedIndices});
         }
+        mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, parentDims);
         dg.getResult().replaceAllUsesWith(newOp.getResult());
         dg.erase();
         if (parentDg.getResult().use_empty()) parentDg.erase();
         return;
       }
     }
+    mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, 0);
     dg.getResult().replaceAllUsesWith(newBase);
     dg.erase();
     return;
@@ -1821,6 +1872,7 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
   clone->setOperand(0, newBase);
   clone->removeAttr("component");
   clone->removeAttr("component_name");
+  mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, 0);
   dg.getResult().replaceAllUsesWith(clone->getResult(0));
   dg.erase();
 }
@@ -4281,17 +4333,29 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // default the record dims to 1 -- which shifts every record index by
     // ``lbound-1`` (and makes a section slab start below 0).  Member dims
     // are appended by the chain walkers.
+    // Render one lower-bound operand: literal, else the traced scalar name /
+    // extent expression, else "?" (an unknown bound stays free and bindable
+    // -- it is never defaulted to 1).
+    auto renderLb = [](mlir::Value v) -> std::string {
+      if (auto c = traceConstInt(v)) return std::to_string(*c);
+      std::string s = traceToDecl(v);
+      if (s.empty()) s = traceExtentExpr(v);
+      return s.empty() ? std::string("?") : s;
+    };
     auto stampOuterLowerBounds = [&](hlfir::DeclareOp flatDecl) {
-      std::vector<std::string> lbs(outerShape.size(), "1");
+      std::vector<std::string> lbs;
       auto* sdef = argDecl.getShape() ? argDecl.getShape().getDefiningOp() : nullptr;
       if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(sdef)) {
         auto ops = ss->getOperands();
-        for (size_t k = 0; k < lbs.size() && 2 * k < ops.size(); ++k)
-          if (auto c = traceConstInt(ops[2 * k])) lbs[k] = std::to_string(*c);
+        for (size_t k = 0; k < outerShape.size() && 2 * k < ops.size(); ++k) lbs.push_back(renderLb(ops[2 * k]));
       } else if (auto sf = mlir::dyn_cast_or_null<fir::ShiftOp>(sdef)) {
         auto ops = sf->getOperands();
-        for (size_t k = 0; k < lbs.size() && k < ops.size(); ++k)
-          if (auto c = traceConstInt(ops[k])) lbs[k] = std::to_string(*c);
+        for (size_t k = 0; k < outerShape.size() && k < ops.size(); ++k) lbs.push_back(renderLb(ops[k]));
+      } else {
+        // No shape operand: a deferred ALLOCATABLE / POINTER record box whose
+        // lbound lives in the runtime descriptor.  Keep the dims FREE so the
+        // caller can bind them.
+        lbs.assign(outerShape.size(), "?");
       }
       if (llvm::all_of(lbs, [](const std::string& s) { return s == "1"; })) return;
       llvm::SmallVector<mlir::Attribute, 4> hint;

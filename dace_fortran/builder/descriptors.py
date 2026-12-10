@@ -1013,10 +1013,10 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 # (``a(:, c0:c1)``) is carried by the original->view linking
                 # memlet's source subset (see
                 # ``VarInfo.bounds_remap_source_subset`` / access.py), NOT
-                # here.  An unknown bound keeps the old constant 1.
+                # here.  An unknown bound stays FREE: never bake 1, which
+                # would silently misindex a non-default remap lb.
                 lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
-                offset = _offset_value(lb)
-                builder.offset_values[sym_name] = 1 if offset is None else offset
+                builder.offset_values[sym_name] = _offset_value(lb)
                 record_offset_default(builder, sym_name, lb)
                 continue
             lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"

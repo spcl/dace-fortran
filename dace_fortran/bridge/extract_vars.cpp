@@ -3055,6 +3055,31 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         // genuine-dynamic-member split ``bind_c_shim`` makes via
         // ``_is_value_record``.
         v.lower_bounds.assign(v.rank, "1");
+        // EXCEPT a deferred record (ALLOCATABLE / POINTER box, ``heap`` /
+        // ``ptr`` in the companion's type): its record lbound lives only in
+        // the caller's descriptor.  Leave the leading runtime record dims
+        // FREE and bindable -- never bake 1 -- like any deferred dummy.
+        bool deferredRecord = false;
+        for (mlir::Type ty = op.getResult(0).getType(); ty;) {
+          if (mlir::isa<fir::HeapType, fir::PointerType>(ty)) {
+            deferredRecord = true;
+            break;
+          }
+          if (auto r = mlir::dyn_cast<fir::ReferenceType>(ty)) {
+            ty = r.getEleTy();
+          } else if (auto b = mlir::dyn_cast<fir::BaseBoxType>(ty)) {
+            ty = b.getEleTy();
+          } else {
+            break;
+          }
+        }
+        if (deferredRecord)
+          for (int d = 0; d < v.rank; ++d) {
+            if (d >= static_cast<int>(v.shape_symbols.size()) ||
+                v.shape_symbols[d] != v.fortran_name + "_d" + std::to_string(d))
+              break;  // static member dim: lb 1 stays exact
+            v.lower_bounds[d] = "?";
+          }
       } else {
         // A genuine deferred-shape ALLOCATABLE/POINTER dummy's bounds are set by
         // the caller's ALLOCATE / pointer association -- invisible here -- so a
@@ -4006,13 +4031,13 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
             {
               std::vector<std::string> remapLbs;
               for (size_t i = 0; i < pairs.size(); i += 2) {
-                std::string const e = renderExt(pairs[i]);
+                std::string e = renderExt(pairs[i]);
+                // Trace a computed lb (``lo+1``) like an extent expression;
+                // leaving it "?" would let the consumer bake 1.
+                if (e.empty()) e = traceExtentExpr(pairs[i]);
                 remapLbs.push_back(e.empty() ? std::string("?") : e);
               }
-              // All-1 keeps the old free/default path (a whole-array
-              // rebind then inherits the source's offset in descriptors).
-              if (llvm::any_of(remapLbs, [](const std::string& s) { return s != "1"; }))
-                v.lower_bounds = std::move(remapLbs);
+              if (!remapLbs.empty()) v.lower_bounds = std::move(remapLbs);
             }
           }
           // Walk the embox's memref back to the parent declare.
@@ -4133,18 +4158,24 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               if (pairs.size() > 2 && pairs.size() / 2 == static_cast<size_t>(v.rank)) {
                 std::vector<std::string> perDim;
                 std::string total;
-                for (size_t i = 1; i < pairs.size(); i += 2) {
-                  std::string const e = renderExtent(pairs[i]);
+                bool totalOk = true;
+                size_t dimI = 0;
+                for (size_t i = 1; i < pairs.size(); i += 2, ++dimI) {
+                  std::string e = renderExtent(pairs[i]);
                   if (e.empty()) {
-                    perDim.clear();
-                    total.clear();
-                    break;
+                    // Keep the dim, but as the conventional free extent
+                    // symbol -- a later dim whose extent IS known must not be
+                    // thrown away with it.
+                    e = v.fortran_name + "_d" + std::to_string(dimI);
+                    totalOk = false;
+                    perDim.push_back(e);
+                    continue;
                   }
                   perDim.push_back(e);
                   total = total.empty() ? e : total + "*" + e;
                 }
                 if (!perDim.empty()) {
-                  v.bounds_remap_total_extent = total;
+                  if (totalOk) v.bounds_remap_total_extent = total;
                   v.shape_symbols = std::move(perDim);
                 }
               }
@@ -4155,13 +4186,14 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               {
                 std::vector<std::string> remapLbs;
                 for (size_t i = 0; i < pairs.size(); i += 2) {
-                  std::string const e = renderExtent(pairs[i]);
+                  std::string e = renderExtent(pairs[i]);
+                  // Trace a computed lb (``lo+1``) like an extent
+                  // expression; leaving it "?" would let the consumer
+                  // bake 1.
+                  if (e.empty()) e = traceExtentExpr(pairs[i]);
                   remapLbs.push_back(e.empty() ? std::string("?") : e);
                 }
-                // All-1 keeps the old free/default path (a whole-array
-                // rebind then inherits the source's offset in descriptors).
-                if (llvm::any_of(remapLbs, [](const std::string& s) { return s != "1"; }))
-                  v.lower_bounds = std::move(remapLbs);
+                if (!remapLbs.empty()) v.lower_bounds = std::move(remapLbs);
               }
             }
           }
