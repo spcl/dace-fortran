@@ -39,6 +39,16 @@ class SignatureDriftError(RuntimeError):
     a ``FrozenSignature`` attached to it."""
 
 
+#: DaCe reserves this prefix: frame code defines such a symbol (``__dace_num_threads``), and ``SDFG.arglist`` leaves it
+#: out of the entry point, so a binding never passes one.
+RESERVED_PREFIX = "__dace"
+
+
+def abi_free_symbols(sdfg: SDFG) -> set[str]:
+    """``sdfg``'s free symbols the entry point takes: every one but those DaCe reserves."""
+    return {str(s) for s in sdfg.free_symbols if not str(s).startswith(RESERVED_PREFIX)}
+
+
 class ModuleOrigin(NamedTuple):
     """The module and entity a module-global SDFG name reads."""
 
@@ -223,7 +233,7 @@ class FrozenSignature:
         may canonicalise; codegen catches concrete mismatches later.
         """
         live_arglist = sdfg.arglist()
-        live_fs = {str(s) for s in sdfg.free_symbols}
+        live_fs = abi_free_symbols(sdfg)
         snap_fs = set(self.free_symbols)
 
         # arglist() folds free symbols into the arg list; the snapshot
@@ -354,7 +364,7 @@ def refreeze(sdfg: SDFG) -> FrozenSignature:
             f"refreeze: SDFG {sdfg.name!r} carries no _frozen_signature; it must come from SDFGBuilder.build()"
         )
     live_arglist = sdfg.arglist()
-    live_fs = {str(s) for s in sdfg.free_symbols}
+    live_fs = abi_free_symbols(sdfg)
     snap_fs = set(frozen.free_symbols)
 
     # Scalars an optimization promoted to symbols (canonicalization turns read-only scalars into symbols).
