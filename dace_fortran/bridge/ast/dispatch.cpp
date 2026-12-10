@@ -1234,54 +1234,140 @@ static std::optional<int64_t> traceGlobalConstInt(mlir::Value v) {
   return std::nullopt;
 }
 
-/// Resolves a by-reference scalar MPI count operand to its integer expression: a folded/computed value is a
-/// single-store __assoc_scalar_N (recover the stored value), a folded parameter is a fir.global constant. Empty when
-/// unrecoverable -> emitter falls back to the whole array.
+/// Canonical storage address of a scalar operand: peel associate/convert/load/declare shims to the underlying
+/// storage (usually the fir.alloca). A call operand and its store's memref often spell the same variable
+/// differently (declare result vs raw alloca), so exact matching alone misses the store.
+static mlir::Value peelToStorage(mlir::Value v) {
+  for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
+    auto* d = v.getDefiningOp();
+    if (!d) break;
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+      v = cv.getValue();
+      continue;
+    }
+    if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+      v = ld.getMemref();
+      continue;
+    }
+    if (auto hd = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+      v = hd.getMemref();
+      continue;
+    }
+    if (auto fd = mlir::dyn_cast<fir::DeclareOp>(d)) {
+      v = fd.getMemref();
+      continue;
+    }
+    break;
+  }
+  return v;
+}
+
+/// True when v names a non-dummy local (alloca-backed declare): its bare name never becomes an SDFG symbol, so
+/// rendering it into a subset or count leaks an unbound name into codegen (e2e ``sync_cnt was not declared``).
+/// Dummies (dummyScope / block arguments) and computed values (arithmetic, box_dims, ...) render fine.
+static bool isUnboundLocal(mlir::Value v) {
+  mlir::Value a = v;
+  for (int i = 0; i < limits::kConvertChainDepth && a;) {
+    auto* d = a.getDefiningOp();
+    if (!d) return false;  // Block argument: a dummy. Bound.
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+      a = cv.getValue();
+      continue;
+    }
+    if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+      a = ld.getMemref();
+      continue;
+    }
+    if (auto hd = mlir::dyn_cast<hlfir::DeclareOp>(d)) return !hd.getDummyScope();
+    if (auto fd = mlir::dyn_cast<fir::DeclareOp>(d)) {
+      (void)fd;
+      return true;  // fir-declared storage is a local here (dummies arrive as hlfir declares or block args).
+    }
+    return false;  // Computed value: renders from its operands.
+  }
+  return false;
+}
+
+/// The single value written to a local's storage, or null unless exactly one write. Covers fir.store and
+/// hlfir.assign (HLFIR assignments never materialise as fir.store), matching across the declare/alloca spellings
+/// of the same variable. Multiple writes (loop-variant, conditional) are ambiguous -> null (fail closed).
+static mlir::Value singleLocalStore(mlir::Value addr) {
+  if (!addr) return {};
+  std::vector<mlir::Value> forms;
+  auto addForm = [&](mlir::Value f) {
+    if (f && llvm::none_of(forms, [&](mlir::Value g) { return g == f; })) forms.push_back(f);
+  };
+  addForm(addr);
+  if (auto* d = addr.getDefiningOp()) {
+    if (auto hd = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+      addForm(hd.getMemref());
+      for (mlir::Value r : hd->getResults()) addForm(r);
+    } else if (auto fd = mlir::dyn_cast<fir::DeclareOp>(d)) {
+      addForm(fd.getMemref());
+      for (mlir::Value r : fd->getResults()) addForm(r);
+    }
+  }
+  for (auto* u : addr.getUsers()) {
+    if (auto hd = mlir::dyn_cast<hlfir::DeclareOp>(u))
+      for (mlir::Value r : hd->getResults()) addForm(r);
+    else if (auto fd = mlir::dyn_cast<fir::DeclareOp>(u))
+      for (mlir::Value r : fd->getResults()) addForm(r);
+  }
+  mlir::Operation* seenWrite = nullptr;
+  mlir::Value stored;
+  for (mlir::Value f : forms)
+    for (auto* u : f.getUsers()) {
+      mlir::Value val;
+      if (auto st = mlir::dyn_cast<fir::StoreOp>(u)) {
+        if (st.getMemref() != f) continue;
+        val = st.getValue();
+      } else if (auto as = mlir::dyn_cast<hlfir::AssignOp>(u)) {
+        if (as.getLhs() != f) continue;
+        val = as.getRhs();
+      } else {
+        continue;
+      }
+      if (seenWrite && seenWrite != u) return {};  // Ambiguous: more than one write.
+      seenWrite = u;
+      stored = val;
+    }
+  return stored;
+}
+
+/// Resolves a by-reference scalar MPI count operand to its integer expression: a single-store local resolves
+/// through its store chain to the bound root it stands for (``sync_cnt`` -> ``sync_n1`` -> ``SIZE`` extent), a
+/// folded/computed value renders directly, a folded parameter is a fir.global constant. Empty when unrecoverable
+/// (multi-store local, unrenderable subexpression) -> callers fall back to the whole array or fail explicitly.
+/// A bare non-dummy local name is NEVER returned: it would be unbound in codegen.
 static std::string traceMpiCountExpr(mlir::Value ref) {
   mlir::Value val = ref;
   // Pre-pipeline: an ``hlfir.associate %v`` by-value temp -> its source value.
   if (auto* d = ref.getDefiningOp())
     if (auto assoc = mlir::dyn_cast<hlfir::AssociateOp>(d)) val = assoc.getSource();
   if (auto c = traceConstInt(val)) return std::to_string(*c);
-  auto renderStored = [&](mlir::Value addr) -> std::string {
-    if (mlir::Value const stored = ioStoredValue(addr)) {
-      if (auto c = traceConstInt(stored)) return std::to_string(*c);
-      auto e = buildIndexExpr(stored, 0);
-      if (!e.empty() && e != "?" && e.find('?') == std::string::npos && e.find("assoc_scalar") == std::string::npos)
-        return e;
-    }
-    return std::string{};
-  };
-  // A single store to the operand resolves to the stored value's expression
-  // (uses only bound dummies/constants); this must win over rendering the
-  // operand itself, which would just name a local that may never become an
-  // SDFG symbol. By-ref call args usually arrive wrapped (converts around
-  // the alloca), so peel to the underlying address as well: exact matching
-  // alone misses the store.
-  if (std::string s = renderStored(ref); !s.empty()) return s;
-  {
-    mlir::Value addr = val;
-    for (int i = 0; i < limits::kConvertChainDepth && addr;) {
-      auto* d = addr.getDefiningOp();
-      if (!d) break;
-      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-        addr = cv.getValue();
-        continue;
+  // A bare non-dummy local (``sync_cnt``) never becomes an SDFG symbol: walk its single-store chain to the bound
+  // root. Each hop must be exactly one fir.store/hlfir.assign; otherwise fail closed.
+  mlir::Value root = val;
+  if (isUnboundLocal(val)) {
+    root = {};
+    mlir::Value cur = val;
+    for (int hop = 0; hop < 8 && cur; ++hop) {
+      mlir::Value stored = singleLocalStore(peelToStorage(cur));
+      if (!stored) break;
+      if (auto* d = stored.getDefiningOp())
+        if (auto assoc = mlir::dyn_cast<hlfir::AssociateOp>(d)) stored = assoc.getSource();
+      if (!isUnboundLocal(stored)) {
+        root = stored;
+        break;
       }
-      if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
-        addr = ld.getMemref();
-        continue;
-      }
-      break;
+      cur = stored;
     }
-    if (addr != val)
-      if (std::string s = renderStored(addr); !s.empty()) return s;
+    if (!root) return std::string{};
   }
-  // Pre-pipeline inline compute (e.g. a ``k*k+1`` actual) or a bare dummy
-  // load with no visible store: render the value directly. Rejected when
+  // Pre-pipeline inline compute (e.g. a ``k*k+1`` actual) or a bare dummy load: render directly. Rejected when
   // unrenderable so no "?" leaks into a subset.
   {
-    std::string const e = buildIndexExpr(val, 0);
+    std::string const e = buildIndexExpr(root, 0);
     if (!e.empty() && e != "?" && e.find('?') == std::string::npos && e.find("assoc_scalar") == std::string::npos)
       return e;
   }
