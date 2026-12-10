@@ -668,9 +668,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         # view dim spans the whole source dim, so take the source's extent.
         if v.role == "view_alias" and ":" in syms and v.view_source in builder.arrays:
             src_syms = builder.arrays[v.view_source].shape_symbols
-            src_dims = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
+            source_dim_indices = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
             src_ext = [f"{v.view_source}_d{i}" if s == "?" else s for i, s in enumerate(src_syms)]
-            syms = [src_ext[src_dims[d]] if s == ":" else s for d, s in enumerate(syms)]
+            syms = [src_ext[source_dim_indices[d]] if s == ":" else s for d, s in enumerate(syms)]
         for dim, s in enumerate(syms):
             if s == "?":
                 syms[dim] = f"{v.fortran_name}_d{dim}"

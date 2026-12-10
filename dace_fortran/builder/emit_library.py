@@ -16,8 +16,9 @@ from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
-import dace.symbolic
+import dace
 from dace import InterstateEdge, Memlet, dtypes
+from dace.sdfg.nodes import full_class_path
 
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.records import NodeLike, SyntheticNode
@@ -25,6 +26,7 @@ from dace_fortran.dace_types import input_connector, output_connector
 from dace_fortran.external import C_TYPES, Arg, ArgKind, CAbi, Intent
 
 if TYPE_CHECKING:
+    from dace import SDFG
     from dace.sdfg.nodes import AccessNode, LibraryNode, Node
     from dace.sdfg.state import ControlFlowRegion, SDFGState
 
@@ -604,7 +606,6 @@ MPI_TOKEN = "__mpi_order"
 def thread_mpi_token(sdfg: SDFG, state: SDFGState) -> None:
     """Route ``MPI_TOKEN`` through the comm library nodes of ``state`` in dataflow order, on extra connectors the
     comm expansions ignore (they only order the node).  Pointer connectors: no value is read or copied."""
-    import dace
     from dace.libraries.comm.nodes.node import CommNode
     from dace.sdfg.utils import dfs_topological_sort
 
@@ -617,7 +618,7 @@ def thread_mpi_token(sdfg: SDFG, state: SDFGState) -> None:
     else:
         # The first link has no writer before it: seed it so no read of the token is uninitialised.
         sdfg.add_array(MPI_TOKEN, [1], dace.int32, transient=True)
-        seed = state.add_tasklet("_mpi_order_init", {}, {"_o": dace.int32}, "_o = 0")
+        seed = state.add_tasklet("_mpi_order_init", {}, {"_o": cast(dace.typeclass, dace.int32)}, "_o = 0")
         src = state.add_access(MPI_TOKEN)
         state.add_edge(seed, "_o", src, None, Memlet(f"{MPI_TOKEN}[0]"))
     for node in comm_nodes:
@@ -664,7 +665,6 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
 
     :raises NotImplementedError: for an unsupported MPI op.
     """
-    import dace
     from dace.libraries.comm.environments.mpi import MPI as MpiEnvironment
 
     # Fresh successor state per MPI call -> interstate-edge ordering.  It always gets an in-edge, which binds the
@@ -676,7 +676,7 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
 
     # Bridge-recovered request slot / Waitall count / element-actual start and count.
     _opts = dict(n.options) if n.options else {}
-    mpi_env = {MpiEnvironment.full_class_path()}
+    mpi_env = {full_class_path(MpiEnvironment)}
 
     def req_memlet(req: str, slot: str = "1") -> Memlet:
         """The Fortran ``INTEGER`` request handle ``req``, or element ``req(slot)`` of a request array."""
@@ -707,10 +707,14 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         this state (it may read data, which a memlet cannot)."""
         value = dace.symbolic.pystr_to_symbolic(expr)
         if value.is_Integer:
-            return str(int(value))
+            return str(value)
         sym = f"{prefix}_{builder.nid()}"
-        (edge,) = region.in_edges(state)
-        edge.data.assignments[sym] = expr
+        in_edges = list(region.in_edges(state))
+        if len(in_edges) != 1:
+            raise NotImplementedError(
+                f"MPI {n.callee}: cannot bind symbol {expr!r} with {len(in_edges)} in-edges into this state"
+            )
+        in_edges[0].data.assignments[sym] = expr
         return sym
 
     def inflight_buffers() -> list[str]:
@@ -730,7 +734,12 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
                     edges = list(st.out_edges_by_connector(post, "_buffer"))
                 else:
                     continue
-                buffers.extend(e.data.data for e in edges if e.data.data not in buffers)
+                for edge in edges:
+                    data = edge.data.data
+                    if data is None:
+                        raise NotImplementedError(f"MPI wait: inflight buffer with no data on {post}")
+                    if data not in buffers:
+                        buffers.append(data)
         return buffers
 
     def hold_buffers(wait: Node, buffers: list[str]) -> None:
@@ -1109,12 +1118,16 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     # so DaCe never needs an MPI derived datatype (MPI_Type_vector).
     from dace.libraries.comm.utils import is_access_contiguous
 
+    section = buf_memlet.subset
+    if not isinstance(section, dace.subsets.Range):
+        raise NotImplementedError(f"{n.callee} needs a Range subset for {buffer}, got {section!r}")
     contiguous = (
         not isinstance(bdesc, dace.data.Array)
-        or (buf_memlet.subset.num_elements_exact() == 0) == True  # noqa: E712 (symbolic comparison)
+        or (section.num_elements_exact() == 0) == True  # noqa: E712 (symbolic comparison)
         or is_access_contiguous(buf_memlet, bdesc)
     )
-    dest, section = buffer, buf_memlet.subset
+    dest = buffer
+    full: str | None = None
     if not contiguous:
         if n.callee in ("mpi_isend", "mpi_irecv"):
             raise NotImplementedError(
@@ -1210,6 +1223,8 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     else:
         raise NotImplementedError(f"MPI op {n.callee!r} not supported")
     if not contiguous and n.callee == "mpi_recv":
+        if full is None:
+            raise NotImplementedError(f"{n.callee} non-contiguous recv needs a pack temporary for {buffer}")
         state.add_edge(
             acc(builder, state, buffer),
             None,
