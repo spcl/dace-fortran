@@ -4001,6 +4001,19 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
             }
             v.bounds_remap_total_extent = total;
             if (!perDim.empty() && static_cast<int>(perDim.size()) == v.rank) v.shape_symbols = std::move(perDim);
+            // The pointer's own lower bounds ride the same shape_shift:
+            // see the rebox path below.
+            {
+              std::vector<std::string> remapLbs;
+              for (size_t i = 0; i < pairs.size(); i += 2) {
+                std::string const e = renderExt(pairs[i]);
+                remapLbs.push_back(e.empty() ? std::string("?") : e);
+              }
+              // All-1 keeps the old free/default path (a whole-array
+              // rebind then inherits the source's offset in descriptors).
+              if (llvm::any_of(remapLbs, [](const std::string& s) { return s != "1"; }))
+                v.lower_bounds = std::move(remapLbs);
+            }
           }
           // Walk the embox's memref back to the parent declare.
           mlir::Value parent = topEmbox.getMemref();
@@ -4135,6 +4148,21 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                   v.shape_symbols = std::move(perDim);
                 }
               }
+              // The pointer's own lower bounds ride the same shape_shift
+              // (lb0, ext0, lb1, ext1, ...): surface them so descriptors
+              // registers ``offset_<ptr>_d<i>`` for EVERY view dim and every
+              // memlet subtracts the real remap lb (not a baked 1).
+              {
+                std::vector<std::string> remapLbs;
+                for (size_t i = 0; i < pairs.size(); i += 2) {
+                  std::string const e = renderExtent(pairs[i]);
+                  remapLbs.push_back(e.empty() ? std::string("?") : e);
+                }
+                // All-1 keeps the old free/default path (a whole-array
+                // rebind then inherits the source's offset in descriptors).
+                if (llvm::any_of(remapLbs, [](const std::string& s) { return s != "1"; }))
+                  v.lower_bounds = std::move(remapLbs);
+              }
             }
           }
           // Trace back to the parent declare through any
@@ -4247,7 +4275,14 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
           entry += ")";
           viewShape.push_back(std::move(entry));
         }
-        v.shape_symbols = viewShape;
+        // Only take the subset-derived shape when it covers the pointer's
+        // whole rank.  A rank-changing remap (``p2(-1:0,0:1) => big2(2:5)``)
+        // has more pointer dims than the 1-D source slab has entries; the
+        // rebox shape_shift already filled ``shape_symbols`` with the
+        // pointer's per-dim extents (see the bounds-remap trace above), and
+        // shrinking it to the source rank would leave offset_<p>_d<i>
+        // unregistered for the higher dims.
+        if (viewShape.size() == static_cast<size_t>(v.rank)) v.shape_symbols = viewShape;
       } else {
         // WHOLE-ARRAY view (``p => a`` / ``p => s%w``): no section.  The
         // ``[""]`` sentinel routes through the whole-array reinterpret

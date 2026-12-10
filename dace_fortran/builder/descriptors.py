@@ -1004,16 +1004,20 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             if sym_name not in sdfg.symbols:
                 sdfg.add_symbol(sym_name, dace.int64)
             if v.bounds_remap_view:
-                # The view's OWN access offset is its Fortran lower bound,
-                # which the mark pass pins to 1 (``p(1:n*k) => ...``): a
-                # ``p(i)`` / ``p(i, j)`` access subtracts 1 to reach the
-                # 0-based view element.  The per-rebind SOURCE column
-                # offset (``a(:, c0:c1)``) is carried by the
-                # original->view linking memlet's source subset (see
+                # The view's OWN access offset is its Fortran lower bound: the
+                # remap shape-shift's per-dim lb, surfaced by extract_vars as
+                # ``lower_bounds`` (``p(1:n*k) => ...`` pins them to 1; a
+                # ``p(-1:0, 0:1) => ...`` remap carries -1 / 0).  A
+                # ``p(i)`` / ``p(i, j)`` access subtracts it to reach the
+                # 0-based view element.  The per-rebind SOURCE column offset
+                # (``a(:, c0:c1)``) is carried by the original->view linking
+                # memlet's source subset (see
                 # ``VarInfo.bounds_remap_source_subset`` / access.py), NOT
-                # here -- so every dim's access offset is the constant 1 (an offset of 0 would land every
-                # ``p(i)`` write one slot past its element).
-                builder.offset_values[sym_name] = 1
+                # here.  An unknown bound keeps the old constant 1.
+                lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
+                offset = _offset_value(lb)
+                builder.offset_values[sym_name] = 1 if offset is None else offset
+                record_offset_default(builder, sym_name, lb)
                 continue
             lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
             offset = _offset_value(lb)
