@@ -578,6 +578,52 @@ bool needsAllocatedTracker(const std::string& declUniqName, mlir::ModuleOp modul
   return hasAllocatedReader(extractName(declUniqName), module, readerNames);
 }
 
+/// Declares (mangled uniq_name) whose allocatable storage is DEALLOCATEd and later ALLOCATEd again somewhere in the
+/// module: a genuine RE-allocation, as opposed to the first ALLOCATE of an array the kernel creates itself.  One
+/// module walk; a freemem matches a declare by peeling box_addr/load/convert to it.
+static std::set<std::string> buildReallocatedNames(mlir::ModuleOp module) {
+  std::map<std::string, bool> freed;
+  std::set<std::string> reallocated;
+  module.walk([&](mlir::Operation* op) {
+    if (auto a = mlir::dyn_cast<fir::AllocMemOp>(op)) {
+      if (auto un = a.getUniqName()) {
+        // Copy: ``un->str()`` is a temporary std::string, and a StringRef bound to it dangles.
+        std::string const name = un->str();
+        if (llvm::StringRef(name).ends_with(".alloc")) {
+          std::string const decl = name.substr(0, name.size() - std::string(".alloc").size());
+          if (freed[decl]) reallocated.insert(decl);
+        }
+      }
+      return;
+    }
+    auto f = mlir::dyn_cast<fir::FreeMemOp>(op);
+    if (!f) return;
+    mlir::Value ref = f.getHeapref();
+    for (int i = 0; i < limits::kSsaBackWalkDepth && ref; ++i) {
+      auto* d = ref.getDefiningOp();
+      if (!d) break;
+      if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+        freed[decl.getUniqName().str()] = true;
+        break;
+      }
+      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+        ref = cv.getValue();
+        continue;
+      }
+      if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
+        ref = ba.getVal();
+        continue;
+      }
+      if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+        ref = ld.getMemref();
+        continue;
+      }
+      break;
+    }
+  });
+  return reallocated;
+}
+
 /// First ALLOCATE keeps the allocatable's original Fortran name (so
 /// every existing single-allocation test stays green); subsequent
 /// allocations mint fresh transient names ``<x>_alloc1``,
@@ -1193,6 +1239,29 @@ static std::string traceToGlobalSymbol(mlir::Value memref) {
     return {};
   }
   return {};
+}
+
+/// A module-scope VARIABLE symbol is ``_QM<module>E<entity>`` -- the first scope separator after the lowercase
+/// module name is ``E``.  A module-PROCEDURE SAVE-local is ``_QM<module>F<proc>E<entity>`` (an ``F``/``P`` scope
+/// before the ``E``); it is function-private, NOT host-shared module data.
+static bool isModuleScopeSymbol(llvm::StringRef sym) {
+  if (!sym.consume_front("_QM")) return false;
+  for (char const ch : sym)
+    if (std::isupper(static_cast<unsigned char>(ch))) return ch == 'E';
+  return false;
+}
+
+/// Storage of this ALLOCATABLE declare belongs to the caller: an entry/callee dummy (block arg of a func) or a
+/// module-scope global the kernel does not own.  Its extent is the caller's buffer extent, part of the ABI.
+static bool hasCallerStorage(hlfir::DeclareOp op) {
+  if (auto blk = mlir::dyn_cast<mlir::BlockArgument>(op.getMemref())) {
+    if (mlir::isa_and_nonnull<mlir::func::FuncOp>(blk.getOwner()->getParentOp())) {
+      std::string const entry = getEntryScope();
+      return entry.empty() || getFScope(op.getUniqName().str()) == entry;
+    }
+  }
+  std::string const sym = traceToGlobalSymbol(op.getMemref());
+  return !sym.empty() && isModuleScopeSymbol(sym);
 }
 
 /// Whether the global ``sym`` is allocated and freed within the call: its ``ALLOCATE`` and ``DEALLOCATE`` sites, in
@@ -2170,6 +2239,9 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   // ``_call<idx>`` disambiguation + intrinsic-name reject).
   // Same helper used by ``extractAST`` so the two paths can't drift.
   prepareExtractionState(module, entry_symbol);
+  // This walk defines caller-owned storage for the extractAST that follows; prepareExtractionState is shared with
+  // extractAST and must not clear it there.
+  clearCallerOwnedAllocatables();
 
   std::vector<VarInfo> vars;
 
@@ -2181,6 +2253,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   const AllocSitesIndex allocIdx = buildAllocSitesIndex(module);
   const std::set<std::string> writtenGlobals = buildWrittenGlobals(module);
   const std::set<std::string> allocatedReaderNames = buildAllocatedReaderNames(module);
+  // Declares deallocated then allocated again: their extent belongs to the caller, not to the re-ALLOCATE.
+  const std::set<std::string> reallocatedNames = buildReallocatedNames(module);
 
   // Pass 1: collect every hlfir.declare.  Skip assumed-shape alias
   // declares inserted by ``hlfir-inline-all``  --  they share storage
@@ -2940,7 +3014,12 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // -- the synthesize-``a_d<i>`` fallback gives the branch-symbol shape,
     // and the AST builder assigns it per branch.
     bool const baseCondAlloc = !allocClasses.empty() && allocClasses.front().size() > 1;
-    if (!baseCondAlloc && !allocSites.empty() &&
+    // Caller-provided storage: the extent belongs to the caller's buffer, so an in-kernel ALLOCATE must not become
+    // the array's shape.  Falling through to the assumed-shape fallback below mints ``<name>_d<i>``, which the AST
+    // keeps as the ABI extent and guards re-ALLOCATEs against (bindAllocSite).
+    bool const callerStorage =
+        isAllocatable && reallocatedNames.count(op.getUniqName().str()) > 0 && hasCallerStorage(op);
+    if (!baseCondAlloc && !callerStorage && !allocSites.empty() &&
         (v.shape_symbols.empty() ||
          std::all_of(v.shape_symbols.begin(), v.shape_symbols.end(), [](const std::string& s) { return s == "?"; }))) {
       auto from_alloc = shapeFromAllocSite(allocSites.front());
@@ -2955,6 +3034,18 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       auto lb_from_alloc = lowerBoundsFromAllocSite(allocSites.front());
       for (size_t d = 0; d < lb_from_alloc.size() && d < v.lower_bounds.size(); ++d) {
         if (lb_from_alloc[d] != "?") v.lower_bounds[d] = lb_from_alloc[d];
+      }
+    }
+    // Caller-owned storage always takes the synthetic ABI extent ``<name>_d<i>``: bindAllocSite's guard compares a
+    // re-ALLOCATE against exactly that symbol, so it must exist and mean the caller's buffer extent.
+    if (callerStorage) {
+      for (int dim = 0; dim < v.rank; ++dim) {
+        std::string const sym = v.fortran_name + "_d" + std::to_string(dim);
+        if (dim < static_cast<int>(v.shape_symbols.size())) {
+          v.shape_symbols[dim] = sym;
+        } else {
+          v.shape_symbols.push_back(sym);
+        }
       }
     }
 
@@ -3786,13 +3877,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       // provenance paths -- it stays a writable transient (or a baked
       // constexpr when read-only) seeded from its initialiser, like an
       // external-procedure ``_QF`` SAVE-local.
-      const bool isModuleScope = [&] {
-        llvm::StringRef s = sym;
-        if (!s.consume_front("_QM")) return false;
-        for (char const ch : s)
-          if (std::isupper(static_cast<unsigned char>(ch))) return ch == 'E';
-        return false;
-      }();
+      const bool isModuleScope = isModuleScopeSymbol(sym);
       auto recordModuleOrigin = [&] {
         // ``decodeModuleGlobalSymbol`` filters non-``_QM..E..`` shapes
         // (function-scope SAVE-locals, the literal constant pool), so it
@@ -4290,6 +4375,10 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       v.bounds_remap_source.clear();
       v.bounds_remap_total_extent.clear();
     }
+
+    // Caller-owned ALLOCATABLE storage (entry dummy / module-scope global the kernel does not own): extractAST
+    // keeps the caller extent for it and guards an in-kernel re-ALLOCATE instead of rebinding the buffer.
+    if (callerStorage && v.role == "array" && !v.kernel_scoped_alloc) setCallerOwnedAllocatable(v.mangled_name);
 
     vars.push_back(std::move(v));
   }

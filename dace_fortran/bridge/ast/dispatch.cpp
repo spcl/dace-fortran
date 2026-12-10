@@ -2367,9 +2367,13 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
     if (!memDef) return {};
     std::string raw;
     std::string bufName;
+    std::string callerUniq;
+    bool callerOwned = false;
     if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(memDef)) {
       raw = extractName(decl.getUniqName().str());
       if (raw.empty()) return {};
+      callerUniq = decl.getUniqName().str();
+      callerOwned = isCallerOwnedAllocatable(callerUniq);
       // Routes this ALLOCATE to its buffer CLASS (one DaCe transient per class): sequential re-allocation -> singleton
       // class per epoch (a, a_alloc1, ...); conditional ALLOCATE -> multi-site class sharing one buffer, each branch
       // assigning its extent symbol, merging at the IF join. See ALLOC_BUFFER_SSA_DESIGN.md.
@@ -2380,7 +2384,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       for (unsigned ci = 0; ci < classes.size(); ++ci)
         for (auto site : classes[ci])
           if (site.getOperation() == allocmem.getOperation()) cls = ci;
-      bufName = allocAliasName(raw, cls);
+      // A caller-owned buffer never moves to a per-class alias: the alias would be unallocated on the path that
+      // skips the ALLOCATE while post-join accesses resolve to it statically (path-insensitive alias map).  It keeps
+      // the caller's name and a re-ALLOCATE is guarded against the caller extent below.
+      bufName = callerOwned ? raw : allocAliasName(raw, cls);
     } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(memDef); dg && dg.getComponentAttr()) {
       // Derived-type-component ALLOCATE (``ALLOCATE(dfft%nl(...))``): the allocatable's box lives in a
       // designate{"field"}, not a declare, so the declare path above misses it and the statement was being silently
@@ -2411,6 +2418,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       return {};
     }
     setAllocAlias(raw, bufName);
+    // A caller-owned buffer already DEALLOCATEd on this path is being re-ALLOCATED: its extent is the caller's
+    // buffer extent (part of the ABI), so it must never be rebound.  Guard instead: abort loudly when the kernel
+    // asks for more storage than the caller provided rather than run past the caller's allocation.
+    bool const callerRealloc = callerOwned && !callerUniq.empty() && kFreedCallerAllocatables.count(callerUniq) > 0;
     // Binds the buffer's per-dim extent symbol <buf>_d<i> here from the ALLOCATE's own shape operand (always known),
     // keeping it off the program signature as a free symbol and letting size(a)/LBOUND/UBOUND (-> fir.box_dims ->
     // <buf>_d<i>) resolve for base buffers, branches, and re-allocations alike.
@@ -2422,6 +2433,16 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         for (auto [dim, extent] : llvm::enumerate(seq.getShape()))
           if (extent == fir::SequenceType::getUnknownExtent()) dynamicDims.push_back(static_cast<unsigned>(dim));
       }
+      // Guard instead of an extent rebind for a caller-owned re-ALLOCATE.
+      auto pushCallerGuard = [&](unsigned d, const std::string& abortCond, const std::string& detail) {
+        ASTNode g;
+        g.kind = "guard";
+        g.condition = abortCond;
+        g.expr = "dace-fortran: in-kernel ALLOCATE of caller-owned allocatable '" + raw + "' (dimension " +
+                 std::to_string(d) + ") " + detail +
+                 "; aborting instead of overflowing the caller buffer (spcl/dace-fortran#26)";
+        nodes.push_back(std::move(g));
+      };
       unsigned operand = 0;
       for (auto sz : allocmem.getShape()) {
         unsigned const d = operand < dynamicDims.size() ? dynamicDims[operand] : operand;
@@ -2429,6 +2450,11 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         std::string const ext = traceExtentExpr(sz);
         // A constant-indexed element (``ngk(1)``) traces to its entry-seeded position symbol: read it here instead.
         if (!ext.empty() && !llvm::StringRef(ext).starts_with("__sym_")) {
+          if (callerRealloc) {
+            pushCallerGuard(d, bufName + "_d" + std::to_string(d) + " < " + ext,
+                            "needs more storage than the caller provided");
+            continue;
+          }
           ASTNode an;
           an.kind = "assign";
           an.target = bufName + "_d" + std::to_string(d);
@@ -2462,6 +2488,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               }
             }
             break;
+          }
+          if (callerRealloc) {
+            pushCallerGuard(d, "1", "has a runtime extent that cannot be checked against the caller extent");
+            continue;
           }
           ASTNode an;
           an.kind = "assign";
@@ -2526,13 +2556,20 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         break;
       }
       std::string name;
+      std::string freedUniq;
       if (cur)
         if (auto* cd = cur.getDefiningOp())
-          if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(cd)) name = extractName(decl.getUniqName().str());
+          if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(cd)) {
+            freedUniq = decl.getUniqName().str();
+            name = extractName(freedUniq);
+          }
       // Component DEALLOCATE (``DEALLOCATE(dfft%nl)``) bottoms at a designate, not a declare -- resolve the
       // instance-qualified name so its ``<name>_allocated`` flag stays symmetric with the component-ALLOCATE above.
       if (name.empty() && cur) name = traceToDecl(cur);
       if (!name.empty()) emitAllocStateChange(name, 0);
+      // A caller-owned buffer is now unallocated: its next ALLOCATE on this path is a re-allocation, guarded against
+      // the caller extent (bindAllocSite) instead of rebinding it.
+      if (!freedUniq.empty() && isCallerOwnedAllocatable(freedUniq)) kFreedCallerAllocatables.insert(freedUniq);
       continue;
     }
 
@@ -3441,6 +3478,7 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
   kLibTmpCounter = 0;
   kPosSymbolRegistry.clear();
   kSynthTransientCounter = 0;
+  kFreedCallerAllocatables.clear();
   // Defensive: kBoolExprNoSubscripts should be false at module-walk start; a previous extractAST aborted mid-walk
   // (exception) could leave it set despite the RAII guard.
   kBoolExprNoSubscripts = false;
