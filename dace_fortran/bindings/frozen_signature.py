@@ -9,19 +9,19 @@ invalidate a generated wrapper.
 
 Drift gate lives in ``build_fortran_library``: before emit/link it calls
 ``fs.verify_against(sdfg)``, raising ``SignatureDriftError`` on
-divergence.  dace-core contributes only the opaque ``SDFG.frontend_metadata``
-dict this rides in and never reads it -- the contract is dace-fortran-only.
+divergence.  The signature is a typed SDFG property serialized in the
+normal SDFG JSON; the contract is dace-fortran-only.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import dace
 from dace.data import Data
+from dace.properties import Property
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -202,16 +202,14 @@ class FrozenSignature:
             user_comm_source=d.get("user_comm_source"),
         )
 
-    def to_json(self, path: str) -> None:
-        """Write the snapshot to ``path`` as indented JSON."""
-        with open(path, "w") as fh:
-            json.dump(self.to_dict(), fh, indent=2)
+    def to_json(self) -> dict[str, Any]:
+        """Return the JSON representation used by DaCe's serializer."""
+        return self.to_dict()
 
     @classmethod
-    def from_json(cls, path: str) -> FrozenSignature:
-        """Load a snapshot previously written by :meth:`to_json`."""
-        with open(path) as fh:
-            return cls.from_dict(json.load(fh))
+    def from_json(cls, json_obj: dict[str, Any], context=None) -> FrozenSignature:
+        """Rebuild a snapshot from :meth:`to_json`."""
+        return cls.from_dict(json_obj)
 
     # ----- Drift check -------------------------------------------------
 
@@ -256,62 +254,64 @@ class FrozenSignature:
 
 # ----- On-SDFG storage ----------------------------------------------------
 #
-# The snapshot lives inside ``sdfg.frontend_metadata``, a dace Property, so it
-# survives ``sdfg.save()`` / ``SDFG.from_file()``.  It is still reached through
-# the historical ``sdfg._frozen_signature`` name, installed below as a
-# descriptor on ``SDFG``; before this it was a plain Python attribute, which
-# every serialization round-trip silently dropped.
+# dace-fortran owns this property and registers it on SDFG. Its JSON hooks make
+# the snapshot part of ordinary SDFG serialization without a core dependency on
+# dace-fortran or wrappers around SDFG.save/from_file.
 
-SDFG_METADATA_KEY = "frozen_signature"
-_CACHE_ATTR = "_frozen_signature_cache"
+_STORAGE_ATTR = "_frozen_signature_value"
 
 # Argument kinds an optimization pass is allowed to delete; see :func:`refreeze`.
 _MAY_SHRINK = frozenset({FrozenArgKind.SCALAR, FrozenArgKind.SYMBOL})
 
 
 def get_frozen_signature(sdfg: SDFG) -> FrozenSignature | None:
-    """Deserialise the snapshot stored on ``sdfg``; None if it carries none."""
-    raw = _metadata(sdfg).get(SDFG_METADATA_KEY)
-    if raw is None:
-        return None
-    # Hand back the same object while the stored dict is untouched, so repeated
-    # reads don't rebuild several hundred FrozenArgs apiece.
-    cached = vars(sdfg).get(_CACHE_ATTR)
-    if cached is not None and cached[0] is raw:
-        return cached[1]
-    frozen = FrozenSignature.from_dict(raw)
-    vars(sdfg)[_CACHE_ATTR] = (raw, frozen)
-    return frozen
-
-
-def _metadata(sdfg: SDFG) -> dict[str, Any]:
-    """The SDFG's mutable ``frontend_metadata`` dict (dace's property is annotated as a read-only mapping)."""
-    return cast(dict[str, Any], sdfg.frontend_metadata)
+    """Return the snapshot attached to ``sdfg``; None if it carries none."""
+    return vars(sdfg).get(_STORAGE_ATTR)
 
 
 def attach_to_sdfg(sdfg: SDFG, frozen: FrozenSignature | None) -> None:
-    """Store ``frozen`` on ``sdfg`` in serialized form; None clears it."""
+    """Attach a typed snapshot to ``sdfg``; None clears it."""
+    if frozen is not None and not isinstance(frozen, FrozenSignature):
+        raise TypeError(f"_frozen_signature expects FrozenSignature or None, got {type(frozen).__name__}")
     if frozen is None:
-        _metadata(sdfg).pop(SDFG_METADATA_KEY, None)
-        vars(sdfg).pop(_CACHE_ATTR, None)
-        return
-    raw = frozen.to_dict()
-    _metadata(sdfg)[SDFG_METADATA_KEY] = raw
-    vars(sdfg)[_CACHE_ATTR] = (raw, frozen)
+        vars(sdfg).pop(_STORAGE_ATTR, None)
+    else:
+        vars(sdfg)[_STORAGE_ATTR] = frozen
+
+
+def _frozen_signature_to_json(signature: FrozenSignature | None) -> dict[str, Any] | None:
+    return None if signature is None else signature.to_json()
+
+
+def _frozen_signature_from_json(json_obj: dict[str, Any] | None, context=None) -> FrozenSignature | None:
+    return None if json_obj is None else FrozenSignature.from_json(json_obj, context)
 
 
 def _install_sdfg_accessor() -> None:
-    """Make ``sdfg._frozen_signature`` a view onto ``sdfg.frontend_metadata``."""
+    """Register the dace-fortran signature as a regular serialized SDFG property."""
     from dace.sdfg import SDFG
 
-    if isinstance(SDFG.__dict__.get("_frozen_signature"), property):
+    if isinstance(SDFG.__dict__.get("_frozen_signature"), Property):
         return
-    if "frontend_metadata" not in cast(Any, SDFG).__properties__:  # set by dace's make_properties
-        raise RuntimeError(
-            "this dace has no SDFG.frontend_metadata property, so a frozen "
-            "signature could not survive save/load; update dace"
-        )
-    cast(Any, SDFG)._frozen_signature = property(get_frozen_signature, attach_to_sdfg)  # installed accessor
+
+    prop = Property(
+        getter=get_frozen_signature,
+        setter=attach_to_sdfg,
+        dtype=FrozenSignature,
+        default=None,
+        allow_none=True,
+        unmapped=True,
+        to_json=_frozen_signature_to_json,
+        from_json=_frozen_signature_from_json,
+        category="Frontend",
+        desc="dace-fortran's frozen Fortran-facing SDFG signature",
+    )
+    prop.attr_name = "_frozen_signature"
+    prop.private_name = "__frozen_signature"
+    sdfg_type = cast(Any, SDFG)
+    cast(Any, prop).owner = SDFG
+    sdfg_type.__properties__[prop.attr_name] = prop
+    sdfg_type._frozen_signature = prop
 
 
 _install_sdfg_accessor()

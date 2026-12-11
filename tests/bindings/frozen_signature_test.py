@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FrozenSignature`` self-contained tests -- JSON round-trip, drift detection.
 No HLFIR pipeline or flang-new needed; exercises binding-side plumbing in isolation.
 """
@@ -87,20 +89,14 @@ def _rich_signature() -> FrozenSignature:
     )
 
 
-def test_json_roundtrip(tmp_path: Path):
+def test_json_roundtrip():
     fs = _demo_signature()
-    p = tmp_path / "sig.json"
-    fs.to_json(str(p))
-    loaded = FrozenSignature.from_json(str(p))
+    loaded = FrozenSignature.from_json(fs.to_json())
     assert loaded == fs
 
 
 def test_signature_survives_sdfg_roundtrip(tmp_path: Path):
-    """The snapshot rides along in the SDFG file and comes back byte-for-byte identical.
-
-    It used to be a plain Python attribute, which save/load silently dropped -- leaving the
-    binding emitter with nothing to emit against unless the frontend ran in the same process.
-    """
+    """Normal SDFG JSON serialization preserves the complete signature."""
     sdfg = dace.SDFG("compute")
     sdfg.add_symbol("m", dace.int64)
     sdfg.add_symbol("n", dace.int64)
@@ -109,17 +105,20 @@ def test_signature_survives_sdfg_roundtrip(tmp_path: Path):
     fs = _rich_signature()
     sdfg._frozen_signature = fs
 
+    serialized = sdfg.to_json()
+    assert serialized["attributes"]["_frozen_signature"] == fs.to_json()
+    assert dace.SDFG.from_json(serialized)._frozen_signature == fs
+
     path = tmp_path / "compute.sdfgz"
     sdfg.save(str(path), compress=True)
     loaded = dace.SDFG.from_file(str(path))
 
     assert loaded._frozen_signature == fs
-    assert loaded.frontend_metadata["frozen_signature"] == fs.to_dict()
+    assert not Path(str(path) + ".signature.json").exists()
 
 
 def test_signature_absent_on_a_plain_sdfg():
     assert dace.SDFG("plain")._frozen_signature is None
-    assert dace.SDFG("plain").frontend_metadata == {}
 
 
 def test_refreeze_drops_specialized_scalar_and_symbol():
