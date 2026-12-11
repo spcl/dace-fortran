@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ICON atmosphere ``solve_nonhydro`` ``input -> single TU`` extraction config.
 
 Two halo modes (:mod:`icon._halo_modes`): ``external`` black-boxes
@@ -233,9 +235,12 @@ ATMO_SOLVE_NH_UNION_COMPONENTS = {
 }
 
 LOOP_EXCHANGE_DEFINE = "__LOOP_EXCHANGE"
+#: ICON's GPU build define: its ``#ifdef _OPENACC`` branches change the algorithm (``mo_velocity_advection`` fuses
+#: the ``vn_ie`` loop into the RBF loop and clips the CFL without the early ``CYCLE``), so it is a kernel of its own.
+OPENACC_DEFINE = "_OPENACC"
 
 
-def atmo_config(halo_mode: str, entry: str = "", loop_exchange: bool = True) -> dict:
+def atmo_config(halo_mode: str, entry: str = "", loop_exchange: bool = True, openacc: bool = False) -> dict:
     """Full atmosphere extraction config for ``halo_mode`` (see :mod:`icon._halo_modes`):
     non-halo base externals merged with the mode-specific halo pieces.
 
@@ -255,7 +260,8 @@ def atmo_config(halo_mode: str, entry: str = "", loop_exchange: bool = True) -> 
         do_not_emit=ATMO_DO_NOT_EMIT,
         # Filter rather than append, so the loop_exchange=True list stays byte-identical to what
         # the committed TUs were extracted with (the drift guard compares bytes).
-        defines=(ATMO_DEFINES if loop_exchange else [d for d in ATMO_DEFINES if d != LOOP_EXCHANGE_DEFINE]),
+        defines=(ATMO_DEFINES if loop_exchange else [d for d in ATMO_DEFINES if d != LOOP_EXCHANGE_DEFINE])
+        + ([OPENACC_DEFINE] if openacc else []),
         extra_sources=h["extra_sources"],
         specialize_at_source=h["specialize_at_source"],
         keep_type_components=keep,
@@ -271,19 +277,20 @@ KERNELS = [
     ("velocity_advection", "atm_dyn_iconam/mo_velocity_advection.f90", "mo_velocity_advection::velocity_tendencies", 0),
 ]
 
-#: Checked-in single-TU artifacts: ``(key, halo_mode, filename, module::procedure, loop_exchange)``.
+#: Checked-in single-TU artifacts: ``(key, halo_mode, filename, module::procedure, loop_exchange, openacc)``.
 #: ``velocity_advection`` extracted in ``inlined`` mode only (callback-inner shape), but in BOTH
 #: ``__LOOP_EXCHANGE`` variants: the define swaps the automatic transients' DATA LAYOUT, so the two
 #: are different kernels and each needs its own committed TU (see :data:`ATMO_DEFINES`).
 SINGLE_TU_ARTIFACTS = [
-    ("solve_nonhydro", "inlined", "solve_nonhydro_inlined_single_tu.f90", "mo_solve_nonhydro::solve_nh", True),
-    ("solve_nonhydro", "external", "solve_nonhydro_external_single_tu.f90", "mo_solve_nonhydro::solve_nh", True),
+    ("solve_nonhydro", "inlined", "solve_nonhydro_inlined_single_tu.f90", "mo_solve_nonhydro::solve_nh", True, False),
+    ("solve_nonhydro", "external", "solve_nonhydro_external_single_tu.f90", "mo_solve_nonhydro::solve_nh", True, False),
     (
         "velocity_advection",
         "inlined",
         "velocity_advection_inlined_single_tu.f90",
         "mo_velocity_advection::velocity_tendencies",
         True,
+        False,
     ),
     (
         "velocity_advection",
@@ -291,6 +298,16 @@ SINGLE_TU_ARTIFACTS = [
         "velocity_advection_inlined_no_loop_exchange_single_tu.f90",
         "mo_velocity_advection::velocity_tendencies",
         False,
+        False,
+    ),
+    # ICON's GPU build: _OPENACC and no __LOOP_EXCHANGE (loop exchange is CPU only), the source of the GPU twins.
+    (
+        "velocity_advection",
+        "inlined",
+        "velocity_advection_inlined_openacc_single_tu.f90",
+        "mo_velocity_advection::velocity_tendencies",
+        False,
+        True,
     ),
 ]
 
@@ -298,8 +315,8 @@ SINGLE_TU_ARTIFACTS = [
 #: :data:`SINGLE_TU_ARTIFACTS` so a new variant lands in the numerical tests by editing one table.
 VELOCITY_TU_VARIANTS = [
     (filename, loop_exchange)
-    for key, _, filename, _, loop_exchange in SINGLE_TU_ARTIFACTS
-    if key == "velocity_advection"
+    for key, _, filename, _, loop_exchange, openacc in SINGLE_TU_ARTIFACTS
+    if key == "velocity_advection" and not openacc
 ]
 
 _EXTRACT_SCRIPT = _HERE / "_extract_single_tu.py"
@@ -313,6 +330,7 @@ def extract_single_tu(
     mem_gb: float = 12.0,
     loop_exchange: bool = True,
     keep_acc_directives: bool = False,
+    openacc: bool = False,
 ) -> dict:
     """Extract one atmosphere kernel into a single, gfortran-compiling ``.f90`` in a
     memory-capped subprocess (fparser parse peaks near 9 GB).  Returns a dict with
@@ -340,6 +358,7 @@ def extract_single_tu(
             halo_mode,
             "1" if loop_exchange else "0",
             "1" if keep_acc_directives else "0",
+            "1" if openacc else "0",
         ],
         check=False,
         capture_output=True,

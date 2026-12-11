@@ -799,7 +799,7 @@ MODULE mo_velocity_advection
             w(jc, jk, jb) * (p_metrics % coeff2_dwdz(jc, jk, jb) - p_metrics % coeff1_dwdz(jc, jk, jb)))
         END DO
       END DO
-      !$ACC LOOP GANG(STATIC: 1) VECTOR TILE(4, 32)
+      !$ACC LOOP GANG(STATIC: 1) VECTOR TILE(32, 4)
       DO jk = 2, nlev
         DO jc = i_startidx_2, i_endidx_2
           p_diag % ddt_w_adv_pc(jc, jk, jb, ntnd) = p_diag % ddt_w_adv_pc(jc, jk, jb, ntnd) + p_int % e_bln_c_s(jc, &
