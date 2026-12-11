@@ -25,10 +25,12 @@ Pattern catalogue (status as of 2026-06-09):
   K. RESHAPE intrinsic -- produces a fresh hlfir.expr, a VALUE copy, not an alias. No
      bridge work needed.
   L. TRANSFER intrinsic -- bit reinterpretation, VALUE copy. No bridge work needed.
-  M. EQUIVALENCE statement (legacy F77) -- two names share storage. Probe below.
+  M. EQUIVALENCE statement (legacy F77) -- two names share storage. REFUSED: the bridge has no shared storage.
   N. Vector subscripts arr([1,3,5]) / arr(idx) -- spec forbids LHS alias semantics; IR
      routes through a temporary. No alias.
 """
+
+import numpy as np
 
 from tests._util import build_sdfg
 
@@ -102,6 +104,9 @@ end module m
 """
     sdfg, err = _try_build(tmp_path / "sdfg", src, name="outer", entry="m::outer")
     assert sdfg is not None, f"build failed: {err}"
+    arr = np.zeros(6, dtype=np.float64)
+    sdfg(arr=arr, n=6)
+    np.testing.assert_array_equal(arr, np.arange(1, 7, dtype=np.float64))
 
 
 def test_f_assumed_size_dummy_multi_dim(tmp_path):
@@ -131,6 +136,9 @@ end module m
 """
     sdfg, err = _try_build(tmp_path / "sdfg", src, name="outer", entry="m::outer")
     assert sdfg is not None, f"build failed: {err}"
+    arr = np.zeros((5, 3), order="F", dtype=np.float64)
+    sdfg(arr=arr, n=3)
+    np.testing.assert_array_equal(arr, np.outer(np.arange(1, 6), np.arange(1, 4)).astype(np.float64))
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +226,9 @@ end module m
 """
     sdfg, err = _try_build(tmp_path / "sdfg", src, name="fill", entry="m::fill")
     assert sdfg is not None, f"build failed: {err}"
+    arr = np.zeros(6, dtype=np.float64)
+    sdfg(arr=arr, n=6)
+    np.testing.assert_array_equal(arr, np.arange(1, 7, dtype=np.float64))
 
 
 def test_i_associate_section_binding(tmp_path):
@@ -243,6 +254,11 @@ end module m
 """
     sdfg, err = _try_build(tmp_path / "sdfg", src, name="fill", entry="m::fill")
     assert sdfg is not None, f"build failed: {err}"
+    arr = np.zeros((3, 3, 3), order="F", dtype=np.float64)
+    sdfg(arr=arr, n=3, k=2)
+    expected = np.zeros((3, 3, 3), order="F", dtype=np.float64)
+    expected[:, :, 1] = np.add.outer(np.arange(1, 4), np.arange(1, 4))
+    np.testing.assert_array_equal(arr, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -307,9 +323,10 @@ end module m
 # ---------------------------------------------------------------------------
 # Pattern M -- ``EQUIVALENCE`` statement (legacy F77).
 # ---------------------------------------------------------------------------
+# Reproducer: EQUIVALENCE members became separate arrays, scratch read none of alias's writes (ault 924755)
 def test_m_equivalence_statement(tmp_path):
-    """EQUIVALENCE (a, b) -- a(1) and b(1) share the same memory cell; flang may or may not
-    lower it in a form the bridge can recognise."""
+    """EQUIVALENCE (scratch, alias) -- both name one storage; the bridge has none to share, so it refuses the build
+    instead of giving each member its own array."""
     src = """
 module m
   implicit none
@@ -332,7 +349,7 @@ contains
 end module m
 """
     sdfg, err = _try_build(tmp_path / "sdfg", src, name="fill", entry="m::fill")
-    assert sdfg is not None, f"build failed: {err}"
+    assert sdfg is None and "EQUIVALENCE is not supported" in err, err
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ Each renderer tested in isolation: single recipe in, list of Fortran lines out.
 import pytest
 
 from dace_fortran.bindings import FlattenRecipe
+from dace_fortran.bindings.fortran_interface import fortran_c_type
 from dace_fortran.bindings.loop_copy import (
     render_alias_calls,
     render_aos_alloc_pack_in,
@@ -127,6 +128,7 @@ def test_render_copy_out_loop_shape():
     assert "deallocate(st_z_im)" in joined
 
 
+# Reproducer: AoS scalar-member deepcopy: read indexing + copy-back (symbol leak) (fb3e356)
 def test_render_copy_out_loop_inverse_for_single_flat_empty_write_expr():
     """Single-flat member with no ``write_expr`` copies out as the exact
     inverse of copy-in: ``<read_expr> = <flat>(idx)``, then deallocates."""
@@ -142,6 +144,7 @@ def test_render_copy_out_loop_inverse_for_single_flat_empty_write_expr():
     assert "deallocate(pts_x)" in body
 
 
+# Reproducer: AoS scalar-member deepcopy: read indexing + copy-back (symbol leak) (fb3e356)
 def test_render_copy_out_loop_raises_on_multi_flat_empty_write_expr():
     """A multi-flat recipe with no ``write_expr`` has no unambiguous inverse
     (the reconstruction must be supplied as ``write_expr``) and must raise."""
@@ -227,6 +230,13 @@ def test_kind_convert_recipe_rendering():
     out_lines = render_copy_out_loop(recipe, outer_expr="st%x")
     assert "st_x_d(i1) = real(st%x(i1), kind=c_double)" in "\n".join(in_lines)
     assert "st%x(i1) = real(st_x_d(i1), kind=c_float)" in "\n".join(out_lines)
+
+
+def test_fortran_c_type_rejects_an_unknown_dtype():
+    """An unmapped dtype must not silently become a double."""
+    assert fortran_c_type("int64") == "integer(c_int64_t)"
+    with pytest.raises(ValueError, match="float16"):
+        fortran_c_type("float16")
 
 
 if __name__ == "__main__":

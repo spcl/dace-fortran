@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // RewritePointerAssigns.cpp  --  collapse Fortran pointer rebinding under the
 // strict-no-aliasing assumption.
@@ -245,6 +247,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -590,19 +593,15 @@ bool mergeIndices(const RebindChain& c, mlir::ValueRange access_indices, mlir::O
     return true;
   }
   auto idxTy = b.getIndexType();
-  auto toIndex = [&](mlir::Value v) {
-    if (v.getType() == idxTy) return v;
-    return b.create<fir::ConvertOp>(loc, idxTy, v).getResult();
-  };
   auto rebase = [&](mlir::Value access_idx, mlir::Value lo) -> mlir::Value {
     // Constant-fold ``lo == 1`` to keep the IR clean.
     if (auto loCst = mlir::dyn_cast_or_null<mlir::arith::ConstantOp>(lo.getDefiningOp())) {
       if (auto a = mlir::dyn_cast<mlir::IntegerAttr>(loCst.getValue())) {
-        if (a.getInt() == 1) return toIndex(access_idx);
+        if (a.getInt() == 1) return toIndexValue(b, loc, access_idx);
       }
     }
-    mlir::Value const aIdx = toIndex(access_idx);
-    mlir::Value const loIdx = toIndex(lo);
+    mlir::Value const aIdx = toIndexValue(b, loc, access_idx);
+    mlir::Value const loIdx = toIndexValue(b, loc, lo);
     auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
     auto adj = b.create<mlir::arith::SubIOp>(loc, loIdx, c1.getResult());
     return b.create<mlir::arith::AddIOp>(loc, aIdx, adj.getResult()).getResult();
@@ -628,7 +627,7 @@ bool mergeIndices(const RebindChain& c, mlir::ValueRange access_indices, mlir::O
         ++accessCursor;
       } else {
         if (cursor >= s.indices.size()) return false;
-        next.push_back(toIndex(s.indices[cursor]));
+        next.push_back(toIndexValue(b, loc, s.indices[cursor]));
         cursor += 1;
       }
     }

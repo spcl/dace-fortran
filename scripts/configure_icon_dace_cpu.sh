@@ -3,7 +3,8 @@
 # CPU build with DaCe-generated `libvelocity_inner_wrap.so` linked in.
 # fp64 only -- mixed precision is NOT enabled.
 #
-# Run from an out-of-source build directory inside the ICON checkout:
+# Run from an out-of-source build directory (inside the ICON checkout, or anywhere
+# with $ICON_SRC pointing at it):
 #
 #   cd $ICON_SRC
 #   mkdir -p build/dace_cpu && cd build/dace_cpu
@@ -28,7 +29,13 @@ set -eu
 unset CDPATH
 
 script_dir=$(cd "$(dirname "$0")"; pwd)
-icon_dir=$(cd ../..; pwd)
+# shellcheck source=icon_link_patch.sh
+# shellcheck disable=SC1091
+source "${script_dir}/icon_link_patch.sh"
+# The build directory may be outside the ICON source tree (e.g. a CI scratch dir),
+# so the source root must come from $ICON_SRC when set (same as configure_icon_solve_nh_cpu.sh,
+# which additionally isolates one binding .mod -- lane-specific, not shared).
+icon_dir=${ICON_SRC:-$(cd ../..; pwd)}
 echo "[configure_icon_dace_cpu] icon_dir = ${icon_dir}"
 
 DACE_LIBS_DIR=${DACE_LIBS_DIR-}
@@ -131,26 +138,8 @@ if test -n "${DACE_LIBS_DIR}"; then
   # keeps the lib live since Ubuntu's default --as-needed would
   # discard it (the .so's symbols are referenced from a single
   # .o file that ld may process before getting to the lib).
-  link_old='$(silent_FCLD)$(FC) -o $@ $(make_FCFLAGS) $(FCFLAGS) $(ICON_FCFLAGS) $(LDFLAGS) $(link_files) $(shell . ./collect.extra-libs) $(LIBS)'
-  link_new="${link_old} -L${DACE_LIBS_DIR} -Wl,-rpath,${DACE_LIBS_DIR} -Wl,--no-as-needed -l:libvelocity_inner_wrap.so"
-  if grep -qF -- "${link_old}" icon.mk; then
-    if grep -qF -- "${link_new}" icon.mk; then
-      echo "[configure_icon_dace_cpu] icon.mk link rule already DaCe-patched"
-    else
-      # Use python (always present per ICON's bundled-mtime requirement)
-      # rather than sed -- the link line has ``$(...)`` and shell special
-      # chars that would need awkward escaping.
-      python3 - "${link_old}" "${link_new}" <<'PYEOF'
-import pathlib, sys
-p = pathlib.Path("icon.mk")
-src = p.read_text()
-old, new = sys.argv[1], sys.argv[2]
-assert old in src
-p.write_text(src.replace(old, new))
-PYEOF
-      echo "[configure_icon_dace_cpu] icon.mk link rule patched to append libvelocity_inner_wrap.so"
-    fi
-  else
+  link_suffix=" -L${DACE_LIBS_DIR} -Wl,-rpath,${DACE_LIBS_DIR} -Wl,--no-as-needed -l:libvelocity_inner_wrap.so"
+  if ! icon_patch_link_line "${link_suffix}" "configure_icon_dace_cpu" "libvelocity_inner_wrap.so"; then
     echo "WARNING: icon.mk link-line anchor not found; ICON did not produce a recognised link rule." >&2
     echo "         The DaCe library will NOT be linked into bin/icon." >&2
   fi

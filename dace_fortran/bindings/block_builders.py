@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Container, Sequence
+from collections.abc import Collection, Container, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -29,7 +29,6 @@ from dace_fortran.bindings.fortran_interface import (
 )
 from dace_fortran.bindings.frozen_signature import FrozenArg, FrozenArgKind, FrozenSignature, ModuleOrigin
 from dace_fortran.bindings.loop_copy import (
-    fortran_scalar_type,
     render_alias_calls,
     render_aos_alloc_pack_in,
     render_aos_alloc_pack_out,
@@ -366,7 +365,7 @@ def build_wrapper_head(
     max_loop_rank = 0
     for entry in live_entries(frozen, plan):
         r = entry.recipe
-        ftype = fortran_scalar_type(r.scratch_dtype)
+        ftype = fortran_c_type(r.scratch_dtype)
         # Rank-0 member takes no array spec -- ``real :: x()`` is invalid Fortran.
         shape_dims = ("(" + ", ".join(":" for _ in range(r.rank)) + ")") if r.rank > 0 else ""
         if r.aliasable:
@@ -381,7 +380,7 @@ def build_wrapper_head(
                 scratch_lines.append(f"    {ftype}, allocatable, target :: {flat}{shape_dims}")
 
     for dt in sorted(guard_scratch_dtypes):
-        flat_ptr_lines.append(f"    {fortran_scalar_type(dt)}, target :: {_presence_scratch_name(dt)}(1)")
+        flat_ptr_lines.append(f"    {fortran_c_type(dt)}, target :: {_presence_scratch_name(dt)}(1)")
 
     # A free symbol that's also a frozen arg must use that arg's C type (e.g.
     # int64 extents) -- a hardcoded integer(c_int) local mismatches the bind(c) dummy.
@@ -497,6 +496,11 @@ class SymbolBlocks(NamedTuple):
     late: list[str]
 
 
+def is_buffer_derived(s: str, buffer_names: Collection[str]) -> bool:
+    """Whether ``s`` reads a buffer in ``buffer_names`` (word match)."""
+    return any(re.search(r"\b" + re.escape(b) + r"\b", s) for b in buffer_names)
+
+
 def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str]) -> SymbolBlocks:
     """Split symbol-population lines into ``(early, late)`` by buffer dependency.
 
@@ -508,9 +512,6 @@ def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str])
     shears the block (true-branch late, bare else/end if early -> orphaned ELSE,
     uncompilable Fortran). A block goes late iff any of its lines needs a buffer.
     """
-
-    def _buffer_derived(s: str) -> bool:
-        return any(re.search(r"\b" + re.escape(b) + r"\b", s) for b in buffer_names)
 
     blocks, i = [], 0
     while i < len(sym_lines):
@@ -524,8 +525,8 @@ def partition_symbol_blocks(sym_lines: list[str], buffer_names: Collection[str])
         else:
             blocks.append([sym_lines[i]])
             i += 1
-    early = [ln for blk in blocks if not any(_buffer_derived(ln) for ln in blk) for ln in blk]
-    late = [ln for blk in blocks if any(_buffer_derived(ln) for ln in blk) for ln in blk]
+    early = [ln for blk in blocks if not any(is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
+    late = [ln for blk in blocks if any(is_buffer_derived(ln, buffer_names) for ln in blk) for ln in blk]
     return SymbolBlocks(early, late)
 
 
@@ -618,13 +619,10 @@ def build_wrapper_body(
     if plan is not None:
         _buffer_names |= {f for e in plan.entries for f in e.recipe.flat_names}
 
-    def _buffer_derived(rhs: str) -> bool:
-        # RHS reads size/lbound of a buffer this wrapper allocates below.
-        return any(re.search(r"\b" + re.escape(b) + r"\b", rhs) for b in _buffer_names)
-
+    # RHS reads size/lbound of a buffer this wrapper allocates below.
     early_syms, late_syms = partition_symbol_blocks(sym_lines, _buffer_names)
-    early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not _buffer_derived(r)]
-    late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if _buffer_derived(r)]
+    early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not is_buffer_derived(r, _buffer_names)]
+    late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if is_buffer_derived(r, _buffer_names)]
     if early_syms or early_extra:
         body.append("")
         body.append("    ! ----- Symbol population (input-derived; before allocates) -----")
@@ -647,7 +645,16 @@ def build_wrapper_body(
             # are its own size symbols, so an explicit allocate would be circular.
             # Guard with allocated/associated; fall back to a degenerate buffer.
             deferred = (is_alloc or is_ptr) and not alloc_inside and oa.rank > 0
-            if alloc_inside:
+            if alloc_inside and oa.rank > 0 and (is_alloc or is_ptr):
+                # Kernel may ALLOCATE this global, but only to grow it (ICON mo_mpi p_request): an allocated host
+                # copy is live data, and sizes the buffer; an unallocated one gets the arg's own extent.
+                dims = _position_symbols_as_elements(_allocation_dims(oa.sdfg_name, oa.shape, oa.rank), frozen)
+                body.append(f"    if ({_present(alias, is_ptr)}) then")
+                body.append(f"      {oa.sdfg_name} = {alias}")
+                body.append("    else")
+                body.append(f"      allocate({oa.sdfg_name}({dims}))  ! kernel-allocated, host unallocated on entry")
+                body.append("    end if")
+            elif alloc_inside:
                 # Kernel ALLOCATEs this global itself: host alias holds no data on
                 # entry (reading it is UB); write-back assigns it on exit.
                 if oa.rank > 0:
@@ -689,6 +696,7 @@ def build_wrapper_body(
 
     unsourced = _unsourced_array_args(frozen, iface, plan)
     if unsourced:
+        member_paths = _struct_member_symbol_sources(iface).member_paths
         body.append("")
         body.append("    ! ----- Absent-optional buffers (degenerate, no host source) -----")
         for a in unsourced:
@@ -696,11 +704,25 @@ def build_wrapper_body(
             # SDFG may WRITE an absent-optional buffer that's actually an inlined
             # LOCAL, and a degenerate (1,1,..) local overruns on a mesh-sized write.
             # Fall back to (1,..) only when the shape isn't symbol-recoverable.
-            shape = tuple(str(s) for s in (a.shape or ()))
-            dims = ", ".join(shape) if len(shape) == a.rank and all(shape) else ", ".join("1" for _ in range(a.rank))
-            dims = _position_symbols_as_elements(dims, frozen)
-            body.append(f"    allocate({a.sdfg_name}({dims}))")
-            body.append(f"    {a.sdfg_name} = {_zero_literal(a.dtype)}")
+            dims = _position_symbols_as_elements(_allocation_dims(a.sdfg_name, a.shape or (), a.rank), frozen)
+            host = member_paths.get(a.sdfg_name)
+            if host is None:
+                body.append(f"    allocate({a.sdfg_name}({dims}))")
+                body.append(f"    {a.sdfg_name} = {_zero_literal(a.dtype)}")
+                continue
+            # A member read through a pointer record (ICON p_patch%comm_pat_c%recv_src) has no flatten entry, only its
+            # extent symbols: copy the host data in, or the kernel reads zeros (no halo exchanged). Read-only, no copy-out.
+            # shortcut: guards the pointer record only, not the member's own allocation; fine while every record
+            # member is allocated together (ICON setup_comm_pattern), upgrade when one is not.
+            guard = _entry_presence_guard(iface, host)
+            extents = ", ".join(f"size({host}, dim={i + 1})" for i in range(a.rank))
+            body.append(f"    if ({guard or '.true.'}) then")
+            body.append(f"      allocate({a.sdfg_name}({extents}))")
+            body.append(f"      {a.sdfg_name} = {host}")
+            body.append("    else")
+            body.append(f"      allocate({a.sdfg_name}({dims}))")
+            body.append(f"      {a.sdfg_name} = {_zero_literal(a.dtype)}")
+            body.append("    end if")
 
     optional_dummies = _optional_outer_dummies(frozen, iface)
     if optional_dummies:
@@ -968,27 +990,55 @@ def splice_acc_staging(
 
 
 # ---------------------------------------------------------------------------
-# Finalize subroutine
-# ---------------------------------------------------------------------------
-
-
-def build_finalize(iface: OriginalInterface) -> str:
-    """Placeholder -- the finalize subroutine is baked into wrapper_call.f90.in
-    and emitted with the main wrapper tail. Kept as a named function for API symmetry."""
-    del iface  # unused
-    return ""
-
-
-# ---------------------------------------------------------------------------
 # Module assembler
 # ---------------------------------------------------------------------------
 
 
+#: A downcast: the struct-member path the kernel reads through (``p_patch%comm_pat_c``) and the module and concrete
+#: type its components belong to (``mo_communication_orig``, ``t_comm_pattern_orig``).
+Downcasts = Mapping[str, tuple[str, str]]
+
+
+def downcast_local(path: str) -> str:
+    return "dc__" + path.replace("%", "_")
+
+
+def apply_downcasts(entry: str, head: str, body: str, downcasts: Downcasts) -> tuple[str, str]:
+    """``head`` and ``body`` reading every component under a downcast path through a pointer of the concrete type.
+
+    The kernel was built against a declaration where the member has the concrete type; the host declares it
+    polymorphic (``CLASS(t_comm_pattern), POINTER``), which has no such components. The wrapper binds a pointer of the
+    concrete type once, by SELECT TYPE, and stops with a message when the dynamic type is another one."""
+    binds = []
+    for path, (_, type_name) in sorted(downcasts.items()):
+        local = downcast_local(path)
+        component = re.compile(re.escape(path) + r"%", re.IGNORECASE)
+        head, body = component.sub(f"{local}%", head), component.sub(f"{local}%", body)
+        head += f"\n    type({type_name}), pointer :: {local}\n"
+        binds.append(
+            f"""    {local} => null()
+    if (associated({path})) then
+      select type (dc__selector => {path})
+      type is ({type_name})
+        {local} => dc__selector
+      class default
+        error stop "{entry}_dace: {path} is not {type_name}"
+      end select
+    end if
+"""
+        )
+    return head, "".join(binds) + body
+
+
 def assemble_module(
-    iface: OriginalInterface, frozen: FrozenSignature, blocks: dict, plan: FlattenPlan | None = None
+    iface: OriginalInterface,
+    frozen: FrozenSignature,
+    blocks: dict,
+    plan: FlattenPlan | None = None,
+    downcasts: Downcasts | None = None,
 ) -> str:
     """Stitch the rendered blocks into the complete Fortran module
-    (template: templates/module.f90.in)."""
+    (template: templates/module.f90.in). ``downcasts``: see :func:`apply_downcasts`."""
     use_lines = [f"  use {mod}, only: {', '.join(syms)}" for mod, syms in sorted(iface.used_modules.items())]
     # Module-sourced free symbols: import each member under a <sym>__mod alias so
     # it doesn't clash with the wrapper's own local <sym>. Group by module.
@@ -1006,8 +1056,13 @@ def assemble_module(
             aos_by_mod.setdefault(a.aos_origin_mod, set()).add(a.aos_origin_struct)
     for mod, structs in sorted(aos_by_mod.items()):
         use_lines.append(f"  use {mod}, only: {', '.join(sorted(structs))}")
+    for mod, type_name in sorted(set((downcasts or {}).values())):
+        use_lines.append(f"  use {mod}, only: {type_name}")
     use_statements = "\n".join(use_lines)
-    wrapper_body = blocks["wrapper_head"] + "\n" + blocks["wrapper_body"] + "\n" + blocks["wrapper_tail"]
+    head, rest = blocks["wrapper_head"], blocks["wrapper_body"] + "\n" + blocks["wrapper_tail"]
+    if downcasts:
+        head, rest = apply_downcasts(iface.entry, head, rest, downcasts)
+    wrapper_body = head + "\n" + rest
     module_src = _load("module.f90.in").format(
         entry=iface.entry,
         schema_version=frozen.schema_version,
@@ -1015,7 +1070,6 @@ def assemble_module(
         c_interface=blocks["c_interface"],
         handle_state=blocks["handle_state"],
         wrapper_body=wrapper_body,
-        finalize_body=blocks["finalize"],
     )
     # gfortran rejects identifiers over 63 chars; rename any such name uniquely.
     return _shorten_long_idents(module_src)
@@ -1112,10 +1166,9 @@ def _sym_from_array_extent(
     sym: str, frozen: FrozenSignature, exclude: Container[str] | None = None
 ) -> ArrayExtent | None:
     """A free symbol that's a NAMED extent of an array arg (e.g. n_zlev is dim 2 of
-    vn(nproma, n_zlev, nblks_e)). Must take precedence over a same-named module
-    global: ICON's n_zlev is unset (0) in an extracted kernel, and using it would
-    size SDFG transients to zero. ``exclude`` skips degenerate absent-optional args
-    so the symbol falls to a PRESENT array's real extent."""
+    vn(nproma, n_zlev, nblks_e)). The binding asks this only for a symbol that is no
+    module scalar: a module scalar is read from its module. ``exclude`` skips degenerate
+    absent-optional args so the symbol falls to a PRESENT array's real extent."""
     exclude = exclude or set()
     for a in frozen.args:
         if a.kind is not FrozenArgKind.ARRAY:
@@ -1264,6 +1317,16 @@ def _extra_local_symbols(frozen: FrozenSignature, iface: OriginalInterface, plan
 _POSITION_SYMBOL = re.compile(r"\b__sym_(\w+)\b")
 
 
+def _allocation_dims(name: str, shape: tuple[str, ...] | list[str], rank: int) -> str:
+    """Extents to allocate the wrapper's ``name`` with: its shape, or ``(1, ..)`` when the shape is unknown or names
+    the array's own extent symbols ``<name>_d<i>``, which are read back off this very buffer after the allocate."""
+    dims = [str(s) for s in shape]
+    own = re.compile(r"\b" + re.escape(name) + r"_d\d+\b")
+    if len(dims) != rank or not all(dims) or any(own.search(d) for d in dims):
+        return ", ".join("1" for _ in range(rank))
+    return ", ".join(dims)
+
+
 def _position_symbols_as_elements(expr: str, frozen: FrozenSignature) -> str:
     """``expr`` with each position symbol ``__sym_<array>_<i1>_..._<in>`` (the SDFG's name for the constant-index
     element ``<array>(i1, ..., in)``) spelled as that element of the binding's local ``<array>``.
@@ -1348,7 +1411,9 @@ def _entry_presence_guard(iface: OriginalInterface, base: str) -> str:
         mname = seg.split("(")[0].strip().lower()
         m = next((mm for mm in st.members if mm.name.lower() == mname), None)
         if m is None:
-            return ""
+            # A pointer or allocatable record on the way: its presence guards everything read through it
+            h = next((hh for hh in st.handles if hh.name.lower() == mname), None)
+            return _present("%".join(parts[: i + 2]), h.alloc == "pointer") if h else ""
         if i == len(parts) - 2:
             return _present(base, m.alloc == "pointer") if m.alloc else ""
         st = iface.struct_types.get(m.struct_name) if m.struct_name else None
@@ -1585,7 +1650,12 @@ def _struct_member_symbol_sources(iface: OriginalInterface) -> MemberSymbolSourc
     sources: dict[str, str] = {}
     member_paths: dict[str, str] = {}
 
-    def walk(st: DerivedType, sym_prefix: str, access: str) -> None:
+    def walk(st: DerivedType, sym_prefix: str, access: str, through: tuple[str, ...] = ()) -> None:
+        # Over the record's pointer or allocatable records: their scalars source symbols, each type once per path
+        for h in st.handles:
+            pointee = iface.struct_types.get(h.struct_name or "")
+            if pointee is not None and pointee.name not in (*through, st.name):
+                walk(pointee, f"{sym_prefix}_{h.name}", f"{access}%{h.name}", (*through, st.name))
         for m in st.members:
             msym = f"{sym_prefix}_{m.name}"
             macc = f"{access}%{m.name}"
@@ -1597,7 +1667,8 @@ def _struct_member_symbol_sources(iface: OriginalInterface) -> MemberSymbolSourc
                     # EVERY dim (kernel reads the single-domain first element, same
                     # constant index the access generator prepends).
                     idx1 = ", ".join(["1"] * m.rank)
-                    walk(nested, msym, f"{macc}({idx1})" if m.rank > 0 else macc)
+                    # The path records this type too: a member record pointing back to it would recurse forever
+                    walk(nested, msym, f"{macc}({idx1})" if m.rank > 0 else macc, (*through, st.name))
                 continue
             member_paths[msym] = macc
             if m.rank == 0:
@@ -1630,6 +1701,9 @@ def _build_symbol_assigns(
     # Absent-optional args are degenerate (1,1,...) placeholders: a named blocking
     # symbol must NOT source from one, or every size(<arr>,dim) transient collapses.
     _unsourced_names = {a.sdfg_name for a in _unsourced_array_args(frozen, iface, plan)}
+    # Nor from a kernel-allocated global: the wrapper allocates it FROM these symbols, so its size is circular (QE
+    # vexx sized coulomb_fac(ngm, nqs, nks) by an unset nqs, then read nqs = 0 back off it).
+    _extent_excluded = _unsourced_names | {a.sdfg_name for a in frozen.args if a.global_alloc_inside}
     arg_by_sdfg = {a.sdfg_name: a for a in frozen.args}
     # SCALAR outer dummies declared OPTIONAL: their <name>_present companion is
     # forwarded from the caller's present(<name>), not defaulted.
@@ -1681,6 +1755,23 @@ def _build_symbol_assigns(
             flat_guard[flat] = guard
         if r.rank == 0 and len(r.flat_names) == 1 and r.read_exprs:
             scalar_member[r.flat_names[0]] = strip_index_args(r.read_exprs[0])
+    # Flat companion -> leaf member path (``p_patch%cells%end_block``) for
+    # lower-bound offsets. The static struct_types layout backs
+    # _struct_member_sources, but a hand-authored interface may leave it
+    # empty; the bridge's own plan always carries the member path in
+    # read_exprs, so derive it here as the fallback source.
+    flat_member_path: dict[str, str] = {}
+    for entry in plan.entries:
+        # Aliasable only: the flat c_f_pointer-aliases member storage, so the
+        # SDFG indexes it in the member's frame and the offset must be the
+        # member's lbound. Copy-path scratch is 1-based and self-consistent
+        # with the flat lbound, so it keeps the historical behavior.
+        if not entry.recipe.aliasable:
+            continue
+        for flat, read in zip(entry.recipe.flat_names, entry.recipe.read_exprs or (), strict=False):
+            member = strip_index_args(read)
+            if "$i" not in member and member != flat:
+                flat_member_path.setdefault(flat, member)
 
     def _guarded_assign(sym: str, rhs: str, guard: str, absent: str = "0") -> list[str]:
         if not guard:
@@ -1727,6 +1818,18 @@ def _build_symbol_assigns(
             # Absent member -> neutral lower bound 1 (never evaluated on the absent branch).
             out.extend(_guarded_assign(sym, _struct_member_sources[sym], _member_sym_guard(sym), absent="1"))
             continue
+        om = _OFFSET_SYM_RE.match(sym)
+        if om and om.group(1) in flat_member_path:
+            # Same member-path rule from the plan (hand-authored interfaces
+            # lack struct_types): lbound of the MEMBER, never of the 1-based
+            # c_f_pointer flat companion.
+            member = flat_member_path[om.group(1)]
+            out.extend(
+                _guarded_assign(
+                    sym, f"lbound({member}, dim={int(om.group(2)) + 1})", flat_guard.get(om.group(1), ""), absent="1"
+                )
+            )
+            continue
         # A deferred-shape MODULE global's lower bound must come from the HOST
         # import, not the wrapper's copy: the copy is an allocatable assigned from
         # the alias, so its own lbound is always 1 while the SDFG indexes in the
@@ -1746,24 +1849,24 @@ def _build_symbol_assigns(
             # wrapper aliases the absent optional onto.
             out.extend(_guarded_assign(sym, f"{query.value}({expr}, dim={dim})", guard, absent="1"))
             continue
-        # A NAMED array extent must beat the module-global fallback below: the SDFG
-        # sized its transients by this symbol, so it must equal the actual
-        # allocation, not a possibly-unset namelist global of the same name.
-        ext = _sym_from_array_extent(sym, frozen, exclude=_unsourced_names)
-        if ext is not None:
-            expr, dim = ext
-            guard = optional_array_guards.get((expr or "").lower(), "")
-            out.extend(_guarded_assign(sym, f"size({expr}, dim={dim})", guard, absent="1"))
-            continue
         # The allocation status of a whole module ALLOCATABLE the kernel only tests (QE's
         # ``ALLOCATED(comm_recv)``): its import alias names the entity itself.
         if sym in _module_sources and sym.endswith("_allocated") and sym not in _synth_members:
             out.append(f"    {sym} = int(merge(1, 0, allocated({_module_symbol_alias(sym)})), c_int)")
             continue
-        # Last resort: a module global the kernel reads directly, use-imported
-        # under the __mod alias -- assign from that import.
+        # A module scalar the kernel reads is read from its module, never off an array that names it as an extent:
+        # QE's becpsi%r(nkb, nbnd) is allocated (1, 1) on the k-point path, and nkb = size(becpsi%r, 1) = 1 sized
+        # every nkb buffer of the kernel to one element.
         if sym in _module_sources:
             out.append(f"    {sym} = int({_module_value_expr(sym, _synth_members)}, c_int)")
+            continue
+        # A NAMED array extent of a symbol that is no module scalar: the SDFG sized its transients by this symbol,
+        # so it must equal the actual allocation.
+        ext = _sym_from_array_extent(sym, frozen, exclude=_extent_excluded)
+        if ext is not None:
+            expr, dim = ext
+            guard = optional_array_guards.get((expr or "").lower(), "")
+            out.extend(_guarded_assign(sym, f"size({expr}, dim={dim})", guard, absent="1"))
             continue
         # Presence of a deferred-storage MODULE global: ALLOCATED/ASSOCIATED(g) ->
         # g_allocated, PRESENT(g) -> g_present. Source from the REAL host so a
@@ -1840,5 +1943,9 @@ def _build_symbol_assigns(
         if sym in _struct_member_sources:
             out.extend(_guarded_assign(sym, _struct_member_sources[sym], _member_sym_guard(sym)))
             continue
-        out.append(f"    ! TODO: no plan entry gives size for free symbol {sym!r}")
+        # An unset extent must never reach an allocate (QE's qgm(ngms, nij) was allocated at an unset nij)
+        if sym in frozen.size_symbols:
+            raise ValueError(f"the binding of {frozen.entry} has no source for the free symbol {sym!r}")
+        # A symbol that sizes nothing (a status a call the kernel keeps sets, ICON ocean's n_it_sp) gets a fixed value
+        out.append(f"    {sym} = 0  ! no caller value, and it sizes no array")
     return out

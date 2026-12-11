@@ -21,7 +21,8 @@ from fparser.common.readfortran import FortranReaderBase
 from fparser.common.sourceinfo import FortranFormat
 from fparser.two.utils import Base, BinaryOpBase, BlockBase, UnaryOpBase, walk
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
+
 from . import analysis, pruning, types, utils
 
 

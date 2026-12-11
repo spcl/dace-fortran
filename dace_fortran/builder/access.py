@@ -13,8 +13,10 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from dace_fortran.builder.names import DACE_NAME_PREFIX, SYMPY_RESERVED_NAMES
 from dace_fortran.builder.records import AccessLike, ComplexAliasSpec, NodeLike, SyntheticAccess, SyntheticVar
 
 if TYPE_CHECKING:
@@ -350,10 +352,7 @@ def _reserved_rewrite(name: str) -> str:
     """Map a single identifier to its ``program_<name>`` form when it
     collides with a sympy attribute (``im`` -> ``sympy.im`` is a
     ``FunctionClass``; arithmetic against a ``Symbol`` then fails).
-    See ``builder.__init__.SYMPY_RESERVED_NAMES`` for the full set.
-    Imported lazily to avoid a circular import at module load."""
-    from dace_fortran.builder import DACE_NAME_PREFIX, SYMPY_RESERVED_NAMES
-
+    See :data:`dace_fortran.builder.names.SYMPY_RESERVED_NAMES` for the full set."""
     if name in SYMPY_RESERVED_NAMES:
         return DACE_NAME_PREFIX + name
     return name
@@ -484,38 +483,31 @@ class ArraySubscript(NamedTuple):
     parts: list[str]
 
 
-def find_array_subscripts(
-    expr: str, names: Container[str], resolver: Callable[[str], str | None] | None = None
-) -> Iterator[ArraySubscript]:
-    """Generator yielding ``(start, end, arr_name, parts)`` for each
-    top-level ``<arr>[...]`` substring in ``expr`` whose ``<arr>`` is in
-    ``names`` or resolves (via ``resolver``) to an array.  Walks
-    brackets balanced (handles nested subscripts like ``a[idx[i],j]``)
-    and splits the inner range on top-level commas only.  Replaces the
-    brittle ``^(\\w+)\\[([^\\]]*)\\]$`` regex used by
-    indirect_to_dace / indirect_host."""
-    n = len(expr)
+def iter_bracket_subscripts(text: str) -> Iterator[ArraySubscript]:
+    """Leaf bracket scanner shared by :func:`find_array_subscripts` and
+    :func:`_rewrite_inner_indirects`: yields ``(start, end, name, parts)``
+    for each ``<name>[...]`` substring with balanced brackets, splitting
+    the inner text on top-level commas only. Unfiltered (no ``names`` /
+    ``resolver`` check); callers filter or match as needed. Advances one
+    character at a time so nested matches (``idx[i]`` inside
+    ``a[idx[i],j]``) surface as their own yields, left-to-right by start.
+    Bails (yields nothing further) on unbalanced brackets."""
+    if not isinstance(text, str) or "[" not in text:
+        return
+    n = len(text)
     i = 0
     while i < n:
-        m = re.match(r"([A-Za-z_]\w*)\[", expr[i:])
+        m = re.match(r"([A-Za-z_]\w*)\[", text[i:])
         if not m:
             i += 1
             continue
         arr = m.group(1)
-        resolved = None
-        if arr in names:
-            resolved = arr
-        elif resolver is not None:
-            resolved = resolver(arr)
-        if resolved is None:
-            i += 1
-            continue
         start = i
         inner_start = i + len(arr) + 1
         depth = 1
         j = inner_start
         while j < n and depth > 0:
-            ch = expr[j]
+            ch = text[j]
             if ch in "([{":
                 depth += 1
             elif ch in ")]}":
@@ -525,7 +517,7 @@ def find_array_subscripts(
             j += 1
         if depth != 0:
             return  # unbalanced; bail
-        inner = expr[inner_start:j]
+        inner = text[inner_start:j]
         # Split top-level commas only.
         parts, d, sp = [], 0, 0
         for k, ch in enumerate(inner):
@@ -537,8 +529,40 @@ def find_array_subscripts(
                 parts.append(inner[sp:k].strip())
                 sp = k + 1
         parts.append(inner[sp:].strip())
-        yield ArraySubscript(start, j + 1, resolved, parts)
-        i = j + 1
+        yield ArraySubscript(start, j + 1, arr, parts)
+        i += 1
+
+
+def find_array_subscripts(
+    expr: str, names: Container[str], resolver: Callable[[str], str | None] | None = None
+) -> Iterator[ArraySubscript]:
+    """Generator yielding ``(start, end, arr_name, parts)`` for each
+    top-level ``<arr>[...]`` substring in ``expr`` whose ``<arr>`` is in
+    ``names`` or resolves (via ``resolver``) to an array.  Walks
+    brackets balanced (handles nested subscripts like ``a[idx[i],j]``)
+    and splits the inner range on top-level commas only.  Replaces the
+    brittle ``^(\\w+)\\[([^\\]]*)\\]$`` regex used by
+    indirect_to_dace / indirect_host."""
+    if not isinstance(expr, str) or "[" not in expr:
+        return
+    skip_until = -1
+    for start, end, arr, parts in iter_bracket_subscripts(expr):
+        if start < skip_until:
+            # Nested inside an already-yielded outer match (``idx[i]`` in
+            # ``a[idx[i],j]``): the caller recurses into ``parts``, so
+            # only outermost yields here (preserves the old jump-to-end).
+            continue
+        resolved: str | None
+        if arr in names:
+            resolved = arr
+        elif resolver is not None:
+            resolved = resolver(arr)
+        else:
+            continue
+        if resolved is None:
+            continue
+        yield ArraySubscript(start, end, resolved, parts)
+        skip_until = end
 
 
 def indirect_host(expr: str) -> str:
@@ -579,10 +603,9 @@ def indirect_exprs_in(builder: SDFGBuilder, exprs: Iterable[str]) -> list[Indire
         if not isinstance(expr, str) or "[" not in expr:
             return
 
-        def resolver(n):
-            return resolve_object_member(builder, n)
-
-        for start, end, arr, parts in find_array_subscripts(expr, builder.arrays, resolver):
+        for start, end, arr, parts in find_array_subscripts(
+            expr, builder.arrays, partial(resolve_object_member, builder)
+        ):
             # Recurse into each part FIRST so inner indirections come ahead of
             # the enclosing one.
             for part in parts:
@@ -658,11 +681,10 @@ def materialize_indirect_view_sources(builder: SDFGBuilder, state: SDFGState, in
     recorded instance and ``get_view_edge`` resolves against it.
     """
 
-    def resolver(n):
-        return resolve_object_member(builder, n)
-
     for expr in indirect_syms:
-        for _start, _end, arr, _parts in find_array_subscripts(expr, builder.arrays, resolver):
+        for _start, _end, arr, _parts in find_array_subscripts(
+            expr, builder.arrays, partial(resolve_object_member, builder)
+        ):
             v = builder.arrays.get(arr)
             if v is not None and v.role == "view_alias":
                 acc(builder, state, arr)
@@ -756,10 +778,7 @@ def array_read_to_dace_expr(
 def _apply_indirect_syms(part: str, indirect_syms: dict) -> str:
     """``part`` with each staged read it nests (``idx[mc]``, a data scalar) replaced by its symbol."""
     part = _rewrite_inner_indirects(part, indirect_syms)
-    for name, sym in indirect_syms.items():
-        if "[" not in name:
-            part = re.sub(rf"\b{re.escape(name)}\b", sym, part)
-    return part
+    return rename_iters(part, {k: v for k, v in indirect_syms.items() if "[" not in k})
 
 
 def _rewrite_inner_indirects(part: str, indirect_syms: dict) -> str:
@@ -771,45 +790,18 @@ def _rewrite_inner_indirects(part: str, indirect_syms: dict) -> str:
     """
     if not isinstance(part, str) or "[" not in part:
         return part
-    # Walk inside-out: keep replacing the first match whose substring is
-    # in ``indirect_syms`` until no more replacements are possible.  We
-    # don't reuse ``find_array_subscripts`` since we need indexes into
-    # ``part`` (not into a parent expression) for slicing.
-    # Sort longest-first so a ``a[b[i]]`` form picks the outer first only
-    # after the inner ``b[i]`` has been substituted.  But since we scan
-    # innermost-first via the bracket walker each pass, longest doesn't
-    # actually matter -- still, keep deterministic ordering.
     changed = True
     out = part
     while changed:
         changed = False
-        # Iterate through every <arr>[...] substring in out, replace the
-        # first whose exact substring is interned.
-        for st in range(len(out)):
-            if out[st] not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_":
-                continue
-            # Try to match an array name starting at st.
-            j = st
-            while j < len(out) and (out[j].isalnum() or out[j] == "_"):
-                j += 1
-            if j >= len(out) or out[j] != "[":
-                continue
-            # Walk balanced brackets to find end.
-            depth = 1
-            k = j + 1
-            while k < len(out) and depth > 0:
-                if out[k] == "[":
-                    depth += 1
-                elif out[k] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                k += 1
-            if depth != 0:
-                break
-            sub = out[st : k + 1]
+        # One shared leaf scan per pass; restart after each replacement
+        # since offsets shift. First interned substring in scan order wins,
+        # so an innermost-only match collapses first and the outer (now
+        # spelling the symbol) matches on a later pass.
+        for start, end, _arr, _parts in iter_bracket_subscripts(out):
+            sub = out[start:end]
             if sub in indirect_syms:
-                out = out[:st] + indirect_syms[sub] + out[k + 1 :]
+                out = out[:start] + indirect_syms[sub] + out[end:]
                 changed = True
                 break  # restart the scan from the beginning
     return out
@@ -831,10 +823,7 @@ def indirect_to_dace(builder: SDFGBuilder, expr: str, iter_map: dict, indirect_s
     if not isinstance(expr, str) or "[" not in expr:
         return expr
 
-    def resolver(n):
-        return resolve_object_member(builder, n)
-
-    matches = list(find_array_subscripts(expr, builder.arrays, resolver))
+    matches = list(find_array_subscripts(expr, builder.arrays, partial(resolve_object_member, builder)))
     # Single full-string match -- the typical inline-indirection shape.
     if len(matches) == 1:
         start, end, arr, parts = matches[0]
@@ -902,13 +891,11 @@ def build_memlet_index(
         # exact-match early-return below still catches the pure-indirect case
         # (``ikidx[...]`` with no surrounding arithmetic).
         if "[" in expr and indirect_syms:
-
-            def resolver(n):
-                return resolve_object_member(builder, n)
-
             while True:
                 replaced = False
-                for sub_start, sub_end, _arr, _parts in find_array_subscripts(expr, builder.arrays, resolver):
+                for sub_start, sub_end, _arr, _parts in find_array_subscripts(
+                    expr, builder.arrays, partial(resolve_object_member, builder)
+                ):
                     sub = expr[sub_start:sub_end]
                     if sub in indirect_syms:
                         expr = expr[:sub_start] + indirect_syms[sub] + expr[sub_end:]

@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Translation-unit headers.  ``ast_helpers.h`` carries the cross-TU
 // API + thread-local state shared with the other ``ast/*.cpp`` files.
 #include <cstdlib>
@@ -1220,6 +1222,8 @@ std::string buildExpr(mlir::Value val, int d) {
       {"math.absi", "abs"},
       {"math.floor", "floor"},
       {"math.ceil", "ceil"},
+      {"math.round", "round"},  // LLVM 23 emits ANINT/NINT as math.round, earlier majors as llvm.round calls
+      {"math.trunc", "trunc"},
       {"math.erf", "erf"},
       {"math.erfc", "erfc"},
       // ``llvm.intr.<op>``  --  LLVM-dialect intrinsic ops Flang uses

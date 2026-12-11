@@ -14,7 +14,8 @@ import fparser.two.Fortran2003 as f03
 from fparser.api import get_reader
 from fparser.two.utils import NumberBase, walk
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
+
 from . import analysis, pruning, types, utils
 
 #: GNU/g77-extension procedures gfortran provides but that are neither Fortran

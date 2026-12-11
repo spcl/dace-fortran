@@ -1,4 +1,6 @@
-"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_minmaxval_test.py."""
+"""Verbatim port of f2dace/dev:tests/fortran/intrinsic_minmaxval_test.py.
+
+HLFIR-lowering pin; legacy edge cases live in tests/baseline_intrinsic_min_test.py -- do not merge."""
 
 import numpy as np
 
@@ -20,13 +22,14 @@ res(4) = MINVAL(dt)
 END SUBROUTINE minval_test_function
 """
     sdfg = build_sdfg(src, tmp_path, name="minval_test_function").build()
+    csdfg = sdfg.compile()
     size = 7
 
     d = np.full([size], 0, order="F", dtype=np.float64)
     for i in range(size):
         d[i] = i + 1
     res = np.full([4], 42, order="F", dtype=np.float64)
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
 
     assert res[0] == d[0]
     assert res[1] == d[0]
@@ -35,7 +38,7 @@ END SUBROUTINE minval_test_function
 
     for i in range(size):
         d[i] = 10 - i
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
     assert res[0] == d[-1]
     assert res[1] == d[-1]
     assert res[2] == d[5]
@@ -57,13 +60,14 @@ res(4) = MINVAL(dt)
 END SUBROUTINE minval_test_function
 """
     sdfg = build_sdfg(src, tmp_path, name="minval_test_function").build()
+    csdfg = sdfg.compile()
     size = 7
 
     d = np.full([size], 0, order="F", dtype=np.int32)
     for i in range(size):
         d[i] = i + 1
     res = np.full([4], 42, order="F", dtype=np.int32)
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
 
     assert res[0] == d[0]
     assert res[1] == d[0]
@@ -72,7 +76,7 @@ END SUBROUTINE minval_test_function
 
     for i in range(size):
         d[i] = 10 - i
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
     assert res[0] == d[-1]
     assert res[1] == d[-1]
     assert res[2] == d[5]
@@ -81,7 +85,7 @@ END SUBROUTINE minval_test_function
     d = np.full([size], 0, order="F", dtype=np.int32)
     d[:] = [-5, 10, -6, 4, 32, 42, -1]
     res = np.full([4], 42, order="F", dtype=np.int32)
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
 
     assert res[0] == d[2]
     assert res[1] == d[2]
@@ -104,13 +108,14 @@ res(4) = MAXVAL(dt)
 END SUBROUTINE minval_test_function
 """
     sdfg = build_sdfg(src, tmp_path, name="minval_test_function").build()
+    csdfg = sdfg.compile()
     size = 7
 
     d = np.full([size], 0, order="F", dtype=np.float64)
     for i in range(size):
         d[i] = i + 1
     res = np.full([4], 42, order="F", dtype=np.float64)
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
 
     assert res[0] == d[-1]
     assert res[1] == d[-1]
@@ -119,7 +124,7 @@ END SUBROUTINE minval_test_function
 
     for i in range(size):
         d[i] = 10 - i
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
     assert res[0] == d[0]
     assert res[1] == d[0]
     assert res[2] == d[2]
@@ -141,13 +146,14 @@ res(4) = MAXVAL(dt)
 END SUBROUTINE minval_test_function
 """
     sdfg = build_sdfg(src, tmp_path, name="minval_test_function").build()
+    csdfg = sdfg.compile()
     size = 7
 
     d = np.full([size], 0, order="F", dtype=np.int32)
     for i in range(size):
         d[i] = i + 1
     res = np.full([4], 42, order="F", dtype=np.int32)
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
 
     assert res[0] == d[-1]
     assert res[1] == d[-1]
@@ -156,7 +162,7 @@ END SUBROUTINE minval_test_function
 
     for i in range(size):
         d[i] = 10 - i
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
     assert res[0] == d[0]
     assert res[1] == d[0]
     assert res[2] == d[2]
@@ -165,7 +171,7 @@ END SUBROUTINE minval_test_function
     d = np.full([size], 0, order="F", dtype=np.int32)
     d[:] = [41, 10, 42, -5, 32, 41, 40]
     res = np.full([4], 42, order="F", dtype=np.int32)
-    sdfg(d=d, res=res)
+    csdfg(d=d, res=res)
 
     assert res[0] == d[2]
     assert res[1] == d[2]

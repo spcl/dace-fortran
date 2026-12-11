@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-
-# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 from copy import deepcopy
 from typing import NamedTuple, Union
 
@@ -13,7 +10,7 @@ import fparser.two.Fortran2003 as f03
 from fparser.api import get_reader
 from fparser.two.utils import Base, BlockBase
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
 
 # Type Aliases for common node groupings
 # Represents program entry points like the main program, subroutines, and functions.
@@ -101,6 +98,20 @@ def find_name_of_stmt(node: NAMED_STMTS_OF_INTEREST_TYPES) -> str | None:
         name = ast_utils.singular(ast_utils.children_of_type(node, f03.Name))
     if name:
         name = f"{name}"
+    return name
+
+
+def function_result_name(func_stmt: f03.Function_Stmt) -> str:
+    """The result variable name of a FUNCTION: the ``RESULT(name)`` suffix
+    when present, else the function's own name (nameless statements raise)."""
+    suffix = ast_utils.atmost_one(ast_utils.children_of_type(func_stmt, f03.Suffix))
+    if suffix is not None:
+        result = ast_utils.atmost_one(ast_utils.children_of_type(suffix, f03.Name))
+        if result is not None:
+            return result.string
+    name = find_name_of_stmt(func_stmt)
+    if name is None:
+        raise ValueError(f"function statement without a name: {func_stmt}")
     return name
 
 

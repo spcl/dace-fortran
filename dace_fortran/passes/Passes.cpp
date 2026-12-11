@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // Passes.cpp  --  Registration dispatch for every bridge pass.
 // ============================================================================
@@ -33,6 +35,9 @@ void registerAllBridgePasses() {
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createVersionShapeScalarsPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createInlineAllPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createLowerFirSelectCasePass(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createLowerFirLogicalOpsPass(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createLowerArithMinMaxPass(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createEraseComponentNullInitPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createFlattenStructsPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createFlattenGlobalScalarReadsPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createSplitAoRDummiesPass(); });
@@ -42,6 +47,7 @@ void registerAllBridgePasses() {
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createFoldElementAliasesPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createFoldCopyInOutPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createDropStubCallsPass(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createLowerAllocateSourcePass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createExpandVectorSubscriptGatherPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createExpandVectorSubscriptScatterPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createRejectPolymorphismPass(); });

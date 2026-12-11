@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // Passes.h  --  Public API for the hlfir_bridge pass library.
 // ============================================================================
@@ -22,6 +24,9 @@ std::unique_ptr<mlir::Pass> createPropagateShapesPass();
 std::unique_ptr<mlir::Pass> createVersionShapeScalarsPass();
 std::unique_ptr<mlir::Pass> createInlineAllPass();
 std::unique_ptr<mlir::Pass> createLowerFirSelectCasePass();
+std::unique_ptr<mlir::Pass> createLowerFirLogicalOpsPass();
+std::unique_ptr<mlir::Pass> createLowerArithMinMaxPass();
+std::unique_ptr<mlir::Pass> createEraseComponentNullInitPass();
 std::unique_ptr<mlir::Pass> createFlattenStructsPass();
 std::unique_ptr<mlir::Pass> createFlattenGlobalScalarReadsPass();
 std::unique_ptr<mlir::Pass> createSplitAoRDummiesPass();
@@ -31,6 +36,7 @@ std::unique_ptr<mlir::Pass> createVerifyNoUnresolvedCallsPass();
 std::unique_ptr<mlir::Pass> createFoldElementAliasesPass();
 std::unique_ptr<mlir::Pass> createFoldCopyInOutPass();
 std::unique_ptr<mlir::Pass> createDropStubCallsPass();
+std::unique_ptr<mlir::Pass> createLowerAllocateSourcePass();
 std::unique_ptr<mlir::Pass> createExpandVectorSubscriptGatherPass();
 std::unique_ptr<mlir::Pass> createExpandVectorSubscriptScatterPass();
 std::unique_ptr<mlir::Pass> createRejectPolymorphismPass();

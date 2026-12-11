@@ -1,6 +1,9 @@
 """SC26 ``Xor64Rng`` reproduced in numpy for the QE tests -- verbatim port of
 ``Experiments/common/prng.h`` (splitmix64 seed + xorshift64 draw) so the SDFG
-and numpy reference draw from the same stream."""
+and numpy reference draw from the same stream.
+
+Consumers: ``tests/qe/selected_loopnests/test_addusxx.py``, ``test_zaxpy.py``.
+"""
 
 import numpy as np
 

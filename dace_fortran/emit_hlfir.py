@@ -4,7 +4,7 @@
 build's ``compile_commands.json`` (or an explicit ``--source`` list)
 so the user need not wire flang into their build by hand.  CLI usage
 and flags are in :func:`main`'s argparse help; the README's
-*Building an SDFG from a real project* section is the walkthrough.
+*Building an SDFG* section is the walkthrough.
 
 Two file-list sources, mutually exclusive:
 
@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dace_fortran.entry_names import resolve_entry_name
-from dace_fortran.llvm_toolchain import require_flang
+from dace_fortran.llvm_toolchain import intrinsic_modules_path, require_flang
 
 #: (source_path, include_dirs, cpp_defines) of one Fortran translation unit.
 CompileEntry = tuple[Path, list[str], list[str]]
@@ -207,6 +207,8 @@ def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], d
     collisions, so hermetic mode buys nothing here."""
     out_dir = out_dir.resolve()
     cmd = [flang, "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-J", str(out_dir), "-I", str(out_dir)]
+    # -fc1 searches only <bin>/../include/flang, which LLVM 23 no longer ships.
+    cmd += ["-fintrinsic-modules-path", str(intrinsic_modules_path(flang))]
     for d in includes:
         cmd += ["-I", str(d)]
     for d in defines:

@@ -19,9 +19,8 @@ does not:
   * ``test_mpi_waitall_covers_all_requests`` (structural) +
     ``test_mpi_waitall_ring_delivers`` (numeric) -- ``MPI_Waitall`` over a request
     ARRAY now waits on EVERY posted request.  The bridge preserves each ``reqs(k)``
-    slot (dispatch.cpp ``mpiRequestSlotExtent``) and sizes the shared
-    ``_mpireq_reqs`` transient to the array extent, so the Waitall's request memlet
-    covers all requests and the receives complete.  (Previously all ``reqs(k)``
+    slot (dispatch.cpp ``mpiRequestSlot``) and the Waitall count, so the Waitall's
+    request memlet covers all requests and the receives complete.  (Previously all ``reqs(k)``
     collapsed onto one slot, Waitall waited on 1, and the receives were silently
     dropped -- the solve_nh halo-exchange bug.  See
     memory/project_mpi_waitall_request_array_collapse_bug.md.)
@@ -129,6 +128,7 @@ def _build_ring(comm, tmp_path, src, entry, name):
 
 
 @pytest.mark.mpi
+# Reproducer: fix MPI_Waitall over a request array (was dropping receives) (9c2af85)
 def test_dual_typed_nonblocking_ring(tmp_path: Path):
     """Bridge lowers a real*8 + real*4 nonblocking ring (per-request Wait) to MPI
     libnodes; both received buffers equal the neighbor's value, per rank."""
@@ -146,14 +146,15 @@ def test_dual_typed_nonblocking_ring(tmp_path: Path):
     np.testing.assert_array_equal(rbuf_sp, np.full(n, np.float32(expected), dtype=np.float32))
 
 
+# Reproducer: fix MPI_Waitall over a request array (was dropping receives) (9c2af85)
 def test_mpi_waitall_covers_all_requests(tmp_path: Path):
     """MPI_Waitall over ``reqs(1:2)`` waits on BOTH posted requests (structural).
 
-    Regression for the request-array collapse bug.  The bridge now preserves each
-    ``reqs(k)`` slot (dispatch.cpp ``mpiRequestSlotExtent``) and sizes the shared
-    ``_mpireq_reqs`` transient to the array extent, so each isend/irecv writes a
-    distinct slot and the ``Waitall`` node's ``_request`` memlet covers every
-    posted request -- emitting ``MPI_Waitall(count, ...)``.  Before the fix the
+    Regression for the request-array collapse bug.  The bridge preserves each
+    ``reqs(k)`` slot (dispatch.cpp ``mpiRequestSlot``) and the Waitall count, so
+    each isend/irecv writes a distinct Fortran handle and the ``Waitall`` node's
+    ``_request`` memlet covers every posted request -- emitting
+    ``MPI_Waitall(count, ...)``.  Before the fix the
     memlet covered 1 element (last writer wins) and the receives were silently
     dropped."""
     sdfg = build_sdfg(_WAITALL_RING, tmp_path / "waitall", name="waitall", entry="waitall_mod::waitall_ring").build()
@@ -175,6 +176,7 @@ def test_mpi_waitall_covers_all_requests(tmp_path: Path):
 
 
 @pytest.mark.mpi
+# Reproducer: fix MPI_Waitall over a request array (was dropping receives) (9c2af85)
 def test_mpi_waitall_ring_delivers(tmp_path: Path):
     """MPI_Waitall over a request array completes the receive, per rank (numeric).
 
@@ -238,6 +240,7 @@ def _gfortran_compiles(src: str, tmp: Path, name: str, *, prelude: str = "") -> 
     return r.returncode == 0, r.stderr
 
 
+# Reproducer: fix MPI_Waitall over a request array (was dropping receives) (9c2af85)
 def test_dual_typed_ref_typestar_is_sound(tmp_path: Path):
     """A ``TYPE(*)`` interface is the sound fix for solve_nh's dual-typed MPI
     calls -- necessary AND sufficient, so -fallow-argument-mismatch is never

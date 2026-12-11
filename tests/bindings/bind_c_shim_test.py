@@ -195,6 +195,7 @@ def test_emit_shim_struct_with_static_array_members(tmp_path: Path):
     assert "use mo_fields, only: t_fields, NX, NY" in text
 
 
+# Reproducer: shim flat-C-ABI reconstruction of nested AoR + cartesian arrays (gate #10b-shim) (a62a69e)
 def test_emit_shim_value_record_array_scatters_elementwise(tmp_path: Path):
     """ARRAY of a flat *value* record (e.g. ``t_cartesian_coordinates%x(3)``)
     reconstructs element-wise: local allocatable + flat companion (rank outer+
@@ -279,6 +280,7 @@ def test_emit_shim_value_record_array_multifield_per_field_extents(tmp_path: Pat
     assert "allocate(s%pnc(s_pnc_v1_d0, s_pnc_v1_d1, s_pnc_v1_d2))" in text
 
 
+# Reproducer: shim flat-C-ABI reconstruction of nested AoR + cartesian arrays (gate #10b-shim) (a62a69e)
 def test_emit_shim_pointer_array_record_indexed_and_scalar_extent_by_value(tmp_path: Path):
     """Struct dummy with a rank-1 pointer-array-of-record member (``p1d(:)``)
     allocates to size 1, descended at ``(1)`` (ICON single-patch idiom). A
@@ -594,6 +596,17 @@ def test_snapshot_skips_pointer_to_record_handle_member(tmp_path):
     text = emit_bind_c_shim(iface, str(tmp_path / "kern_c.f90")).read_text()
     assert "comm_pat_c" not in text, "shim reconstructed the pointer-to-record handle"
     assert "area" in text and "nblks_e" in text
+
+
+def test_emit_shim_intrinsic_in_static_extent_not_forwarded(tmp_path: Path):
+    """``a(size(b))`` forwards ``b`` as an extent but never the intrinsic ``size`` as a C arg."""
+    iface = OriginalInterface(
+        entry="kern",
+        args=(OriginalArg(name="a", fortran_type="real(c_double)", rank=1, shape=("size(b)",), intent="in"),),
+    )
+    text = emit_bind_c_shim(iface, str(tmp_path / "kern_c.f90")).read_text()
+    assert "integer(c_int), value :: b" in text
+    assert "integer(c_int), value :: size" not in text
 
 
 if __name__ == "__main__":

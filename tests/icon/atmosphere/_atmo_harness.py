@@ -240,20 +240,26 @@ LOOP_EXCHANGE_DEFINE = "__LOOP_EXCHANGE"
 OPENACC_DEFINE = "_OPENACC"
 
 
-def atmo_config(halo_mode: str, entry: str = "", loop_exchange: bool = True, openacc: bool = False) -> dict:
+def atmo_config(
+    halo_mode: str, entry: str = "", loop_exchange: bool = True, inline_velocity: bool = False, openacc: bool = False
+) -> dict:
     """Full atmosphere extraction config for ``halo_mode`` (see :mod:`icon._halo_modes`):
     non-halo base externals merged with the mode-specific halo pieces.
 
     ``keep_type_components`` applies only in ``inlined`` mode (the callback e2e);
     OUTER ``solve_nh`` keeps :data:`ATMO_VELOCITY_UNION_COMPONENTS`, INNER
     ``velocity_tendencies`` keeps the MIRROR :data:`ATMO_SOLVE_NH_UNION_COMPONENTS`,
-    so both single-TUs carry the identical struct-member union the callback ABI needs."""
+    so both single-TUs carry the identical struct-member union the callback ABI needs.
+
+    ``inline_velocity`` inlines ``velocity_tendencies`` into ``solve_nh`` instead of keeping it
+    external: the TU is the whole dycore step, so it needs no callback and no member union."""
     h = halo_config(halo_mode)
     keep = None
-    if halo_mode == "inlined":
+    if halo_mode == "inlined" and not inline_velocity:
         keep = ATMO_SOLVE_NH_UNION_COMPONENTS if "velocity_tendencies" in entry else ATMO_VELOCITY_UNION_COMPONENTS
+    base = [f for f in ATMO_BASE_EXTERNAL_FUNCTIONS if not (inline_velocity and f.name == "velocity_tendencies")]
     return dict(
-        external_functions=ATMO_BASE_EXTERNAL_FUNCTIONS + h["external_functions"],
+        external_functions=base + h["external_functions"],
         force_include=h["force_include"],
         rename_specifics=h["rename_specifics"],
         make_return_false=ATMO_BASE_RETURN_FALSE + h["return_false"],
@@ -277,13 +283,40 @@ KERNELS = [
     ("velocity_advection", "atm_dyn_iconam/mo_velocity_advection.f90", "mo_velocity_advection::velocity_tendencies", 0),
 ]
 
-#: Checked-in single-TU artifacts: ``(key, halo_mode, filename, module::procedure, loop_exchange, openacc)``.
-#: ``velocity_advection`` extracted in ``inlined`` mode only (callback-inner shape), but in BOTH
-#: ``__LOOP_EXCHANGE`` variants: the define swaps the automatic transients' DATA LAYOUT, so the two
-#: are different kernels and each needs its own committed TU (see :data:`ATMO_DEFINES`).
+#: Checked-in single-TU artifacts: ``(key, halo_mode, filename, module::procedure, loop_exchange,
+#: inline_velocity, openacc)``.  ``velocity_advection`` extracted in ``inlined`` mode only (callback-inner
+#: shape), but in BOTH ``__LOOP_EXCHANGE`` variants: the define swaps the automatic transients' DATA
+#: LAYOUT, so the two are different kernels and each needs its own committed TU (see
+#: :data:`ATMO_DEFINES`).  The ``inline_velocity`` solver TU is the whole dycore step the ICON e2e
+#: swaps in; the others leave ``velocity_tendencies`` an empty stub for a callback to fill.
 SINGLE_TU_ARTIFACTS = [
-    ("solve_nonhydro", "inlined", "solve_nonhydro_inlined_single_tu.f90", "mo_solve_nonhydro::solve_nh", True, False),
-    ("solve_nonhydro", "external", "solve_nonhydro_external_single_tu.f90", "mo_solve_nonhydro::solve_nh", True, False),
+    (
+        "solve_nonhydro",
+        "inlined",
+        "solve_nonhydro_inlined_single_tu.f90",
+        "mo_solve_nonhydro::solve_nh",
+        True,
+        False,
+        False,
+    ),
+    (
+        "solve_nonhydro",
+        "inlined",
+        "solve_nonhydro_inlined_velocity_single_tu.f90",
+        "mo_solve_nonhydro::solve_nh",
+        True,
+        True,
+        False,
+    ),
+    (
+        "solve_nonhydro",
+        "external",
+        "solve_nonhydro_external_single_tu.f90",
+        "mo_solve_nonhydro::solve_nh",
+        True,
+        False,
+        False,
+    ),
     (
         "velocity_advection",
         "inlined",
@@ -291,12 +324,14 @@ SINGLE_TU_ARTIFACTS = [
         "mo_velocity_advection::velocity_tendencies",
         True,
         False,
+        False,
     ),
     (
         "velocity_advection",
         "inlined",
         "velocity_advection_inlined_no_loop_exchange_single_tu.f90",
         "mo_velocity_advection::velocity_tendencies",
+        False,
         False,
         False,
     ),
@@ -307,6 +342,7 @@ SINGLE_TU_ARTIFACTS = [
         "velocity_advection_inlined_openacc_single_tu.f90",
         "mo_velocity_advection::velocity_tendencies",
         False,
+        False,
         True,
     ),
 ]
@@ -315,7 +351,7 @@ SINGLE_TU_ARTIFACTS = [
 #: :data:`SINGLE_TU_ARTIFACTS` so a new variant lands in the numerical tests by editing one table.
 VELOCITY_TU_VARIANTS = [
     (filename, loop_exchange)
-    for key, _, filename, _, loop_exchange, openacc in SINGLE_TU_ARTIFACTS
+    for key, _, filename, _, loop_exchange, _, openacc in SINGLE_TU_ARTIFACTS
     if key == "velocity_advection" and not openacc
 ]
 
@@ -330,6 +366,7 @@ def extract_single_tu(
     mem_gb: float = 12.0,
     loop_exchange: bool = True,
     keep_acc_directives: bool = False,
+    inline_velocity: bool = False,
     openacc: bool = False,
 ) -> dict:
     """Extract one atmosphere kernel into a single, gfortran-compiling ``.f90`` in a
@@ -358,6 +395,7 @@ def extract_single_tu(
             halo_mode,
             "1" if loop_exchange else "0",
             "1" if keep_acc_directives else "0",
+            "1" if inline_velocity else "0",
             "1" if openacc else "0",
         ],
         check=False,

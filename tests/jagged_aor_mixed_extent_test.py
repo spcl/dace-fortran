@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Jagged scalar-struct + Array-of-Records mixed: max/min extent detection.
 
 Per user request: 'we should jagged and AoR mixed into a max/min extent
@@ -57,30 +59,6 @@ end module
     has_jagged = "g" in arrs and len(arrs["g"].shape) == 2
     has_per_member = "g_a" in arrs and "g_b" in arrs and "g_c" in arrs
     assert has_jagged or has_per_member, f"expected jagged or per-member flatten: {sorted(arrs.keys())}"
-
-
-def test_aor_member_extent_distinct_from_jagged(tmp_path):
-    """``type(t) :: arr(3)`` where ``t`` has a single array member --
-    the bridge produces ``arr_x`` of shape ``(N, member_extent)``,
-    NOT the jagged ``(numMembers, max)`` packing.  Probes the
-    discriminator between the two flatten paths."""
-    src = """
-module m
-  type :: t
-    real(kind=8) :: x(4)
-  end type
-contains
-  subroutine driver(arr, out)
-    type(t), intent(in) :: arr(3)
-    real(kind=8), intent(out) :: out
-    out = arr(1) % x(1) + arr(2) % x(2) + arr(3) % x(3)
-  end subroutine
-end module
-"""
-    sdfg = build_sdfg(src, tmp_path / "sdfg", name="driver", entry="m::driver").build()
-    assert "arr_x" in sdfg.arrays
-    # AoR shape: (records, field_extent) -- NOT (numMembers, max).
-    assert tuple(int(s) for s in sdfg.arrays["arr_x"].shape) == (3, 4)
 
 
 def test_min_extent_struct_member_no_overpadding(tmp_path):

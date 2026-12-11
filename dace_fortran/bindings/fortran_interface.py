@@ -81,6 +81,9 @@ class DerivedType:
     name: str  # 't_state'
     module: str | None  # 'mo_state' if defined in a module
     members: tuple[Member, ...] = field(default_factory=tuple)
+    # Pointer or allocatable record members, outside the C ABI: a binding reads the scalars an extent comes from
+    # through them (ICON's p_patch%comm_pat_c%n_recv)
+    handles: tuple[Member, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +172,12 @@ def build_auto_interface(raw: dict, entry: str) -> OriginalInterface:
             nested_name = m.get("struct_name") or ""
             # Nested derived-type member: declared type(<nested>), consistent with a top-level derived-type arg;
             # bind_c_shim follows struct_name to recurse.
-            fortran_type = f"type({nested_name})" if nested_name else FORTRAN_C_TYPE.get(m["dtype"], "??")
+            if nested_name:
+                fortran_type = f"type({nested_name})"
+            elif m["dtype"]:
+                fortran_type = fortran_c_type(m["dtype"])
+            else:
+                fortran_type = "??"
             members.append(
                 Member(
                     name=m["name"],
@@ -181,5 +189,18 @@ def build_auto_interface(raw: dict, entry: str) -> OriginalInterface:
                     alloc=m.get("alloc", ""),
                 )
             )
-        struct_types[sname] = DerivedType(name=st["name"], module=st["module"] or None, members=tuple(members))
+        handles = tuple(
+            Member(
+                name=h["name"],
+                fortran_type=f"type({h['struct_name']})",
+                rank=0,
+                shape=(),
+                struct_name=h["struct_name"],
+                alloc=h["alloc"],
+            )
+            for h in st.get("handles", [])
+        )
+        struct_types[sname] = DerivedType(
+            name=st["name"], module=st["module"] or None, members=tuple(members), handles=handles
+        )
     return OriginalInterface(entry=entry, args=tuple(args), struct_types=struct_types, used_modules=used_modules)

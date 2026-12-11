@@ -73,11 +73,6 @@ __all__ = [
 ]
 
 
-def _find_flang() -> str:
-    """Locate a flang for any supported LLVM major, or raise a clear error."""
-    return require_flang()
-
-
 def _flang_intrinsic_modules_path(flang_bin: str) -> Path | None:
     """Locate the LLVM-flang intrinsic-modules directory shipped beside ``flang_bin``.
 
@@ -88,6 +83,7 @@ def _flang_intrinsic_modules_path(flang_bin: str) -> Path | None:
       ``/usr/lib/llvm-<major>/bin``; modules under
       ``/usr/lib/llvm-<major>/include/flang``).
     * ``<flang_install_root>/../share/flang/include`` -- some custom builds.
+    * ``<flang_install_root>/lib/clang/<major>/finclude/flang/<triple>`` -- LLVM 23 and later.
 
     Returns the **directory** that contains ``iso_c_binding.mod`` (and the
     matching ``ieee_*`` / ``omp_lib`` / ... modules), or ``None`` if no
@@ -107,6 +103,7 @@ def _flang_intrinsic_modules_path(flang_bin: str) -> Path | None:
     candidates = (
         install_root / "include" / "flang",
         install_root / "share" / "flang" / "include",
+        *sorted(install_root.glob("lib/clang/*/finclude/flang/*")),
     )
     for cand in candidates:
         if (cand / "iso_c_binding.mod").exists():
@@ -202,7 +199,7 @@ def _emit_hlfir(
         )
     )
     hlfir = out_dir / f"{name}.hlfir"
-    cmd = [_find_flang(), "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-I", str(out_dir)]
+    cmd = [require_flang(), "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-I", str(out_dir)]
     intrinsic_path = _flang_intrinsic_modules_path(cmd[0])
     if intrinsic_path is not None:
         cmd += ["-fintrinsic-modules-path", str(intrinsic_path)]
@@ -464,7 +461,7 @@ def build_sdfg_from_project(
     The ``compile_commands.json`` artefact comes from the project's
     own build (``cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON``, or
     ``bear -- make`` for autotools / plain-make builds like ICON);
-    see the README's *Building an SDFG from a real project* section.
+    see the README's *Building an SDFG* section.
 
     :param compile_commands: path to the build's ``compile_commands.json``.
     :param entry: the Fortran name of the target procedure (``solve_nh`` /

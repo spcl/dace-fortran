@@ -1,3 +1,6 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Coverage for the Fortran source pre-processor: the ``IF (intvar)``
 rewrite, the ``x**2`` / ``x**3`` -> explicit-multiply expansion, the
 single/default REAL literal -> double-precision promotion, and the
@@ -9,6 +12,8 @@ from pathlib import Path
 
 from dace_fortran.preprocess import (
     MergeEngine,
+    _module_blocks,
+    _stub_procedure_bodies,
     merge_used_modules,
     normalize_kind_parameters,
     preprocess_fortran,
@@ -313,6 +318,7 @@ def test_strip_openmp_idempotent_and_clean_passthrough():
 # --------------------------------------------------------------------------
 
 
+# Reproducer: Build against unmodified external trees: search_dirs + cpp + merge fixes (fb719dc)
 def test_merge_inserts_newline_between_module_blocks(tmp_path):
     """Two module files whose END MODULE lines lack trailing newlines must not glue together."""
     (tmp_path / "mod_a.f90").write_text("MODULE mod_a\nEND MODULE mod_a")  # no trailing \n
@@ -325,6 +331,27 @@ def test_merge_inserts_newline_between_module_blocks(tmp_path):
     assert "END MODULE mod_a\n" in out  # the inserted separator landed
 
 
+def test_bare_end_module_does_not_absorb_the_next_module():
+    """Pre-F2008 ``END`` closes a module that holds a bare-``END`` procedure; the next module stays separate."""
+    text = (
+        "MODULE a\nCONTAINS\n  SUBROUTINE s\n    INTEGER :: i\n    IF (i > 0) THEN\n      i = 1\n    END IF\n  END\nEND\n"
+        "MODULE b\nEND MODULE b\n"
+    )
+    assert [name for name, _ in _module_blocks(text)] == ["a", "b"]
+
+
+def test_bare_end_procedure_does_not_truncate_the_file():
+    """A stubbed routine closed by bare ``END`` keeps everything after it."""
+    text = (
+        "SUBROUTINE halo(x)\n  REAL :: x\n  x = 1.0\nEND\n"
+        "SUBROUTINE keep(x)\n  REAL :: x\n  x = 2.0\nEND SUBROUTINE keep\n"
+    )
+    out = _stub_procedure_bodies(text, ["halo"])
+    assert "x = 1.0" not in out
+    assert "SUBROUTINE keep" in out and "x = 2.0" in out
+
+
+# Reproducer: Build against unmodified external trees: search_dirs + cpp + merge fixes (fb719dc)
 def test_merge_carries_leading_cpp_include_with_its_module(tmp_path):
     """A #include above a MODULE opener must be captured into the module's block --
     otherwise its macros vanish from the merged source and downstream refs break
@@ -346,6 +373,7 @@ def test_merge_carries_leading_cpp_include_with_its_module(tmp_path):
     assert "! header comment" in out
 
 
+# Reproducer: Build against unmodified external trees: search_dirs + cpp + merge fixes (fb719dc)
 def test_merge_preamble_does_not_bleed_previous_module_body(tmp_path):
     """Two modules back-to-back in one file: mod_b's preamble walk must stop at
     mod_a's END MODULE, not retroactively pull part of mod_a into mod_b's block."""
@@ -369,6 +397,7 @@ def test_merge_preamble_does_not_bleed_previous_module_body(tmp_path):
     assert "#define SHARED_MACRO 7" in out
 
 
+# Reproducer: Build against unmodified external trees: search_dirs + cpp + merge fixes (fb719dc)
 def test_merge_passthrough_for_self_contained_source(tmp_path):
     """A source USEing only intrinsic modules (or none) is returned unchanged -- merge is a no-op."""
     src = "subroutine k(a, n)\n  use iso_c_binding\n  integer :: n\n  real(8) :: a(n)\n  a(1) = 0.0d0\nend subroutine\n"

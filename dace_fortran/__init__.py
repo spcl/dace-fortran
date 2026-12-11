@@ -5,7 +5,7 @@ HLFIR and an MLIR/C++ bridge into a ``dace.SDFG``.
 
 Entry points below are exposed lazily so ``import dace_fortran`` stays
 cheap -- the C++ bridge builds on first use, not at import time. See
-README "Building an SDFG from a real project" for worked examples.
+README "Building an SDFG" for worked examples.
 """
 
 from typing import TYPE_CHECKING, Any

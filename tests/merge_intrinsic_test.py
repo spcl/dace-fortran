@@ -3,11 +3,13 @@
 merge(t, f, mask) returns t where mask is true, else f. Flang lowers it to
 arith.select (scalars) or hlfir.elemental wrapping arith.select (arrays); the
 bridge's generic arith.select fallback in buildExpr emits Python `(t if cond else f)`.
-"""
+
+FaCe-native lowering pin; the legacy port is tests/intrinsic_merge_test.py -- do not merge."""
 
 from pathlib import Path
 
 import numpy as np
+from dace.libraries.standard.nodes import MergeLibraryNode
 
 from tests._util import build_sdfg
 
@@ -23,9 +25,10 @@ subroutine probe(a, b, mask, out)
 end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="probe").build()
+    csdfg = sdfg.compile()
     for mask_val in (True, False):
         out = np.zeros(1, dtype=np.float64)
-        sdfg(a=1.5, b=2.5, mask=mask_val, out=out)
+        csdfg(a=1.5, b=2.5, mask=mask_val, out=out)
         expected = 1.5 if mask_val else 2.5
         assert float(out[0]) == expected, f"mask={mask_val}: got {out[0]}, want {expected}"
 
@@ -40,16 +43,18 @@ subroutine probe(a, b, out)
 end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="probe").build()
+    csdfg = sdfg.compile()
     for a_in, b_in, expected in [(3.0, 2.0, 3.0), (1.0, 5.0, 5.0), (4.0, 4.0, 4.0)]:
         out = np.zeros(1, dtype=np.float64)
-        sdfg(a=a_in, b=b_in, out=out)
+        csdfg(a=a_in, b=b_in, out=out)
         assert float(out[0]) == expected
 
 
 def test_merge_array_via_library_node(tmp_path: Path):
     """Array merge(t, f, mask) -- Flang lowers to hlfir.elemental{hlfir.designate;
     arith.select; yield_element}; bridge detects the simple shape (three loaded
-    designates of declared arrays) and routes through MergeLibraryNode. Verified against np.where."""
+    designates of declared arrays) and routes through one MergeLibraryNode, not per-element tasklets. Verified
+    against np.where."""
     src = """
 subroutine main(t, f, mask, out, n)
   integer, intent(in)  :: n
@@ -68,23 +73,6 @@ end subroutine main
     out = np.zeros(n, dtype=np.float64)
     sdfg(t=t, f=f, mask=mask.astype(np.uint32), out=out, n=n)
     np.testing.assert_array_equal(out, np.where(mask, t, f))
-
-
-def test_merge_array_verifies_libnode_present(tmp_path: Path):
-    """Same as above, but also asserts a MergeLibraryNode is present in the
-    built SDFG -- pins bridge->library-node routing so a silent fallback to per-element tasklets trips this test."""
-    from dace.libraries.standard.nodes import MergeLibraryNode
-
-    src = """
-subroutine main(t, f, mask, out, n)
-  integer, intent(in)  :: n
-  real(8), intent(in)  :: t(n), f(n)
-  logical, intent(in)  :: mask(n)
-  real(8), intent(out) :: out(n)
-  out = MERGE(t, f, mask)
-end subroutine main
-"""
-    sdfg = build_sdfg(src, tmp_path, name="main").build()
     libnodes = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, MergeLibraryNode)]
     assert len(libnodes) == 1, f"expected exactly one MergeLibraryNode, got {len(libnodes)}"
 

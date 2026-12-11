@@ -11,6 +11,8 @@ ones a build must never emit.  Deep analysis follows the compiler: gcc builds ge
 the LLVM static analyzer, so the analysis always matches the toolchain that produced the binary.
 
 A missing tool raises: silently degrading to "nothing found" is how this class of bug survived in the first place.
+
+Consumers: ``tests/codegen_static_analysis_test.py``, ``tests/conftest.py``.
 """
 
 import json

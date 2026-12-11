@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verbatim port of f2dace/dev:tests/fortran/allocate_test.py."""
 
 import numpy as np
@@ -15,7 +17,9 @@ subroutine main(d)
 end subroutine main"""
     sdfg = build_sdfg(src, tmp_path, name="main").build()
     a = np.full([4, 5], 42, order="F", dtype=np.float64)
-    sdfg(d=a)
+    # Deferred-shape dummy: lower bounds bind explicitly (allocate(d(4, 5))
+    # is 1-based, so both offsets are 1).
+    sdfg(d=a, offset_d_d0=np.int64(1), offset_d_d1=np.int64(1))
     assert a[0, 0] == 42
     assert a[1, 0] == 5.5
     assert a[2, 0] == 42
@@ -72,6 +76,126 @@ end subroutine
     s, ngk = np.zeros(1), np.array([2, 2], np.int32)
     sdfg(flag=np.int32(flag), s=s, ngk=ngk)
     assert s[0] == (4.0 if flag else 2.0)
+
+
+def test_allocate_with_source_copies_the_source(tmp_path):
+    """QE vexx ``ALLOCATE(psi_d, SOURCE = psi)``: the allocatable takes the source's shape and values (it stayed
+    unsized and empty before)."""
+    src = """
+subroutine top(n, m, a, b)
+  integer, intent(in) :: n, m
+  complex(8), intent(in) :: a(n, m)
+  complex(8), intent(out) :: b(n, m)
+  complex(8), allocatable :: t(:, :)
+  allocate(t, source=a)
+  t(1, 1) = t(1, 1) + 1
+  b = 2 * t
+  deallocate(t)
+end subroutine
+"""
+    sdfg = build_sdfg(src, tmp_path, name="top", entry="top").build()
+    rng = np.random.default_rng(0)
+    a = np.asfortranarray(rng.standard_normal((3, 2)) + 1j * rng.standard_normal((3, 2)))
+    b = np.zeros_like(a, order="F")
+    sdfg(n=3, m=2, a=a, b=b)
+    want = 2 * a
+    want[0, 0] += 2
+    np.testing.assert_allclose(b, want, rtol=1e-14)
+
+
+# Reproducer: ICON velocity's whole-module build failed on a scalar ALLOCATE(x, SOURCE=y)
+def test_allocate_with_source_of_a_scalar_copies_the_source(tmp_path):
+    """A scalar allocatable takes the source's value."""
+    src = """
+subroutine top(a, b)
+  real(8), intent(in) :: a(1)
+  real(8), intent(out) :: b(1)
+  real(8), allocatable :: t
+  allocate(t, source=a(1))
+  t = t + 1
+  b(1) = 2 * t
+  deallocate(t)
+end subroutine
+"""
+    sdfg = build_sdfg(src, tmp_path, name="top", entry="top").build()
+    a, b = np.array([1.5]), np.zeros(1)
+    sdfg(a=a, b=b)
+    np.testing.assert_allclose(b, 2 * (a + 1), rtol=1e-14)
+
+
+# Reproducer: QE h_psi stopped building: ``ALLOCATE(iexx_istart_d, SOURCE = iexx_istart)`` copies an allocatable whose
+# lower bound flang reads off its descriptor, which the pass left as a runtime call
+@pytest.mark.parametrize("low", [0, 1])
+def test_allocate_with_source_takes_the_lower_bound_of_an_allocatable_source(tmp_path, low):
+    src = f"""
+subroutine top(n, b, lo)
+  integer, intent(in) :: n
+  integer, intent(out) :: b(n), lo
+  integer, allocatable :: s(:), t(:)
+  integer :: i
+  allocate(s({low}:n + {low} - 1))
+  do i = {low}, n + {low} - 1
+    s(i) = 10 * i
+  end do
+  allocate(t, source=s)
+  lo = lbound(t, 1)
+  do i = 1, n
+    b(i) = t(i + {low} - 1) + 1
+  end do
+  deallocate(s, t)
+end subroutine
+"""
+    sdfg = build_sdfg(src, tmp_path, name="top", entry="top").build()
+    b, lo = np.zeros(5, np.int32), np.zeros(1, np.int32)
+    sdfg(n=5, b=b, lo=lo)
+    assert lo[0] == low
+    np.testing.assert_array_equal(b, 10 * np.arange(low, low + 5) + 1)
+
+
+def test_allocate_with_source_of_a_run_time_lower_bound_is_refused(tmp_path):
+    """The copy's lower bound would be ``k``, which the frontend cannot name for it: refused, never taken as 1."""
+    src = """
+subroutine top(n, k, b)
+  integer, intent(in) :: n, k
+  integer, intent(out) :: b(n)
+  integer, allocatable :: s(:), t(:)
+  allocate(s(k:k + n - 1))
+  s = 1
+  allocate(t, source=s)
+  b = t
+  deallocate(s, t)
+end subroutine
+"""
+    with pytest.raises(Exception, match=r"SOURCE=\.\.\.\)"):
+        build_sdfg(src, tmp_path, name="top", entry="top").build()
+
+
+# Reproducer: ICON velocity and solve_nh stopped building: their sources hold a CLASS(*) ``ALLOCATE(.., SOURCE=..)``
+# (mo_key_value_store) the kernel never calls, and the pass failed the whole module on it
+def test_an_unsupported_allocate_with_source_the_kernel_never_calls_builds(tmp_path):
+    src = """
+module store
+  implicit none
+contains
+  subroutine put(val)
+    class(*), intent(in) :: val
+    class(*), pointer :: obj
+    allocate(obj, source=val)
+  end subroutine
+end module
+
+subroutine top(n, a, b)
+  integer, intent(in) :: n
+  double precision, intent(in) :: a(n)
+  double precision, intent(out) :: b(n)
+  b = 2 * a
+end subroutine
+"""
+    sdfg = build_sdfg(src, tmp_path, name="top", entry="top").build()
+    a = np.arange(4, dtype=np.float64)
+    b = np.zeros(4)
+    sdfg(n=4, a=a, b=b)
+    np.testing.assert_array_equal(b, 2 * a)
 
 
 if __name__ == "__main__":

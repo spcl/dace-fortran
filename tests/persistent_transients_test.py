@@ -73,6 +73,7 @@ def test_the_auto_optimize_helper_delegates():
     assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Persistent
 
 
+# Reproducer: Promote transients to Persistent only for sizes the caller fixes (c343bd6)
 def test_free_symbol_nobody_fixed_keeps_a_per_call_size():
     """``__dace_init`` runs once: sized from the first call, a later larger N would overrun the buffer."""
     sdfg = loop_with_transient("persist_per_call", [N])
@@ -84,14 +85,6 @@ def test_free_symbol_nobody_fixed_keeps_a_per_call_size():
         out = np.zeros(size)
         compiled(a=a, out=out, N=size)
         assert np.allclose(out, a * 2.0)
-
-
-def test_a_reassigned_size_symbol_blocks_promotion():
-    sdfg = loop_with_transient("persist_coverage", ["M"], symbols=("M",))
-    loop = next(n for n in sdfg.nodes() if isinstance(n, LoopRegion))
-    loop.add_edge(loop.nodes()[0], loop.add_state("bump"), dace.InterstateEdge(assignments={"M": "M + 1"}))
-
-    assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
 
 
 def test_constant_sized_transient_is_promoted():

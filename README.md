@@ -10,10 +10,12 @@ from the test harnesses under `tests/` and checks it twice: the pre- and post-op
 bit, and the outputs must match the gfortran build of the same source. Run them from the repository root after
 [installing](#install--build); `tests/readme_quickstart_test.py` executes exactly these blocks.
 
-`samples/` holds the complete reproducers, one script per kernel that ingests, optimizes, runs and verifies it, and
-checks how many maps the pipeline forms: `python -m samples.graupel`, `python -m samples.cloudsc_monolith` (the
-whole scheme in one file, `tests/cloudsc/full/cloudsc.F90`) and `python -m samples.velocity_tendencies` (ICON's
-dycore kernel, through its generated Fortran binding). The e2e tests under `tests/e2e/` run the same scripts.
+`samples/` holds the complete reproducers -- one script per kernel (graupel, CloudSC, velocity_tendencies)
+that ingests, optimizes, runs and verifies it, and checks how many maps the pipeline forms:
+`python -m samples.graupel`, `python -m samples.cloudsc_monolith` (the whole scheme in one file,
+`tests/cloudsc/full/cloudsc.F90`) and `python -m samples.velocity_tendencies` (ICON's dycore kernel,
+through its generated Fortran binding). The e2e tests under `tests/e2e/` run the same scripts, except
+`test_vexx.py`: vexx has no `samples/` reproducer and builds through the generated binding instead.
 
 <!-- optimize-graupel:begin -->
 ```python
@@ -242,7 +244,7 @@ Declare once with `apply_external_functions(EXTERNAL, IGNORE)`: `EXTERNAL` = lis
 
 ## Prerequisites
 
-- **LLVM/Flang 21 or 22** — auto-detected: `dace_fortran/llvm_toolchain.py` (`SUPPORTED_LLVM_VERSIONS`) probes `flang-new-<major>` / `flang-<major>` and then unversioned `flang-new` / `flang` (which must self-identify via `--version`), taking the first installed major; `LLVM_VERSION` pins one, `LLVM_DIR` overrides discovery outright. Validated on LLVM 21.1.8 and 22.1.5. Debian/Ubuntu: `llvm-N-dev libmlir-N-dev mlir-N-tools libflang-N-dev flang-N clang-N` from apt.llvm.org (N = 21 or 22). `libflang-N-dev` provides both the FIR/HLFIR static libs the bridge links and the flang headers it includes. The C++ side keeps both majors' spellings behind `LLVM_VERSION_MAJOR` in `dace_fortran/llvm_compat.h`.
+- **LLVM/Flang 22 or 23** — auto-detected: `dace_fortran/llvm_toolchain.py` (`SUPPORTED_LLVM_VERSIONS`) probes `flang-new-<major>` / `flang-<major>` and then unversioned `flang-new` / `flang` (which must self-identify via `--version`), taking the first installed major; `LLVM_VERSION` pins one, `LLVM_DIR` overrides discovery outright. Validated on LLVM 22.1.8 and 23.1.6. Debian/Ubuntu: `llvm-N-dev libmlir-N-dev mlir-N-tools libflang-N-dev flang-N clang-N` from apt.llvm.org (N = 22 or 23). `libflang-N-dev` provides both the FIR/HLFIR static libs the bridge links and the flang headers it includes. The C++ side keeps both majors' spellings behind `LLVM_VERSION_MAJOR` in `dace_fortran/llvm_compat.h`.
 - **Python** 3.10–3.14 (CI runs 3.12).
 - **DaCe** — DaCe extended, installed with the `[extended]` extra (below); a checkout tests against a commit of the FaCe branch (`[tool.uv.sources]` in `pyproject.toml`), which carries the DaCe-core pieces the frontend needs. Plus `fparser > 0.2`, `networkx`, `numpy`.
 - **nanobind** — bridge is a nanobind extension (in the `testing` dependency group).
@@ -311,19 +313,17 @@ graupel_run = sdfg.compile()  # callable with the Fortran dummy arguments as key
 
 ### The optimize pipeline
 
-`dace_fortran.pipelines.optimize` is the parallelization pipeline the CI e2e lanes run (`tests/e2e/`). It is the
-recipe of DaCe's `ParallelizePipeline`, which DaCe's own CI runs on the Python CloudSC
-(`tests/corpus/cloudsc/cloudsc_parallel_pipeline_test.py`), built from the passes the pinned DaCe provides:
-
-1. **specialize** -- bake the given symbols / scalars to constants (CloudSC's species counts: without them no
-   species loop has a constant trip count), and read length-one arrays as scalars;
-2. **ShortLoopUnroll** -- fully unroll constant-trip loops of at most `unroll_limit` (8) iterations;
-3. **UniqueLoopIterators** -- one iterator name per loop, so unrolled copies of a loop do not share it;
-4. **scalar fission** -- a private copy of each scalar temporary per use (the frontend emits one per local);
-5. **simplify**, then **StateFusionExtended**;
-6. **LoopToMap** -- every loop free of loop-carried dependencies becomes a parallel map;
-7. **StateFusionExtended**, **FullMapFusion**, **MapCollapse**, **FullMapFusion** -- fuse what the lift exposed;
-8. **MakeTransientsPersistent**, **BindOmpThreadCount** -- allocate once, size the OpenMP team.
+`dace_fortran.pipelines.optimize` is the parallelization pipeline the CI e2e lanes run (`tests/e2e/`).
+The stage list lives in one place -- the `dace_fortran.pipelines` module docstring -- and is, in order:
+specialize (bake the given symbols / scalars to constants; CloudSC's species counts, without which no
+species loop has a constant trip count), length-one-arrays-to-scalars, short-loop unroll (constant-trip
+loops of at most `unroll_limit` (8) iterations), unique-loop-iterators, scalar fission, simplify,
+state-fusion-extended, demote-non-structural-symbols, scalar fission again, order-free-reductions,
+loop-to-map, parallelize-under-constraint (runtime versioning for branch-guarded loops), state-fusion,
+move-if-into-map, inline-SDFG, memlet propagation, full-map-fusion (vertical + horizontal),
+prune-connectors, inline-SDFG, map-collapse, full-map-fusion again, bind-omp-thread-count, and finally
+make-transients-persistent (in this order: the bound thread count is assigned in the body, which
+`__dace_init` cannot read).
 
 The ICON AES graupel has nothing to specialize (its constants are Fortran `PARAMETER`s, folded by the build); the
 column loop `DO iv = ivstart, ivend` becomes a map, the level loops inside it stay sequential. CloudSC bakes its species
@@ -408,14 +408,15 @@ Autotools is supported via `autotools/dace_fortran.m4` + an included `dace_fortr
 
 ## Testing
 
-CI (`.github/workflows/fortran-ci.yml`) runs five lanes on LLVM 21 and 22, all from one job definition and the
+CI (`.github/workflows/fortran-ci.yml`) runs every lane on LLVM 22, the core version, and the fast lane on LLVM 23, all from one job definition and the
 shared setup action `.github/actions/setup` (toolchain, locked uv environment, HLFIR bridge restored from the cache).
 The per-lane commands, runnable locally:
 
 ```bash
 # fast -- everything outside the lanes below:
 pytest -n auto --dist loadgroup -m "not mpi and not long and not integration and not e2e" \
-    --ignore=tests/cloudsc/full --ignore=tests/cloudsc/variants --ignore=tests/qe/h_psi tests/
+    --ignore=tests/cloudsc/full --ignore=tests/cloudsc/variants --ignore=tests/qe/h_psi \
+    --ignore=tests/icon/graupel tests/
 
 # e2e -- multi-rank MPI tests, integration tests, then QE vexx + ICON velocity_tendencies through the pipeline:
 mpirun --oversubscribe -n 4 python -m pytest -m mpi tests/
@@ -427,6 +428,10 @@ python -m pytest -m "not mpi and not long and not integration and not e2e" tests
 # peaks at several GB):
 python -m pytest -m e2e tests/e2e/test_cloudsc.py
 python -m pytest -m "not mpi and not long and not integration and not e2e" tests/cloudsc/full tests/cloudsc/variants
+
+# e2e-graupel -- ICON AES graupel through the pipeline, then the graupel numerical tests:
+python -m pytest -m e2e --timeout=900 --timeout-method=thread tests/e2e/test_graupel.py
+python -m pytest -m "not mpi and not integration and not e2e" --timeout=900 --timeout-method=thread tests/icon/graupel
 
 # heavy-icon -- long tests outside tests/icon/{atmosphere,ocean,graupel} and tests/qe/h_psi; some need ICON built from
 # source (tests/icon/dycore/setup_icon_dycore.sh and the icon_build fixture, whose tree ICON_BUILD names):
@@ -444,13 +449,15 @@ pytest -n auto --dist loadgroup -m "long and not mpi and not integration and not
 __DACE_HLFIR_GEN_TEST_SDFGS=1 python -m pytest tests/
 ```
 
-`tests/conftest.py` sets test-env defaults automatically (via `setdefault` — explicit override still wins): `HWLOC_COMPONENTS=-gl` (stop hwloc's GL/X11 probe hanging `MPI_Init` on a desktop X display), `UCX_VFS_ENABLE=n` + `OMPI_MCA_pml=ob1`/`OMPI_MCA_btl=self,vader` (in-node transports, so UCX/PMIx finalize can't abort xdist workers), raises the stack soft-limit to its hard limit for deeply-inlined kernels. Pytest markers: `long`, `sequential`, `mpi`, `integration`, `e2e`, `xdist_group`, `fftw` (see `pyproject.toml`).
+`tests/conftest.py` sets test-env defaults automatically (via `setdefault` — explicit override still wins): `HWLOC_COMPONENTS=-gl` (stop hwloc's GL/X11 probe hanging `MPI_Init` on a desktop X display), `UCX_VFS_ENABLE=n` + `OMPI_MCA_pml=ob1`/`OMPI_MCA_btl=self,vader` (in-node transports, so UCX/PMIx finalize can't abort xdist workers), raises the stack soft-limit to its hard limit for deeply-inlined kernels. Pytest markers: `long`, `mpi`, `integration` (one test: the per-call velocity integration short run), `e2e`, `xdist_group`, `fftw`, `gpu` (one test: the OpenMP-offload e2e, run only on an agent runner with a GPU via `-m gpu`) (see `pyproject.toml`).
 
 `TMPDIR` controls where scratch `.f90`/`.hlfir`/`.dacecache` build artifacts land. Executable-Fortran tests compile+run with `gfortran`/`f2py` against a seeded numerical reference.
 
 ### e2e tests
 
-`tests/e2e/` drives three production kernels (four configurations) through the full parallelization pipeline (`dace_fortran/pipelines.optimize`: specialize → short-unroll → unique-loop-iterators → scalar fission → simplify → state fusion → loop-to-map → state fusion → map fusion) — a transformation that changes a value reds these lanes even when every unit test passes.
+`tests/e2e/` drives four production kernels through the full parallelization pipeline
+(`dace_fortran/pipelines.optimize`, [the optimize pipeline](#the-optimize-pipeline)) — a transformation
+that changes a value reds these lanes even when every unit test passes.
 
 Every configuration is built **twice**, with the pipeline and without, and run on one seeded random input set, so each carries two independent bars:
 
@@ -462,17 +469,12 @@ Every configuration is built **twice**, with the pipeline and without, and run o
 | `test_cloudsc.py` | ECMWF CLOUDSC | **bit-exact** on every call argument | `rtol=atol=1e-11` on all program outputs, `num_maps > 0` | ~32 min | ~1.2 GB |
 | `test_velocity.py` | ICON atmosphere `velocity_tendencies`, both `__LOOP_EXCHANGE` variants | **bit-exact**, via both legs matching the reference at exactly 0.0 | **bit-exact** (`max_diff == 0.0`), `n_changed > 0` | ~5 min (measured 4:52, both variants) | ~1 GB |
 | `test_vexx.py` | QE `exx_bp::vexx_bp_k_gpu` | **bit-exact** on `hpsi`, through two independently built bindings | `rtol=atol=1e-11`, `num_maps > 0` | ~8 min (measured 7:26) | ~0.9 GB |
+| `test_graupel.py` | ICON AES graupel (fused, via `samples/graupel.py`) | **bit-exact**, the column loop maps | `rtol=1e-10, atol=1e-14` vs gfortran | unmeasured | unmeasured |
 
 The two `__LOOP_EXCHANGE` variants get **separate RNG streams** (seeds 1001 / 1002). The define swaps the automatic transients' data layout, so they are different kernels that merely share a dummy-argument ABI; one shared stream would let a layout-sensitive bug hide behind inputs that happen to suit the other variant.
 
-Running it locally:
-
-- **Sequential, one build at a time.** `tests/e2e/conftest.py` pins `DACE_compiler_build_jobs=1`: each kernel is a single very large TU (CloudSC ~25k lines) whose `-O3` compile peaks in the multi-GB range, and concurrent compiles OOM the box. Never run the e2e lane under xdist.
-- **Compile flags.** The lanes build with `BITEXACT_CPU_ARGS` (`tests/_util.py`): `-O3 -march=native -fno-fast-math -ffp-contract=off -fno-math-errno -fno-trapping-math` (no reassociation, no FMA contraction — that's what makes bit-exactness achievable), plus a memory budget of roughly 6–9 GB built from four params. `--param ggc-min-expand=100 --param ggc-min-heapsize=6291456` sets the GC budget: gcc collects once the heap passes `max(heapsize, live * (1 + expand/100))`, so every kernel but CloudSC (live set well under a GB) never collects at all, while CloudSC stays bounded instead of reaching ~12 GB. `--param max-inline-recursive-depth=4 --param max-inline-recursive-depth-auto=4` (gcc default 8) halves recursive inlining, the main driver of function-size blowup on a 25k-line TU, and `--param max-gcse-memory=524288` (KB, so 512 MB; default 128 MB) is a hard budget past which global CSE bails instead of growing without bound. The ggc pair does not affect codegen at all; the inline and gcse caps do, but neither licenses FP reassociation, so both numerical bars still hold. ⛔ Don't drive `ggc-min-expand` toward 0 to "save memory" — measured, `expand=0` left vexx peaking at 871 MB against a 9 GB cap (it bought nothing, only CloudSC is near the limit) while one `cc1plus` burned 41 min of CPU on a single TU without finishing.
-- **Environment.** Set `PYTHONHASHSEED=0` (deterministic SDFG hashing) and, if anything in the run imports mpi4py, the anti-hang vars `HWLOC_COMPONENTS=-gl UCX_VFS_ENABLE=n OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,vader,tcp PMIX_MCA_gds=hash MPI4PY_RC_INITIALIZE=0`.
-- **Memory-tight boxes.** Wrap the run in a cgroup so a runaway peak can't take the session down, e.g. `systemd-run --user --service-type=oneshot --wait -p MemoryMax=10G --working-directory=$PWD -- python3 -m pytest -m e2e ...`. Note: with `--wait`, pytest's stdout goes to the journal (`journalctl --user -u <unit>`), not to a shell redirect.
-
-Validated corpora: construct-level suite (types, control flow, allocatable/pointer, slicing/intrinsics, reductions, BLAS/LAPACK, derived types, MPI send/recv); ICON ocean + atmosphere dycore/graupel/velocity-advection + full ICON-from-source integration (`tests/icon/`); Quantum ESPRESSO `exx` (`tests/qe/`); CLOUDSC (`tests/cloudsc/`); NPB LU (`tests/npb/`); FV3; LULESH; build-system integration (`tests/buildsys_integration/`); binding-specific tests (`tests/bindings/`).
+Running the e2e lanes locally (sequential builds, compile flags, environment, cgroups) and the
+validated-corpora map live in [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Repository layout
 
@@ -490,11 +492,14 @@ dace_fortran/
   acc_residency.py         per-argument OpenACC data residency sidecar
   integer_power_exponents.py  integer-valued ** exponents -> ipow
   omp_threads.py           OpenMP thread-count symbol for persistent maps
+  persistent_transients.py transient promotion pass wrapper
+  loop_unroll.py           bounded-loop unroll pass wrapper
+  demote_symbols.py        non-structural symbol demotion pass wrapper
   entry_names.py           module::proc entry spelling
   bridge_types.py / dace_types.py  static types of the bridge extension and DaCe signatures
-  CMakeLists.txt           bridge build (LLVM 21/22, nanobind)
+  CMakeLists.txt           bridge build (LLVM 22/23, nanobind)
   llvm_toolchain.py        LLVM/flang discovery over the supported majors
-  llvm_compat.h            LLVM_VERSION_MAJOR shims for the 21/22 C++ API delta
+  llvm_compat.h            LLVM_VERSION_MAJOR shims for the 22/23 C++ API delta
   bridge/                  C++/MLIR bridge (nanobind ext: hlfir_bridge)
     bridge.cpp             nanobind boundary
     extract_vars.cpp / extract_ast.cpp / trace_utils.cpp
