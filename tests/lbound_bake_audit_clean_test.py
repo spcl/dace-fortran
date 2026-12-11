@@ -205,7 +205,7 @@ end module asz_mod
 
 def test_zero_literal_keeps_dummy_offset_free(tmp_path: Path):
     """``arr(0)`` on a deferred-shape dummy proves only ``lbound <= 0``:
-    the offset stays free with default 0 (``?0``)."""
+    the offset stays free and the caller binds the true lower bound (#26)."""
     src = """
 module zerolit_mod
 contains
@@ -224,10 +224,9 @@ end module zerolit_mod
     sdfg = build_sdfg(src, sdfg_dir, name="zerolit", entry="zerolit_mod::zerolit").build()
     sdfg.validate()
     assert "offset_arr_d0" in sdfg.arglist()
-    assert sdfg.fortran_offset_defaults.get("offset_arr_d0") == 0
     arr = np.asfortranarray(np.array([50, 60, 70, 80], dtype=np.int32))
     out = np.zeros(2, dtype=np.int32, order="F")
-    sdfg(arr=arr, i=np.int32(2), out=out)
+    sdfg(arr=arr, i=np.int32(2), out=out, offset_arr_d0=0)
     assert (int(out[0]), int(out[1])) == (50, 70), f"expected (50, 70); got {(int(out[0]), int(out[1]))}"
 
 

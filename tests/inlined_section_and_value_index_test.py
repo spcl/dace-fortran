@@ -123,7 +123,16 @@ def test_value_symbol_index_on_pointer_member_is_one_based(tmp_path):
     # selector j -> index (j, j, j), 1-based; j in 1..n, all < sz.
     sel = np.asfortranarray(np.array([[1.0, 2.0]] * 3, dtype=np.float64))  # (3, n)
     out = np.zeros(n, dtype=np.float64, order="F")
-    sdfg(t_data=data, sel=sel, out=out, n=np.int32(n))
+    # Deferred-shape POINTER member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        t_data=data,
+        sel=sel,
+        out=out,
+        n=np.int32(n),
+        offset_t_data_d0=np.int64(1),
+        offset_t_data_d1=np.int64(1),
+        offset_t_data_d2=np.int64(1),
+    )
     # out(j) = data(i,i,i) with i = j -> numpy data[j-1, j-1, j-1].
     expected = np.array([data[j - 1, j - 1, j - 1] for j in range(1, n + 1)])
     np.testing.assert_allclose(out, expected, rtol=1e-12, atol=1e-12)

@@ -37,8 +37,7 @@ class AutoDimSDFG(dace.SDFG):
 
     The annotated attributes are the sidecars ``SDFGBuilder.build`` stashes for the binding emitter."""
 
-    _fortran_offset_values: dict[str, int]
-    fortran_offset_defaults: dict[str, int]
+    _fortran_offset_values: dict[str, int | str | None]
     _fortran_interface_raw: Any
     _flatten_plan_raw: Any
 
@@ -56,12 +55,20 @@ class AutoDimSDFG(dace.SDFG):
             if not is_offset and shape is not None and idx < len(shape):
                 kwargs[sym] = int(shape[idx])  # always the correct extent
             elif is_offset:
-                # Defaults to Fortran's 1-based lower bound (access lowers to
-                # ``arr[idx - offset]``); non-default bounds (e.g. ICON's
-                # ``end_block(min_rl:)``) are passed explicitly by the bindings
-                # emitter via ``lbound``.  A default of 0 would read every such array off by one.  A dim read at a
-                # sub-1 literal defaults to that literal (the deepest bound the kernel proves, see #26).
-                kwargs[sym] = self.fortran_offset_defaults.get(sym, 1)
+                # A free offset (unknown caller bound, e.g. ICON's
+                # ``end_block(min_rl:)``) must be bound explicitly via the
+                # bindings emitter (``lbound``) or an ``offset_=`` argument.
+                # Silently defaulting to 1 reads every such array off by
+                # (true_lb - 1) -- wrong at any rank count whose allocation
+                # bound differs (issue #26). Refuse loudly instead; only an
+                # offset whose array no state touches keeps the harmless default.
+                arr = m.group("arr")
+                if arr in self._touched_arrays():
+                    raise ValueError(
+                        f"offset symbol {sym!r} is unbound: pass {sym}=<lower bound> explicitly "
+                        "(usually lbound(array, dim)); refusing to default it"
+                    )
+                kwargs[sym] = 1
             else:
                 arr = m.group("arr")
                 if arr in self._touched_arrays():

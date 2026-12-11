@@ -9,6 +9,11 @@ whose CI is green).
 
 ## Unreleased
 
+### Fixes
+- `refreeze` and the drift check skip the free symbols DaCe reserves (`__dace*`), as `SDFG.arglist` does: frame code
+  defines `__dace_num_threads`, which CPF sizes per-thread buffers by, so it is no argument to derive (QE vexx
+  through CPF raised `SignatureDriftError`).
+
 ## 2.0.0a5 (2026-12-03)
 
 ### Fixes

@@ -58,14 +58,6 @@ _MEMBER_REF_EXPR = re.compile(r"[A-Za-z_]\w*(?:\s*%\s*[A-Za-z_]\w*)+(?:\[[^\]]*\
 _SYNTH_SCALAR_PREFIXES = ("__sc_", "__al_", "__brk_", "__brkc_")
 
 
-def record_offset_default(builder: SDFGBuilder, sym_name: str, lb: str) -> None:
-    """Record the default of a free lower bound ``"?<lit>"``: a literal subscript proves only ``lbound <= lit``
-    (spcl/dace-fortran#26), so the offset stays free and a direct ``sdfg()`` call falls back to ``lit``."""
-    s = lb.strip()
-    if s.startswith("?") and s[1:].lstrip("-").isdigit():
-        builder.offset_defaults[sym_name] = int(s[1:])
-
-
 def _is_synth_scalar(name: str) -> bool:
     """True for a bridge-minted synthetic scalar / symbol (see
     :data:`_SYNTH_SCALAR_PREFIXES`), lazily declared by ``auto_declare_synth``."""
@@ -508,6 +500,10 @@ DTYPE = {
 
 def dt(s: str) -> dace.typeclass:
     """Map a Fortran type string to its DaCe ``typeclass`` (unknown strings raise)."""
+    # An assumed-length CHARACTER dummy retains only its first byte for the
+    # stripped character-runtime plumbing; character data itself is not modelled.
+    if s.startswith("!fir.boxchar<"):
+        return cast(dace.typeclass, DTYPE["uint8"])
     # ``dace.float64`` & co. are declared as array classes for annotations; at runtime they are typeclasses.
     try:
         return cast(dace.typeclass, DTYPE[s])
@@ -668,9 +664,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         # view dim spans the whole source dim, so take the source's extent.
         if v.role == "view_alias" and ":" in syms and v.view_source in builder.arrays:
             src_syms = builder.arrays[v.view_source].shape_symbols
-            src_dims = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
+            source_dim_indices = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
             src_ext = [f"{v.view_source}_d{i}" if s == "?" else s for i, s in enumerate(src_syms)]
-            syms = [src_ext[src_dims[d]] if s == ":" else s for d, s in enumerate(syms)]
+            syms = [src_ext[source_dim_indices[d]] if s == ":" else s for d, s in enumerate(syms)]
         for dim, s in enumerate(syms):
             if s == "?":
                 syms[dim] = f"{v.fortran_name}_d{dim}"
@@ -793,7 +789,6 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                     sdfg.add_symbol(sym_name, dace.int64)
                 lb = spec.lower_bounds[d] if d < len(spec.lower_bounds) else "1"
                 builder.offset_values[sym_name] = _offset_value(lb)
-                record_offset_default(builder, sym_name, lb)
             continue
         if v.role == "section_alias":
             # Trivial section slice  --  no SDFG descriptor, no offset
@@ -1017,7 +1012,6 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 # would silently misindex a non-default remap lb.
                 lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
                 builder.offset_values[sym_name] = _offset_value(lb)
-                record_offset_default(builder, sym_name, lb)
                 continue
             # A dim the VarInfo has no bound for is NOT known to be 1-based:
             # struct-member companions list only the bounds they recovered
@@ -1032,7 +1026,6 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 if offset not in sdfg.symbols:
                     sdfg.add_symbol(offset, dace.int64)
             builder.offset_values[sym_name] = offset
-            record_offset_default(builder, sym_name, lb)
 
     # Scalars that are the TARGET of a scalar POINTER rebind (``tmp => x``)
     # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind
@@ -1045,7 +1038,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         a.view_source for a in builder.arrays.values() if a.role == "view_alias" and a.view_source in builder.scalars
     }
     for v in builder.scalars.values():
-        if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype):
+        # A polymorphic object has no value descriptor; only its flattened
+        # numeric members participate in the SDFG.
+        if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype) or v.dtype.startswith("!fir.class<"):
             continue
         if v.fortran_name in scalar_view_sources and v.fortran_name not in sdfg.arrays:
             # length-1 Array view source (see note above).  Local target ->

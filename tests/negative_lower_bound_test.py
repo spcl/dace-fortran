@@ -12,6 +12,7 @@ inferred (literal accesses / runtime ALLOCATE) for deferred-shape allocatables.
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from tests._util import build_sdfg
 
@@ -270,7 +271,8 @@ end module sym_idx_mod
 def test_dummy_arg_allocatable_literal_negative_index(tmp_path: Path):
     """Dummy-arg deferred-shape allocatable with literal negative indices,
     mirroring ICON velocity_tendencies' flattened ``start_block(-10)`` reads;
-    a direct call without bindings defaults the free offset to the deepest literal."""
+    literals never become the bound (issue #26): the offset stays free and the
+    caller binds the true lb."""
     src = """
 module read_dummy_mod
 contains
@@ -288,14 +290,15 @@ end module read_dummy_mod
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(src, sdfg_dir, name="read_dummy", entry="read_dummy_mod::read_dummy").build()
     sdfg.validate()
-    # ``arr(-3)`` proves only lbound <= -3 (#26): the offset stays a call argument that defaults to -3.
-    assert "offset_arr_d0" in sdfg.arglist() and sdfg.fortran_offset_defaults.get("offset_arr_d0") == -3
+    assert "offset_arr_d0" in sdfg.arglist(), (
+        f"expected offset_arr_d0 to be free on SDFG signature; arglist: {list(sdfg.arglist().keys())}"
+    )
 
     # Buffer is 1-based numpy; SDFG reads at arr[N-(-3)]=arr[N+3], so for
     # N in [-3,5] buf[0]=arr(-3)=-30, buf[3]=arr(0)=0, buf[8]=arr(5)=50.
     arr = np.asfortranarray(np.array([(i - 3) * 10 for i in range(9)], dtype=np.int32))
     out = np.zeros(3, dtype=np.int32, order="F")
-    sdfg(arr=arr, out=out)
+    sdfg(arr=arr, out=out, offset_arr_d0=np.int64(-3))
     np.testing.assert_array_equal(out, [-30, 0, 50])
 
 
@@ -522,10 +525,9 @@ end module m
     )
 
 
-def test_direct_call_omitting_offset_uses_literal_default(tmp_path: Path):
-    """A direct ``sdfg()`` call that omits ``offset_<arr>_d0`` still indexes correctly: a sub-1 literal
-    subscript leaves the offset free with the literal as its default (#26), not the 1-based default that
-    would read ``arr[-4]`` for ``arr(-3)``."""
+def test_direct_call_omitting_a_literal_bounded_offset_is_refused(tmp_path: Path):
+    """A sub-1 literal subscript proves only ``lbound <= -3`` (#26), so a direct ``sdfg()`` call that omits
+    ``offset_arr_d0`` is refused instead of guessing a bound; with the true bound it reads the right entries."""
     src = """
 module omit_off_mod
 contains
@@ -534,7 +536,7 @@ subroutine read_mixed(arr, i, out)
   integer, allocatable, intent(in) :: arr(:)
   integer, intent(in) :: i
   integer, intent(out) :: out(2)
-  out(1) = arr(-3)   ! proves lbound <= -3; -3 becomes the offset default
+  out(1) = arr(-3)   ! proves only lbound <= -3
   out(2) = arr(i)    ! symbolic: keeps the offset free
 end subroutine read_mixed
 end module omit_off_mod
@@ -544,12 +546,13 @@ end module omit_off_mod
     sdfg = build_sdfg(src, sdfg_dir, name="read_mixed", entry="omit_off_mod::read_mixed").build()
     sdfg.validate()
     assert "offset_arr_d0" in sdfg.arglist()
-    assert sdfg.fortran_offset_defaults.get("offset_arr_d0") == -3
 
-    # Buffer covers arr(-3:5) with value 100+index, so the default -3 maps arr(-3) to buf[0].
-    arr = np.asfortranarray(np.array([100 + i for i in range(-3, 6)], dtype=np.int32))
+    # Buffer covers arr(-5:5) with value 100+index: the true bound -5 is deeper than the literal -3.
+    arr = np.asfortranarray(np.array([100 + i for i in range(-5, 6)], dtype=np.int32))
     out = np.zeros(2, dtype=np.int32, order="F")
-    sdfg(arr=arr, i=np.int32(2), out=out)  # offset_arr_d0 omitted
+    with pytest.raises(ValueError, match="offset_arr_d0"):
+        sdfg(arr=arr, i=np.int32(2), out=out)
+    sdfg(arr=arr, i=np.int32(2), out=out, offset_arr_d0=-5)
     np.testing.assert_array_equal(out, [97, 102])
 
 

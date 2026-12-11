@@ -2,21 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Audit probes for offset-propagation corners not yet covered.
 
-Each test targets a Fortran shape the bridge's lower-bound inference *could*
+Each test targets a Fortran shape the bridge's lower-bound handling *could*
 mis-handle: a PASS pins coverage, an XFAIL documents a real gap.
 
 Covered surface (extract_vars.cpp): traceConstInt (arith.constant/fir.convert/
-arith.select(false=0) only, no subi/addi/muli folding); traceConstIntThroughLoad
-(hlfir.associate/declare, fir.convert, fir.load<-fir.store/hlfir.assign,
-recursively); lowerBoundsFromAllocSite (local ALLOCATE shape_shift);
-dummy-arg deferred-shape free-symbol fallback.
+arith.select(false=0) only, no subi/addi/muli folding); lowerBoundsFromAllocSite
+(local ALLOCATE shape_shift); authoritative Shape/Shift/lb_hint bounds;
+dummy-arg deferred-shape free-symbol fallback with caller-bound offsets
+(literals never become bounds -- issue #26).
 """
 
 from pathlib import Path
 
 import numpy as np
 
-from dace_fortran.builder.auto_dim_symbols import AutoDimSDFG
 from tests._util import build_sdfg
 
 
@@ -29,14 +28,10 @@ def _build(src: str, tmp_path: Path, entry: str):
     return sdfg
 
 
-def sym_free_with_default(sdfg: AutoDimSDFG, sym: str) -> int | None:
-    """The default of offset ``sym`` when it is a call argument (not baked into the SDFG), else ``None``."""
-    return sdfg.fortran_offset_defaults.get(sym) if sym in sdfg.arglist() else None
-
-
 def test_two_level_inlined_callee_literal(tmp_path: Path):
     """Literal flows through two nested inlined subroutines before the indexed
-    access -- exercises traceConstIntThroughLoad recursion across multiple hops."""
+    access -- literals never become the bound (issue #26): the offset stays
+    free and the caller binds the true lb."""
     src = """
 module mo_two
   implicit none
@@ -66,11 +61,12 @@ subroutine two_outer(arr, out)
 end subroutine two_outer
 """
     sdfg = _build(src, tmp_path, "two_outer")
-    # A literal subscript proves only lbound <= -4 (#26): the offset stays a call argument that defaults to -4.
-    assert sym_free_with_default(sdfg, "offset_arr_d0") == -4
+    assert "offset_arr_d0" in sdfg.arglist(), (
+        f"expected offset_arr_d0 to be free on SDFG signature; arglist: {list(sdfg.arglist().keys())}"
+    )
     arr = np.asfortranarray(np.array([10, 20, 30, 40, 50], dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")
-    sdfg(arr=arr, out=out, arr_d0=np.int64(5))
+    sdfg(arr=arr, out=out, arr_d0=np.int64(5), offset_arr_d0=np.int64(-4))
     assert out[0] == 10  # arr(-4) = first element with lb=-4
 
 
@@ -130,7 +126,8 @@ end subroutine sec_assign
 
 def test_struct_allocatable_member_literal_negative_index(tmp_path: Path):
     """Dummy struct with an ALLOCATABLE member read at a literal negative index
-    (velocity_tendencies shape, isolated) -- companion p_tbl gets offset -7."""
+    (velocity_tendencies shape, isolated) -- the offset stays free (issue #26:
+    literals never become bounds) and the caller binds the true lb."""
     src = """
 module mo_s
   implicit none
@@ -148,20 +145,21 @@ subroutine read_member(p, out)
 end subroutine read_member
 """
     sdfg = _build(src, tmp_path, "read_member")
-    # A literal subscript proves only lbound <= -7 (#26): the offset stays a call argument that defaults to -7.
-    assert sym_free_with_default(sdfg, "offset_p_tbl_d0") == -7
+    assert "offset_p_tbl_d0" in sdfg.arglist(), (
+        f"expected offset_p_tbl_d0 to be free on SDFG signature; arglist: {list(sdfg.arglist().keys())}"
+    )
     # p_tbl(-7..5): 13 elements
     tbl = np.asfortranarray(np.array([(i - 7) for i in range(13)], dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")
-    sdfg(p_tbl=tbl, out=out, p_tbl_d0=np.int64(13))
+    sdfg(p_tbl=tbl, out=out, p_tbl_d0=np.int64(13), offset_p_tbl_d0=np.int64(-7))
     # p%tbl(-7)=-7, p%tbl(0)=0, p%tbl(5)=5 -> sum -2
     assert out[0] == -2
 
 
 def test_computed_index_dummy_arith_parameter_fold(tmp_path: Path):
     """``arr(lb-1)`` where lb=-4 PARAMETER: flang constant-folds to arith.constant -5
-    before the bridge sees it, so traceConstInt needs no arith.subi folding -- a
-    covered (not gap) case."""
+    before the bridge sees it, but the folded literal still never becomes the bound
+    (issue #26) -- the offset stays free and the caller binds the true lb."""
     src = """
 subroutine computed_dummy(arr, out)
   implicit none
@@ -172,12 +170,13 @@ subroutine computed_dummy(arr, out)
 end subroutine computed_dummy
 """
     sdfg = _build(src, tmp_path, "computed_dummy")
-    # A literal subscript proves only lbound <= -5 (#26): the offset stays a call argument that defaults to -5.
-    assert sym_free_with_default(sdfg, "offset_arr_d0") == -5
+    assert "offset_arr_d0" in sdfg.arglist(), (
+        f"expected offset_arr_d0 to be free on SDFG signature; arglist: {list(sdfg.arglist().keys())}"
+    )
     # arr(lb-1) = arr(-5); buffer arr(-5..5), 11 elements, offset -5 -> arr(-5) reads buf[0]
     arr = np.asfortranarray(np.array([777] + [0] * 10, dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")
-    sdfg(arr=arr, out=out, arr_d0=np.int64(11))
+    sdfg(arr=arr, out=out, arr_d0=np.int64(11), offset_arr_d0=np.int64(-5))
     assert out[0] == 777
 
 

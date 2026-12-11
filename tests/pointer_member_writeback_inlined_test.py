@@ -58,7 +58,14 @@ def test_writeback_through_whole_pointer_member_inlined(tmp_path: Path):
 
     n1, n2 = 3, 4
     vort = np.zeros((n1, n2), dtype=np.float64, order="F")
-    sdfg(st_p_diag_vort=vort, n1=np.int32(n1), n2=np.int32(n2))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_vort=vort,
+        n1=np.int32(n1),
+        n2=np.int32(n2),
+        offset_st_p_diag_vort_d0=np.int64(1),
+        offset_st_p_diag_vort_d1=np.int64(1),
+    )
 
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None]
     j = np.arange(1, n2 + 1, dtype=np.float64)[None, :]
@@ -120,7 +127,18 @@ def test_writeback_through_forwarding_chain_inlined(tmp_path: Path):
 
     n1, n2, nb = 3, 4, 2
     vort = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
-    sdfg(st_p_diag_vort=vort, n1=np.int32(n1), n2=np.int32(n2), nb=np.int32(nb), sb=np.int32(1), eb=np.int32(nb))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_vort=vort,
+        n1=np.int32(n1),
+        n2=np.int32(n2),
+        nb=np.int32(nb),
+        sb=np.int32(1),
+        eb=np.int32(nb),
+        offset_st_p_diag_vort_d0=np.int64(1),
+        offset_st_p_diag_vort_d1=np.int64(1),
+        offset_st_p_diag_vort_d2=np.int64(1),
+    )
 
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None]
     j = np.arange(1, n2 + 1, dtype=np.float64)[None, :]
@@ -182,7 +200,18 @@ def test_writeback_through_assumed_shape_forward_inlined(tmp_path: Path):
 
     n1, n2, nb = 3, 4, 2
     e = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
-    sdfg(st_p_diag_e=e, n1=np.int32(n1), n2=np.int32(n2), nb=np.int32(nb), sb=np.int32(1), eb=np.int32(nb))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_e=e,
+        n1=np.int32(n1),
+        n2=np.int32(n2),
+        nb=np.int32(nb),
+        sb=np.int32(1),
+        eb=np.int32(nb),
+        offset_st_p_diag_e_d0=np.int64(1),
+        offset_st_p_diag_e_d1=np.int64(1),
+        offset_st_p_diag_e_d2=np.int64(1),
+    )
 
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None]
     j = np.arange(1, n2 + 1, dtype=np.float64)[None, :]
