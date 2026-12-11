@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from dace_fortran.bindings.acc_transfers import Directive
 from dace_fortran.bindings.bind_c_shim import emit_bind_c_shim
+from dace_fortran.bindings.block_builders import Downcasts
 from dace_fortran.bindings.emit_bindings import emit_bindings
 from dace_fortran.bindings.flatten_plan import FlattenPlan
 from dace_fortran.bindings.fortran_interface import OriginalInterface, build_auto_interface
@@ -195,6 +196,7 @@ def build_fortran_library(
     bind_c_shim_module_symbol_forward: Sequence[tuple[str, str, str, int]] = (),
     directive: Directive = Directive.OPENACC,
     fortran_compiler: FortranCompiler = GFORTRAN,
+    downcasts: Downcasts | None = None,
 ) -> FortranLibrary:
     """Emit + verify + link a Fortran-callable library for ``sdfg``.
 
@@ -214,6 +216,9 @@ def build_fortran_library(
     ``extra_flags`` (``amdflang`` with ``--offload-arch=gfx942``, say).
 
     :raises SignatureDriftError: live SDFG drifted from the snapshot.
+
+    ``downcasts`` reads struct members the host declares polymorphic through their concrete type
+    (:func:`dace_fortran.bindings.block_builders.apply_downcasts`).
     """
     if out_dir is None:
         raise ValueError("build_fortran_library: out_dir is required")
@@ -270,7 +275,16 @@ def build_fortran_library(
     init_symbols = compiled_init_symbols(sdfg_so, sdfg.name)
 
     bindings_f90 = out_dir_path / f"{name}_bindings.f90"
-    emit_bindings(frozen, iface, plan, str(bindings_f90), dace_arglist, init_symbols=init_symbols, directive=directive)
+    emit_bindings(
+        frozen,
+        iface,
+        plan,
+        str(bindings_f90),
+        dace_arglist,
+        init_symbols=init_symbols,
+        directive=directive,
+        downcasts=downcasts,
+    )
 
     # Threaded between the binding (which the shim USEs) and extra_sources
     # -- gfortran compiles strictly left-to-right by module dependency.
@@ -286,6 +300,9 @@ def build_fortran_library(
         )
 
     so_path = out_dir_path / f"lib{name}.so"
+    # A file named like the SDFG library's SONAME (lib<sdfg>.so) shadows it for an executable that links both.
+    if so_path.name == f"lib{sdfg.name}.so":
+        so_path = out_dir_path / f"lib{name}_fortran.so"
     # Copy and patch prelude sources in the build dir so module arrays used by
     # the binding carry TARGET; the originals are left untouched.
     patched_preludes: list[Path] = []

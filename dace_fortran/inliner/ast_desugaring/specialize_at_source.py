@@ -31,12 +31,13 @@ inliners to a fixpoint).
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import NamedTuple, Union
 
 from fparser.two import Fortran2003 as f03
 from fparser.two.utils import walk
 
+from dace_fortran.inliner import ast_utils
 from dace_fortran.inliner.ast_desugaring import analysis, pruning, types, utils
 from dace_fortran.inliner.ast_desugaring.monomorphize import parse_program
 from dace_fortran.inliner.ast_utils import children_of_type
@@ -69,10 +70,7 @@ def _subprogram_of(stmt: f03.Base) -> f03.Base | None:
 
 def _dummy_arg_names(sub_stmt: f03.Base) -> list[str]:
     """The dummy-argument names of a Subroutine_Stmt / Function_Stmt, in order."""
-    dal = next(children_of_type(sub_stmt, (f03.Dummy_Arg_List, f03.Dummy_Arg_Name_List)), None)
-    if dal is None:
-        return []
-    return [str(c) for c in dal.children]
+    return ast_utils.dummy_arg_names_of_stmt(sub_stmt)
 
 
 #: A keyword-argument NAME position: ``(kw =`` or ``, kw =`` (but not ``==``).  The
@@ -503,17 +501,6 @@ def _inline_one_call(call: f03.Call_Stmt, callee_sub: f03.Base, counter: int) ->
     return True
 
 
-def _function_result_name(func_stmt: f03.Function_Stmt) -> str:
-    """The result variable name of a Function_Stmt: the ``RESULT(name)`` suffix
-    when present, else the function's own name."""
-    suffix = next(iter(children_of_type(func_stmt, f03.Suffix)), None)
-    if suffix is not None:
-        nm = next(iter(children_of_type(suffix, f03.Name)), None)
-        if nm is not None:
-            return str(nm)
-    return utils.find_name_of_stmt(func_stmt) or ""
-
-
 def _enclosing_exec_stmt(node: f03.Base) -> f03.Base | None:
     """The ancestor of ``node`` that is a direct statement of an Execution_Part
     (so the inlined function body can be spliced in just before it)."""
@@ -560,7 +547,7 @@ def _inline_one_funcref(ref: f03.Base, callee_sub: f03.Base, counter: int) -> bo
     if caller_spec is None:
         return False
 
-    result_name = _function_result_name(func_stmt)
+    result_name = utils.function_result_name(func_stmt)
     dummy_set = {d.lower() for d in dummies}
     local_decls = _local_decls(callee_spec, dummy_set)
     rename: dict[str, str] = {}
@@ -642,38 +629,58 @@ def _resolve_target_callee(
     return target_defs.get(procname.string.lower())
 
 
-def inline_named_functions(ast: f03.Program, targets: Iterable[str]) -> int:
-    """Inline references to FUNCTIONs in ``targets`` (used as expressions) into
-    their enclosing statement.  Returns the number of references inlined."""
+def inline_named(
+    ast: f03.Program,
+    targets: Iterable[str],
+    *,
+    ref_types: Union[type, tuple[type, ...]],
+    stmt_type: Union[type, tuple[type, ...]],
+    inline_one: Callable[[f03.Base, f03.Base, int], bool],
+) -> int:
+    """Fixpoint driver shared by the FUNCTION and SUBROUTINE inliners: re-walk the
+    AST (it mutates) until a round inlines nothing.  ``ref_types`` are the walked
+    reference nodes, ``stmt_type`` the target definitions, ``inline_one`` the splice."""
     want = {t.lower() for t in targets}
     if not want:
         return 0
     inlined = 0
     for _ in range(_MAX_ROUNDS):
         alias_map = analysis.alias_specs(ast)
-        target_defs = _target_defs(ast, want, f03.Function_Stmt)
+        target_defs = _target_defs(ast, want, stmt_type)
         progressed = False
-        # A function used as an actual argument (``ex(cot(p, t), a)``) parses as a
-        # ``Part_Ref`` (fparser cannot tell array-index from call); a top-level
-        # call parses as a ``Function_Reference``.  Walk both; ``_resolve_target_callee``
-        # admits only references that resolve to a TARGET function, so an array index
-        # (name resolves to a variable, not a target) is never touched.
-        for ref in list(walk(ast, (f03.Function_Reference, f03.Part_Ref))):
+        for ref in list(walk(ast, ref_types)):
             if ref.parent is None:
-                continue
+                continue  # already spliced away this round
             name = ref.children[0]
             if not isinstance(name, f03.Name):
-                continue
-            callee_sub = _resolve_target_callee(name, alias_map, want, target_defs, f03.Function_Stmt)
+                continue  # type-bound / indirect -- not our target
+            callee_sub = _resolve_target_callee(name, alias_map, want, target_defs, stmt_type)
             if callee_sub is None:
                 continue
-            if _inline_one_funcref(ref, callee_sub, inlined):
+            if inline_one(ref, callee_sub, inlined):
                 inlined += 1
                 progressed = True
-                break
+                break  # re-walk: the AST mutated
         if not progressed:
             break
     return inlined
+
+
+def inline_named_functions(ast: f03.Program, targets: Iterable[str]) -> int:
+    """Inline references to FUNCTIONs in ``targets`` (used as expressions) into
+    their enclosing statement.  Returns the number of references inlined."""
+    # A function used as an actual argument (``ex(cot(p, t), a)``) parses as a
+    # ``Part_Ref`` (fparser cannot tell array-index from call); a top-level
+    # call parses as a ``Function_Reference``.  Walk both; ``_resolve_target_callee``
+    # admits only references that resolve to a TARGET function, so an array index
+    # (name resolves to a variable, not a target) is never touched.
+    return inline_named(
+        ast,
+        targets,
+        ref_types=(f03.Function_Reference, f03.Part_Ref),
+        stmt_type=f03.Function_Stmt,
+        inline_one=_inline_one_funcref,
+    )
 
 
 def inline_named_subprograms(ast: f03.Program, targets: Iterable[str]) -> int:
@@ -686,30 +693,13 @@ def inline_named_subprograms(ast: f03.Program, targets: Iterable[str]) -> int:
     ``sync_patch_array_mult_f3din_dp`` -> ``sync_patch_array_mult_mixprec`` chain)
     is fully flattened.
     """
-    want = {t.lower() for t in targets}
-    if not want:
-        return 0
-    inlined = 0
-    for _ in range(_MAX_ROUNDS):
-        alias_map = analysis.alias_specs(ast)
-        target_defs = _target_defs(ast, want, f03.Subroutine_Stmt)
-        progressed = False
-        for call in list(walk(ast, f03.Call_Stmt)):
-            if call.parent is None:
-                continue  # already spliced away this round
-            procname = call.children[0]
-            if not isinstance(procname, f03.Name):
-                continue  # type-bound / indirect -- not our target
-            callee_sub = _resolve_target_callee(procname, alias_map, want, target_defs, f03.Subroutine_Stmt)
-            if callee_sub is None:
-                continue
-            if _inline_one_call(call, callee_sub, inlined):
-                inlined += 1
-                progressed = True
-                break  # re-walk: the AST mutated
-        if not progressed:
-            break
-    return inlined
+    return inline_named(
+        ast,
+        targets,
+        ref_types=f03.Call_Stmt,
+        stmt_type=f03.Subroutine_Stmt,
+        inline_one=_inline_one_call,
+    )
 
 
 class SpecializedCounts(NamedTuple):

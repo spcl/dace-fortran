@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // PruneUnreachable.cpp  --  drop the dispatch-table bindings that keep
 // entry-unreachable procedures alive, so symbol-dce can remove them.

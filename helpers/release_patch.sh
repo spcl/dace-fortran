@@ -10,6 +10,8 @@
 #   helpers/release_patch.sh --dry-run  # print the plan and build + check the current tree; change nothing
 #   helpers/release_patch.sh --github-only  # everything but the PyPI upload: the GitHub release carries the dists (no
 #                                       # TWINE_* needed); the next run without it first uploads exactly those to PyPI
+#   helpers/release_patch.sh --without-green-ci  # release without the CI check (CI down); test locally first
+#   helpers/release_patch.sh --minor    # minor release vX.Y.Z -> vX.(Y+1).0; combines with any flag above
 # Needs gh (authenticated), uv, and for the upload TWINE_USER and TWINE_TOKEN in the environment (never in a file).
 # The same script lives in dace-relayout, dace-alloy, dace-fortran, tactics and fp-arena; keep the copies identical.
 set -euo pipefail
@@ -18,12 +20,17 @@ die() { echo "release_patch.sh: $*" >&2; exit 1; }
 cd "$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 dry=0
 github_only=0
-case "${1:-}" in
-    --dry-run) dry=1 ;;
-    --github-only) github_only=1 ;;
-    "") ;;
-    *) echo "usage: $0 [--dry-run | --github-only]" >&2; exit 2 ;;
-esac
+skip_ci=0
+minor=0
+for arg in "$@"; do
+    case "${arg}" in
+        --dry-run) dry=1 ;;
+        --github-only) github_only=1 ;;
+        --without-green-ci) skip_ci=1 ;;
+        --minor) minor=1 ;;
+        *) echo "usage: $0 [--minor] [--dry-run | --github-only | --without-green-ci]" >&2; exit 2 ;;
+    esac
+done
 
 [[ "$(git branch --show-current)" == main ]] || die "not on main"
 [[ -z "$(git status --porcelain)" ]] || die "the working tree has uncommitted changes"
@@ -31,17 +38,15 @@ git fetch -q origin main --tags
 head="$(git rev-parse HEAD)"
 [[ "${head}" == "$(git rev-parse origin/main)" ]] || die "main is not origin/main; pull or push first"
 slug="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
-pins_pr="$(gh pr list -R "${slug}" --state open --json number,headRefName,url -q '.[] | select(.headRefName | startswith("pins/")) | .url')"
-[[ -z "${pins_pr}" ]] || die "a pin-bump PR is open (${pins_pr}): merge it once its CI is green, then rerun"
 
 # Phase 1: our packages this repository depends on move to their newest releases first, so a release never ships stale
 # pins: each `>=` lower bound rises to the newest PyPI version, and a [tool.uv.sources] git pin of one of them is
 # dropped, so the package resolves to that PyPI release: our packages pin released versions, never git tags or commits.
-# A pin bump is a change like any other, tested where it lands: when anything moved, the bump goes to a pins/*
-# branch and a pull request to main, and the script stops. Merge the PR once its CI is green, then rerun; when that CI
-# fails because a dependency's release broke this repository, fix it in the dependency and release that again. Release order (dependencies first): dace-extended, dace-fortran, fp-arena,
-# dace-relayout and dace-alloy, hpcagent-bench, tactics.
-bumps="$(python3 - "${dry}" <<'EOF'
+# The bumps (and the relocked uv.lock) go into the release commit itself, pushed to main with the tag; no pull request.
+# When the CI of that commit fails because a dependency's release broke this repository, fix it in the dependency and
+# release that again. Release order (dependencies first): dace-extended, dace-fortran, fp-arena, dace-relayout and
+# dace-alloy, hpcagent-bench, tactics.
+pin_bumps() { python3 - "$1" <<'EOF'
 import json
 import pathlib
 import re
@@ -51,7 +56,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-OURS = ["dace-extended", "dace-fortran", "fp-arena", "dace-relayout", "dace-alloy", "tactics", "hpcagent-bench"]
+OURS = ["dace-extended", "dace-fortran", "fp-arena", "dace-relayout", "dace-alloy", "dace-tactics", "hpcagent-bench"]
 dry = sys.argv[1] == "1"
 path = pathlib.Path("pyproject.toml")
 text = path.read_text()
@@ -90,25 +95,13 @@ text = re.sub(r"(?:^#[^\n]*\n)*^\[tool\.uv\.sources\]\n(?=\n|\[|\Z)", "", text, 
 if not dry:
     path.write_text(text)
 EOF
-)"
+}
+# Only listed here. They are written after every check passed, so a refused release leaves the tree clean.
+bumps="$(pin_bumps 1)"
 if [[ -n "${bumps}" ]]; then
     echo "=== our packages' newest releases ==="
     echo "${bumps}"
-    if ((dry)); then
-        echo "dry run: a release first opens a pull request with these bumps and stops for its CI"
-        exit 0
-    fi
-    [[ ! -f uv.lock ]] || uv lock -q --refresh
-    branch="pins/$(date +%Y%m%d-%H%M%S)"
-    git switch -q -c "${branch}"
-    git add -A
-    git commit -q -m "Pin the newest releases of our packages" -m "${bumps}"
-    git push -q origin "${branch}"
-    pr="$(gh pr create -R "${slug}" --base main --head "${branch}" --title "Pin the newest releases of our packages" \
-        --body "${bumps}")"
-    git switch -q main
-    echo "opened ${pr}; merge it once its CI is green, then rerun $0"
-    exit 0
+    echo "(the release commit carries these bumps)"
 fi
 
 ((dry || github_only)) || [[ -n "${TWINE_USER:-}" && -n "${TWINE_TOKEN:-}" ]] ||
@@ -121,7 +114,11 @@ upload() { TWINE_USERNAME="${TWINE_USER}" TWINE_PASSWORD="${TWINE_TOKEN}" uvx tw
 name="$(project name)"
 old="$(project version)"
 [[ "${old}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "version '${old}' is not X.Y.Z"
-new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+if ((minor)); then
+    new="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+else
+    new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+fi
 tag="v${new}"
 # A release made with --github-only reaches PyPI on the next run without it: exactly the dists its GitHub release
 # carries, before anything new is released.
@@ -140,12 +137,16 @@ git rev-parse -q --verify "refs/tags/v${old}" >/dev/null || die "no tag v${old} 
 commits="$(git log --no-merges --format='- %s (%h)' "v${old}..HEAD")"
 [[ -n "${commits}" ]] || { echo "${name}: no commits since v${old}, nothing to release"; exit 0; }
 
-# Only a commit every workflow passed on is released.
+# Only a commit every workflow passed on is released, unless --without-green-ci.
+if ((skip_ci)); then
+    echo "WARNING: releasing ${head:0:9} without checking CI" >&2
+else
 runs="$(gh run list -R "${slug}" -c "${head}" -L 100 --json workflowName,status,conclusion)"
 [[ "$(jq length <<<"${runs}")" -gt 0 ]] || die "no CI run on ${head:0:9}"
 open="$(jq -r '.[] | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped"))
     | "  \(.workflowName): \(.status) \(.conclusion)"' <<<"${runs}")"
 [[ -z "${open}" ]] || die "CI on ${head:0:9} is not green:"$'\n'"${open}"
+fi
 
 echo "=== ${name} ${old} -> ${new} (${slug}, main ${head:0:9}) ==="
 echo "${commits}"
@@ -154,6 +155,10 @@ if ((dry)); then
     uvx twine check --strict "${work}"/dist/*
     echo "dry run: nothing changed; rerun without --dry-run to release ${tag}"
     exit 0
+fi
+if [[ -n "${bumps}" ]]; then
+    pin_bumps 0 >/dev/null
+    [[ ! -f uv.lock ]] || uv lock -q --refresh
 fi
 sed -i "0,/^version = \"${old}\"$/s//version = \"${new}\"/" pyproject.toml
 [[ "$(project version)" == "${new}" ]] || die "could not set version ${new} in pyproject.toml"
@@ -167,7 +172,7 @@ if ! grep -q "^## ${new} " CHANGELOG.md; then
 fi
 notes="$(awk -v v="## ${new} " 'index($0, v) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md)"
 git add -A
-git commit -q -m "Release ${tag}"
+git commit -q -m "Release ${tag}" ${bumps:+-m "${bumps}"}
 git tag -a "${tag}" -m "${name} ${new}"
 uv build -q -o "${work}/dist"
 uvx twine check --strict "${work}"/dist/*

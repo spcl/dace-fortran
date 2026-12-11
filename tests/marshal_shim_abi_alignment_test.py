@@ -198,14 +198,17 @@ def test_outer_marshal_leaf_order_equals_inner_shim_slot_order(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Regression: concrete-NEGATIVE folded _lb slot for a callback member
-# (commit 9bf289a -- ICON end_block(-10) refinement-control pattern).
+# Regression: free-offset _lb slot for a callback member with a negative
+# literal access (ICON end_block(-10) refinement-control pattern).
 # ---------------------------------------------------------------------------
-# A deferred-shape ALLOCATABLE member accessed at a literal negative index has its lower
-# bound STATICALLY INFERRED to that literal (inferLowerBoundsFromLiteralAccesses), folding
-# offset_<member>_d0 to -10. The inner shim still mints one <flat>_lb<i> slot per dim
-# regardless, so the marshal MUST forward the folded literal -- else the outer emits one
-# fewer slot than the inner reads (925 vs 921 desync). Build + string-inspect, no run.
+# A deferred-shape ALLOCATABLE member accessed at a literal negative index
+# must NOT have its lower bound folded to that literal: ``end_block(-10)``
+# proves lbound <= -10, never lbound == -10 (issue #26 -- the true bound
+# lives with the caller, e.g. -13 at higher MPI rank counts). The offset
+# stays a free symbol bound at call time via ``lbound``. The inner shim
+# still mints one <flat>_lb<i> slot per dim regardless, so the marshal MUST
+# forward the free offset symbol -- else the outer emits one fewer slot
+# than the inner reads (925 vs 921 desync). Build + string-inspect, no run.
 
 _NEG_LB_TYPES = """
   type :: t_edges
@@ -250,8 +253,9 @@ contains
         real(c_double), intent(out) :: o(*)
       end subroutine
     end interface
-    ! The OUTER's own literal-negative access folds end_block's dim-1 lower
-    ! bound to -10 in the outer builder, so the marshal sees offset<1.
+    ! The OUTER's own literal-negative access leaves end_block's dim-1 lower
+    ! bound free (issue #26: no literal folding), so the marshal forwards the
+    ! free offset symbol the caller binds via lbound.
     acc(1) = real(p % edges % end_block(-10, jb), c_double) + real(p % nblks_e, c_double)
     call velo(p, je, jb, acc)
   end subroutine
@@ -297,19 +301,25 @@ def _neg_lb_outer_marshal_args(tmp_path):
 
 
 def test_neg_lbound_member_lb_slot_marshalled_with_folded_literal(tmp_path):
-    """A neg-folded member lower bound is marshalled as its ``_lb`` slot. ``end_block(-10,
-    jb)`` folds ``offset_p_edges_end_block_d0`` to literal ``-10`` (commit 9bf289a). Two
-    facets: LITERAL -- the marshal forwards the folded lb as ``(int)(-10)`` (pre-fix skipped
-    non-free offsets); COUNT PARITY -- with it forwarded, outer arg count == inner slot
-    count (a dropped ``_lb`` reproduces the capstone's 925-vs-921 desync at toy scale)."""
+    """A negative-literal member access keeps a free ``_lb`` slot. ``end_block(-10,
+    jb)`` must NOT fold ``offset_p_edges_end_block_d0`` to literal ``-10`` (issue #26:
+    the true bound lives with the caller and varies with MPI rank count). Two facets:
+    FREE SYMBOL -- the marshal forwards the free offset symbol (bound at call time via
+    ``lbound``); COUNT PARITY -- outer arg count == inner slot count (a dropped ``_lb``
+    reproduces the capstone's 925-vs-921 desync at toy scale)."""
     inner_slots = _neg_lb_inner_shim_slots(tmp_path)
     outer_args = _neg_lb_outer_marshal_args(tmp_path)
 
     # Precondition: inner shim mints a dim-0 _lb slot for the dynamic end_block member.
     assert "p_edges_end_block_lb0" in inner_slots, f"inner shim did not mint end_block dim-0 lb slot:\n{inner_slots}"
 
-    # LITERAL: the folded -10 lower bound rides as the member's dim-0 _lb slot.
-    assert "(int)(-10)" in outer_args, f"neg-folded end_block lower bound not marshalled as an _lb slot:\n{outer_args}"
+    # FREE SYMBOL: the unbound offset rides as the member's dim-0 _lb slot, never a folded literal.
+    assert any("offset_p_edges_end_block_d0" in a for a in outer_args), (
+        f"end_block lower bound not marshalled as a free offset symbol:\n{outer_args}"
+    )
+    assert not any(a == "(int)(-10)" for a in outer_args), (
+        f"folded literal -10 leaked into the marshal (issue #26):\n{outer_args}"
+    )
 
     # COUNT PARITY: outer marshal lines up slot-for-slot with the inner shim.
     assert len(outer_args) == len(inner_slots), (

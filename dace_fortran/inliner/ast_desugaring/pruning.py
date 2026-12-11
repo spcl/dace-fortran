@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 import fparser.two.Fortran2003 as f03
 import networkx as nx
 import numpy as np
 from fparser.two.utils import Base, walk
 
-from .. import ast_utils
+from dace_fortran.inliner import ast_utils
+
 from . import analysis, types, utils
 
 #: An ``EQUIVALENCE (a, b)`` set relates two objects.

@@ -1,3 +1,6 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Coverage for the Fortran source pre-processor: the ``IF (intvar)``
 rewrite, the ``x**2`` / ``x**3`` -> explicit-multiply expansion, the
 single/default REAL literal -> double-precision promotion, and the
@@ -9,6 +12,8 @@ from pathlib import Path
 
 from dace_fortran.preprocess import (
     MergeEngine,
+    _module_blocks,
+    _stub_procedure_bodies,
     merge_used_modules,
     normalize_kind_parameters,
     preprocess_fortran,
@@ -324,6 +329,26 @@ def test_merge_inserts_newline_between_module_blocks(tmp_path):
     assert "MODULE mod_a" in out and "MODULE mod_b" in out
     assert "END MODULE mod_aMODULE mod_b" not in out
     assert "END MODULE mod_a\n" in out  # the inserted separator landed
+
+
+def test_bare_end_module_does_not_absorb_the_next_module():
+    """Pre-F2008 ``END`` closes a module that holds a bare-``END`` procedure; the next module stays separate."""
+    text = (
+        "MODULE a\nCONTAINS\n  SUBROUTINE s\n    INTEGER :: i\n    IF (i > 0) THEN\n      i = 1\n    END IF\n  END\nEND\n"
+        "MODULE b\nEND MODULE b\n"
+    )
+    assert [name for name, _ in _module_blocks(text)] == ["a", "b"]
+
+
+def test_bare_end_procedure_does_not_truncate_the_file():
+    """A stubbed routine closed by bare ``END`` keeps everything after it."""
+    text = (
+        "SUBROUTINE halo(x)\n  REAL :: x\n  x = 1.0\nEND\n"
+        "SUBROUTINE keep(x)\n  REAL :: x\n  x = 2.0\nEND SUBROUTINE keep\n"
+    )
+    out = _stub_procedure_bodies(text, ["halo"])
+    assert "x = 1.0" not in out
+    assert "SUBROUTINE keep" in out and "x = 2.0" in out
 
 
 # Reproducer: Build against unmodified external trees: search_dirs + cpp + merge fixes (fb719dc)

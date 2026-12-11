@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SUM over an elemental product with a DATA-DEPENDENT extent (QE h_psi pattern).
 
 ``w1(ih) = fac * SUM(deeq(ih, 1:nh(nt), ia) * v(1:nh(nt)))`` -- the elemental's
@@ -47,14 +49,8 @@ def _inputs():
     return deeq, nh, becpr, nhm, nt, ia, m, fac, w1_ref
 
 
-def test_sum_dynamic_extent_builds(tmp_path):
-    """The SDFG builds and validates (was: FileExistsError on symbol 'nh')."""
-    sdfg = build_sdfg(_SRC, tmp_path / "sdfg", name="probe_sum").build()
-    sdfg.validate()
-
-
 def test_sum_dynamic_extent_numerical(tmp_path):
-    """Accumulate-loop lowering matches the numpy reference."""
+    """Accumulate-loop lowering matches the numpy reference (was: FileExistsError on symbol 'nh')."""
     sdfg = build_sdfg(_SRC, tmp_path / "sdfg", name="probe_sum").build()
     deeq, nh, becpr, nhm, nt, ia, m, fac, w1_ref = _inputs()
     w1 = np.zeros(nhm, dtype=np.float64)

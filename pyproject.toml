@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dace-fortran"
-version = "2.0.0a3"
+version = "2.0.0a5"
 description = "Fortran (HLFIR) frontend for the DaCe data-centric framework"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Compilers",
 ]
@@ -38,6 +39,9 @@ dependencies = [
     "networkx",
     "numpy",
 ]
+
+[project.scripts]
+dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 
 # The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
 # users stay on dace-fortran<2.
@@ -61,6 +65,9 @@ testing = [
 ]
 # mpi4py builds against the system MPI: ``MPICC=mpicc uv sync --group mpi``.
 mpi = ["mpi4py"]
+# The ICON end-to-end runs read and compare ICON NetCDF output (scripts/run_icon_solve_nh_atmosphere_e2e.py,
+# tests/icon/full/compare_icon_*.py).
+icon = ["netCDF4"]
 # Pinned so a local ``pre-commit run`` agrees with the CI ``format`` job (see .pre-commit-config.yaml).
 linting = [
     "pre-commit",
@@ -118,8 +125,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Spack recipes star-import the package DSL by spack's own convention.
-"spack/**/package.py" = ["F403", "F405"]
+
 # The MPI / stack environment has to be in place before mpi4py and dace are imported.
 "tests/conftest.py" = ["E402"]
 
@@ -170,7 +176,6 @@ dace_fortran = [
 [tool.pytest.ini_options]
 markers = [
     "long: Slow test (tens of minutes: ICON built from source, ICON-O / atmosphere single-TU extractions, the full QE h_psi build); the CI heavy lanes run it.",
-    "sequential: Test must be run sequentially (select with '-m \"sequential\"')",
     "mpi: Multi-rank MPI test, run under mpirun (select with '-m \"mpi\"')",
     "integration: ICON orig-vs-binding bit-exact integration test (per-call duplicate-data, short run)",
     "e2e: Production kernel through the full parallelization pipeline, built with and without it on seeded inputs: pre- vs post-optimize bit-exact, and against the gfortran/f2py reference",

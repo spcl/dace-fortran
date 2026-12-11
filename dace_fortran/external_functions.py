@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-__all__ = ["ExternalFunction", "dont_inline_names", "validate"]
+__all__ = ["ExternalFunction", "dont_inline_names", "validate_registry"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +46,7 @@ def dont_inline_names(external_functions: Iterable[ExternalFunction] = (), do_no
     return names
 
 
-def validate(external_functions: Iterable[ExternalFunction] = (), do_not_emit: Iterable[str] = ()) -> None:
+def validate_registry(external_functions: Iterable[ExternalFunction] = (), do_not_emit: Iterable[str] = ()) -> None:
     """Raise ValueError if a name is both emitted and ignored, or duplicated across emitted specs."""
     emit_names = [c.name.lower() for c in external_functions]
     dupes = sorted({n for n in emit_names if emit_names.count(n) > 1})

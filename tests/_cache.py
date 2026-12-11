@@ -3,6 +3,8 @@
 An entry is keyed by a digest of everything that determines it (source text, flags, toolchain versions), so a hit
 returns exactly what a rebuild would produce, and an edited input or an upgraded compiler misses. The root is
 ``$DACE_FORTRAN_TEST_CACHE`` (``off`` disables the cache), else ``~/.cache/dace_fortran_tests``.
+
+Consumers: ``tests/conftest.py``, ``tests/_helpers.py``, ``tests/test_cache_test.py``.
 """
 
 import hashlib

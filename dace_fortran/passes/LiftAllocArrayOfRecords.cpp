@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // LiftAllocArrayOfRecords.cpp  --  lift alloc-array-of-records struct members
 // into direct accesses on the pointer-rebind target storage.

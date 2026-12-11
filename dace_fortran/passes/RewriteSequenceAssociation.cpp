@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // RewriteSequenceAssociation.cpp  --  collapse Fortran's sequence-association
 // adapter (scalar element passed to an array dummy) into an explicit slice.
@@ -171,6 +173,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -485,11 +488,7 @@ struct RewriteSequenceAssociationPass
       mlir::OpBuilder b(formalDecl);  // insertion point: before the declare
       auto loc = conv.getLoc();
       auto idxTy = b.getIndexType();
-      auto toIndex = [&](mlir::Value v) -> mlir::Value {
-        if (v.getType() == idxTy) return v;
-        return b.create<fir::ConvertOp>(loc, idxTy, v).getResult();
-      };
-      mlir::Value const loIdx = toIndex(lo);
+      mlir::Value const loIdx = toIndexValue(b, loc, lo);
       auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
       auto cN = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(N));
       auto cNm1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(N - 1));
@@ -501,7 +500,7 @@ struct RewriteSequenceAssociationPass
       llvm::SmallVector<mlir::Value, 6> tripletOps{loIdx, hi, c1.getResult()};
       llvm::SmallVector<bool, 6> isTriplet{true};
       for (size_t i = 1; i < eltDg.getIndices().size(); ++i) {
-        tripletOps.push_back(toIndex(eltDg.getIndices()[i]));
+        tripletOps.push_back(toIndexValue(b, loc, eltDg.getIndices()[i]));
         isTriplet.push_back(false);
       }
       auto sectionDg = b.create<hlfir::DesignateOp>(loc, boxTy, eltDg.getMemref(), mlir::StringAttr{}, mlir::Value{},
@@ -526,11 +525,7 @@ struct RewriteSequenceAssociationPass
     auto loc = conv.getLoc();
     auto idxTy = b.getIndexType();
 
-    auto toIndex = [&](mlir::Value v) {
-      if (v.getType() == idxTy) return v;
-      return b.create<fir::ConvertOp>(loc, idxTy, v).getResult();
-    };
-    mlir::Value const loIdx = toIndex(lo);
+    mlir::Value const loIdx = toIndexValue(b, loc, lo);
     auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
 
     // Decide constant-N vs runtime-N variant.  The runtime variant
@@ -552,7 +547,7 @@ struct RewriteSequenceAssociationPass
     } else {
       // Runtime-extent path.  ``hi = lo + extent - 1`` with the
       // extent value carried straight from the formal declare.
-      mlir::Value const extentIdx = toIndex(extentVal);
+      mlir::Value const extentIdx = toIndexValue(b, loc, extentVal);
       auto extentMinus1 = b.create<mlir::arith::SubIOp>(loc, extentIdx, c1.getResult()).getResult();
       hi = b.create<mlir::arith::AddIOp>(loc, loIdx, extentMinus1).getResult();
       sectionShape = b.create<fir::ShapeOp>(loc, mlir::ValueRange{extentIdx}).getResult();
@@ -567,7 +562,7 @@ struct RewriteSequenceAssociationPass
     llvm::SmallVector<mlir::Value, 6> tripletOps{loIdx, hi, c1.getResult()};
     llvm::SmallVector<bool, 6> isTriplet{true};
     for (size_t i = 1; i < eltDg.getIndices().size(); ++i) {
-      tripletOps.push_back(toIndex(eltDg.getIndices()[i]));
+      tripletOps.push_back(toIndexValue(b, loc, eltDg.getIndices()[i]));
       isTriplet.push_back(false);
     }
     auto sectionDg = b.create<hlfir::DesignateOp>(loc,

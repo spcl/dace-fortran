@@ -3,7 +3,30 @@
 
 # Changelog
 
-All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release.
+All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section per release
+(unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
+whose CI is green).
+
+## Unreleased
+
+### Fixes
+- `refreeze` and the drift check skip the free symbols DaCe reserves (`__dace*`), as `SDFG.arglist` does: frame code
+  defines `__dace_num_threads`, which CPF sizes per-thread buffers by, so it is no argument to derive (QE vexx
+  through CPF raised `SignatureDriftError`).
+
+## 2.0.0a5 (2026-12-03)
+
+### Fixes
+- An in-place FFT on an array section (QE vexx's `invfft` on one wave column) reads and writes one View, so the
+  transform stays in place on that section instead of writing a second container.
+
+## 2.0.0a4 (2026-12-03)
+
+The tag `v2.0.0a4` points at `122e4b6`, one commit before the version bump, so its source still reports 2.0.0a3.
+The PyPI and GitHub release files were built from the bumped tree and report 2.0.0a4. Both carry the same code.
+
+### Fixes
+- A Fortran integer division assigned to a symbol truncates (QE newdxx's `numblock = (ngms + 255) / 256` reached the interstate edge as true division).
 
 ## 2.0.0a3 (2026-12-01)
 

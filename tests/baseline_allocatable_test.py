@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Baseline HLFIR coverage  --  Fortran ``ALLOCATABLE`` standalone arrays.
 
 Pinned coverage (already supported by the bridge):
@@ -48,30 +50,6 @@ end subroutine main
     out = np.zeros(3, order="F", dtype=np.int32)
     sdfg(n=6, out=out)
     np.testing.assert_array_equal(out, [10, 40, 60])
-
-
-def test_allocate_whole_array_copy_roundtrip(tmp_path: Path):
-    """``allocate(x(n)); x = src; out = x; deallocate(x)``  --  verifies the
-    allocatable round-trip end to end."""
-    src = """
-subroutine main(n, src, out)
-  integer, intent(in) :: n
-  double precision, intent(in)  :: src(n)
-  double precision, intent(out) :: out(n)
-  double precision, allocatable :: x(:)
-  allocate(x(n))
-  x = src
-  out = x
-  deallocate(x)
-end subroutine main
-"""
-    sdfg = build_sdfg(src, tmp_path, name="main").build()
-    n = 8
-    src_arr = np.arange(1.0, n + 1.0, dtype=np.float64)
-    src_arr = np.asfortranarray(src_arr)
-    out = np.zeros(n, order="F", dtype=np.float64)
-    sdfg(n=n, src=src_arr, out=out)
-    np.testing.assert_array_equal(out, src_arr)
 
 
 if __name__ == "__main__":

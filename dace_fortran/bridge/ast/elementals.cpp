@@ -1,3 +1,5 @@
+// Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ast_helpers.h carries the cross-TU API + thread-local state shared with the other ast/*.cpp files.
 #include <functional>
 #include <iomanip>
@@ -20,8 +22,8 @@
 namespace hlfir_bridge {
 
 // Reduction + elemental-libcall builders (buildReduceNode, buildElementalCountLibcall, buildSelectCaseChain,
-// resolveExtent + helpers). Included verbatim into extract_ast.cpp -- must NOT be added to the build's compile list
-// (CMakeLists.txt omits it).
+// resolveExtent + helpers). Compiled as its own TU (see the core library in CMakeLists.txt), sharing
+// extraction state via ast_helpers.h.
 ASTNode buildReduceNode(hlfir::AssignOp assign, mlir::Operation* redOp, std::string_view wcr,
                         std::string_view identity) {
   ASTNode n;

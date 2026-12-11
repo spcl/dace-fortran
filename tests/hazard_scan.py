@@ -1,6 +1,6 @@
 """Find unordered same-container access pairs inside a single SDFG state.
 
-Two AccessNodes for one container in the same state are a hazard when neither is reachable
+Consumer: ``tests/statement_order_hazard_test.py``. Two AccessNodes for one container in the same state are a hazard when neither is reachable
 from the other: nothing in the graph orders them, so the emitted statement order is a
 scheduler tie-break. Source line numbers from debuginfo say which way the Fortran meant it:
 

@@ -1,4 +1,4 @@
-# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """``FrozenSignature`` self-contained tests -- JSON round-trip, drift detection.
 No HLFIR pipeline or flang-new needed; exercises binding-side plumbing in isolation.
@@ -170,6 +170,32 @@ def test_refreeze_keeps_a_scalar_promoted_to_a_symbol():
     (k,) = [a for a in new.args if a.sdfg_name == "k"]
     assert k.kind is FrozenArgKind.SYMBOL and k.dtype == "int64"
     assert set(new.free_symbols) == {"n", "k"}
+
+
+def test_refreeze_ignores_the_thread_count_dace_reserves():
+    """CPF sizes a per-thread buffer by ``__dace_num_threads``, which frame code defines and ``arglist`` leaves out:
+    no argument the binding derives, so it is no drift (reproducer: QE vexx through CPF, SignatureDriftError)."""
+    sdfg = dace.SDFG("compute")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_symbol("__dace_num_threads", dace.int64)
+    sdfg.add_array("a", shape=(dace.symbol("n"),), dtype=dace.float64, transient=False)
+    sdfg.add_array("per_thread", shape=(dace.symbol("__dace_num_threads"),), dtype=dace.float64, transient=True)
+    sdfg.add_state("only", is_start_block=True)
+    assert "__dace_num_threads" in {str(s) for s in sdfg.free_symbols}
+
+    sdfg._frozen_signature = FrozenSignature(
+        entry="compute",
+        mangled="_QPcompute",
+        args=(
+            FrozenArg(fortran_name="a", sdfg_name="a", kind=FrozenArgKind.ARRAY, dtype="float64", rank=1, shape=("n",)),
+        ),
+        free_symbols=("n",),
+    )
+
+    new = refreeze(sdfg)
+    assert [a.sdfg_name for a in new.args] == ["a"]
+    assert new.free_symbols == ("n",)
+    new.verify_against(sdfg)
 
 
 def test_refreeze_refuses_dropped_array():
@@ -375,6 +401,20 @@ def test_drift_detection_extra_free_symbol():
     fs = _demo_signature()
     with pytest.raises(SignatureDriftError):
         fs.verify_against(sdfg)
+
+
+def test_drift_detection_rank_change():
+    sdfg = dace.SDFG("compute")
+    sdfg.add_symbol("m", dace.int64)
+    sdfg.add_symbol("n", dace.int64)
+    # Same names and dtypes, but "a" lost a dimension: the wrapper would c_loc a pointer the callee reads as rank 2.
+    sdfg.add_array("a", shape=(dace.symbol("n"),), dtype=dace.float64, transient=False)
+    sdfg.add_array("b", shape=(dace.symbol("n"), dace.symbol("m")), dtype=dace.float64, transient=False)
+
+    fs = _demo_signature()
+    with pytest.raises(SignatureDriftError) as exc:
+        fs.verify_against(sdfg)
+    assert "rank" in str(exc.value)
 
 
 if __name__ == "__main__":

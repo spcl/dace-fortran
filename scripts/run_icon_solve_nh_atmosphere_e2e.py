@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end integration: DaCe-backed ``solve_nh`` inside a real ICON atmosphere run.
 
 Workflow (mirrors ``run_icon_e2e.sh`` for velocity, adapted to ``solve_nh``):
 
   1. Build a stock ICON atmosphere binary (unpatched) for reference.
   2. Lower the ``solve_nh`` translation unit to an SDFG and emit
-     ``libsolve_nh.so`` + the ``solve_nh_dace_icon`` wrapper.
+     ``libsolve_nh_fortran.so`` + the ``solve_nh_dace_icon`` wrapper.
   3. Patch ``mo_solve_nonhydro.f90`` to dispatch to ``solve_nh_dace_icon``.
-  4. Configure + build the patched ICON, linking ``libsolve_nh.so``.
+  4. Configure + build the patched ICON, linking ``libsolve_nh_fortran.so``.
   5. Run both binaries on the EXCLAIM aquaplanet R02B04 experiment with
      ``pinit_seed=0`` and 2-3 MPI ranks.
   6. Compare selected dycore output fields in the generated NetCDF files.
@@ -33,6 +35,7 @@ from pathlib import Path
 import netCDF4
 import numpy as np
 
+from tests.icon.full import _icon_binding_access
 from tests.icon.full._icon_solve_nh_patch import write_patched_solve_nh
 
 _HERE = Path(__file__).resolve().parent
@@ -158,8 +161,8 @@ def _make_experiment(icon_src: Path, build_dir: Path, exp_name: str, grid_dir: P
     return exp_dst
 
 
-def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks: int) -> Path:
-    """Run the labelled ICON binary on the experiment; returns the experiments dir."""
+def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks: int) -> tuple[Path, int]:
+    """Run the labelled ICON binary on the experiment; returns its log and exit code."""
     icon_bin = (build_dir / "bin" / f"icon.{label}").resolve()
 
     exp_dir = build_dir / "experiments" / exp_name
@@ -222,7 +225,7 @@ def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks
 
     if exp_dir.exists():
         shutil.move(exp_dir, exp_label_dir)
-    return log
+    return log, rc
 
 
 #: Output variables whose values are dominated by the dycore and are compared
@@ -238,7 +241,8 @@ def _check_diff_log(log: Path) -> tuple[int, int]:
     pattern = re.compile(r"\[diff\] solve_nh TOTAL:\s*(\d+)")
     calls = 0
     bad = 0
-    with open(log) as f:
+    # A rank that aborts can leave non-UTF-8 bytes (a corrupted heap's backtrace) in the log.
+    with open(log, errors="replace") as f:
         for line in f:
             m = pattern.search(line)
             if m:
@@ -307,6 +311,11 @@ def main() -> int:
         "--release", action="store_true", help="Use -O3 for the solve_nh binding (default -O0 for bit-exactness)."
     )
     ap.add_argument(
+        "--real-source",
+        action="store_true",
+        help="Lower the run's own ICON mo_solve_nonhydro.f90 (default: the pre-merged single-TU checkpoint).",
+    )
+    ap.add_argument(
         "--skip-stock", action="store_true", help="Skip the stock reference run (use existing stock binary)."
     )
     ap.add_argument(
@@ -329,7 +338,7 @@ def main() -> int:
         "--dace-libs-dir",
         type=Path,
         default=None,
-        help="Directory with an existing libsolve_nh.so + .mod files.  Overrides the default work-dir location.",
+        help="Directory with an existing libsolve_nh_fortran.so + .mod files.  Overrides the default work-dir location.",
     )
     args = ap.parse_args()
 
@@ -345,6 +354,9 @@ def main() -> int:
     solve_nh_bak = solve_nh_f90.with_suffix(".f90.bak")
 
     try:
+        # 0. Make the state the binding reads public (no result changes), in both builds.
+        _icon_binding_access.apply(icon_src)
+
         # 1. Stock ICON build (also produces the .mod files the DaCe binding needs).
         if not args.skip_stock:
             _build_icon(
@@ -373,7 +385,8 @@ def main() -> int:
                     "--out-dir",
                     str(dace_libs_dir),
                 ]
-                + (["--release"] if args.release else []),
+                + (["--release"] if args.release else [])
+                + (["--real-source"] if args.real_source else []),
                 cwd=_DACE_FORTRAN,
             )
         else:
@@ -406,8 +419,11 @@ def main() -> int:
         _make_experiment(icon_src, dace_build, args.exp, grid_dir)
 
         # 6. Run both binaries.
-        _run_icon("stock", stock_build, icon_src, args.exp, args.nranks)
-        dace_log = _run_icon("dace", dace_build, icon_src, args.exp, args.nranks)
+        _, stock_rc = _run_icon("stock", stock_build, icon_src, args.exp, args.nranks)
+        dace_log, dace_rc = _run_icon("dace", dace_build, icon_src, args.exp, args.nranks)
+        if stock_rc or dace_rc:
+            print(f"ERROR: ICON run failed (stock rc={stock_rc}, dace rc={dace_rc})", file=sys.stderr)
+            return 1
 
         # 7. Verify the patched run matches the stock run.
         if args.diff_driver:
@@ -439,6 +455,7 @@ def main() -> int:
         return 0
     finally:
         # Restore the pristine source so the shared tree is not left patched.
+        _icon_binding_access.restore(icon_src)
         if solve_nh_bak.is_file():
             shutil.copy2(solve_nh_bak, solve_nh_f90)
             print("[main] restored pristine mo_solve_nonhydro.f90", flush=True)

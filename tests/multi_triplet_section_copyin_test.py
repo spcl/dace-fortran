@@ -90,7 +90,16 @@ def test_two_triplet_trailing_scalar_section(tmp_path: Path):
 
     n1, n2, nb = 3, 4, 2
     v3 = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
-    sdfg(st_p_diag_v3=v3, n1=np.int32(n1), n2=np.int32(n2), nb=np.int32(nb))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_v3=v3,
+        n1=np.int32(n1),
+        n2=np.int32(n2),
+        nb=np.int32(nb),
+        offset_st_p_diag_v3_d0=np.int64(1),
+        offset_st_p_diag_v3_d1=np.int64(1),
+        offset_st_p_diag_v3_d2=np.int64(1),
+    )
 
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None, None]
     j = np.arange(1, n2 + 1, dtype=np.float64)[None, :, None]
@@ -108,7 +117,15 @@ def test_two_triplet_middle_scalar_section(tmp_path: Path):
 
     n1, n2, nb = 3, 4, 2
     v3 = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
-    sdfg(st_p_diag_v3=v3, n1=np.int32(n1), nb=np.int32(nb))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_v3=v3,
+        n1=np.int32(n1),
+        nb=np.int32(nb),
+        offset_st_p_diag_v3_d0=np.int64(1),
+        offset_st_p_diag_v3_d1=np.int64(1),
+        offset_st_p_diag_v3_d2=np.int64(1),
+    )
 
     expected = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None]

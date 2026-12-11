@@ -23,6 +23,8 @@ import dace
 from dace.data import Data
 from dace.properties import Property
 
+from dace_fortran.bindings.serde import lists_to_tuples, tuples_to_lists
+
 if TYPE_CHECKING:
     from dace import SDFG
 
@@ -36,6 +38,16 @@ DEVICE_STORAGE_PREFIX = "GPU_"
 class SignatureDriftError(RuntimeError):
     """Raised when the live SDFG's arglist / free_symbols disagrees with
     a ``FrozenSignature`` attached to it."""
+
+
+#: DaCe reserves this prefix: frame code defines such a symbol (``__dace_num_threads``), and ``SDFG.arglist`` leaves it
+#: out of the entry point, so a binding never passes one.
+RESERVED_PREFIX = "__dace"
+
+
+def abi_free_symbols(sdfg: SDFG) -> set[str]:
+    """``sdfg``'s free symbols the entry point takes: every one but those DaCe reserves."""
+    return {str(s) for s in sdfg.free_symbols if not str(s).startswith(RESERVED_PREFIX)}
 
 
 class ModuleOrigin(NamedTuple):
@@ -125,16 +137,14 @@ class FrozenArg:
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (``shape`` tuple becomes a list)."""
-        d = asdict(self)
-        d["shape"] = list(self.shape)
+        d = tuples_to_lists(asdict(self), "shape")
         d["kind"] = self.kind.value
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> FrozenArg:
         """Rebuild from a :meth:`to_dict` mapping (list back to tuple)."""
-        d = dict(d)
-        d["shape"] = tuple(d.get("shape", []))
+        d = lists_to_tuples(dict(d), "shape")
         d["kind"] = FrozenArgKind(d["kind"])
         return cls(**d)
 
@@ -175,27 +185,29 @@ class FrozenSignature:
 
         Also the on-SDFG storage form -- see :func:`attach_to_sdfg`.
         """
-        return {
+        d: dict = {
             "entry": self.entry,
             "mangled": self.mangled,
             "args": [a.to_dict() for a in self.args],
-            "free_symbols": list(self.free_symbols),
-            "size_symbols": list(self.size_symbols),
+            "free_symbols": self.free_symbols,
+            "size_symbols": self.size_symbols,
             "schema_version": self.schema_version,
             "module_symbol_origins": {k: list(v) for k, v in self.module_symbol_origins.items()},
             "module_symbol_members": dict(self.module_symbol_members),
             "user_comm_source": self.user_comm_source,
         }
+        return tuples_to_lists(d, "free_symbols", "size_symbols")
 
     @classmethod
     def from_dict(cls, d: dict) -> FrozenSignature:
         """Rebuild from a :meth:`to_dict` mapping (lists back to tuples)."""
+        d = lists_to_tuples(dict(d), "free_symbols", "size_symbols")
         return cls(
             entry=d["entry"],
             mangled=d["mangled"],
             args=tuple(FrozenArg.from_dict(a) for a in d["args"]),
-            free_symbols=tuple(d.get("free_symbols", [])),
-            size_symbols=tuple(d.get("size_symbols", [])),
+            free_symbols=d["free_symbols"],
+            size_symbols=d["size_symbols"],
             schema_version=d.get("schema_version", 1),
             module_symbol_origins={k: ModuleOrigin(*v) for k, v in d.get("module_symbol_origins", {}).items()},
             module_symbol_members=dict(d.get("module_symbol_members", {})),
@@ -216,13 +228,13 @@ class FrozenSignature:
     def verify_against(self, sdfg: SDFG) -> None:
         """Compare live ``sdfg.arglist()`` + free symbols against this
         snapshot; raise ``SignatureDriftError`` on divergence (arg name
-        set/order, dtype per arg, free-symbol set).
+        set/order, dtype and rank per arg, free-symbol set).
 
-        Doesn't check dimensionality past order/dtype -- symbolic shapes
+        Doesn't check the shape expressions themselves -- symbolic shapes
         may canonicalise; codegen catches concrete mismatches later.
         """
         live_arglist = sdfg.arglist()
-        live_fs = {str(s) for s in sdfg.free_symbols}
+        live_fs = abi_free_symbols(sdfg)
         snap_fs = set(self.free_symbols)
 
         # arglist() folds free symbols into the arg list; the snapshot
@@ -239,11 +251,18 @@ class FrozenSignature:
         for a in self.args:
             if a.sdfg_name in snap_fs or a.sdfg_name not in live_arglist:
                 continue
-            live_dtype = dtype_string(live_arglist[a.sdfg_name])
+            live_desc = live_arglist[a.sdfg_name]
+            live_dtype = dtype_string(live_desc)
             if live_dtype != a.dtype:
                 raise SignatureDriftError(
                     f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
                     f"dtype {a.dtype!r} in snapshot but {live_dtype!r} now"
+                )
+            live_rank = len(live_desc.shape) if isinstance(live_desc, (dace.data.Array, dace.data.View)) else 0
+            if live_rank != a.rank:
+                raise SignatureDriftError(
+                    f"signature drift on {self.entry!r}: arg {a.sdfg_name!r} "
+                    f"rank {a.rank} in snapshot but {live_rank} now"
                 )
 
         if live_fs != snap_fs:
@@ -348,7 +367,7 @@ def refreeze(sdfg: SDFG) -> FrozenSignature:
             f"refreeze: SDFG {sdfg.name!r} carries no _frozen_signature; it must come from SDFGBuilder.build()"
         )
     live_arglist = sdfg.arglist()
-    live_fs = {str(s) for s in sdfg.free_symbols}
+    live_fs = abi_free_symbols(sdfg)
     snap_fs = set(frozen.free_symbols)
 
     # Scalars an optimization promoted to symbols (canonicalization turns read-only scalars into symbols).

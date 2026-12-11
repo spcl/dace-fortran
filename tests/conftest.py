@@ -1,27 +1,16 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Isolates DaCe's build cache per pytest-xdist worker so parallel runs don't race on shared ``.dacecache/<sdfg_name>/build`` (most tests reuse SDFG name ``main``)."""
 
 import os
 from pathlib import Path
 
-# hwloc's GL/X11 probe (run during MPI_Init, before any mpi4py import) hangs forever on
-# GNOME-on-Wayland: gnome-shell's abstract X11 socket accepts the connection but never
-# completes the handshake. -gl disables only the GL/X11 GPU probe; setdefault keeps user overrides.
-os.environ.setdefault("HWLOC_COMPONENTS", "-gl")
-
-# Steer Open MPI onto in-node ob1/self,vader transports before mpi4py import: UCX/PMIx
-# teardown can SIGABRT on MPI_Finalize, taking down xdist workers ("node down") and
-# cascading to a controller deadlock. setdefault keeps any externally-provided config.
-os.environ.setdefault("OMPI_MCA_pml", "ob1")
-os.environ.setdefault("OMPI_MCA_btl", "self,vader")
-os.environ.setdefault("UCX_VFS_ENABLE", "n")
-# Two more components still probe hardware at MPI_Init and block forever without a matching
-# fabric (symptom: pytest stuck at 0% CPU on a socket read): UCX one-sided OSC and the
-# OFI/libfabric MTL. Pin both off, disable vader's CMA/xpmem probe, and force PMIx's
-# in-process hash store. setdefault so a real launcher's config still wins.
-os.environ.setdefault("OMPI_MCA_osc", "^ucx")
-os.environ.setdefault("OMPI_MCA_mtl", "^ofi")
-os.environ.setdefault("OMPI_MCA_btl_vader_single_copy_mechanism", "none")
-os.environ.setdefault("PMIX_MCA_gds", "hash")
+# The repository's one single-node Open MPI environment (mpi.env says why each entry is there), applied before any
+# mpi4py import; setdefault keeps a real launcher's config.
+for line in (Path(__file__).parent.parent / "mpi.env").read_text().splitlines():
+    if line and not line.startswith("#"):
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key, value)
 
 # Raise stack soft limit to hard limit: deeply-nested inlined kernels (cloudsc, ICON, QE)
 # drive MLIR's recursive Region::cloneInto/verifier/printer past the default 8MB stack, and

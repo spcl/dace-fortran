@@ -125,9 +125,11 @@ def test_collectives_lower_to_mpi_libnodes(tmp_path: Path):
     assert nodes[Allreduce][0].op == "MPI_SUM"
     # The Fortran communicator is threaded into every collective via a CommF2c
     # dataflow node feeding a ``_comm`` connector (bridge feature 93cc5f2).
-    assert set(nodes[Allreduce][0].in_connectors) == {"_inbuffer", "_comm"}
-    assert set(nodes[Bcast][0].in_connectors) == {"_inbuffer", "_root", "_comm"}
-    assert set(nodes[Barrier][0].in_connectors) == {"_comm"}  # only the communicator
+    # Every comm node also threads the __mpi_order token (thread_mpi_token): the
+    # ordering connectors carry no value, they keep MPI calls in program order.
+    assert set(nodes[Allreduce][0].in_connectors) == {"_inbuffer", "_comm", "_mpi_order_in"}
+    assert set(nodes[Bcast][0].in_connectors) == {"_inbuffer", "_root", "_comm", "_mpi_order_in"}
+    assert set(nodes[Barrier][0].in_connectors) == {"_comm", "_mpi_order_in"}  # the communicator + the order token
 
     assert "call" not in [getattr(n, "kind", None) for n, _ in sdfg.all_nodes_recursive()]
     sdfg.validate()
