@@ -38,10 +38,11 @@ from tests.icon.atmosphere._atmo_harness import (
 _HERE = Path(__file__).resolve().parent
 _SOURCE = {k[0]: k[1] for k in KERNELS}
 
-#: One case per ``(key, halo_mode, filename, entry, loop_exchange, inline_velocity)`` -- the solver
+#: One case per ``(key, halo_mode, filename, entry, loop_exchange, inline_velocity,
+#: openacc)`` -- the solver
 #: in BOTH halo modes (inlined = MPI-only, external = halo black-boxed / callback boundary) plus the
 #: whole-step solver with ``velocity_tendencies`` inlined, and the velocity kernel in both
-#: ``__LOOP_EXCHANGE`` variants.
+#: ``__LOOP_EXCHANGE`` variants and in ICON's ``_OPENACC`` GPU build.
 _CASES = SINGLE_TU_ARTIFACTS
 
 pytestmark = pytest.mark.long
@@ -49,17 +50,20 @@ pytestmark = pytest.mark.long
 
 @pytest.mark.xdist_group("atmo_fparser")
 @pytest.mark.parametrize(
-    "key,halo_mode,filename,entry,loop_exchange,inline_velocity",
+    "key,halo_mode,filename,entry,loop_exchange,inline_velocity,openacc",
     _CASES,
-    ids=[f"{c[0]}-{c[1]}-{'loopexch' if c[4] else 'noloopexch'}{'-velocity' if c[5] else ''}" for c in _CASES],
+    ids=[
+        f"{c[0]}-{c[1]}-{'loopexch' if c[4] else 'noloopexch'}{'-velocity' if c[5] else ''}{'-openacc' if c[6] else ''}"
+        for c in _CASES
+    ],
 )
 def test_extract_compiles_and_matches_committed(
-    tmp_path, key, halo_mode, filename, entry, loop_exchange, inline_velocity
+    tmp_path, key, halo_mode, filename, entry, loop_exchange, inline_velocity, openacc
 ):
     """Extract one kernel, in one halo mode and one ``__LOOP_EXCHANGE`` variant, into a compiling
     single TU and check it against the committed artifact -- both halo modes (inlined = MPI-only,
     external = callback boundary) and both layout variants must always be correct."""
-    variant = f"{key}_{halo_mode}_{'le' if loop_exchange else 'nole'}{'_vel' if inline_velocity else ''}"
+    variant = f"{key}_{halo_mode}_{'le' if loop_exchange else 'nole'}{'_vel' if inline_velocity else ''}{'_acc' if openacc else ''}"
     res = extract_single_tu(
         _SOURCE[key],
         entry,
@@ -67,6 +71,7 @@ def test_extract_compiles_and_matches_committed(
         halo_mode=halo_mode,
         loop_exchange=loop_exchange,
         inline_velocity=inline_velocity,
+        openacc=openacc,
     )
     assert res["passed"], (
         f"{key}[{halo_mode}]: extraction did not produce a compiling single TU.\n{res['output'][-4000:]}"
