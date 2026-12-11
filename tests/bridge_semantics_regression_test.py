@@ -721,6 +721,8 @@ MPI_DECLS = """
 
 
 def test_mpi_send_count_narrows_the_buffer(tmp_path: Path):
+    from dace.libraries.comm.nodes.send import Send
+
     src = f"""subroutine send_three(buf, dst, tag)
   integer, intent(in) :: dst, tag
   real(8), intent(inout) :: buf(10)
@@ -733,7 +735,7 @@ end subroutine"""
         edge.data.subset
         for state in sdfg.states()
         for edge in state.edges()
-        if edge.data.data == "buf" and type(edge.dst).__name__ == "Send"
+        if edge.data.data == "buf" and isinstance(edge.dst, Send)
     ]
     assert [str(subset) for subset in sends] == ["0:3"]
 
