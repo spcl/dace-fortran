@@ -2192,7 +2192,9 @@ std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
       std::string const hi = renderBound(secIdx[cursor + 1]);
       std::string const st = renderBound(secIdx[cursor + 2]);
       auto loC = traceConstInt(secIdx[cursor]);
+      auto hiC = traceConstInt(secIdx[cursor + 1]);
       auto stC = traceConstInt(secIdx[cursor + 2]);
+      bool const reverse = stC && *stC < 0;
       if (lo.empty() || hi.empty()) {
         // Full ``:`` dim (offset 0) whose dynamic box bounds don't render
         // (ALLOCATABLE/POINTER parent: bounds come from ``fir.box_dims`` of a
@@ -2213,10 +2215,13 @@ std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
       std::string const off = offsetAt(dim);
       std::string s;
       if (!off.empty()) {
-        s = "(" + lo + ")-" + off + ":(" + hi + ")-" + off + "+1";
+        s = "(" + lo + ")-" + off + ":(" + hi + ")-" + off + (reverse ? "-1" : "+1");
       } else {
         s = loC ? std::to_string(*loC - 1) : ("(" + lo + ")-1");
-        s += ":" + hi;
+        if (reverse)
+          s += ":" + (hiC ? std::to_string(*hiC - 2) : ("(" + hi + ")-2"));
+        else
+          s += ":" + hi;
       }
       if (!st.empty() && st != "1" && (!stC || *stC != 1)) s += ":" + st;
       subset.push_back(std::move(s));
