@@ -352,6 +352,22 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     ctx.pending.append((n.target, n.expr))
 
 
+def emit_guard(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
+    """Runtime capacity guard for a caller-owned allocatable's in-kernel re-ALLOCATE.
+
+    Emits a no-output tasklet that prints the documented message and traps when ``n.condition`` holds -- the
+    kernel asked for more storage than the caller's buffer provides.  Never a silent out-of-bounds: the caller
+    extent is not rebound by the ALLOCATE (see bindAllocSite in the bridge).
+    """
+    ctx.flush(builder, region)
+    ctx.ensure(region)
+    msg = n.expr.replace("\\", "\\\\").replace("'", "\\'")
+    # fflush before abort: abort does not flush stdio, so the message would be lost on a pipe (the
+    # subprocess test reads it) without it.
+    code = f"if {n.condition}:\n    printf('{msg}\\n')\n    fflush(0)\n    abort()\n"
+    ctx.cur.add_tasklet(f"guard_{builder.nid()}", {}, {}, code)
+
+
 def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     """Stage a position-array -> SDFG-symbol read at SDFG entry.
 

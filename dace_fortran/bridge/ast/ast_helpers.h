@@ -7,6 +7,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -64,6 +65,11 @@ inline thread_local llvm::DenseMap<mlir::Operation*, std::string> kAllocaMap;
 /// The module's fir.allocmem sites by uniq_name, built once per extractAST after the extraction-state renames: an
 /// ALLOCATE statement looks its buffer class up here instead of walking the module (quadratic on an inlined entry).
 inline thread_local AllocSitesIndex kAllocSitesIndex;
+
+/// Mangled uniq_names of caller-owned allocatables already DEALLOCATEd in this AST walk: their next ALLOCATE is a
+/// re-allocation, so bindAllocSite checks it against the caller extent instead of rebinding the caller's buffer.
+/// Cleared per extractAST.
+inline thread_local std::set<std::string> kFreedCallerAllocatables;
 
 /// Maps a libcall-producing hlfir op (matmul/transpose/dot_product) inlined inside an elemental body to the synthetic
 /// transient buildElementalAssign materialises ahead of the loop; buildExpr consults this for hlfir.apply.

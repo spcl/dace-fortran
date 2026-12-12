@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Audit probes for offset-propagation corners not yet covered.
 
 Each test targets a Fortran shape the bridge's lower-bound handling *could*
@@ -21,7 +23,7 @@ def _build(src: str, tmp_path: Path, entry: str):
     """Compile ``src`` to a built SDFG."""
     d = tmp_path / "sdfg"
     d.mkdir(parents=True, exist_ok=True)
-    sdfg = build_sdfg(src, d, name=entry.split("P")[-1], entry=entry).build()
+    sdfg = build_sdfg(src, d, name=entry.rsplit("P", 1)[-1], entry=entry).build()
     sdfg.validate()
     return sdfg
 

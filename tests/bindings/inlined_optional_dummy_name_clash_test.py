@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An inlined callee's optional dummy that names an entry variable stays a variable of its own.
 
 QE's ``addusxx_g`` declares ``becpsi_r(nkb)``, an optional dummy ``vexx_bp_k_gpu`` never passes, and the entry's record
@@ -102,8 +104,10 @@ def build(tmp_path: Path):
 def test_an_optional_callee_dummy_does_not_merge_with_a_flattened_entry_member(tmp_path: Path):
     sdfg = build(tmp_path)
 
+    # The callee's OPTIONAL is absent at every call site, so its guarded reads fold away and
+    # the signature prune drops it (#26): neither its own container nor a merge into becp_r.
+    assert [name for name in sdfg.arrays if name.endswith("_becp_r")] == []
     assert len(sdfg.arrays["becp_r"].shape) == 2
-    assert [name for name in sdfg.arrays if name.endswith("_becp_r")] == ["add_rows_becp_r"]
 
 
 def test_an_optional_callee_dummy_named_like_an_entry_member_matches_gfortran(tmp_path: Path):

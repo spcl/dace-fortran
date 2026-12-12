@@ -52,7 +52,7 @@ def test_missing_origins_attr_degrades_to_explicit():
     assert merged == {"nproma": ("mo_parallel_config", "nproma")}
 
 
-def test_frozen_signature_json_roundtrip(tmp_path):
+def test_frozen_signature_json_roundtrip():
     """``module_symbol_origins`` round-trips through JSON as tuples, not a separate per-arg representation."""
     fs = FrozenSignature(
         entry="k",
@@ -71,14 +71,12 @@ def test_frozen_signature_json_roundtrip(tmp_path):
         free_symbols=("nproma",),
         module_symbol_origins={"nproma": ModuleOrigin("mo_parallel_config", "nproma")},
     )
-    p = tmp_path / "fs.json"
-    fs.to_json(str(p))
-    rt = FrozenSignature.from_json(str(p))
+    rt = FrozenSignature.from_json(fs.to_json())
     assert rt.module_symbol_origins == {"nproma": ("mo_parallel_config", "nproma")}
     assert rt.args[0].shape == ("10",)
 
 
-def test_record_member_symbol_reads_the_host_member(tmp_path):
+def test_record_member_symbol_reads_the_host_member():
     """A free symbol read off a module record's scalar member (QE ``v(dffts % nnr)``) is assigned from that member
     of the imported record, and the member survives a JSON round trip."""
     fs = FrozenSignature(
@@ -89,9 +87,7 @@ def test_record_member_symbol_reads_the_host_member(tmp_path):
         module_symbol_origins={"dffts_nnr": ModuleOrigin("fft_base", "dffts")},
         module_symbol_members={"dffts_nnr": "nnr"},
     )
-    p = tmp_path / "fs.json"
-    fs.to_json(str(p))
-    rt = FrozenSignature.from_json(str(p))
+    rt = FrozenSignature.from_json(fs.to_json())
     assert rt.module_symbol_members == {"dffts_nnr": "nnr"}
     assert "    dffts_nnr = int(dffts_nnr__mod%nnr, c_int)" in _build_symbol_assigns(
         rt, FlattenPlan(), set(), _iface({})
