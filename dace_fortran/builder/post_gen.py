@@ -31,7 +31,6 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
           scalars under ``preserve_abi`` so the body computes on
           plain scalars while the caller contract is untouched.
     """
-    from dace.transformation.passes import ConvertLengthOneArraysToScalars
     from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
     from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -83,7 +82,9 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
     # (copy-in start state, copy-out sink state) rather than rewritten, so the body
     # computes on plain scalars while ``intent(out)`` / ``inout`` callers keep binding
     # a 1-element buffer.  Local transients still fold in place, same name.
-    ConvertLengthOneArraysToScalars(recursive=True, preserve_abi=True).apply_pass(sdfg, {})
+    from dace_fortran.pipelines import convert_length_one_arrays_preserving_abi
+
+    convert_length_one_arrays_preserving_abi(sdfg)
 
     # A ``Scalar`` has no shape / offset, so the bridge's synthesised
     # ``<s>_d<i>`` / ``offset_<s>_d<i>`` symbols for it are dead; under

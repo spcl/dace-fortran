@@ -75,6 +75,8 @@ void clearManglingOverrides() {
 
 void setEntryScope(const std::string& scope) { kEntryScope = scope; }
 
+std::string getEntryScope() { return kEntryScope; }
+
 void setShortNameCollisions(const std::set<std::string>& collisions) { kShortNameCollisions = collisions; }
 
 std::string getFScope(const std::string& uniq) {
@@ -139,6 +141,17 @@ void setAllocAlias(const std::string& raw, const std::string& alias) {
 }
 
 void clearAllocAliases() { kAllocAlias.clear(); }
+
+// Allocatables whose storage is the caller's (entry dummies, module-scope globals the kernel does not own).  Filled by
+// extractVariables, read by extractAST's ALLOCATE lowering: such a buffer keeps its caller extent and an in-kernel
+// re-ALLOCATE is guarded instead of rebound.
+static thread_local std::set<std::string> kCallerOwnedAllocatables;
+
+void setCallerOwnedAllocatable(const std::string& uniqName) { kCallerOwnedAllocatables.insert(uniqName); }
+
+bool isCallerOwnedAllocatable(const std::string& uniqName) { return kCallerOwnedAllocatables.count(uniqName) > 0; }
+
+void clearCallerOwnedAllocatables() { kCallerOwnedAllocatables.clear(); }
 
 // True iff mr (a declare's memref) peels to an hlfir.designate selecting a struct COMPONENT -- identifies an
 // inlined-call dummy bound to a caller struct member (dummy scope but memref is a component designate, not a

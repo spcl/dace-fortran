@@ -143,6 +143,26 @@ def isolate_external_registry():
     clear_external_registry()
 
 
+# --- MPI rank-count selection ---------------------------------------------
+# The MPI tests pin COMM_WORLD to an exact size (``assert comm.Get_size() == 2``, the
+# two-rank pairwise regressions) or require more, so a single mpirun rank count cannot
+# run them all: the CI runs the MPI suite twice -- ``-n 2`` for the tests that need at
+# most 2 ranks, ``-n 4`` for the rest.  The tests needing more than 2 ranks are listed
+# explicitly below (with the assertion that forces them out of the 2-rank pass) and get
+# the ``mpi_needs_extra_ranks`` marker in ``pytest_collection_modifyitems``.
+
+#: MPI tests whose required COMM_WORLD size is > 2 (``-n 4`` pass only).
+_MPI_NEEDS_EXTRA_RANKS = frozenset(
+    {
+        # tests/mpi_comm_e2e_test.py: assert wsize >= 4
+        "tests/mpi_comm_e2e_test.py::test_user_comm_split_send_recv",
+        # tests/mpi_halo_exchange_e2e_test.py: assert size >= 3
+        "tests/mpi_halo_exchange_e2e_test.py::test_icon_exchange_with_every_peer_fills_each_halo_point",
+        "tests/mpi_halo_exchange_e2e_test.py::test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_point",
+    }
+)
+
+
 # --- ICON build fixture --------------------------------------------------
 # The ICON-integration tests need a configured + ``make``-d ICON tree
 # (compiled ``.mod`` files under ``build/stock_cpu/mod`` + a Makefile
@@ -164,11 +184,16 @@ def pytest_collection_modifyitems(config, items):
 
     Tests that read ICON source but don't build it carry an explicit module-level ``long``
     instead (still need the submodule, same CI lane).
+
+    MPI tests whose required COMM_WORLD size is > 2 get the ``mpi_needs_extra_ranks`` marker
+    (the CI runs those in the ``-n 4`` pass).
     """
     for item in items:
         if "icon_build" in getattr(item, "fixturenames", ()):  # uses the fixture
             item.add_marker(pytest.mark.long)
             item.add_marker(pytest.mark.xdist_group("icon_build"))
+        if item.nodeid in _MPI_NEEDS_EXTRA_RANKS:
+            item.add_marker(pytest.mark.mpi_needs_extra_ranks)
 
 
 @pytest.fixture(scope="session")
@@ -232,6 +257,10 @@ def pytest_configure(config):
     environment exporting ``MPI4PY_RC_INITIALIZE=0`` (the node suite does, for its single-process lanes) turns that
     off, and the first ``Get_rank`` then aborts the rank ("MPI_Comm_rank() was called before MPI_INIT", exit 14).
     """
+    config.addinivalue_line(
+        "markers",
+        "mpi_needs_extra_ranks: requires more than 2 MPI ranks (the CI runs it in the -n 4 pass)",
+    )
     if _under_mpi_launcher():
         from mpi4py import MPI
 
@@ -277,3 +306,21 @@ def e2e_cpu_args():
     dace.Config.set("compiler", "cpu", "args", value=BITEXACT_CPU_ARGS)
     yield BITEXACT_CPU_ARGS
     dace.Config.set("compiler", "cpu", "args", value=prev)
+
+
+@pytest.fixture
+def mpi_tmp_path(tmp_path: Path) -> Path:
+    """MPI-test scratch directory: rank 0's ``tmp_path`` on every rank.
+
+    Root-only builds (``build_on_root(..., broadcast=False)``) construct paths from the
+    value closed over by their caller, so every rank must hold rank 0's exact string.
+    """
+    try:
+        from mpi4py import MPI
+    except ImportError:
+        pytest.fail("mpi4py needs to be installed to run this test")
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    name = str(tmp_path) if rank == 0 else None
+    name = comm.bcast(name)
+    return Path(name)

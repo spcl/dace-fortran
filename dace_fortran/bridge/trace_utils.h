@@ -97,6 +97,8 @@ void clearManglingOverrides();
 /// Set the entry procedure's F-scope name; extractName consults it to scope-qualify non-entry-scope declares on demand.
 /// Set once per build after set_entry_symbol; cleared with the override map each fresh extract. Per thread.
 void setEntryScope(const std::string& scope);
+/// The entry procedure's F-scope name ("" when unset, e.g. a single-procedure build).
+std::string getEntryScope();
 
 /// Set of short names colliding across F-scopes; extractName qualifies as <scope>_<short> only for names in this set,
 /// keeping unambiguous ones bare. Per thread, cleared each fresh extract.
@@ -119,6 +121,15 @@ void setAllocAlias(const std::string& raw, const std::string& alias);
 
 /// Drop every alloc-alias binding (module-walk start, so each extractAST call sees a clean state).
 void clearAllocAliases();
+
+/// Register a declare (its mangled uniq_name) whose ALLOCATABLE storage belongs to the caller -- an entry dummy
+/// or a module-scope global the kernel does not own.  extractVariables fills the set; extractAST reads it to keep
+/// such a buffer at the caller extent and guard (never rebind) an in-kernel re-ALLOCATE.  Per thread.
+void setCallerOwnedAllocatable(const std::string& uniqName);
+bool isCallerOwnedAllocatable(const std::string& uniqName);
+/// Drop every caller-owned registration (called at the start of extractVariables; extractAST must still see the
+/// set filled by the extractVariables call that preceded it).
+void clearCallerOwnedAllocatables();
 
 /// Trace an SSA value to a compile-time integer constant through any number of fir.convert wrappings; nullopt if not
 /// constant-foldable.

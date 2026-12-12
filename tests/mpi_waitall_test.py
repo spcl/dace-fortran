@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MPI_Waitall`` over a request array lowers to a ``dace.libraries.comm`` ``Waitall`` node.
 
 Recognises ``MPI_Waitall(count, array_of_requests, statuses, ierr)``, threaded after the
@@ -35,11 +37,14 @@ end module waitall_mod
 def test_mpi_waitall_lowers_to_waitall_libnode(tmp_path: Path):
     """``MPI_Waitall`` lowers to a ``dace.libraries.comm`` ``Waitall`` node beside the Isend/Irecv producers -- the only MPI nodes, none left external."""
     from dace.libraries.comm.nodes.node import CommNode
+    from dace.libraries.comm.nodes.wait import Waitall
 
     sdfg = build_sdfg(_WAITALL, tmp_path / "sdfg", name="waitall", entry="waitall_mod::waitall_ring").build()
+    waitall = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Waitall)]
+    assert len(waitall) == 1
     mpi = sorted({type(n).__name__ for n, _ in sdfg.all_nodes_recursive() if isinstance(n, CommNode)})
-    assert mpi == ["CommF2c", "Irecv", "Isend", "Waitall"], (
-        f"expected CommF2c/Irecv/Isend/Waitall MPI libnodes, got {mpi}"
+    assert mpi == ["CommF2c", "FortranIrecv", "FortranIsend", "FortranWaitall"], (
+        f"expected CommF2c and Fortran Irecv/Isend/Waitall MPI libnodes, got {mpi}"
     )
 
 

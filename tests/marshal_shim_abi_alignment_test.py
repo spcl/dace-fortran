@@ -9,9 +9,11 @@ member CLASS is handled the same way on both sides -- pinned here for: scalar-sy
 Build-only, no gfortran link/run."""
 
 import re
+from types import SimpleNamespace
 
 from dace_fortran.bindings.bind_c_shim import emit_bind_c_shim
 from dace_fortran.bindings.fortran_interface import build_auto_interface
+from dace_fortran.builder.emit_library import _value_record_companion_names
 from dace_fortran.external import Arg, ArgKind, CAbi, ExternalCall, Intent, clear_external_registry, keep_external
 from tests._util import build_sdfg
 
@@ -47,7 +49,7 @@ contains
   subroutine velo(p, je, jb, out)
     type(t_patch), intent(in) :: p
     integer(c_int), intent(in) :: je, jb
-    real(c_double), intent(out) :: out(p % nblks_e)
+    real(c_double), intent(out) :: out(:)
     out(1) = p % edges % velo_only_b(je, jb) + p % edges % pnc(je, jb, 1) % v1
   end subroutine
 end module
@@ -195,6 +197,94 @@ def test_outer_marshal_leaf_order_equals_inner_shim_slot_order(tmp_path):
     assert outer == inner, f"outer/inner ABI desync:\n  outer {outer}\n  inner {inner}"
     # The pointer-to-record handle is absent from BOTH (skipped on both sides).
     assert not any("comm_pat" in leaf for leaf in outer + inner), "pointer-to-record handle leaked into a leaf sequence"
+
+
+def _raw_inner_shim_slots(tmp_path):
+    """The INNER velo ``bind_c_shim`` header slot list, in order (no collapsing)."""
+    clear_external_registry()
+    try:
+        sdfg = build_sdfg(_INNER_SRC, tmp_path / "inner_raw", name="velo", entry="m_align_inner::velo").build()
+        sdfg.validate()
+        iface = build_auto_interface(sdfg._fortran_interface_raw, "velo")
+        text = emit_bind_c_shim(iface, str(tmp_path / "velo_raw_c.f90")).read_text()
+        sig = re.search(r"subroutine\s+velo_c\(([^)]*)\)", text, re.DOTALL)
+        return [a.strip() for a in sig.group(1).replace("&", " ").split(",") if a.strip()]
+    finally:
+        clear_external_registry()
+
+
+def _raw_outer_marshal_args(tmp_path):
+    """The OUTER driver's marshalled ``velo(...)`` argument list, in order (no collapsing)."""
+    clear_external_registry()
+    keep_external(
+        "velo",
+        args=(
+            Arg(kind=ArgKind.AOS, intent=Intent.IN, c_abi=CAbi.PER_MEMBER_SOA),
+            Arg(kind=ArgKind.SCALAR, dtype="int32", intent=Intent.IN),
+            Arg(kind=ArgKind.SCALAR, dtype="int32", intent=Intent.IN),
+            Arg(kind=ArgKind.ARRAY, dtype="float64", intent=Intent.INOUT),
+        ),
+        dynamic_extents_abi=True,
+    )
+    try:
+        sdfg = build_sdfg(_OUTER_SRC, tmp_path / "outer_raw", name="driver", entry="m_align_outer::driver").build()
+        sdfg.validate()
+        node = next((n for st in sdfg.states() for n in st.nodes() if isinstance(n, ExternalCall)), None)
+        assert node is not None, "no ExternalCall lowered"
+        call = re.search(r"\bvelo\(([^;]*)\)\s*;", node.body)
+        assert call, f"velocity call not found in body:\n{node.body}"
+        return [a.strip() for a in call.group(1).split(",")]
+    finally:
+        clear_external_registry()
+
+
+def test_value_record_companions_extent_only_slot_parity(tmp_path):
+    """Value-record AoR companions (``pnc_v1``/``v2``) cross extent-only: the marshal
+    forwards NO ``offset_*pnc_v*_d*`` token for them (their inner-shim slots are
+    ``_d<i>`` only), while genuine dynamic members keep their free-offset ``_lb``
+    slots. Exact slot-count parity outer vs inner -- the desync this guards is the
+    heavy-atmo 925-vs-937 count mismatch (2 fields x 3 dims x ``_lb``)."""
+    inner_slots = _raw_inner_shim_slots(tmp_path)
+    outer_args = _raw_outer_marshal_args(tmp_path)
+
+    # Precondition: inner shim is extent-only for the value-record leaves...
+    assert "p_edges_pnc_v1_d0" in inner_slots and "p_edges_pnc_v1_lb0" not in inner_slots
+    # ...and the marshal must not forward a lower bound for them.
+    leaked = [a for a in outer_args if re.search(r"offset_\w*pnc_v[12]_d[0-9]", a)]
+    assert not leaked, f"value-record companions leaked _lb slots into the marshal: {leaked}"
+    # Positive control: genuine dynamic members DO forward their free offsets.
+    assert any("offset_p_edges_solve_only_a_d0" in a for a in outer_args), outer_args
+    assert any("offset_p_edges_velo_only_b_d0" in a for a in outer_args), outer_args
+
+    assert len(outer_args) == len(inner_slots), (
+        f"value-record _lb slot desync: inner shim {len(inner_slots)} slots vs "
+        f"outer marshal {len(outer_args)} args\n  inner={inner_slots}\n  outer={outer_args}"
+    )
+
+
+def test_value_record_companion_names_excludes_ragged_aos_alloc():
+    """A split-AoR recipe with ``aos_alloc=True`` is a ragged allocatable member, rebuilt
+    with real lower bounds -- not an extent-only value-record companion.  Bundled flats
+    (``read_exprs`` parallel to ``flat_names``) classify per flat, not per recipe."""
+    entries = [
+        # Ragged allocatable AoR member: same placeholder shape, but not extent-only.
+        {"recipe": {"flat_names": ["a_w"], "read_exprs": ["a($i1)%w($i2)"], "aos_alloc": True}},
+        # Value-record scalar companion: extent-only.
+        {"recipe": {"flat_names": ["a_v"], "read_exprs": ["a($i1)%v"], "aos_alloc": False}},
+        # Bundled flats: only the flat whose own read expr is the AoR placeholder.
+        {
+            "recipe": {
+                "flat_names": ["mix_a", "mix_b"],
+                "read_exprs": ["mix($i1, $i2)%a", "mix_b($i1)"],
+                "aos_alloc": False,
+            }
+        },
+        # Genuine dynamic member (ends at ')') and a double-buffer lane (literal index).
+        {"recipe": {"flat_names": ["p_edge_idx"], "read_exprs": ["p%edge_idx($i1)"], "aos_alloc": False}},
+        {"recipe": {"flat_names": ["p_prog_nnow_rho"], "read_exprs": ["p%prog(nnow)%rho($i1)"], "aos_alloc": False}},
+    ]
+    builder = SimpleNamespace(module=SimpleNamespace(get_flatten_plan=lambda: {"entries": entries}))
+    assert _value_record_companion_names(builder) == frozenset({"a_v", "mix_a"})
 
 
 # ---------------------------------------------------------------------------

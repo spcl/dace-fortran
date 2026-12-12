@@ -345,7 +345,7 @@ llvm::SmallVector<mlir::Value, 5> printedOperands(mlir::Operation* op) {
 
 /// Fortran lower bound of dimension ``dim`` of the storage behind ``memref``, as the literal or offset symbol a memlet
 /// subtracts.
-static std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim) {
+std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim) {
   hlfir::DeclareOp decl;
   for (int hop = 0; hop < limits::kConvertChainDepth && memref && !decl; ++hop) {
     auto* d = memref.getDefiningOp();
@@ -359,13 +359,22 @@ static std::string rootLowerBound(mlir::Value memref, const std::string& arr, un
       memref = eb.getMemref();
     else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d))
       memref = cv.getValue();
+    else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d))
+      memref = ld.getMemref();
     else if (!decl)
       break;
   }
-  if (!decl) return "1";
+  if (!decl) return "offset_" + arr + "_d" + std::to_string(dim);
   if (auto outer = asAssumedShapeAlias(decl)) decl = outer;
+  // ALLOCATE and pointer association set the runtime lower bounds after the declare. The descriptor extractor records
+  // those bounds in offset_<array>_d<dim>; a static fir.shape on some later box is not the source array's true bound.
+  if (auto attrs = decl.getFortranAttrs()) {
+    if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable) ||
+        bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer))
+      return "offset_" + arr + "_d" + std::to_string(dim);
+  }
   auto lbs = declareLowerBounds(decl);
-  if (dim >= lbs.size()) return "1";
+  if (dim >= lbs.size()) return "offset_" + arr + "_d" + std::to_string(dim);
   return lbs[dim] ? std::to_string(*lbs[dim]) : "offset_" + arr + "_d" + std::to_string(dim);
 }
 

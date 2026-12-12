@@ -993,21 +993,28 @@ struct RewritePointerAssignsPass
     // earlier rebind -> reject.  Dead-store rebinds (``p=>A; p=>B; use p``)
     // have every read after the last store, so all loads are dominated and
     // this does not fire.
-    if (nonNullifyStores.size() > 1) {
-      mlir::Operation* effective = nonNullifyStores.back().getOperation();
+    //
+    // The same predicate gates the P3 View tagging below: a View is applied
+    // UNCONDITIONALLY, so a single rebind inside ``IF (c)`` that does not
+    // dominate its reads must not be tagged either (the untaken branch still
+    // reads the caller's association).
+    auto firstUndominatedLoad = [&](mlir::Operation* effective) -> fir::LoadOp {
       mlir::DominanceInfo const dom;
-      for (auto ld : loads) {
-        if (!dom.dominates(effective, ld.getOperation())) {
-          ld.emitError("hlfir-rewrite-pointer-assigns: pointer ``" + ptrDecl.getUniqName().str() +
-                       "`` is read between two rebind sites (interleaved "
-                       "rebind)  --  the bridge lowers a rebind as a View of "
-                       "a single source, so a read that may observe an "
-                       "earlier target cannot be lowered.  Refactor to use "
-                       "distinct pointer variables, or guard the single "
-                       "rebind site behind a runtime selection.");
-          signalPassFailure();
-          return;
-        }
+      for (auto ld : loads)
+        if (!dom.dominates(effective, ld.getOperation())) return ld;
+      return {};
+    };
+    if (nonNullifyStores.size() > 1) {
+      if (auto undominated = firstUndominatedLoad(nonNullifyStores.back().getOperation())) {
+        undominated.emitError("hlfir-rewrite-pointer-assigns: pointer ``" + ptrDecl.getUniqName().str() +
+                              "`` is read between two rebind sites (interleaved "
+                              "rebind)  --  the bridge lowers a rebind as a View of "
+                              "a single source, so a read that may observe an "
+                              "earlier target cannot be lowered.  Refactor to use "
+                              "distinct pointer variables, or guard the single "
+                              "rebind site behind a runtime selection.");
+        signalPassFailure();
+        return;
       }
     }
 
@@ -1274,6 +1281,14 @@ struct RewritePointerAssignsPass
         // ``recordTarget`` re-roots each ``p % m`` onto the target record
         // (the empty-chain case handled alongside ``p => x % a % member``).
       }
+      // A View is applied UNCONDITIONALLY, so the effective rebind must
+      // dominate every read.  A CONDITIONAL rebind (``IF (c) p => a``) does
+      // not: tagging it would make the untaken branch read the rebind target
+      // instead of the caller's association.  Decline here -- leaving the
+      // pointer + conditional store intact for the downstream scalar /
+      // descriptor passthrough -- and skip the index rewrite below too, which
+      // would collapse those same reads onto the single target.
+      if (firstUndominatedLoad(rebindStore.getOperation())) return;
       // Both View paths ``return`` below, so they never reach the store cleanup
       // at the end of this function -- drop the DEAD-STORE rebinds here.
       // ``extract_vars`` mints the view from the LAST store; a surviving earlier

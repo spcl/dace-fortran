@@ -8,6 +8,13 @@ refused (box/pointer/allocatable/dynamic-shape) -- these stay in
 ``sdfg.arrays`` with zero references, bloating the kernel signature.  Uses
 ``get_used_data`` to find genuinely dead names; ``binding_names`` keeps ones
 the bindings layer still needs.
+
+The same rule covers a non-transient descriptor (an SDFG argument) nothing
+references: an inlined callee's OPTIONAL dummy that every call site leaves
+absent has its reads under a PRESENT guard folded to 0, so it is no data the
+kernel can touch -- it must not survive as a caller argument.  Entry dummies
+(the caller ABI) and module globals the binding imports are kept through
+``binding_names``.
 """
 
 from __future__ import annotations
@@ -83,19 +90,12 @@ def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
     live = _collect_live_names(sdfg)
     live |= set(sdfg.symbols.keys())  # symbol-promoted scalars
     live |= {str(s) for s in sdfg.free_symbols}  # free symbol references
-    live |= binding_names  # FlattenPlan + arglist keepers
+    live |= binding_names  # FlattenPlan, caller ABI + module-import keepers
     dropped: set[str] = set()
     for name in list(sdfg.arrays.keys()):
         if name in live:
             continue
         desc = sdfg.arrays[name]
-        # Non-transient descriptors are the caller-binding contract -- dropping
-        # one breaks the argument list against any caller.  A module-level
-        # scalar's reads can vanish after SCCP+symbol-dce constant-folds its
-        # BSS-zero init, but the caller still pre-sets it, so skip non-transients
-        # entirely; the live-name walker is transients-only.
-        if not desc.transient:
-            continue
         # Persistent/Global lifetime descriptors are kept regardless of dataflow
         # visibility -- the runtime allocator manages them; dropping breaks codegen.
         if desc.lifetime in (dace.AllocationLifetime.Persistent, dace.AllocationLifetime.Global):
@@ -108,9 +108,10 @@ def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
 def prune_unused_arrays(sdfg: SDFG, binding_names: AbstractSet[str] = frozenset()) -> set[str]:
     """Recursively prune dead-descriptor arrays from ``sdfg`` and every
     NestedSDFG body reachable from it (mutated in place).  ``binding_names``
-    keeps names the bindings layer needs regardless of dataflow visibility
-    (FlattenPlan's ``flat_names``, writeback companions); empty set when no
-    binding-emission concern (e.g. direct-call SDFGs)."""
+    keeps names the caller or the bindings layer needs regardless of dataflow
+    visibility -- the entry's own dummies (the caller ABI), module globals the
+    binding imports, and FlattenPlan's ``flat_names`` / writeback companions;
+    empty set when no binding-emission concern (e.g. direct-call SDFGs)."""
     dropped = _prune_one(sdfg, binding_names)
     for state in sdfg.states():
         for n in state.nodes():

@@ -42,7 +42,7 @@ module mpi
   integer, parameter :: MPI_ANY_SOURCE = -1
   integer, parameter :: MPI_ANY_TAG = -1
   integer, parameter :: MPI_PROC_NULL = -2
-  integer, parameter :: MPI_ROOT = -3
+  integer, parameter :: MPI_ROOT = -4
 
   ! Status indexing.
   integer, parameter :: MPI_STATUS_SIZE = 6

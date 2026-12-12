@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """P2b MPI reachability: the point-to-point/collective recognizer lowers the
 query and rooted-collective family (MPI_Comm_rank/_size/_split, MPI_Abort,
 MPI_Gather/_v, MPI_Reduce) to dace.libraries.comm nodes, and renders an
@@ -169,15 +171,14 @@ end subroutine ring
     sends = [(n, p) for n, p in sdfg.all_nodes_recursive() if isinstance(n, (Send, Isend))]
     assert len(sends) == 1, f"expected one Send, got {len(sends)}"
     send, parent = sends[0]
-    # memlet feeding the destination connector must subset a single element (k-1), not the full 0:4 array.
-    dest_subsets = [
-        e.data.subset
-        for e in parent.in_edges(send)
-        if e.dst_conn in ("_dest", "_src") and e.data is not None and "neighbors" in str(e.data.data)
-    ]
-    assert dest_subsets, "no neighbors-fed dest/src memlet found on the Send node"
-    for ss in dest_subsets:
-        assert str(ss) != "0:4", f"dest collapsed onto whole neighbors array: {ss}"
+    # Runtime rank conversion reads exactly neighbors(k), then feeds the converted scalar through an access node.
+    dest_edge = next(e for e in parent.in_edges(send) if e.dst_conn in ("_dest", "_src"))
+    (converted_edge,) = list(parent.in_edges(dest_edge.src))
+    converter = converted_edge.src
+    dest_subsets = [e.data.subset for e in parent.in_edges(converter) if "neighbors" in str(e.data.data)]
+    assert dest_subsets, "no neighbors-fed memlet found on the destination conversion"
+    for subset in dest_subsets:
+        assert str(subset) != "0:4", f"dest collapsed onto whole neighbors array: {subset}"
     sdfg.validate()
 
 

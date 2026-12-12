@@ -61,12 +61,10 @@
 //      pointer-typed box.
 //   5. The shape operand is a ``fir.shape_shift`` op (explicit
 //      lower bound) -- not a plain ``fir.shape``.
-//   6. The lower-bound operand of the ``shape_shift`` evaluates
-//      (possibly through ``fir.convert``) to the literal integer
-//      ``1`` -- Fortran's natural default LB.  A non-1 LB would
-//      mean a *true* index shift the bridge cannot model; the
-//      pass leaves those alone and the existing
-//      ``hlfir-rewrite-pointer-assigns`` rejects them loudly.
+//   6. The ``shape_shift`` carries explicit lower bounds; a non-1 LB
+//      (``p(-1:0, 0:1) => big(2:5)``) is modelled by the bridge as the
+//      pointer's per-dim ``offset_<ptr>_d<i>``, which every memlet
+//      subtracts, so it does not disqualify the view.
 //   7. The rebox flows (possibly through ``fir.convert``) into a
 //      ``fir.store`` whose memref operand is a pointer's
 //      ``hlfir.declare``.
@@ -82,7 +80,6 @@
 // Out of scope:
 //     * The actual SDFG-side View emission (will live in
 //       ``descriptors.py`` -- a follow-up commit).
-//     * Bounds remaps where LHS lb != 1 (rejected upstream).
 //     * Rebox chains that traverse a function-call boundary.
 //
 // ============================================================================
@@ -115,20 +112,6 @@ namespace {
 /// parent array.  Downstream consumers read this attribute to know to
 /// (a) skip index-rewriting and (b) emit an SDFG ``View`` node.
 constexpr llvm::StringLiteral kBoundsRemapViewAttr = "hlfir_bridge.bounds_remap_view";
-
-/// Return ``true`` if ``v`` resolves (through any ``fir.convert``
-/// chain) to a constant integer equal to ``1``.  ``1`` is the
-/// natural Fortran default lower bound; rebinds whose explicit LB
-/// reduces to ``1`` represent no actual index shift and are safe
-/// to treat as views.
-bool isConstantOne(mlir::Value v) {
-  v = peelFirConverts(v);
-  if (!v) return false;
-  auto cst = mlir::dyn_cast_or_null<mlir::arith::ConstantOp>(v.getDefiningOp());
-  if (!cst) return false;
-  if (auto i = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) return i.getInt() == 1;
-  return false;
-}
 
 /// Return the rank of the array element type inside a
 /// ``!fir.box<...>`` / ``!fir.box<!fir.ptr<...>>`` type, or
@@ -274,19 +257,13 @@ struct MarkBoundsRemapViewsPass
       if (auto seq = mlir::dyn_cast<fir::SequenceType>(sourceTy)) inRank = static_cast<int>(seq.getDimension());
       if (inRank <= 0 || inRank == outRank) return;
 
-      // Shape operand must be ``shape_shift`` with all LB == 1.
+      // Shape operand must be a ``shape_shift`` (explicit LB).  A non-1
+      // LB is fine: extract_vars surfaces it as the pointer's per-dim
+      // ``offset_<ptr>_d<i>`` (the memlets subtract it uniformly).
       mlir::Value const shape = embox.getShape();
       if (!shape) return;
       auto shiftOp = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shape.getDefiningOp());
       if (!shiftOp) return;
-      auto pairs = shiftOp.getPairs();
-      bool allLbOne = true;
-      for (size_t i = 0; i + 1 < pairs.size(); i += 2)
-        if (!isConstantOne(pairs[i])) {
-          allLbOne = false;
-          break;
-        }
-      if (!allLbOne) return;
 
       // Locate the store target and trace to the pointer declare.
       mlir::Value storeTarget;
@@ -316,22 +293,13 @@ struct MarkBoundsRemapViewsPass
       if (inRank <= 0 || inRank == outRank) return;
 
       // (3) Shape operand must be a ``fir.shape_shift`` (explicit LB)
-      //     not a plain ``fir.shape`` (no LB).
+      //     not a plain ``fir.shape`` (no LB).  A non-1 LB is fine:
+      //     extract_vars surfaces it as the pointer's per-dim
+      //     ``offset_<ptr>_d<i>`` (the memlets subtract it uniformly).
       mlir::Value const shape = rebox.getShape();
       if (!shape) return;
       auto shiftOp = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shape.getDefiningOp());
       if (!shiftOp) return;
-
-      // (4) Every lb in the shape_shift must resolve to constant 1.
-      //     ``shape_shift`` operand layout: lb0, ext0, lb1, ext1, ...
-      auto pairs = shiftOp.getPairs();
-      bool allLbOne = true;
-      for (size_t i = 0; i + 1 < pairs.size(); i += 2)
-        if (!isConstantOne(pairs[i])) {
-          allLbOne = false;
-          break;
-        }
-      if (!allLbOne) return;
 
       // (5) Locate the store target -- the pointer's box-ref.
       mlir::Value const storeTarget = findStoreTargetForRebox(rebox);

@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dual-typed (real*8 + real*4) MPI halo-exchange e2e -- the solve_nh pattern.
 
 ICON's ``solve_nh`` halo exchange issues ``mpi_isend`` / ``mpi_irecv`` with BOTH
@@ -157,12 +159,14 @@ def test_mpi_waitall_covers_all_requests(tmp_path: Path):
     ``MPI_Waitall(count, ...)``.  Before the fix the
     memlet covered 1 element (last writer wins) and the receives were silently
     dropped."""
+    from dace.libraries.comm.nodes.wait import Waitall
+
     sdfg = build_sdfg(_WAITALL_RING, tmp_path / "waitall", name="waitall", entry="waitall_mod::waitall_ring").build()
     covered = [
         int(e.data.subset.num_elements())
         for state in sdfg.states()
         for node in state.nodes()
-        if type(node).__name__ == "Waitall"
+        if isinstance(node, Waitall)
         for e in state.in_edges(node)
         if e.dst_conn == "_request"
     ]

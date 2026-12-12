@@ -9,7 +9,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, integration-26]
   merge_group:
     branches: [main]
   workflow_dispatch:
@@ -130,9 +130,16 @@ jobs:
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-    - name: e2e -- multi-rank mpi tests
+    - name: e2e -- multi-rank mpi tests (2 ranks)
       if: ${{ matrix.lane == 'e2e' }}
-      run: mpirun --oversubscribe -n 4 python -m pytest -m mpi $PYTEST_OPTS tests/
+      # Tests whose required COMM_WORLD size is <= 2 (the two-rank pairwise regressions
+      # assert ``Get_size() == 2``; the >= 2 and "2 or 4" tests only need >= 2).
+      run: mpirun --oversubscribe -n 2 python -m pytest -p no:mpi -m "mpi and not mpi_needs_extra_ranks" $PYTEST_OPTS tests/
+    - name: e2e -- multi-rank mpi tests (4 ranks)
+      if: ${{ matrix.lane == 'e2e' }}
+      # Tests needing > 2 ranks (user-comm split e2e needs >= 4; the ICON halo
+      # exchanges need >= 3).
+      run: mpirun --oversubscribe -n 4 python -m pytest -p no:mpi -m "mpi and mpi_needs_extra_ranks" $PYTEST_OPTS tests/
 
     - name: e2e -- integration tests
       if: ${{ matrix.lane == 'e2e' }}

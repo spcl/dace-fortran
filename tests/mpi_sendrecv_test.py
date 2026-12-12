@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MPI_Send/MPI_Recv (default communicator) -> DaCe dace.libraries.comm Send/Recv library nodes.
 
 Flang lowers ``call MPI_Send(...)`` to an opaque fir.call; the bridge recognises the callee + positional MPI ABI (buf, count, datatype, dest|src, tag, comm, [status,] ierr) and lowers it to Send/Recv nodes.  Structural tests only (build + validate, assert wiring) -- no MPI runtime needed; numeric multi-rank mpirun checks are a separate @pytest.mark.mpi concern.
@@ -75,10 +77,12 @@ def test_send_recv_lower_to_mpi_libnodes(tmp_path: Path):
     assert len(recvs) == 1, f"expected 1 Recv node, got {len(recvs)}"
 
     # Every MPI node also reads and writes the ``__mpi_order`` token, which keeps MPI calls in program order.
-    assert set(sends[0].in_connectors) == {"_buffer", "_dest", "_tag", "_comm", "_mpi_order_in"}
-    assert set(sends[0].out_connectors) == {"_mpi_order_out"}
-    assert set(recvs[0].in_connectors) == {"_src", "_tag", "_comm", "_mpi_order_in"}
-    assert set(recvs[0].out_connectors) == {"_buffer", "_mpi_order_out"}
+    send_inputs = {c for c in sends[0].in_connectors if not c.startswith("_guard")}
+    recv_inputs = {c for c in recvs[0].in_connectors if not c.startswith("_guard")}
+    assert send_inputs == {"_buffer", "_dest", "_tag", "_comm", "_mpi_order_in"}
+    assert set(sends[0].out_connectors) == {"_ierr", "_mpi_order_out"}
+    assert recv_inputs == {"_src", "_tag", "_comm", "_mpi_order_in"}
+    assert set(recvs[0].out_connectors) == {"_buffer", "_ierr", "_mpi_order_out"}
 
     # No leftover opaque ``call`` node for the recognised MPI calls.
     kinds = [getattr(n, "kind", None) for n, _ in sdfg.all_nodes_recursive()]

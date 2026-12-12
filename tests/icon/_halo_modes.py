@@ -49,9 +49,9 @@ module mpi
   integer, parameter :: mpi_request_null = 0
   integer, parameter :: mpi_success = 0
   integer, parameter :: mpi_undefined = -32766
-  integer, parameter :: mpi_any_source = -2
+  integer, parameter :: mpi_any_source = -1
   integer, parameter :: mpi_any_tag = -1
-  integer, parameter :: mpi_proc_null = -1
+  integer, parameter :: mpi_proc_null = -2
   integer, parameter :: mpi_double_precision = 17
   integer, parameter :: mpi_real = 13
   integer, parameter :: mpi_integer = 7

@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """IF conditions: an unrendered one is refused, and an else-if the earlier branches guard is not staged ahead of them."""
 
+import dace
 import numpy as np
 import pytest
+from dace import Memlet
+from dace.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 
+from dace_fortran.pipelines import convert_length_one_arrays_preserving_abi
 from tests._util import build_sdfg
 
 
@@ -71,6 +76,62 @@ end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="flat", entry="flat").build()
     assert [len(b.branches) for b in _conditionals(sdfg)] == [3]
+
+
+def _conditional_write_sdfg(name, with_z=False):
+    """A write-only length-one output written only on the ``c == 1`` path."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_scalar("c", dace.int32)
+    sdfg.add_array("y", (1,), dace.float64)
+    entry = sdfg.add_state("entry")
+    write = sdfg.add_state("write")
+    skip = sdfg.add_state("skip")
+    sdfg.add_edge(entry, write, InterstateEdge(condition="c == 1"))
+    sdfg.add_edge(entry, skip, InterstateEdge(condition="c != 1"))
+    tasklet = write.add_tasklet("sety", {}, {"o"}, "o = 3.0")
+    write.add_memlet_path(tasklet, write.add_write("y"), src_conn="o", memlet=Memlet("y[0]"))
+    if with_z:
+        sdfg.add_array("z", (2,), dace.float64)
+        tasklet = write.add_tasklet("setz", {}, {"oz"}, "oz = 5.0")
+        write.add_memlet_path(tasklet, write.add_write("z"), src_conn="oz", memlet=Memlet("z[0]"))
+    return sdfg
+
+
+def test_second_staging_batch_gets_a_copy_in():
+    """An array made length-one after a first staging batch (``stage_copyout_0``) still gets its copy-in."""
+    sdfg = _conditional_write_sdfg("second_batch", with_z=True)
+    convert_length_one_arrays_preserving_abi(sdfg)
+    sdfg.arrays["z"].shape = (1,)  # as a symbol specialized to 1 between post-gen and optimize would
+    convert_length_one_arrays_preserving_abi(sdfg)
+    sdfg.validate()
+    y, z = np.array([7.0]), np.array([8.0])
+    sdfg(c=0, y=y, z=z)
+    assert (y[0], z[0]) == (7.0, 8.0)
+    sdfg(c=1, y=y, z=z)
+    assert (y[0], z[0]) == (3.0, 5.0)
+
+
+def test_prestaged_nested_sdfg_gets_an_inner_copy_in():
+    """A nested SDFG staged without the fix gets its missing copy-in when the outer graph is processed."""
+    inner = _conditional_write_sdfg("inner")
+    ConvertLengthOneArraysToScalars(recursive=True, preserve_abi=True).apply_pass(inner, {})
+    outer = dace.SDFG("outer")
+    outer.add_scalar("c", dace.int32)
+    outer.add_array("y", (1,), dace.float64)
+    state = outer.add_state("call")
+    nested = state.add_nested_sdfg(
+        inner, inputs={"c": dace.int32, "y": dace.float64}, outputs={"y": dace.float64}, name="inner_n"
+    )
+    state.add_memlet_path(state.add_read("c"), nested, dst_conn="c", memlet=Memlet("c"))
+    state.add_memlet_path(state.add_read("y"), nested, dst_conn="y", memlet=Memlet("y[0]"))
+    state.add_memlet_path(nested, state.add_write("y"), src_conn="y", memlet=Memlet("y[0]"))
+    convert_length_one_arrays_preserving_abi(outer)
+    outer.validate()
+    y = np.array([7.0])
+    outer(c=0, y=y)
+    assert y[0] == 7.0
+    outer(c=1, y=y)
+    assert y[0] == 3.0
 
 
 if __name__ == "__main__":

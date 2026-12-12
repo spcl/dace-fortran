@@ -742,7 +742,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
     # references the symbols in memlet subsets.
     def _offset_value(s: str) -> int | str | None:
         s = s.strip()
-        if s == "?" or not s:
+        if s.startswith("?") or not s:
             # Unresolved lower bound -- left free ON PURPOSE for a dummy
             # deferred-shape ALLOCATABLE/POINTER whose bound is set by the
             # caller's ALLOCATE/association (e.g. ICON's ``end_block(min_rl:)``,
@@ -999,18 +999,25 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             if sym_name not in sdfg.symbols:
                 sdfg.add_symbol(sym_name, dace.int64)
             if v.bounds_remap_view:
-                # The view's OWN access offset is its Fortran lower bound,
-                # which the mark pass pins to 1 (``p(1:n*k) => ...``): a
-                # ``p(i)`` / ``p(i, j)`` access subtracts 1 to reach the
-                # 0-based view element.  The per-rebind SOURCE column
-                # offset (``a(:, c0:c1)``) is carried by the
-                # original->view linking memlet's source subset (see
+                # The view's OWN access offset is its Fortran lower bound: the
+                # remap shape-shift's per-dim lb, surfaced by extract_vars as
+                # ``lower_bounds`` (``p(1:n*k) => ...`` pins them to 1; a
+                # ``p(-1:0, 0:1) => ...`` remap carries -1 / 0).  A
+                # ``p(i)`` / ``p(i, j)`` access subtracts it to reach the
+                # 0-based view element.  The per-rebind SOURCE column offset
+                # (``a(:, c0:c1)``) is carried by the original->view linking
+                # memlet's source subset (see
                 # ``VarInfo.bounds_remap_source_subset`` / access.py), NOT
-                # here -- so every dim's access offset is the constant 1 (an offset of 0 would land every
-                # ``p(i)`` write one slot past its element).
-                builder.offset_values[sym_name] = 1
+                # here.  An unknown bound stays FREE: never bake 1, which
+                # would silently misindex a non-default remap lb.
+                lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
+                builder.offset_values[sym_name] = _offset_value(lb)
                 continue
-            lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
+            # A dim the VarInfo has no bound for is NOT known to be 1-based:
+            # struct-member companions list only the bounds they recovered
+            # (record dims, ...), and a deferred member desc is runtime-bounded.
+            # Keep its offset free and caller-bindable rather than baking 1.
+            lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
             offset = _offset_value(lb)
             if offset is None and v.role == "view_alias" and v.view_subset == [""]:
                 # Whole-array ``p => a`` takes a's bounds: ICON's ``p_pat => p_patch % comm_pat_e`` left
