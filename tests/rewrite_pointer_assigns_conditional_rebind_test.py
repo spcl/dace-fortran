@@ -47,7 +47,8 @@ def _run(tmp_path, c):
     sdfg.validate()
     pv = np.asfortranarray(np.array([1.0, 2.0, 3.0]))
     y = np.zeros(1)
-    sdfg(p=pv, c=np.bool_(c), y=y)
+    # The incoming pointer association is p(1:3); conditional rebinding cannot make its caller bound known statically.
+    sdfg(p=pv, c=np.bool_(c), y=y, offset_p_d0=1)
     return float(y[0])
 
 

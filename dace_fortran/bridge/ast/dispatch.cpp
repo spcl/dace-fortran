@@ -2544,10 +2544,6 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       return {};
     }
     setAllocAlias(raw, bufName);
-    // A caller-owned buffer already DEALLOCATEd on this path is being re-ALLOCATED: its extent is the caller's
-    // buffer extent (part of the ABI), so it must never be rebound.  Guard instead: abort loudly when the kernel
-    // asks for more storage than the caller provided rather than run past the caller's allocation.
-    bool const callerRealloc = callerOwned && !callerUniq.empty() && kFreedCallerAllocatables.count(callerUniq) > 0;
     // Binds the buffer's per-dim extent symbol <buf>_d<i> here from the ALLOCATE's own shape operand (always known),
     // keeping it off the program signature as a free symbol and letting size(a)/LBOUND/UBOUND (-> fir.box_dims ->
     // <buf>_d<i>) resolve for base buffers, branches, and re-allocations alike.
@@ -2576,7 +2572,12 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         std::string const ext = traceExtentExpr(sz);
         // A constant-indexed element (``ngk(1)``) traces to its entry-seeded position symbol: read it here instead.
         if (!ext.empty() && !llvm::StringRef(ext).starts_with("__sym_")) {
-          if (callerRealloc) {
+          // A caller-owned buffer's extent is ABI at EVERY allocate site, not
+          // only after an in-path DEALLOCATE: rebinding it at the first site
+          // (e.g. the entry driver's ALLOCATE of a module pool) would make
+          // ``<buf>_d<i>`` an assigned local instead of the caller's extent.
+          // Guard the requested size against the caller extent instead.
+          if (callerOwned) {
             pushCallerGuard(d, bufName + "_d" + std::to_string(d) + " < " + ext,
                             "needs more storage than the caller provided");
             continue;
@@ -2615,7 +2616,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             }
             break;
           }
-          if (callerRealloc) {
+          // As above, retain the caller extent as the ABI extent. An element
+          // extent cannot be rendered in a no-input guard tasklet, so reject it
+          // conservatively at every caller-owned ALLOCATE, including the first.
+          if (callerOwned) {
             pushCallerGuard(d, "1", "has a runtime extent that cannot be checked against the caller extent");
             continue;
           }

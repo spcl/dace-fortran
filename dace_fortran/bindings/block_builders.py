@@ -1682,7 +1682,11 @@ def _struct_member_symbol_sources(iface: OriginalInterface) -> MemberSymbolSourc
         if a.struct_type:
             st = iface.struct_types.get(a.struct_type)
             if st is not None:
-                walk(st, a.name, a.name)
+                # Array-of-records dummy: index its first record at the actual lower bounds. Fortran forbids
+                # descending past a nonzero-rank part reference into an ALLOCATABLE/POINTER member
+                # (``allocated(a%w)`` / ``lbound(a%w)`` are invalid), same reason the nested-member walk indexes.
+                idx = ", ".join(f"lbound({a.name}, dim={i + 1})" for i in range(a.rank))
+                walk(st, a.name, f"{a.name}({idx})" if a.rank else a.name)
     return MemberSymbolSources(sources, member_paths)
 
 

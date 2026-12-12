@@ -138,11 +138,10 @@ end module secdumlit_mod
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(src, sdfg_dir, name="outer", entry="secdumlit_mod::outer").build()
     sdfg.validate()
-    # Buffer covers exactly arr(-2:0); the free offset defaults to the
-    # deepest literal -2, so omitting it must still read correctly.
+    # Buffer covers exactly arr(-2:0). A deferred dummy's bound is genuinely caller-owned, so bind it explicitly.
     arr = np.asfortranarray(np.array([100 + k for k in range(-2, 1)], dtype=np.int32))
     out = np.zeros(2, dtype=np.int32, order="F")
-    sdfg(arr=arr, out=out)
+    sdfg(arr=arr, out=out, offset_arr_d0=-2)
     # x(1) = arr(-2) = 98, x(3) = arr(0) = 100.
     assert (int(out[0]), int(out[1])) == (98, 100), f"x(1), x(3) should be (98, 100); got {(int(out[0]), int(out[1]))}"
 

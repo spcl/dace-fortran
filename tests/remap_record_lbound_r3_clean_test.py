@@ -146,6 +146,9 @@ end module aospre_mod
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(src, sdfg_dir, name="driver", entry="aospre_mod::driver").build()
     sdfg.validate()
+    offsets = dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants))
+    assert offsets.get("offset_rec_k_d0") == -2
+    assert offsets.get("offset_rec_k_d1") == 1, "the fixed-shape k(3) member has an authoritative default lower bound"
     rec_k = np.asfortranarray(np.array([[10 + r, 20 + r, 30 + r] for r in range(-2, 2)], dtype=np.int32))
     out = np.zeros(1, dtype=np.int32, order="F")
     sdfg(rec_k=rec_k, out=out)
