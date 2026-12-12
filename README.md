@@ -419,8 +419,9 @@ pytest -n auto --dist loadgroup -m "not mpi and not long and not integration and
     --ignore=tests/icon/graupel tests/
 
 # e2e -- MPI at its exact rank counts, integration tests, then QE vexx + ICON velocity_tendencies through the pipeline:
-mpirun --oversubscribe -n 2 python -m pytest --with-mpi -m "mpi and not mpi_needs_extra_ranks" tests/
-mpirun --oversubscribe -n 4 python -m pytest --with-mpi -m "mpi and mpi_needs_extra_ranks" tests/
+# Disable the optional pytest-mpi plugin: it is not a CI dependency and otherwise skips marked tests locally.
+mpirun --oversubscribe -n 2 python -m pytest -p no:mpi -m "mpi and not mpi_needs_extra_ranks" tests/
+mpirun --oversubscribe -n 4 python -m pytest -p no:mpi -m "mpi and mpi_needs_extra_ranks" tests/
 python -m pytest -m "integration and not mpi" tests/
 python -m pytest -m "e2e and not mpi" --ignore=tests/e2e/test_cloudsc.py --ignore=tests/e2e/test_graupel.py tests/
 python -m pytest -m "not mpi and not long and not integration and not e2e" tests/qe/h_psi
