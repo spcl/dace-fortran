@@ -1648,7 +1648,10 @@ void mergeMemberLowerBounds(hlfir::DeclareOp flatDecl, hlfir::DesignateOp member
       memberLbs.push_back(s.empty() ? std::string("?") : s);
     }
   }
-  if (llvm::all_of(memberLbs, [](const std::string& s) { return s == "1"; })) return;
+  // Default member bounds still extend an existing record-only hint; skipping them leaves the member dims unknown.
+  if (!flatDecl->hasAttr(hlfir_bridge::kLbHintAttr) &&
+      llvm::all_of(memberLbs, [](const std::string& s) { return s == "1"; }))
+    return;
   std::vector<std::string> lbs;
   if (auto hint = flatDecl->getAttrOfType<mlir::ArrayAttr>(hlfir_bridge::kLbHintAttr))
     for (auto a : hint) lbs.push_back(mlir::cast<mlir::StringAttr>(a).str());
@@ -4352,6 +4355,11 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       } else if (auto sf = mlir::dyn_cast_or_null<fir::ShiftOp>(sdef)) {
         auto ops = sf->getOperands();
         for (size_t k = 0; k < outerShape.size() && k < ops.size(); ++k) lbs.push_back(renderLb(ops[k]));
+      } else if (mlir::isa_and_nonnull<fir::ShapeOp>(sdef)) {
+        // Plain ``fir.shape`` carries extents only: HLFIR omits the lbs iff
+        // every dim is the Fortran default 1 (see renderShapeLowerBounds in
+        // extract_vars.cpp), so 1 is authoritative here -- not unknown.
+        lbs.assign(outerShape.size(), "1");
       } else {
         // No shape operand: a deferred ALLOCATABLE / POINTER record box whose
         // lbound lives in the runtime descriptor.  Keep the dims FREE so the

@@ -30,7 +30,7 @@ from collections.abc import Collection, Iterator, Mapping
 from typing import Any, NamedTuple, Union, cast
 
 import numpy as np
-from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg
@@ -57,6 +57,54 @@ from dace_fortran.persistent_transients import MakeTransientsPersistent
 
 #: Labels of the states ``ConvertLengthOneArraysToScalars`` adds to copy staged signature arrays in and out.
 STAGING_STATE_PREFIXES = ("stage_copyin", "stage_copyout")
+
+
+def convert_length_one_arrays_preserving_abi(sdfg: SDFG) -> None:
+    """Scalarize length-one arrays, preserving inputs on conditional-output paths.
+
+    DaCe stages a written-only signature array through an uninitialized scalar and an unconditional copy-out. If the
+    only write is conditional, the not-taken path therefore overwrites the caller with that scalar's initial value.
+    A copy-in for every staged output is valid for unconditional writes too, and keeps the original argument on paths
+    that do not write it.
+    """
+    ConvertLengthOneArraysToScalars(recursive=True, preserve_abi=True).apply_pass(sdfg, {})
+    # DaCe uniquifies staging labels across repeated staging batches (``stage_copyout_0``) and a nested
+    # SDFG may arrive already staged, so match by prefix in every graph, not by exact label at the top.
+    copyin_prefix, copyout_prefix = STAGING_STATE_PREFIXES
+    for graph in list(sdfg.all_sdfgs_recursive()):
+        copyins = [s for s in graph.nodes() if isinstance(s, SDFGState) and s.label.startswith(copyin_prefix)]
+        copyin = copyins[0] if copyins else None
+        staged_in = {
+            (e.src.data, e.dst.data)
+            for state in copyins
+            for e in state.edges()
+            if isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode)
+        }
+        copyouts = [s for s in graph.nodes() if isinstance(s, SDFGState) and s.label.startswith(copyout_prefix)]
+        for copyout in copyouts:
+            for edge in list(copyout.edges()):
+                if edge.data is None or edge.data.is_empty():
+                    continue
+                if not (isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)):
+                    continue
+                src_desc = graph.arrays.get(edge.src.data)
+                dst_desc = graph.arrays.get(edge.dst.data)
+                if not (
+                    isinstance(src_desc, data.Scalar)
+                    and isinstance(dst_desc, data.Array)
+                    and tuple(dst_desc.shape) == (1,)
+                ):
+                    continue
+                array_name, scalar_name = edge.dst.data, edge.src.data
+                if (array_name, scalar_name) in staged_in:
+                    continue
+                if copyin is None:
+                    copyin = graph.add_state_before(graph.start_state, "stage_copyin", is_start_block=True)
+                copyin.add_nedge(
+                    copyin.add_read(array_name), copyin.add_write(scalar_name), Memlet(data=array_name, subset="0")
+                )
+                staged_in.add((array_name, scalar_name))
+
 
 Const = Union[float, int, str]
 
@@ -407,7 +455,7 @@ def optimize(
     if scalars:
         specialize_scalars(sdfg, scalars)
 
-    ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
+    convert_length_one_arrays_preserving_abi(sdfg)
 
     ShortLoopUnroll(unroll_limit).apply_pass(sdfg, {})
     # Keeps Fortran counted-DO exit values where read after the loop;

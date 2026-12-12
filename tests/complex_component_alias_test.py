@@ -3,9 +3,8 @@
 
 DaCe can't View a ``complex128`` array as ``float64`` (no dtype reinterpret), so
 each ``qg(c,i)`` access is rewritten to a component access of ``z[i-1]``:
-``qg(1,i)`` -> ``re(z[i-1])``, ``qg(2,i)`` -> ``im(z[i-1])``, emitted via
-``dace::math::re``/``im``; a component write is a read-modify-write reconstructing
-the complex via ``re/im + 1j``.
+``qg(1,i)`` -> ``z[i-1].real()``, ``qg(2,i)`` -> ``z[i-1].imag()``; a component
+write is a read-modify-write reconstructing the complex via ``re/im + 1j``.
 
 Tier 1: DaCe-level tests pin the re/im codegen mechanism.  Tier 2: Fortran-level
 tests drive the bridge end-to-end on the seq-assoc pattern.
@@ -19,10 +18,12 @@ from tests._util import build_sdfg
 
 
 # ---------------------------------------------------------------------------
-# Tier 1 -- the complex-part codegen mechanism: ``.real`` / ``.imag`` on a complex connector.
+# Tier 1 -- the complex-part codegen mechanism: ``.real()`` / ``.imag()`` on a complex connector
+# (method calls, as ``std::complex::real``/``imag`` are methods; a bare ``.real`` attribute
+# passes through cppunparse verbatim and does not compile).
 # ---------------------------------------------------------------------------
 def test_dace_real_imag_read_components(tmp_path):
-    """``zin.real``/``zin.imag`` in a tasklet read a complex connector's real/imaginary parts."""
+    """``zin.real()``/``zin.imag()`` in a tasklet read a complex connector's real/imaginary parts."""
     sdfg = dace.SDFG("cc_read")
     sdfg.add_array("z", (4,), dace.complex128)
     sdfg.add_array("outr", (4,), dace.float64)
@@ -32,7 +33,7 @@ def test_dace_real_imag_read_components(tmp_path):
     wr = st.add_write("outr")
     wi = st.add_write("outi")
     me, mx = st.add_map("m", dict(i="0:4"))
-    t = st.add_tasklet("t", {"zin"}, {"orr", "oii"}, "orr = zin.real\noii = zin.imag")
+    t = st.add_tasklet("t", {"zin"}, {"orr", "oii"}, "orr = zin.real()\noii = zin.imag()")
     st.add_memlet_path(rz, me, t, dst_conn="zin", memlet=dace.Memlet("z[i]"))
     st.add_memlet_path(t, mx, wr, src_conn="orr", memlet=dace.Memlet("outr[i]"))
     st.add_memlet_path(t, mx, wi, src_conn="oii", memlet=dace.Memlet("outi[i]"))
@@ -57,9 +58,9 @@ def test_dace_component_rmw_runtime_ind(ind, expect):
     wz = st.add_write("z")
     me, mx = st.add_map("m", dict(i="0:4"))
     code = (
-        "_cur = (zin.real if (ind == 1) else zin.imag)\n"
+        "_cur = (zin.real() if (ind == 1) else zin.imag())\n"
         "_new = _cur + 1.0\n"
-        "zout = (_new + 1j*zin.imag) if (ind == 1) else (zin.real + 1j*_new)"
+        "zout = (_new + 1j*zin.imag()) if (ind == 1) else (zin.real() + 1j*_new)"
     )
     t = st.add_tasklet("rmw", {"zin"}, {"zout"}, code)
     st.add_memlet_path(rz, me, t, dst_conn="zin", memlet=dace.Memlet("z[i]"))

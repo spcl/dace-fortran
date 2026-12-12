@@ -975,10 +975,12 @@ def emit_mpi_op(
                         raise NotImplementedError(
                             f"MPI {n.callee}: explicit count {count} differs from section extent {extent}"
                         )
+                    # The pack/unpack transient spans the whole section, so MPI may move at most that many
+                    # elements; a smaller explicit count (including zero) is legal and just limits the transfer.
                     queue_guard(
-                        f"({{value}}) == ({extent})",
+                        f"({{value}}) >= 0 && ({{value}}) <= ({extent})",
                         bound,
-                        f"MPI {n.callee}: explicit count differs from the buffer section extent",
+                        f"MPI {n.callee}: explicit count exceeds the buffer section extent",
                     )
             return memlet
         descriptor = ctx.sdfg.arrays[name]
@@ -991,10 +993,12 @@ def emit_mpi_op(
                 if difference != 0:
                     if cast(Any, difference).is_Number:
                         raise NotImplementedError(f"MPI {n.callee}: a scalar buffer has count 0 or 1")
+                    # A negative count is an MPI error (MPI_ERR_COUNT via ierr), not a guard failure:
+                    # only a count above the scalar extent can overrun the buffer.
                     queue_guard(
-                        "({value}) == 0 || ({value}) == 1",
+                        "({value}) <= 1",
                         bound,
-                        f"MPI {n.callee}: a scalar buffer has count 0 or 1",
+                        f"MPI {n.callee}: explicit count exceeds the scalar buffer extent",
                     )
                 if not isinstance(descriptor, dace.data.Scalar):
                     return Memlet(data=name, subset="0:1" if bound_sym == 0 else f"0:{bound}")
@@ -1011,9 +1015,9 @@ def emit_mpi_op(
                             f"MPI {n.callee}: partial multidimensional buffers require an explicit representable section"
                         )
                     queue_guard(
-                        f"({{value}}) == ({extent})",
+                        f"({{value}}) >= 0 && ({{value}}) <= ({extent})",
                         bound,
-                        f"MPI {n.callee}: partial multidimensional buffers require an explicit representable section",
+                        f"MPI {n.callee}: explicit count exceeds the buffer extent",
                     )
         return Memlet.from_array(name, descriptor)
 
@@ -1378,25 +1382,35 @@ def emit_mpi_op(
         return
 
     if n.callee == "mpi_alltoall":
-        # Counts are per peer, not inferred by dividing the total buffer extents.
-        from dace_fortran.libraries.mpi import FortranAlltoall
-
         sendbuf = n.call_args[0]
         recvbuf = n.call_args[1]
-        sendcount = mpi_count_operand("mpi_sendcount", "sendcount")
-        recvcount = mpi_count_operand("mpi_recvcount", "recvcount")
-        node = FortranAlltoall(f"_mpi_alltoall_{builder.nid()}")
-        state.add_node(node)
-        state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
-        state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1))
-        for connector, count in (("_sendcount", sendcount), ("_recvcount", recvcount)):
-            state.add_edge(
-                acc(builder, state, count), None, node, connector, Memlet.from_array(count, ctx.sdfg.arrays[count])
-            )
-        validate_datatype(node, "mpi_sendtype", sendbuf)
-        validate_datatype(node, "mpi_recvtype", recvbuf)
-        apply_guards(node)
-        wire_ierr(node)
+        if "mpi_sendcount" in _opts:
+            # Counts are per peer, not inferred by dividing the total buffer extents.
+            from dace_fortran.libraries.mpi import FortranAlltoall
+
+            sendcount = mpi_count_operand("mpi_sendcount", "sendcount")
+            recvcount = mpi_count_operand("mpi_recvcount", "recvcount")
+            node = FortranAlltoall(f"_mpi_alltoall_{builder.nid()}")
+            state.add_node(node)
+            state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
+            state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1))
+            for connector, count in (("_sendcount", sendcount), ("_recvcount", recvcount)):
+                state.add_edge(
+                    acc(builder, state, count), None, node, connector, Memlet.from_array(count, ctx.sdfg.arrays[count])
+                )
+            validate_datatype(node, "mpi_sendtype", sendbuf)
+            validate_datatype(node, "mpi_recvtype", recvbuf)
+            apply_guards(node)
+            wire_ierr(node)
+        else:
+            # A synthesised QE pencil scatter carries no explicit counts or ierr; the plain node
+            # derives the per-peer count from the buffer memlets, as before.
+            from dace.libraries.comm.nodes.alltoall import Alltoall
+
+            node = Alltoall(f"_mpi_alltoall_{builder.nid()}")
+            state.add_node(node)
+            state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
+            state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1))
         _wire_user_comm(node, _trailing_comm(operands=2))
         return
 
@@ -2136,7 +2150,7 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         outer = {array: Memlet.from_array(array, ctx.sdfg.arrays[array]) for array in (op.name, name)}
         value = "std::conj(_in)" if conjugate else "_in"
         if scale is not None and scale.startswith("complex("):
-            value = f"decltype(_in){scale[len('complex') :]} * {value}"
+            value = f"std::decay_t<decltype(_in)>{{{scale[len('complex(') : -1]}}} * {value}"
         elif scale is not None:
             # An element ``alpha``'s start symbols are read by this state, so bind them on its inbound edge
             alpha = _operand(scale)
@@ -2665,6 +2679,36 @@ class MemberSlot(NamedTuple):
     out_conn: str | None
     shape: tuple
     by_value_symbol: str | None
+    # Value-record AoR companion (``pnc_v1``): the callee shim reconstructs it
+    # extent-only, so the marshal forwards no ``_lb`` slot for it even though
+    # its SDFG offset stays a free symbol for direct calls.
+    extent_only: bool = False
+
+
+def _value_record_companion_names(builder) -> frozenset:
+    """Flat names of value-record AoR companions in ``builder``'s flatten plan.
+
+    Split-AoR recipes read ``<aor>($i1, ..., $iN)%<field>`` -- placeholder
+    record indices followed by the field component.  Genuine dynamic members
+    end at ``)`` (``edge_idx($i1, ...)``) and double-buffer lanes carry a
+    literal time-level index (``prog(nnow)%w(...)``), so neither matches.
+    ``aos_alloc`` recipes (a ragged allocatable AoR member) match the same
+    shape but are rebuilt with real lower bounds, so they are not extent-only.
+    """
+    mod = getattr(builder, "module", None)
+    if mod is None:
+        return frozenset()
+    plan = mod.get_flatten_plan() or {}
+    out: set[str] = set()
+    for entry in plan.get("entries") or []:
+        recipe = entry.get("recipe") or {}
+        if recipe.get("aos_alloc"):
+            continue
+        # ``read_exprs`` is parallel to ``flat_names``: classify the flat by its own expr.
+        for flat, read in zip(recipe.get("flat_names") or [], recipe.get("read_exprs") or [], strict=False):
+            if re.search(r"\(\$i1(?:, \$i[0-9]+)*\)%", read):
+                out.add(flat)
+    return frozenset(out)
 
 
 class CallEdge(NamedTuple):
@@ -2874,6 +2918,7 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
     # prepended (the C ABI :func:`emit_bind_c_shim` exports).  Maps the
     # logical-term position to ``(shape_tuple,)``.
     array_shape_at_term: dict = {}
+    extent_only_leaves = _value_record_companion_names(builder)
     prev_gid = None
     for i, (kind, _dtype, intent, gid) in enumerate(plan):
         name = names[i]
@@ -2937,7 +2982,13 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
                 edges.append(CallEdge(name, cout, True))
             group_members[gid].append(
                 MemberSlot(
-                    ctype, nel, cin if reads else None, cout if writes else None, tuple(shape) if shape else (), None
+                    ctype,
+                    nel,
+                    cin if reads else None,
+                    cout if writes else None,
+                    tuple(shape) if shape else (),
+                    None,
+                    extent_only=name in extent_only_leaves,
                 )
             )
             if gid != prev_gid:
@@ -3012,7 +3063,7 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
             # each dynamic-shape leaf (``nel == 0``) gets one ``int``
             # extent per dim prepended to feed the shim's
             # ``c_f_pointer`` shape constructor.
-            for ct, nel, slot_in, slot_out, shape, by_value_sym in mems:
+            for ct, nel, slot_in, slot_out, shape, by_value_sym, extent_only in mems:
                 # A by-value symbol member (an extent / loop bound the caller
                 # never materialised as an array) rides its in-scope value,
                 # matching the inner shim's ``<type>, value`` slot -- no
@@ -3043,10 +3094,7 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
                     # -- a caller-supplied bound the outer never resolved to a
                     # constant (``builder.offset_values[...] is None``): that is a
                     # real dynamic array member whose bound only the caller knows,
-                    # and the inner shim mints an ``_lb`` slot for it.  A
-                    # value-record SoA leaf (``pnc_v1``) is a synthesised 1-based
-                    # array: its offset folds to the constant 1, so it is NOT a
-                    # free symbol and the inner shim emits no ``_lb`` slot for it.
+                    # and the inner shim mints an ``_lb`` slot for it.
                     # ``offset_<s>`` is transiently in ``sdfg.symbols`` for EVERY
                     # array before pruning, so the free-value test -- not mere
                     # symbol membership -- is the exact outer<->inner discriminator.
@@ -3054,14 +3102,19 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
                     # Forward the ``_lb`` slot for a free offset (unknown caller
                     # bound, bound via ``lbound`` at call time) or an
                     # authoritative non-1 constant (e.g. an in-TU
-                    # ``allocate(arr(-13:7))`` bound). A constant ``1``
-                    # (value-record 1-based leaf, Fortran-default lb) is
-                    # extent-only. Folded literals no longer occur (the
-                    # bridge never folds them since issue #26), so a
-                    # non-1 constant here is always authoritative.
+                    # ``allocate(arr(-13:7))`` bound). Folded literals no
+                    # longer occur (the bridge never folds them since issue
+                    # #26), so a non-1 constant here is always authoritative.
+                    #
+                    # EXCEPT a value-record AoR companion (``pnc_v1``,
+                    # ``extent_only``): ``bind_c_shim`` reconstructs it
+                    # extent-only at 1-based bounds, so forwarding its (free)
+                    # offset would desync the slot count by one per record
+                    # dim per field.  Its SDFG offset stays free for direct
+                    # calls; only the callback marshal suppresses it.
                     for s in shape:
                         off = f"offset_{s}"
-                        if off in builder.offset_values:
+                        if off in builder.offset_values and not extent_only:
                             ov = builder.offset_values[off]
                             if ov is None or (isinstance(ov, int) and ov != 1):
                                 call_args_c.append(f"(int)({off if ov is None else ov})")
@@ -3081,10 +3134,10 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         # formed and skip the pack/unpack lines below.
         fields = " ".join(
             (f"{ct} m{k};" if nel == 1 else f"{ct}* m{k};" if nel == 0 else f"{ct} m{k}[{nel}];")
-            for k, (ct, nel, _, _, _, _) in enumerate(mems)
+            for k, (ct, nel, _, _, _, _, _) in enumerate(mems)
         )
         body_lines.append(f"struct {{ {fields} }} {buf};")
-        for k, (_ct, nel, slot_in, _slot_out, _shape, _sym) in enumerate(mems):
+        for k, (_ct, nel, slot_in, _slot_out, _shape, _sym, _eo) in enumerate(mems):
             if slot_in is None or nel == 0:
                 continue
             if nel == 1:
@@ -3132,7 +3185,7 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
     for gid, mems in group_members.items():
         if group_c_abi.get(gid, CAbi.AOS_STRUCT_PTR) is not CAbi.AOS_STRUCT_PTR:
             continue
-        for k, (_ct, nel, _slot_in, slot_out, _shape, _sym) in enumerate(mems):
+        for k, (_ct, nel, _slot_in, slot_out, _shape, _sym, _eo) in enumerate(mems):
             if slot_out is None or nel == 0:
                 continue
             if nel == 1:
@@ -3175,7 +3228,7 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
             cur_sig_arg = next(sig_arg_iter, None)  # consume the aos sig arg
         last_member_idx += 1
         if group_c_abi.get(gid) is CAbi.PER_MEMBER_SOA:
-            ct, nel, _cin, _cout, shape, by_value_sym = group_members[gid][last_member_idx]
+            ct, nel, _cin, _cout, shape, by_value_sym, extent_only = group_members[gid][last_member_idx]
             # A by-value symbol member is a scalar C arg (no ``*``, no
             # extent prefix) -- matches the inner shim's ``value`` slot -- UNLESS
             # the callee shim takes it as a ``type(c_ptr), value`` POINTER, where
@@ -3187,13 +3240,13 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
                 # One ``int`` per dim for the extent, plus one more ahead of it
                 # for the lower bound whenever the leaf is a genuine dynamic
                 # member: a FREE offset (caller-supplied true bound) or an
-                # authoritative non-1 constant (e.g. in-TU allocation) -- and
-                # NOT a synthesised 1-based value-record SoA field. Same
-                # discriminator as the body marshal, so the arg count matches
-                # the inner shim's ``<flat>_lb<i>`` / ``<flat>_d<i>`` slot pair.
+                # authoritative non-1 constant (e.g. in-TU allocation). A
+                # value-record AoR companion (``extent_only``) gets extent
+                # only -- mirror of the body marshal, so the decl arg count
+                # matches the inner shim's slot sequence.
                 for s in shape:
                     off = f"offset_{s}"
-                    if off in builder.offset_values:
+                    if off in builder.offset_values and not extent_only:
                         ov = builder.offset_values[off]
                         if ov is None or (isinstance(ov, int) and ov != 1):
                             decl_types.append("int")

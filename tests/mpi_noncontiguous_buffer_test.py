@@ -350,29 +350,42 @@ def test_row_buffers_are_contiguous_packed_transients(tmp_path: Path):
 
 
 def test_count_limits_packed_buffers_and_copies(tmp_path: Path):
-    """A row section with count ``k`` packs, transfers, and unpacks exactly ``k`` elements."""
+    """Count ``k`` limits both transfers and is guarded against the full packed row section's extent."""
     sdfg = build_sdfg(
         COUNTED_ROW_PAIR, tmp_path / "counted_row_pair", name="counted_row_pair", entry="row_pair_mod::row_pair"
     ).build()
-    copies = [e.data for state in sdfg.states() for e in state.edges() if e.data.other_subset is not None]
-    assert len(copies) == 2, f"expected the original send pack and receive unpack edges, got {copies}"
-    volumes = [m.subset.num_elements_exact() for m in buffer_memlets(sdfg)]
-    volumes += [subset.num_elements_exact() for m in copies for subset in (m.subset, m.other_subset)]
-    assignments = {
-        name: str(value) for edge in sdfg.all_interstate_edges() for name, value in edge.data.assignments.items()
-    }
-    assert volumes and all(assignments.get(str(volume)) == "k" for volume in volumes), volumes
+    memlets = buffer_memlets(sdfg)
+    assert len(memlets) == 2
+    assert all(m.data.startswith("__mpi_pack_") for m in memlets)
+    count_data = [
+        e.data.data
+        for state in sdfg.states()
+        for node in state.nodes()
+        if type(node).__name__ in {"FortranSend", "FortranRecv"}
+        for e in state.all_edges(node)
+        if "_count" in (e.src_conn, e.dst_conn)
+    ]
+    assert count_data == ["k", "k"]
+    sdfg.expand_library_nodes()
+    code = "\n".join(c.clean_code for c in sdfg.generate_code())
+    assert code.count("explicit count exceeds the buffer section extent") == 2
+    assert code.count("int(k)") == 2
 
 
 def test_zero_count_moves_no_row_elements(tmp_path: Path):
-    """A zero count leaves zero-sized direct memlets and creates no pack/unpack temporary."""
+    """A literal zero reaches both MPI operations; no row element is transferred or unpacked."""
     sdfg = build_sdfg(
         ZERO_ROW_PAIR, tmp_path / "zero_row_pair", name="zero_row_pair", entry="row_pair_mod::row_pair"
     ).build()
     memlets = buffer_memlets(sdfg)
-    assert {m.data for m in memlets} == {"a", "b"}
-    assert [m.subset.num_elements_exact() for m in memlets] == [0, 0]
-    assert not [e for state in sdfg.states() for e in state.edges() if e.data.other_subset is not None]
+    assert len(memlets) == 2
+    assert all(m.data.startswith("__mpi_pack_") for m in memlets)
+    sdfg.expand_library_nodes()
+    code = "\n".join(c.clean_code for c in sdfg.generate_code())
+    assert code.count("constexpr int _mpi_count_") == 2
+    assert code.count(" = 0;") >= 2
+    assert code.count("int(_mpi_count_") == 2
+    assert "MPI_Get_count" in code
 
 
 def test_count_limits_contiguous_nonblocking_buffers(tmp_path: Path):
@@ -393,15 +406,19 @@ def test_count_limits_contiguous_nonblocking_buffers(tmp_path: Path):
     assert all(assignments.get(str(volume)) == "k" for volume in volumes), volumes
 
 
-def test_multi_triplet_section_is_rejected(tmp_path: Path):
-    """More than one triplet has no unique dimension to limit; never silently transfer the whole section."""
-    with pytest.raises(NotImplementedError, match="multiple triplet dimensions"):
-        build_sdfg(
-            MULTI_TRIPLET_SEND,
-            tmp_path / "multi_triplet",
-            name="multi_triplet",
-            entry="multi_triplet_mod::multi_triplet",
-        ).build()
+def test_multi_triplet_full_section_is_packed(tmp_path: Path):
+    """A count equal to the extent transfers the complete multi-triplet section through its packed transient."""
+    sdfg = build_sdfg(
+        MULTI_TRIPLET_SEND,
+        tmp_path / "multi_triplet",
+        name="multi_triplet",
+        entry="multi_triplet_mod::multi_triplet",
+    ).build()
+    sdfg.validate()
+    memlets = buffer_memlets(sdfg)
+    assert len(memlets) == 1
+    assert memlets[0].data.startswith("__mpi_pack_")
+    assert memlets[0].subset.num_elements_exact() == 4
 
 
 def test_row_exchange_emits_no_derived_datatype(tmp_path: Path):
@@ -562,7 +579,20 @@ def test_whole_array_computed_count_narrows_exactly(tmp_path: Path):
     memlets = buffer_memlets(sdfg)
     assert len(memlets) == 1, f"expected one Send buffer edge, got {memlets}"
     assert len(memlets[0].subset.ranges) == 1, f"1-D buffer needs a rank-1 subset: {memlets[0].subset}"
-    assert "k" in str(memlets[0].subset), f"computed count lost from subset: {memlets[0].subset}"
+    bound = str(memlets[0].subset.max_element()[0] + 1)
+    assignments = {
+        name: str(value) for edge in sdfg.all_interstate_edges() for name, value in edge.data.assignments.items()
+    }
+    from dace.sdfg.nodes import Tasklet
+
+    source = assignments[bound]
+    definitions = [
+        node.code.as_string
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, Tasklet) and node.label == f"set_{source}"
+    ]
+    assert definitions == ["_out = ((_in_k * _in_k) + 1)"], (assignments, definitions)
 
 
 @pytest.mark.parametrize(

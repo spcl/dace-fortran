@@ -187,6 +187,32 @@ def test_realloc_of_a_caller_owned_dummy_is_guarded(tmp_path: Path):
     assert any("x_d0 < n" in code for code in guards)
 
 
+def test_first_caller_owned_alloc_with_element_extent_is_conservatively_guarded(tmp_path: Path):
+    """An unrendered first ALLOCATE must not silently use the caller buffer without a capacity check."""
+    src = """
+subroutine main(n, x, out)
+  implicit none
+  integer, intent(in) :: n(1)
+  integer, allocatable, intent(inout) :: x(:)
+  integer, intent(out) :: out
+  if (.not. allocated(x)) allocate(x(n(1)))
+  if (n(1) > size(x)) then
+    deallocate(x)
+    allocate(x(n(1)))
+  end if
+  out = size(x)
+end subroutine main
+"""
+    sdfg = build_sdfg(src, tmp_path, name="main").build()
+
+    assert "x_d0" in sdfg.arglist(), f"caller extent missing: {list(sdfg.arglist())}"
+    guards = [code for code in _tasklet_codes(sdfg) if "caller-owned allocatable 'x'" in code]
+    assert len(guards) == 2, f"both ALLOCATE sites need capacity protection; got {guards}"
+    for code in guards:
+        assert "runtime extent that cannot be checked" in code
+        assert "abort()" in code
+
+
 def test_realloc_inside_kernel_runs_within_the_caller_extent(tmp_path: Path):
     """n <= p_mrequest takes no growth branch: the pool records every request in the caller's buffer."""
     sdfg = _pool_sdfg(tmp_path)

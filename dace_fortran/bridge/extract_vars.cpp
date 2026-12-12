@@ -3043,6 +3043,10 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         isAllocatable = true;
     std::vector<fir::AllocMemOp> allocSites;
     if (isAllocatable && v.rank > 0) allocSites = collectAllocSites(v.mangled_name, module, &allocIdx);
+    std::vector<std::string> allocLowerBounds;
+    // A single allocation in the declare's own block is guaranteed to execute on every path through that block. Do
+    // not let a conditional site, or the first of several sequential allocations, supply a path-independent dummy lb.
+    bool const uniqueAllocInDeclBlock = allocSites.size() == 1 && allocSites.front()->getBlock() == op->getBlock();
     // Partition the ALLOCATE sites into buffer classes (one DaCe transient
     // each): a class with >1 site is a conditional (mutually-exclusive
     // branches sharing one buffer with a branch-dependent extent symbol);
@@ -3075,9 +3079,9 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       // paired with this allocmem in its consuming fir.embox.  This
       // captures the runtime ``ALLOCATE(arr(lb:ub))`` bounds even
       // when no literal index appears in the body.
-      auto lb_from_alloc = lowerBoundsFromAllocSite(allocSites.front());
-      for (size_t d = 0; d < lb_from_alloc.size() && d < v.lower_bounds.size(); ++d) {
-        if (lb_from_alloc[d] != "?") v.lower_bounds[d] = lb_from_alloc[d];
+      allocLowerBounds = lowerBoundsFromAllocSite(allocSites.front());
+      for (size_t d = 0; d < allocLowerBounds.size() && d < v.lower_bounds.size(); ++d) {
+        if (allocLowerBounds[d] != "?") v.lower_bounds[d] = allocLowerBounds[d];
       }
     }
     // Caller-owned storage always takes the synthetic ABI extent ``<name>_d<i>``: bindAllocSite's guard compares a
@@ -3220,6 +3224,10 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         // call without the offset now throws explicitly (auto_dim_symbols)
         // instead of SEGVing on a defaulted 1.
         for (int d = 0; d < v.rank; ++d) {
+          // An unconditional in-TU ALLOCATE bound recovered above is authoritative even on a dummy: its value is set
+          // here, not by the caller. The free-offset fallback applies only to bounds no such allocation resolved.
+          if (uniqueAllocInDeclBlock && d < static_cast<int>(allocLowerBounds.size()) && allocLowerBounds[d] != "?")
+            continue;
           if (d < static_cast<int>(v.lower_bounds.size()))
             v.lower_bounds[d] = "?";
           else

@@ -816,14 +816,16 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
   // the concat's outer dim carries the AoS's own lb, so it is verbatim.
   auto outerVal = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(outerC)).getResult();
 
-  fir::ShapeOp concatShape;
+  // The concat's shape is a plain fir.shape only when every lb is the default 1; a non-default lb makes it a
+  // fir.shape_shift, whose extents shapeExtents already extracts (getDefiningOp<fir::ShapeOp> would be null).
+  llvm::SmallVector<mlir::Value, 4> concatExtents;
   if (commonConcatDomain) {
-    concatShape = concatDecl.getShape().getDefiningOp<fir::ShapeOp>();
-    assert(concatShape && concatShape.getExtents().size() == innerShape.shape.size() + 1);
+    concatExtents = shapeExtents(concatDecl.getShape());
+    assert(concatExtents.size() == innerShape.shape.size() + 1);
   }
   llvm::SmallVector<mlir::Value, 4> ivs;
   for (size_t d = 0; d < innerShape.shape.size(); ++d) {
-    mlir::Value const hi = commonConcatDomain ? concatShape.getExtents()[d + 1] : extentValue(b, loc, innerShape, d);
+    mlir::Value const hi = commonConcatDomain ? concatExtents[d + 1] : extentValue(b, loc, innerShape, d);
     if (!hi) return;
     mlir::Value const lb = lbValue(b, loc, innerShape, d);
     mlir::Value lower = c1;
@@ -844,7 +846,7 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
   if (commonConcatDomain) {
     mlir::Value inBounds;
     for (size_t d = 0; d < innerShape.shape.size(); ++d) {
-      if (concatShape.getExtents()[d + 1] == innerShape.extentVals[d]) continue;
+      if (concatExtents[d + 1] == innerShape.extentVals[d]) continue;
       mlir::Value const own = extentValue(b, loc, innerShape, d);
       if (!own) return;
       // The loop runs over [lb, lb + extent - 1] (see above), so the target's own last index is lb + own - 1.

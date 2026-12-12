@@ -66,6 +66,42 @@ def test_struct_member_symbol_sources_maps_scalar_and_extent():
     assert paths["dfftt_nl_d"] == "dfftt%nl_d"
 
 
+def test_array_record_dummy_sources_members_at_its_actual_lower_bound():
+    """``a(-2:-1)`` has no record ``a(1)``: symbols must come from its first actual record."""
+    iface = OriginalInterface(
+        entry="k",
+        args=(
+            OriginalArg(
+                name="a",
+                fortran_type="type(t)",
+                rank=1,
+                intent="in",
+                struct_type="t",
+                shape=("-2:-1",),
+            ),
+        ),
+        struct_types={
+            "t": DerivedType(
+                name="t",
+                module="m",
+                members=(
+                    Member(name="n", fortran_type="integer(c_int)", rank=0),
+                    Member(name="w", fortran_type="real(c_double)", rank=1, shape=("?",), alloc="allocatable"),
+                ),
+            )
+        },
+    )
+
+    src, paths = _struct_member_symbol_sources(iface)
+
+    assert src == {
+        "a_n": "a(lbound(a, dim=1))%n",
+        "a_w_d0": "size(a(lbound(a, dim=1))%w, dim=1)",
+        "offset_a_w_d0": "lbound(a(lbound(a, dim=1))%w, dim=1)",
+    }
+    assert paths == {"a_n": "a(lbound(a, dim=1))%n", "a_w": "a(lbound(a, dim=1))%w"}
+
+
 def test_struct_member_symbol_sources_recurses_nested():
     """A nested derived-type member contributes the joined path (``outer%inner%cnt`` ->
     ``outer_inner_cnt``)."""

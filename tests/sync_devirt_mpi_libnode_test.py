@@ -40,7 +40,7 @@ contains
     real(8), intent(inout) :: buf(:)
     integer, intent(in) :: partner, tag
     integer :: i, ierr, req
-    integer, parameter :: MPI_COMM_WORLD = 0
+    integer, parameter :: MPI_COMM_WORLD = 0, MPI_STATUS_IGNORE = -1
     integer, parameter :: MPI_DOUBLE_PRECISION = 17
     external :: mpi_isend, mpi_irecv, mpi_wait
     do i = 1, this%n
@@ -48,7 +48,7 @@ contains
     end do
     call mpi_isend(buf, this%n, MPI_DOUBLE_PRECISION, partner, tag, MPI_COMM_WORLD, req, ierr)
     call mpi_irecv(buf, this%n, MPI_DOUBLE_PRECISION, partner, tag, MPI_COMM_WORLD, req, ierr)
-    call mpi_wait(req, ierr)
+    call mpi_wait(req, MPI_STATUS_IGNORE, ierr)
   end subroutine
 end module
 
@@ -82,7 +82,9 @@ def test_devirtualized_sync_inlines_pack_keeps_only_mpi_libnodes(tmp_path):
 
     # Only MPI remains external, and as dace.libraries.comm nodes -- not opaque calls.
     mpi = sorted({type(n).__name__ for n, _ in sdfg.all_nodes_recursive() if isinstance(n, CommNode)})
-    assert mpi == ["CommF2c", "Irecv", "Isend", "Wait"], f"expected Isend/Irecv/Wait libnodes, got {mpi}"
+    assert mpi == ["CommF2c", "FortranIrecv", "FortranIsend", "FortranWait"], (
+        f"expected Isend/Irecv/Wait libnodes, got {mpi}"
+    )
     # The pack loop (buf*2) is inlined as real SDFG compute, not externalised.
     assert any(isinstance(n, dace.nodes.Tasklet) for n, _ in sdfg.all_nodes_recursive()), (
         "expected the pack-loop compute inlined as tasklets"
@@ -128,7 +130,7 @@ contains
     real(8), intent(inout) :: recv(:)
     integer, intent(in) :: partner, tag
     integer :: i, ierr, req
-    integer, parameter :: MPI_COMM_WORLD = 0
+    integer, parameter :: MPI_COMM_WORLD = 0, MPI_STATUS_IGNORE = -1
     integer, parameter :: MPI_DOUBLE_PRECISION = 17
     external :: mpi_isend, mpi_irecv, mpi_wait
     do i = 1, p_pat%n
@@ -136,7 +138,7 @@ contains
     end do
     call mpi_isend(recv, p_pat%n, MPI_DOUBLE_PRECISION, partner, tag, MPI_COMM_WORLD, req, ierr)
     call mpi_irecv(recv, p_pat%n, MPI_DOUBLE_PRECISION, partner, tag, MPI_COMM_WORLD, req, ierr)
-    call mpi_wait(req, ierr)
+    call mpi_wait(req, MPI_STATUS_IGNORE, ierr)
   end subroutine
 end module
 
@@ -170,7 +172,9 @@ def test_atmosphere_sync_patch_array_devirtualized_to_mpi_libnodes(tmp_path):
 
     sdfg = _devirt_build_atmo(tmp_path)
     mpi = sorted({type(n).__name__ for n, _ in sdfg.all_nodes_recursive() if isinstance(n, CommNode)})
-    assert mpi == ["CommF2c", "Irecv", "Isend", "Wait"], f"expected Isend/Irecv/Wait libnodes, got {mpi}"
+    assert mpi == ["CommF2c", "FortranIrecv", "FortranIsend", "FortranWait"], (
+        f"expected Isend/Irecv/Wait libnodes, got {mpi}"
+    )
     assert any(isinstance(n, dace.nodes.Tasklet) for n, _ in sdfg.all_nodes_recursive()), (
         "expected the pack compute inlined as tasklets"
     )
@@ -216,7 +220,7 @@ contains
     real(8), intent(inout) :: recv(:)
     integer, intent(in) :: partner, tag
     integer :: i, ierr, req
-    integer, parameter :: MPI_COMM_WORLD = 0
+    integer, parameter :: MPI_COMM_WORLD = 0, MPI_STATUS_IGNORE = -1
     integer, parameter :: MPI_DOUBLE_PRECISION = 17
     external :: mpi_isend, mpi_irecv, mpi_wait
     do i = 1, p_pat%n
@@ -224,7 +228,7 @@ contains
     end do
     call mpi_isend(recv, p_pat%n, MPI_DOUBLE_PRECISION, partner, tag, MPI_COMM_WORLD, req, ierr)
     call mpi_irecv(recv, p_pat%n, MPI_DOUBLE_PRECISION, partner, tag, MPI_COMM_WORLD, req, ierr)
-    call mpi_wait(req, ierr)
+    call mpi_wait(req, MPI_STATUS_IGNORE, ierr)
   end subroutine
   subroutine sync_patch_array(p_pat, arr, partner, tag)
     class(t_comm_pattern), pointer, intent(in) :: p_pat
@@ -273,7 +277,7 @@ def test_dycore_step_inlines_sync_and_devirtualizes(tmp_path):
 
     # The sync's MPI primitives are libnodes; the sync itself is not external.
     mpi = sorted({type(n).__name__ for n, _ in sdfg.all_nodes_recursive() if isinstance(n, CommNode)})
-    assert mpi == ["CommF2c", "Irecv", "Isend", "Wait"], f"expected MPI libnodes, got {mpi}"
+    assert mpi == ["CommF2c", "FortranIrecv", "FortranIsend", "FortranWait"], f"expected MPI libnodes, got {mpi}"
     ext = {n.name.lower() for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ExternalCall)}
     assert not any("sync" in nm or "exchange" in nm for nm in ext), (
         f"sync must be inlined, not external; got ExternalCall names {sorted(ext)}"
