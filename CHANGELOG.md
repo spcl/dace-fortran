@@ -7,6 +7,14 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## 2.0.0a7 (2026-12-13)
+
+### Dependencies and tests
+- Require `dace-extended>=1.1.2` (fixes the CloudSC crash `'BooleanTrue' object has no attribute 'args_cnc'`).
+- Clean up MPI halo tests: remove the strict xfail on `test_empty_slab_needs_no_derived_datatype` (passes on
+  `dace-extended>=1.1.1`) and drop the obsolete derived-receive lifecycle test (strided receives are packed since
+  `dd9f303e`).
+
 ## 2.0.0a6 (2026-12-13)
 
 ### Fortran lowering and bindings
