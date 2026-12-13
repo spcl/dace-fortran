@@ -309,7 +309,7 @@ toml = [
 
 [[package]]
 name = "dace-extended"
-version = "1.1.1"
+version = "1.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "astunparse" },
@@ -332,9 +332,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "z3-solver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/76/21/a41f91aaff537b0fe7d8e4a25141521a469d0fc34ff86496f6d1becf1a22/dace_extended-1.1.1.tar.gz", hash = "sha256:b1d7b6a221158f6c766875b7bbb852bad81a95fd8bcb42cc18be1c319f019ebb", size = 9761870, upload-time = "2026-12-13T09:00:13.97Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/43/f053200db61cf998d57765b5df3f2ec54044e8c452abf69232d5458d48f2/dace_extended-1.1.2.tar.gz", hash = "sha256:c11ebf1ffc91d9e934c6ad4e32498e476aac66079505c8b04954a19ac6e3030e", size = 9764629, upload-time = "2026-12-13T12:30:38.97Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/17/75822e88faa6e6eb52e089fbb8080411144cf2dd5266943c77b3920a7990/dace_extended-1.1.1-py3-none-any.whl", hash = "sha256:7aecdd4d5318eb9b27f8e32eed13b6102b9c63a7efc060056982b3a4b8ed523d", size = 10690170, upload-time = "2026-12-13T09:00:10.389Z" },
+    { url = "https://files.pythonhosted.org/packages/63/16/bb6f8b09fd5bbef4a42654946847403134ec36cc6bfdbff3de31e7188c7e/dace_extended-1.1.2-py3-none-any.whl", hash = "sha256:ea3f61c8478f46a9bf69a55940929e806f6a1b661c9452e1a8e09304e92921f8", size = 10690264, upload-time = "2026-12-13T12:30:36.47Z" },
 ]
 
 [[package]]
@@ -402,7 +402,7 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace-extended", marker = "python_full_version >= '3.12' and extra == 'extended'", specifier = ">=1.1.1" },
+    { name = "dace-extended", marker = "python_full_version >= '3.12' and extra == 'extended'", specifier = ">=1.1.2" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },
@@ -414,7 +414,7 @@ provides-extras = ["extended"]
 dev = [
     { name = "clang-format", specifier = "~=21.1" },
     { name = "coverage" },
-    { name = "dace-extended", marker = "python_full_version >= '3.12'", specifier = ">=1.1.1" },
+    { name = "dace-extended", marker = "python_full_version >= '3.12'", specifier = ">=1.1.2" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy", specifier = "==1.18.2" },
@@ -439,7 +439,7 @@ linting = [
 mpi = [{ name = "mpi4py" }]
 testing = [
     { name = "coverage" },
-    { name = "dace-extended", marker = "python_full_version >= '3.12'", specifier = ">=1.1.1" },
+    { name = "dace-extended", marker = "python_full_version >= '3.12'", specifier = ">=1.1.2" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
