@@ -7,12 +7,37 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
-## Unreleased
+## 2.0.0a6 (2026-12-13)
 
-### Fixes
-- `refreeze` and the drift check skip the free symbols DaCe reserves (`__dace*`), as `SDFG.arglist` does: frame code
-  defines `__dace_num_threads`, which CPF sizes per-thread buffers by, so it is no argument to derive (QE vexx
-  through CPF raised `SignatureDriftError`).
+### Fortran lowering and bindings
+- Preserve caller/allocation lower bounds for deferred-shape and array-of-record arguments, including array member
+  queries.
+- Restore guarded AoS lift and common-domain copy-outs. Support both fir.shape and fir.shape_shift extent sources
+  without null dereferences.
+- Copy pointer-record members through generated bindings and keep the Fortran runtime library off the SDFG
+  shared-library SONAME.
+- Keep refreeze/drift handling compatible with DaCe-reserved symbols, and derive member lower bounds from binding plan
+  member paths.
+- Inline ICON velocity_tendencies into solve_nh and generate the solve_nh binding from ICON's own polymorphic state and
+  default flags.
+
+### MPI and distributed execution
+- Preserve explicit MPI buffer/count semantics, computed counts, request/status behavior, and section views. Reject
+  unsupported strided operations explicitly.
+- Permit counted prefixes and zero counts within packed buffer extents, retain overrun checks, preserve unreceived
+  elements and status on failed/truncated receives, and let negative scalar counts reach MPI as MPI_ERR_COUNT.
+- Run MPI tests at their required two- or four-rank sizes and use a broadcast scratch path for root-built artifacts.
+- Exercise real ICON halo exchanges, user communicators, one-sided windows, and distributed numerical comparisons.
+
+### Correctness fixes
+- Construct complex BLAS scale literals with their actual scalar type and emit valid complex component method calls in
+  tests.
+- Preserve original inputs on conditional paths when length-one output arrays are staged as scalars.
+- Keep value-record callback companions extent-only, matching caller marshal and callee bind(c) shim slots exactly.
+
+### Maintenance
+- Deduplicate builder/binding helpers, pass utilities, tests, and release tooling. Tighten nested dtype/rank checks and
+  generated argument ordering.
 
 ## 2.0.0a5 (2026-12-03)
 
