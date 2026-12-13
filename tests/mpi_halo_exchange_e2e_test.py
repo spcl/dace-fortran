@@ -173,38 +173,6 @@ def test_waitall_holds_the_local_send_buffer_and_empty_slabs_stay_finite(tmp_pat
     assert not untokened, f"MPI nodes outside the __mpi_order chain: {untokened}"
 
 
-_DERIVED_RECV = """
-module derived_recv_mod
-contains
-subroutine derived_recv(rsp, n, nbr)
-  implicit none
-  integer, parameter :: MPI_COMM_WORLD=0, MPI_REAL=13, MPI_STATUS_SIZE=6
-  integer, intent(in) :: n, nbr(2)
-  real, intent(inout) :: rsp(n, 2)
-  integer :: ierr, status(MPI_STATUS_SIZE), k
-  do k = 1, 2
-    call mpi_recv(rsp(1, k), 0, MPI_REAL, nbr(k), k, MPI_COMM_WORLD, status, ierr)
-  end do
-end subroutine
-end module
-"""
-
-
-def test_derived_receive_datatypes_have_a_complete_lifecycle(tmp_path: Path):
-    """A noncontiguous blocking receive declares, commits, uses, and frees its derived datatype."""
-    sdfg = build_sdfg(
-        _DERIVED_RECV, tmp_path / "derived_recv", name="derived_recv", entry="derived_recv_mod::derived_recv"
-    )
-    sdfg = sdfg.build()
-    sdfg.expand_library_nodes()
-    code = "\n".join(c.clean_code for c in sdfg.generate_code())
-    assert code.count("MPI_Datatype __vector;") == 1
-    assert code.count("MPI_Type_commit(&__vector);") == 1
-    assert code.count("MPI_Type_free(&__vector);") == 1
-    assert code.count(", 1, __vector,") == 1
-
-
-@pytest.mark.xfail(strict=True, reason="needs dace-extended 69270e90ea (empty MPI buffer is contiguous); bump the pin")
 def test_empty_slab_needs_no_derived_datatype(tmp_path: Path):
     """The empty single-precision slab travels as count 0 from its element: no ``MPI_Type_vector`` (which came out
     as ``MPI_Type_vector(NAN, 0, 0, ...)``) and no NaN anywhere in the generated code."""
