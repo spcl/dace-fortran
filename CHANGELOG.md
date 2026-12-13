@@ -5,6 +5,27 @@
 
 All notable changes to dace-fortran 1.x, the line on DaCe's FaCe branch.
 
+## 1.5.0 (2026-12-13)
+
+Pins DaCe FaCe 575ca204ec, as 1.4.3.
+
+### Changes
+- remove dead binding plumbing, orphan templates and duplicate helpers (7217562b)
+- Review cleanup: headers on new helpers, no leading-underscore module name (ba57eae6)
+- reuse: shared helpers in builder, inliner, fortran_io, passes and tests (80ee1f24)
+- bindings, fortran_io: one dtype mapper, one home for c_string, absolute imports (3ccf84c4)
+- Review cleanup: tests before __main__, typed provenance, no getattr (fa43677c)
+- builder: drop the unused SDFGBuilder.DTYPE alias (dfb50616)
+- tests: pin the column index of the section-actual MPI buffer (954025a1)
+- MPI: refuse unspliced section-alias chains and indexed section buffers (046aa634)
+- bindings: rank drift check, strict dtype mapping, intrinsic extent guard (4473e0c6)
+- builder: move self-free helpers out of SDFGBuilder into leaf modules (c02a4027)
+- MPI: a whole-buffer use of a section-alias dummy resolves to its source slab (d901821f)
+- builder: hoist redundant inline imports in emit_cfg, emit_tasklet, descriptors (91dd9dfb)
+- inliner, fortran_io: absolute imports instead of parent-relative `..` (71ad5f8b)
+- builder: break the descriptors <-> emit_cfg and access -> builder cycles (9a02cb3b)
+- Header sweep: copyright + SPDX on every core C++/header source (8a51c772)
+
 ## 1.4.3 (2026-12-03)
 
 Pins DaCe FaCe 575ca204ec, as 1.4.2.
