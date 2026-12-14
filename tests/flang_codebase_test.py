@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for :mod:`dace_fortran.flang_codebase`. Headline test exercises
 ``extract_make_compile_args`` + ``prepare_flang_translation_unit`` end-to-end against
 ICON's real ``mo_velocity_advection.f90``, asserting the merged TU lowers to HLFIR
