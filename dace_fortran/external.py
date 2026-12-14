@@ -45,6 +45,7 @@ from dace import SDFGState
 from dace.sdfg.nodes import LibraryNode
 from dace.transformation.transformation import ExpandTransformation
 
+from dace_fortran.bindings.flatten_plan import FlattenPlan
 from dace_fortran.dace_types import connectors, library_node
 
 if TYPE_CHECKING:
@@ -527,6 +528,25 @@ def registered_names() -> list[str]:
     return list(_STATE.signatures)
 
 
+def positional_arguments(callee_sdfg: dace.SDFG) -> list[str]:
+    """The callee's data arguments in Fortran call order, the order of an ``ExternalCall``'s ``_aI``
+    connectors: each dummy of the entry's interface, a flattened derived-type dummy as its flat leaves in
+    flatten-plan order. ``arglist()`` is sorted by name, so it matches the call order only by chance."""
+    plan_raw = callee_sdfg.__dict__.get("_flatten_plan_raw")  # sidecar set by SDFGBuilder.build()
+    iface_raw = callee_sdfg.__dict__.get("_fortran_interface_raw")
+    if plan_raw is None or iface_raw is None:
+        raise ValueError(
+            f"inline_external: {callee_sdfg.name!r} carries no Fortran interface or flatten plan "
+            "(build it via SDFGBuilder), so its call order is unknown"
+        )
+    leaves: dict[str, list[str]] = {}
+    for entry in FlattenPlan.from_dict(plan_raw).entries:
+        leaves.setdefault(entry.outer_expr.split("%")[0].lower(), []).extend(entry.recipe.flat_names)
+    data = callee_sdfg.arglist()
+    names = (leaf for arg in iface_raw["args"] for leaf in leaves.get(arg["name"].lower(), [arg["name"]]))
+    return [name for name in names if name in data]
+
+
 def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
     """Swap every ``ExternalCall`` library node for ``name`` in ``sdfg``
     with a :class:`dace.sdfg.nodes.NestedSDFG` wrapping ``callee_sdfg``.
@@ -534,8 +554,8 @@ def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
     Both kernels (caller + callee) must have gone through the SAME
     ``hlfir-flatten-structs`` pipeline on the SAME merged source, so the
     flat-leaf signatures agree by position: the ExternalCall's connector
-    layout (``_a0``, ``_a1``, ...) matches ``callee_sdfg.arglist()`` in
-    order.  The lookup is by ``c_name`` (the Fortran procedure name
+    layout (``_a0``, ``_a1``, ...) matches :func:`positional_arguments` of
+    the callee in order.  The lookup is by ``c_name`` (the Fortran procedure name
     appearing in the ``CALL`` site, normalised by ``emit_call``).
 
     No bind(c) shim is generated and no ``.mod`` files are needed --
@@ -565,23 +585,24 @@ def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
                 targets.append((state, node))
     if not targets:
         return 0
-    callee_args = list(callee_sdfg.arglist().keys())
+    callee_args = positional_arguments(callee_sdfg)
     for state, node in targets:
         in_edges = list(state.in_edges(node))
         out_edges = list(state.out_edges(node))
         # ExternalCall connectors are ``_aI`` (in) and ``_aI_o`` (out);
-        # map them to the matching arglist entry by I.
+        # map them to the callee's I-th positional data argument.
         in_map: dict = {}
         out_map: dict = {}
+        indices = [int(e.dst_conn[2:]) for e in in_edges] + [int(e.src_conn[2:].removesuffix("_o")) for e in out_edges]
+        if indices and max(indices) >= len(callee_args):
+            raise ValueError(
+                f"inline_external: the call to {name!r} in {state.label!r} passes argument {max(indices)}, "
+                f"but {callee_sdfg.name!r} takes {len(callee_args)} data arguments {callee_args}"
+            )
         for e in in_edges:
-            i = int(e.dst_conn[2:])  # strip ``_a``
-            in_map.setdefault(callee_args[i], e)
+            in_map.setdefault(callee_args[int(e.dst_conn[2:])], e)
         for e in out_edges:
-            # ``_a{i}_o`` -> strip ``_a`` prefix and the trailing ``_o``.
-            tail = e.src_conn[2:]
-            tail = tail.removesuffix("_o")
-            i = int(tail)
-            out_map.setdefault(callee_args[i], e)
+            out_map.setdefault(callee_args[int(e.src_conn[2:].removesuffix("_o"))], e)
         # Symbol mapping: every callee free symbol that's also live in
         # the caller passes through identity-named.
         symbol_mapping = {s: s for s in callee_sdfg.free_symbols if s in sdfg.symbols or s in sdfg.arrays}
