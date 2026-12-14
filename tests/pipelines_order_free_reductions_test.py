@@ -14,6 +14,8 @@ from dace.sdfg.state import LoopRegion
 from dace_fortran.pipelines import optimize
 from tests._util import build_sdfg
 
+pytestmark = pytest.mark.extended
+
 _SRC = """
 SUBROUTINE clip(n, a, b, amax, cnt, hit)
   INTEGER, INTENT(IN) :: n

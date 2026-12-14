@@ -10,6 +10,10 @@ README "Building an SDFG" for worked examples.
 
 from typing import TYPE_CHECKING, Any
 
+from dace_fortran.flavour import require_dace_installed
+
+require_dace_installed()
+
 if TYPE_CHECKING:
     from dace_fortran.acc_residency import extract_acc_residency, write_acc_residency_sidecar
     from dace_fortran.build import build_sdfg, build_sdfg_from_files, build_sdfg_from_hlfir, build_sdfg_from_project

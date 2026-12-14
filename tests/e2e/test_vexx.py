@@ -37,6 +37,8 @@ from dace_fortran.pipelines import num_maps, optimize
 from tests._util import build_sdfg
 from tests.qe.exx_bp import test_vexx_bp_k_gpu_parse as vexx
 
+pytestmark = pytest.mark.extended
+
 pytestmark = pytest.mark.e2e
 
 

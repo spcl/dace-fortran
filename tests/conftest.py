@@ -62,6 +62,7 @@ import pytest
 from dace.sdfg import SDFG
 
 from dace_fortran.external import clear_external_registry
+from dace_fortran.flavour import is_extended
 from tests import _cache
 from tests._util import BITEXACT_CPU_ARGS
 from tests.codegen_check import (
@@ -187,8 +188,13 @@ def pytest_collection_modifyitems(config, items):
 
     MPI tests whose required COMM_WORLD size is > 2 get the ``mpi_needs_extra_ranks`` marker
     (the CI runs those in the ``-n 4`` pass).
+
+    Tests marked ``extended`` need DaCe extended: they are skipped on spcl DaCe (the ``[main]`` flavour).
     """
+    skip_extended = pytest.mark.skip(reason="needs DaCe extended (dace-fortran[extended])")
     for item in items:
+        if not is_extended() and "extended" in item.keywords:
+            item.add_marker(skip_extended)
         if "icon_build" in getattr(item, "fixturenames", ()):  # uses the fixture
             item.add_marker(pytest.mark.long)
             item.add_marker(pytest.mark.xdist_group("icon_build"))

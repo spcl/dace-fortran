@@ -2,21 +2,35 @@ version = 1
 revision = 3
 requires-python = ">=3.10, <3.15"
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*'",
-    "python_full_version == '3.11.*'",
-    "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32'",
-    "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32')",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "(python_full_version < '3.11' and platform_machine != 'ARM64' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (python_full_version < '3.11' and sys_platform != 'win32' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "(python_full_version < '3.11' and platform_machine != 'ARM64' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main') or (python_full_version < '3.11' and sys_platform != 'win32' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main')",
+    "python_full_version >= '3.12' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "(python_full_version < '3.11' and platform_machine != 'ARM64' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main') or (python_full_version < '3.11' and sys_platform != 'win32' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main')",
 ]
+conflicts = [[
+    { package = "dace-fortran", extra = "extended" },
+    { package = "dace-fortran", extra = "main" },
+]]
 
 [[package]]
 name = "astunparse"
 version = "1.6.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "six" },
-    { name = "wheel" },
+    { name = "six", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "wheel", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f3/af/4182184d3c338792894f34a62672919db7ca008c89abee9b564dd34d8029/astunparse-1.6.3.tar.gz", hash = "sha256:5ad93a8456f0d084c3456d059fd9a92cce667963232cbf763eac3bc5b7940872", size = 18290, upload-time = "2019-12-22T18:12:13.129Z" }
 wheels = [
@@ -50,7 +64,7 @@ resolution-markers = [
     "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32')",
 ]
 dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" } },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/65/dc/470ffebac2eb8c54151eb893055024fe81b1606e7c6ff8449a588e9cd17f/cftime-1.6.5.tar.gz", hash = "sha256:8225fed6b9b43fb87683ebab52130450fc1730011150d3092096a90e54d1e81e", size = 326605, upload-time = "2025-10-13T18:56:26.352Z" }
 wheels = [
@@ -101,14 +115,20 @@ name = "cftime"
 version = "1.6.6.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*'",
-    "python_full_version == '3.11.*'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.12' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4f/bb/64c8afb966ca9482ef7961b606bfe8615f7948e7ea70e737159f9a940064/cftime-1.6.6.1.tar.gz", hash = "sha256:3eff428a229169c2632c093b554e36dd5277dacc0f7aae8ad73ce6a93304d58d", size = 381552, upload-time = "2026-10-14T18:50:47.589Z" }
 wheels = [
@@ -304,12 +324,12 @@ wheels = [
 
 [package.optional-dependencies]
 toml = [
-    { name = "tomli", marker = "python_full_version <= '3.11'" },
+    { name = "tomli", marker = "python_full_version <= '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 
 [[package]]
-name = "dace-extended"
-version = "1.1.2"
+name = "dace"
+version = "2.0.0b2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "astunparse" },
@@ -317,11 +337,13 @@ dependencies = [
     { name = "cmake" },
     { name = "dill" },
     { name = "fparser" },
-    { name = "islpy" },
     { name = "ml-dtypes" },
-    { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" } },
+    { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
     { name = "ninja" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" } },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
     { name = "ordered-set" },
     { name = "packaging" },
     { name = "ply" },
@@ -330,11 +352,37 @@ dependencies = [
     { name = "scikit-build" },
     { name = "sympy" },
     { name = "typing-extensions" },
-    { name = "z3-solver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ca/43/f053200db61cf998d57765b5df3f2ec54044e8c452abf69232d5458d48f2/dace_extended-1.1.2.tar.gz", hash = "sha256:c11ebf1ffc91d9e934c6ad4e32498e476aac66079505c8b04954a19ac6e3030e", size = 9764629, upload-time = "2026-12-13T12:30:38.97Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6d/39/c0f134464d714b06dedcbbc8d17e509f249a4a2626a8aa68af01abdc92f0/dace-2.0.0b2.tar.gz", hash = "sha256:831fd753e55e94e1ce20cb3246a4724a9832da47af31e6a3ae8c9d08692c4714", size = 7210560, upload-time = "2026-11-16T15:21:32.771Z" }
+
+[[package]]
+name = "dace-extended"
+version = "1.1.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "astunparse", marker = "python_full_version >= '3.12'" },
+    { name = "click", marker = "python_full_version >= '3.12'" },
+    { name = "cmake", marker = "python_full_version >= '3.12'" },
+    { name = "dill", marker = "python_full_version >= '3.12'" },
+    { name = "fparser", marker = "python_full_version >= '3.12'" },
+    { name = "islpy", marker = "python_full_version >= '3.12'" },
+    { name = "ml-dtypes", marker = "python_full_version >= '3.12'" },
+    { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "ninja", marker = "python_full_version >= '3.12'" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "ordered-set", marker = "python_full_version >= '3.12'" },
+    { name = "packaging", marker = "python_full_version >= '3.12'" },
+    { name = "ply", marker = "python_full_version >= '3.12'" },
+    { name = "pyreadline", marker = "python_full_version >= '3.12' and sys_platform == 'win32'" },
+    { name = "pyyaml", marker = "python_full_version >= '3.12'" },
+    { name = "scikit-build", marker = "python_full_version >= '3.12'" },
+    { name = "sympy", marker = "python_full_version >= '3.12'" },
+    { name = "typing-extensions", marker = "python_full_version >= '3.12'" },
+    { name = "z3-solver", marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ac/f1/5423f91332f1f9d4392c487653ca0d5409d25483daea52f839dba1e3733e/dace_extended-1.1.5.tar.gz", hash = "sha256:9a05e01f13feab7a94043c76f41918d72f1c109f4fb7b71f6696d6253d20a8a7", size = 5480898, upload-time = "2026-12-14T14:22:38.876Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/63/16/bb6f8b09fd5bbef4a42654946847403134ec36cc6bfdbff3de31e7188c7e/dace_extended-1.1.2-py3-none-any.whl", hash = "sha256:ea3f61c8478f46a9bf69a55940929e806f6a1b661c9452e1a8e09304e92921f8", size = 10690264, upload-time = "2026-12-13T12:30:36.47Z" },
+    { url = "https://files.pythonhosted.org/packages/06/6c/594e13d00cec92e99f361ff263aab8bab45ed6e575cfc57c2d620fd32695/dace_extended-1.1.5-py3-none-any.whl", hash = "sha256:7a4ed620d1f6812282ce1935c5bb2e94824203dfb67fb22cd7668e4ab668b0c7", size = 6332743, upload-time = "2026-12-14T14:22:36.909Z" },
 ]
 
 [[package]]
@@ -344,23 +392,25 @@ source = { editable = "." }
 dependencies = [
     { name = "fparser" },
     { name = "nanobind" },
-    { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 
 [package.optional-dependencies]
 extended = [
     { name = "dace-extended", marker = "python_full_version >= '3.12'" },
 ]
+main = [
+    { name = "dace" },
+]
 
 [package.dev-dependencies]
 dev = [
     { name = "clang-format" },
     { name = "coverage" },
-    { name = "dace-extended", marker = "python_full_version >= '3.12'" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy" },
@@ -374,9 +424,9 @@ dev = [
     { name = "ruff" },
 ]
 icon = [
-    { name = "netcdf4", version = "1.7.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32'" },
-    { name = "netcdf4", version = "1.7.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32')" },
-    { name = "netcdf4", version = "1.7.5.1.post1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "netcdf4", version = "1.7.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32') or (python_full_version >= '3.11' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (platform_machine != 'ARM64' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (sys_platform != 'win32' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "netcdf4", version = "1.7.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "netcdf4", version = "1.7.5.1.post1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 linting = [
     { name = "clang-format" },
@@ -391,7 +441,6 @@ mpi = [
 ]
 testing = [
     { name = "coverage" },
-    { name = "dace-extended", marker = "python_full_version >= '3.12'" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
@@ -402,19 +451,19 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace-extended", marker = "python_full_version >= '3.12' and extra == 'extended'", specifier = ">=1.1.2" },
+    { name = "dace", marker = "extra == 'main'", specifier = ">=2.0.0b2" },
+    { name = "dace-extended", marker = "python_full_version >= '3.12' and extra == 'extended'", specifier = ">=1.1.5" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },
     { name = "numpy" },
 ]
-provides-extras = ["extended"]
+provides-extras = ["main", "extended"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "clang-format", specifier = "~=21.1" },
     { name = "coverage" },
-    { name = "dace-extended", marker = "python_full_version >= '3.12'", specifier = ">=1.1.2" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy", specifier = "==1.18.2" },
@@ -439,7 +488,6 @@ linting = [
 mpi = [{ name = "mpi4py" }]
 testing = [
     { name = "coverage" },
-    { name = "dace-extended", marker = "python_full_version >= '3.12'", specifier = ">=1.1.2" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
@@ -480,7 +528,7 @@ name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions" },
+    { name = "typing-extensions", marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/50/79/66800aadf48771f6b62f7eb014e352e5d06856655206165d775e675a02c9/exceptiongroup-1.3.1.tar.gz", hash = "sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219", size = 30371, upload-time = "2025-11-21T23:01:54.787Z" }
 wheels = [
@@ -595,7 +643,9 @@ name = "ml-dtypes"
 version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" } },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version == '3.11.*' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/12/72/307d7c4bd0600601c7133fba5cb78af7db968152951c1cd473abb1cda782/ml_dtypes-0.6.0.tar.gz", hash = "sha256:5e60251d32ced5598972e4d5e06a2f044341f9291402551a3f6f0ec44f9299b0", size = 3032327, upload-time = "2026-08-13T14:14:40.215Z" }
 wheels = [
@@ -694,7 +744,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mypy-extensions" },
     { name = "pathspec" },
-    { name = "tomli", marker = "python_full_version < '3.11'" },
+    { name = "tomli", marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c0/77/8f0d0001ffad290cef2f7f216f96c814866248a0b92a722365ed54648e7e/mypy-1.18.2.tar.gz", hash = "sha256:06a398102a5f203d7477b2923dda3634c36727fa5c237d8f859ef90c42a9924b", size = 3448846, upload-time = "2025-09-19T00:11:10.519Z" }
@@ -758,11 +808,23 @@ resolution-markers = [
     "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "certifi" },
-    { name = "cftime", version = "1.6.5", source = { registry = "https://pypi.org/simple" } },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" } },
+    { name = "certifi", marker = "(python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32') or (python_full_version >= '3.11' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (platform_machine != 'ARM64' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (sys_platform != 'win32' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "cftime", version = "1.6.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32') or (python_full_version >= '3.11' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (platform_machine != 'ARM64' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (sys_platform != 'win32' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32') or (python_full_version >= '3.11' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (platform_machine != 'ARM64' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main') or (sys_platform != 'win32' and extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0e/76/7bc801796dee752c1ce9cd6935564a6ee79d5c9d9ef9192f57b156495a35/netcdf4-1.7.3.tar.gz", hash = "sha256:83f122fc3415e92b1d4904fd6a0898468b5404c09432c34beb6b16c533884673", size = 836095, upload-time = "2025-10-13T18:38:00.76Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/71/f6/a2fe830a5659736838ed8329992294625b70a9691818650a0b8553ce3092/netcdf4-1.7.3-cp310-cp310-macosx_13_0_x86_64.whl", hash = "sha256:db761afd3a6b9482df018c4783e0bdf99141a41db1f14c68c89986effb182d57", size = 2803413, upload-time = "2025-10-13T18:37:44.077Z" },
+    { url = "https://files.pythonhosted.org/packages/29/74/57d07e2b418c683b7fe9b1b912b5636fc091ad83f3430e91828db98423e7/netcdf4-1.7.3-cp310-cp310-macosx_14_0_arm64.whl", hash = "sha256:ad4c2d9b469248d83cbacb70ad9e7d3a6c0ba27febe839c90192147199745ba4", size = 2417570, upload-time = "2025-10-13T18:37:46.09Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/3a/c487ea7c7a20e34b1eecdfd8a64794e2e8d6ed2089cace3939769d2904af/netcdf4-1.7.3-cp310-cp310-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c6986d039717582071e55ae9c6fbebfe4e5bbbc3af122fc3db0c0c09c4d8955e", size = 9682170, upload-time = "2025-10-13T18:37:47.696Z" },
+    { url = "https://files.pythonhosted.org/packages/74/c0/5f2cf4bae134f4346ad9c11f94f3291d9bd60352b5d60810a0bba0952351/netcdf4-1.7.3-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:348e79b4f26f2e403fe3c54364e9297e4ef326c7ee12f9be01c037db853d26c0", size = 9520808, upload-time = "2025-10-13T18:37:49.667Z" },
+    { url = "https://files.pythonhosted.org/packages/06/57/c233d8dcf6efe0add48bb1d8d6fe32d7ad547d5c0d84bf0cbe7e5d82147b/netcdf4-1.7.3-cp310-cp310-win_amd64.whl", hash = "sha256:6ab71f5d70e55e8584d168d5158efdb2fd8d350a033d0c27d942c3d399587f54", size = 7214638, upload-time = "2025-10-13T18:37:51.627Z" },
+    { url = "https://files.pythonhosted.org/packages/49/62/d286c76cdf0f6faf6064dc032ba7df3d6172ccca6e7d3571eee5516661b9/netcdf4-1.7.3-cp311-abi3-macosx_13_0_x86_64.whl", hash = "sha256:801c222d8ad35fd7dc7e9aa7ea6373d184bcb3b8ee6b794c5fbecaa5155b1792", size = 2751401, upload-time = "2025-10-13T18:37:52.869Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/5e/0bb5593df674971e9fe5d76f7a0dd2006f3ee6b3a9eaece8c01170bac862/netcdf4-1.7.3-cp311-abi3-macosx_14_0_arm64.whl", hash = "sha256:83dbfd6f10a0ec785d5296016bd821bbe9f0df780be72fc00a1f0d179d9c5f0f", size = 2387517, upload-time = "2025-10-13T18:37:53.947Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/27/9530c58ddec2c28297d1abbc2f3668cb7bf79864bcbfb0516634ad0d3908/netcdf4-1.7.3-cp311-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:949e086d4d2612b49e5b95f60119d216c9ceb7b17bc771e9e0fa0e9b9c0a2f9f", size = 9621631, upload-time = "2025-10-13T18:37:55.226Z" },
+    { url = "https://files.pythonhosted.org/packages/97/1a/78b19893197ed7525edfa7f124a461626541e82aec694a468ba97755c24e/netcdf4-1.7.3-cp311-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0c764ba6f6a1421cab5496097e8a1c4d2e36be2a04880dfd288bb61b348c217e", size = 9453727, upload-time = "2025-10-13T18:37:57.122Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/f8/a5509bc46faedae2b71df29c57e6525b7eb47aee44000fd43e2927a9a3a9/netcdf4-1.7.3-cp311-abi3-win_amd64.whl", hash = "sha256:1b6c646fa179fb1e5e8d6e8231bc78cc0311eceaa1241256b5a853f1d04055b9", size = 7149328, upload-time = "2025-10-13T18:37:59.242Z" },
+]
 
 [[package]]
 name = "netcdf4"
@@ -772,9 +834,9 @@ resolution-markers = [
     "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32')",
 ]
 dependencies = [
-    { name = "certifi" },
-    { name = "cftime", version = "1.6.5", source = { registry = "https://pypi.org/simple" } },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" } },
+    { name = "certifi", marker = "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "cftime", version = "1.6.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/34/b6/0370bb3af66a12098da06dc5843f3b349b7c83ccbdf7306e7afa6248b533/netcdf4-1.7.4.tar.gz", hash = "sha256:cdbfdc92d6f4d7192ca8506c9b3d4c1d9892969ff28d8e8e1fc97ca08bf12164", size = 838352, upload-time = "2026-01-05T02:27:38.593Z" }
 wheels = [
@@ -806,17 +868,23 @@ name = "netcdf4"
 version = "1.7.5.1.post1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*'",
-    "python_full_version == '3.11.*'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.12' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
 ]
 dependencies = [
-    { name = "certifi" },
-    { name = "cftime", version = "1.6.6.1", source = { registry = "https://pypi.org/simple" } },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "packaging" },
+    { name = "certifi", marker = "python_full_version >= '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "cftime", version = "1.6.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "packaging", marker = "python_full_version >= '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/84/a6/816e4887fc132ce62b055cd2aecc47f0273e6bcf870cda250ed1323d93be/netcdf4-1.7.5.1.post1.tar.gz", hash = "sha256:9823076013fd54e7984d3ae8f431671fd199b15eeb267f91b8c4b057fd8324ab", size = 849840, upload-time = "2026-10-23T16:47:18.246Z" }
 wheels = [
@@ -858,10 +926,16 @@ name = "networkx"
 version = "3.5"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*'",
-    "python_full_version == '3.11.*'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.12' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.11.*' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/6c/4f/ccdb8ad3a38e583f214547fd2f7ff1fc160c43a75af88e6aec213404b96a/networkx-3.5.tar.gz", hash = "sha256:d4c6f9cf81f52d69230866796b82afbccdec3db7ae4fbd1b65ea750feed50037", size = 2471065, upload-time = "2025-05-29T11:35:07.804Z" }
 wheels = [
@@ -1056,9 +1130,13 @@ name = "numpy"
 version = "2.5.3"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version == '3.12.*' and extra == 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
+    "python_full_version >= '3.12' and extra != 'extra-12-dace-fortran-extended' and extra != 'extra-12-dace-fortran-main'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/13/01/11703282db468b85f6f7b8c7f22d058de5970d5c7e60a3a8aaa313c3de36/numpy-2.5.3.tar.gz", hash = "sha256:df2d5874ff183595a4ba404edd04f6bd9b5505c1d7708573f6a6c17489a67563", size = 20791231, upload-time = "2026-09-06T16:27:47.073Z" }
 wheels = [
@@ -1210,13 +1288,13 @@ name = "pytest"
 version = "9.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
-    { name = "exceptiongroup", marker = "python_full_version < '3.11'" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "exceptiongroup", marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
     { name = "pygments" },
-    { name = "tomli", marker = "python_full_version < '3.11'" },
+    { name = "tomli", marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e4/47/b9efed96c114afcfa3c9d3fe98a76a1d14c74a9e266d397cf6eb64be5e01/pytest-9.1.1.tar.gz", hash = "sha256:1088fbde8f2b49d95a549a195707afa7a76a3ce9bcadc26b6d71f0ffda5fe313", size = 1636369, upload-time = "2026-06-19T10:58:32.857Z" }
 wheels = [
@@ -1369,10 +1447,11 @@ name = "scikit-build"
 version = "0.19.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "distro" },
-    { name = "packaging" },
-    { name = "setuptools" },
-    { name = "wheel" },
+    { name = "distro", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "packaging", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "setuptools", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "tomli", marker = "(python_full_version < '3.11' and extra == 'extra-12-dace-fortran-main') or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
+    { name = "wheel", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c7/ce/8ec52888f74a3e849a56bfe0a6d48d93646ac95ad4ff22915639a4393ea6/scikit_build-0.19.1.tar.gz", hash = "sha256:b9a8d07fca2d5d10d93220bc57a685161d72af1fc76285d55c564ddaa862e584", size = 276708, upload-time = "2026-06-23T01:39:06.454Z" }
 wheels = [
@@ -1402,7 +1481,7 @@ name = "sympy"
 version = "1.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mpmath" },
+    { name = "mpmath", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz", hash = "sha256:d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517", size = 7793921, upload-time = "2025-04-27T18:05:01.611Z" }
 wheels = [
@@ -1482,7 +1561,7 @@ dependencies = [
     { name = "packaging" },
     { name = "platformdirs" },
     { name = "python-discovery" },
-    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.11' or (extra == 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c4/f9/f323b3b6058cff3853b31cf6a49c0425ed797bf9611572ec10d065e08bac/virtualenv-21.14.5.tar.gz", hash = "sha256:c4cb6c13e46b57225a999c7e22a09b163393878facc7ac4c059a57f46faa1647", size = 5467127, upload-time = "2026-10-02T17:42:25.613Z" }
 wheels = [
@@ -1494,7 +1573,7 @@ name = "wheel"
 version = "0.48.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "packaging" },
+    { name = "packaging", marker = "(python_full_version < '3.12' and extra == 'extra-12-dace-fortran-main') or (python_full_version >= '3.12' and extra == 'extra-12-dace-fortran-extended') or (extra != 'extra-12-dace-fortran-extended' and extra == 'extra-12-dace-fortran-main')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d0/20/50ed6bdf27dec98b568a8ae25dc599f35baa3d9709f9e83fd1edb56b9a90/wheel-0.48.0.tar.gz", hash = "sha256:94800765601e9171bf5d58d066e640662842bcedcbab982b2c90787a2c987322", size = 66471, upload-time = "2026-08-11T22:02:27.327Z" }
 wheels = [

@@ -13,6 +13,8 @@ import pytest
 
 from dace_fortran.pipelines import optimize, verify_numerics
 
+pytestmark = pytest.mark.extended
+
 
 def scale_sdfg(name: str, factor: float = 2.0) -> dace.SDFG:
     """``B[i] = A[i] * factor`` over a loop, i.e. something LoopToMap will turn into a map."""

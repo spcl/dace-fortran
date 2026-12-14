@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests promotion of program-wide-sized transients to Persistent allocation."""
 
 import dace
 import numpy as np
+import pytest
 from dace.sdfg import dealias
 from dace.sdfg.state import LoopRegion
 
@@ -143,6 +145,7 @@ def test_stronger_lifetimes_are_not_demoted():
         assert sdfg.arrays["buf"].lifetime == lifetime
 
 
+@pytest.mark.extended
 def test_thread_count_sized_buffer_stays_out_of_init():
     """``optimize`` binds the thread count in the body, where ``__dace_init`` cannot read it."""
     sdfg = dace.SDFG("thread_buffer")

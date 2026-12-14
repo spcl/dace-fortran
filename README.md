@@ -246,7 +246,7 @@ Declare once with `apply_external_functions(EXTERNAL, IGNORE)`: `EXTERNAL` = lis
 
 - **LLVM/Flang 22 or 23** — auto-detected: `dace_fortran/llvm_toolchain.py` (`SUPPORTED_LLVM_VERSIONS`) probes `flang-new-<major>` / `flang-<major>` and then unversioned `flang-new` / `flang` (which must self-identify via `--version`), taking the first installed major; `LLVM_VERSION` pins one, `LLVM_DIR` overrides discovery outright. Validated on LLVM 22.1.8 and 23.1.6. Debian/Ubuntu: `llvm-N-dev libmlir-N-dev mlir-N-tools libflang-N-dev flang-N clang-N` from apt.llvm.org (N = 22 or 23). `libflang-N-dev` provides both the FIR/HLFIR static libs the bridge links and the flang headers it includes. The C++ side keeps both majors' spellings behind `LLVM_VERSION_MAJOR` in `dace_fortran/llvm_compat.h`.
 - **Python** 3.10–3.14 (CI runs 3.12).
-- **DaCe** — DaCe extended, installed with the `[extended]` extra (below); a checkout tests against a commit of the FaCe branch (`[tool.uv.sources]` in `pyproject.toml`), which carries the DaCe-core pieces the frontend needs. Plus `fparser > 0.2`, `networkx`, `numpy`.
+- **DaCe** — one of two mutually exclusive extras, no default: `[extended]` (DaCe extended, the full frontend) or `[main]` (spcl's PyPI DaCe, a subset; see below). Plus `fparser > 0.2`, `networkx`, `numpy`.
 - **nanobind** — bridge is a nanobind extension (in the `testing` dependency group).
 - **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's `flang-new-21` ships without `libflang_rt` → flang is emit-HLFIR-only).
 
@@ -254,19 +254,24 @@ Bridge locates LLVM/MLIR by deriving the install prefix from the flang it detect
 
 ## Install & build
 
-From PyPI, the 2.x line builds SDFGs for DaCe extended (Python >= 3.12):
+From PyPI, pick one DaCe flavour (the extras are mutually exclusive and there is no default: `import dace_fortran`
+without either raises an `ImportError` naming both):
 
 ```bash
-pip install --pre "dace-fortran[extended]"
+pip install --pre "dace-fortran[extended]"   # DaCe extended (dace-extended>=1.1.5, Python >= 3.12): the full frontend
+pip install --pre "dace-fortran[main]"       # spcl's PyPI DaCe (dace>=2.0.0b2): a subset
 ```
 
-Upstream DaCe lacks the extended-only API the 2.x frontend calls (`specialize_symbols`), so there is no `[dace]` extra
-on 2.x. With upstream DaCe, install the 1.x line instead: `pip install "dace-fortran<2"`.
+The `[main]` flavour lacks three DaCe-core pieces the frontend uses: `dace.sdfg.utils.specialize_symbols` (constant
+lower-bound offsets, `optimize(symbols=...)`), `SDFG.set_symbol_scale` (`declare_small_dimensions`) and
+`ParallelizeUnderConstraint` (`optimize`). Each raises an `ImportError` naming `dace-fortran[extended]` at the point of
+use. Everything else works on both. Constant lower-bound offsets are emitted for most arrays, so building an SDFG with
+arrays currently needs `[extended]`.
 
 From a checkout, dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv.lock`:
 
 ```bash
-uv sync                          # editable install + the dev group (testing + linting)
+uv sync --extra extended         # editable install + DaCe extended + the dev group (testing + linting); or --extra main
 MPICC=mpicc uv sync --group mpi  # also mpi4py, built against the system MPI (multi-rank tests)
 uv run pytest -n 16 tests        # or: source .venv/bin/activate
 uv run pre-commit run --all-files  # the CI lint gate: ruff check + format, mypy, pyright, clang-format, fprettify

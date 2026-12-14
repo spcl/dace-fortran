@@ -35,7 +35,6 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
-from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
@@ -46,11 +45,11 @@ from dace.transformation.interstate.state_fusion_with_happens_before import Stat
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.full_map_fusion import FullMapFusion
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.scalar_fission import ScalarFission
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
 from dace_fortran.demote_symbols import DemoteNonStructuralSymbols, enclosing_loops
+from dace_fortran.flavour import require_extended
 from dace_fortran.loop_unroll import ShortLoopUnroll
 from dace_fortran.omp_threads import BindOmpThreadCount
 from dace_fortran.persistent_transients import MakeTransientsPersistent
@@ -121,6 +120,7 @@ def declare_small_dimensions(sdfg: SDFG, dims: Mapping[str, Collection[int]]) ->
     :return: the symbols declared ``SMALL``.
     :raise KeyError: if an array or its extent symbol is not in ``sdfg``.
     """
+    require_extended("declare_small_dimensions (SDFG.set_symbol_scale)")
     declared = set()
     for array, positions in dims.items():
         shape = sdfg.arrays[array].shape
@@ -448,6 +448,10 @@ def optimize(
                           be supplied by the caller rather than generated here: these kernels index
                           through connectivity arrays, so random integers read out of bounds.
     """
+    require_extended("the parallelization pipeline (ParallelizeUnderConstraint)")
+    from dace.sdfg.utils import specialize_scalars, specialize_symbols
+    from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+
     reference = copy.deepcopy(sdfg) if verify_inputs is not None else None
 
     if symbols:

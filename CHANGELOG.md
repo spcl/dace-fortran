@@ -7,6 +7,16 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+### Dependencies and tests
+- Two mutually exclusive DaCe flavours, no default: `dace-fortran[main]` (spcl `dace>=2.0.0b2`, a subset) and
+  `dace-fortran[extended]` (`dace-extended>=1.1.5`, the full frontend). Importing `dace_fortran` with neither raises one
+  ImportError naming both extras. On `[main]`, `specialize_symbols`, `SDFG.set_symbol_scale` and
+  `ParallelizeUnderConstraint` users raise an ImportError naming `[extended]` at the point of use.
+- The `testing` group no longer pulls DaCe: sync with `--extra extended` or `--extra main`. Tests marked `extended` skip
+  on spcl DaCe, and CI runs the fast lane on both flavours.
+
 ## 2.0.0a7 (2026-12-13)
 
 ### Dependencies and tests

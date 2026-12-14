@@ -43,16 +43,18 @@ dependencies = [
 [project.scripts]
 dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 
-# The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
-# users stay on dace-fortran<2.
+# DaCe is not a base dependency: the user picks one of two mutually exclusive flavours, and importing dace_fortran
+# without either raises an ImportError naming both. ``main`` is spcl's PyPI DaCe, a subset: features that call
+# DaCe-core pieces only DaCe extended has (specialize_symbols, SDFG.set_symbol_scale, ParallelizeUnderConstraint)
+# raise an error naming ``[extended]`` at the point of use. ``extended`` is the full frontend.
 [project.optional-dependencies]
-extended = ["dace-extended>=1.1.2; python_version >= '3.12'"]
+main = ["dace>=2.0.0b2"]
+extended = ["dace-extended>=1.1.5; python_version >= '3.12'"]
 
 [dependency-groups]
 testing = [
-    # CI and a checkout test against DaCe extended, which carries the DaCe-core pieces the frontend needs
-    # (specialize_symbols, SDFG.set_symbol_scale). Groups are never published.
-    "dace-extended>=1.1.2; python_version >= '3.12'",
+    # No DaCe here: the flavour is an extra (``uv sync --extra extended`` or ``--extra main``), because the two are
+    # mutually exclusive. Groups are never published.
     "pytest",
     "pytest-cov",
     "pytest-timeout",
@@ -83,6 +85,7 @@ dev = [
 ]
 
 [tool.uv]
+conflicts = [[{ extra = "main" }, { extra = "extended" }]]
 default-groups = ["dev"]
 # Editable installs as a plain path entry: mypy and pyright cannot follow setuptools' import-hook finders, so an
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
@@ -180,6 +183,7 @@ markers = [
     "integration: ICON orig-vs-binding bit-exact integration test (per-call duplicate-data, short run)",
     "e2e: Production kernel through the full parallelization pipeline, built with and without it on seeded inputs: pre- vs post-optimize bit-exact, and against the gfortran/f2py reference",
     "xdist_group: pytest-xdist load-group marker (ICON-build tests share one worker via --dist loadgroup)",
+    "extended: Needs DaCe extended (dace-extended): skipped on spcl DaCe by tests/conftest.py",
     "fftw: Needs libfftw3 to link the FFT library node's expansion",
     "gpu: Needs an AMD GPU, ROCm amdflang and DaCe's HIP backend; runs in the agent-mi300 container (select with '-m gpu')",
 ]

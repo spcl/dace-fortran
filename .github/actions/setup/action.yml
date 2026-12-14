@@ -8,6 +8,9 @@ inputs:
   llvm:
     description: LLVM major (22 or 23)
     required: true
+  flavour:
+    description: DaCe flavour extra (main = spcl dace, extended = dace-extended)
+    default: extended
 
 runs:
   using: composite
@@ -48,7 +51,7 @@ runs:
     shell: bash
     run: |
       rm -f ~/.dace.conf
-      MPICC=mpicc uv sync --frozen --no-default-groups --group testing --group mpi --group icon
+      MPICC=mpicc uv sync --frozen --no-default-groups --extra ${{ inputs.flavour }} --group testing --group mpi --group icon
       echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
   - name: Verify the toolchain

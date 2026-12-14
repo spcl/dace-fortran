@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import dace_fortran
 from tests._helpers import import_extension
@@ -151,6 +152,7 @@ def test_wp_kind_alias_numerical(tmp_path):
 
 
 # Reproducer: ICON solve_nh at 4+ ranks, ``double free or corruption`` after the halo exchange (ault 933777)
+@pytest.mark.extended
 def test_targets_of_different_extents_keep_their_own_extents(tmp_path):
     """``f(1)%p => w(4, 6, 3); f(2)%p => z(4, 3:5, 3)``: ``SIZE(f(n)%p, 2)`` is each
     target's own level count, and the update stays inside each target.  The concat

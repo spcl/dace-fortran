@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``BindOmpThreadCount``: the symbol a thread-strided ``CPU_Persistent`` map uses for the team
 size is bound at SDFG entry from ``omp_get_max_threads()``, not passed in by the caller."""
 
@@ -81,6 +83,7 @@ def test_kernel_runs_without_the_thread_count_argument():
     assert out.sum() == max_threads()
 
 
+@pytest.mark.extended
 def test_optimize_binds_the_symbol():
     """The optimization recipe leaves no team-size argument behind."""
     from dace_fortran.pipelines import optimize

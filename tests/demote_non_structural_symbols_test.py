@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Only iteration domains and data accesses keep their symbols; every other interstate symbol becomes a scalar."""
 
 import inspect
 
 import dace
 import numpy as np
+import pytest
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.dataflow import AugAssignToWCR
 from dace.transformation.interstate import LoopToMap
@@ -189,6 +191,7 @@ def test_the_promotion_state_is_the_one_dace_creates():
     assert f'"{PROMOTED_INIT_STATE}"' in inspect.getsource(scalar_to_symbol)
 
 
+@pytest.mark.extended
 def test_symbol_a_later_condition_reads_stays_a_symbol(tmp_path):
     """``k`` holds the last iteration's value at the IF, which a privatized scalar would lose."""
     src = """

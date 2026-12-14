@@ -25,6 +25,8 @@ from dace_fortran.bindings.frozen_signature import refreeze
 from dace_fortran.pipelines import num_maps, optimize
 from tests._util import build_sdfg
 
+pytestmark = pytest.mark.extended
+
 pytestmark = pytest.mark.gpu
 
 _KERNEL = """

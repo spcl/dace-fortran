@@ -49,7 +49,6 @@ from typing import Any, NamedTuple, cast
 from dace import SDFG, InterstateEdge, SDFGState, config, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import specialize_symbols
 from dace.subsets import Subset
 
 from dace_fortran.bindings.frozen_signature import FrozenArgKind, ModuleOrigin
@@ -97,6 +96,7 @@ from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.records import NodeLike, VarLike, global_is_baked_constant
 from dace_fortran.builder.zero_init import zero_init_unwritten_transients
 from dace_fortran.entry_names import split_qualified_entry
+from dace_fortran.flavour import require_extended
 
 # Default bridge pass pipeline.  Order matters  --  see ``README.md``.
 DEFAULT_PIPELINE = (
@@ -1057,7 +1057,11 @@ class SDFGBuilder:
         # ``type_array2`` tests for non-default lower bounds.  Batched:
         # one recursive walk for the whole set, not one per offset.
         specialize_args: dict[str, float | int | str] = dict(const_offsets)
-        specialize_symbols(sdfg, specialize_args)
+        if specialize_args:
+            require_extended("constant lower-bound offsets (dace.sdfg.utils.specialize_symbols)")
+            from dace.sdfg.utils import specialize_symbols
+
+            specialize_symbols(sdfg, specialize_args)
         # Symbol-to-symbol aliasing (``offset_d_d0 = arrsize``): rename
         # every reference and drop the now-redundant offset symbol from
         # the SDFG so its signature only carries ``arrsize`` as a free
