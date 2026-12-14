@@ -48,10 +48,7 @@ from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
 from tests._util import build_sdfg, have_flang
 from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_WRAPPER_NAME
-from tests.icon.full.test_dycore_from_icon_source import (
-    _ICON_DEFINES_FALLBACK,
-    _ICON_EXTERNAL_STUBS,
-)
+from tests.icon.full.test_dycore_from_icon_source import _ICON_EXTERNAL_STUBS
 
 _DACE_FORTRAN = Path(__file__).resolve().parent.parent
 
@@ -118,26 +115,15 @@ def _icon_search_dirs(icon_src: Path) -> list:
 
 
 def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
-    """ICON's real ``-D`` / ``-I`` set when a configured build exists.
+    """ICON's real ``-D`` / ``-I`` set from a configured ICON build.
 
-    Falls back to the canonical fallback defines + ``src/include`` when the
-    build is missing or ``make -n`` does not produce a recognizable command.
+    Raises ``FileNotFoundError`` when the build has no Makefile, and lets a failing
+    ``extract_make_compile_args`` propagate.
     """
-    fallback_incs = [icon_src / "src/include", icon_src / "externals" / "iconmath" / "include"]
-    fallback_incs = [p for p in fallback_incs if p.is_dir()]
     if not (icon_build / "Makefile").is_file():
-        return {
-            "defines": list(_ICON_DEFINES_FALLBACK),
-            "include_dirs": fallback_incs,
-        }
+        raise FileNotFoundError(f"no configured ICON build: {icon_build / 'Makefile'} does not exist")
 
-    try:
-        extracted = dace_fortran.extract_make_compile_args(makefile_dir=icon_build, target=_SOLVE_NH_TARGET)
-    except (RuntimeError, subprocess.CalledProcessError):
-        return {
-            "defines": list(_ICON_DEFINES_FALLBACK),
-            "include_dirs": fallback_incs,
-        }
+    extracted = dace_fortran.extract_make_compile_args(makefile_dir=icon_build, target=_SOLVE_NH_TARGET)
 
     # ``make -n`` for an ICON target emits prerequisite builds first; the helper
     # can grab a dependency's compile line instead of ``mo_solve_nonhydro.f90``.
@@ -160,14 +146,9 @@ def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
                 }
                 break
 
-    # Always include the fallback defines and the key include directories; ICON's
-    # Makefile may express some of these through wrapper defaults or environment
-    # variables that ``extract_make_compile_args`` does not capture.
-    defines = sorted(set(list(_ICON_DEFINES_FALLBACK) + extracted.get("defines", [])))
-    include_dirs = list(dict.fromkeys([*fallback_incs, *extracted.get("include_dirs", [])]))
     return {
-        "defines": defines,
-        "include_dirs": include_dirs,
+        "defines": sorted(extracted.get("defines", [])),
+        "include_dirs": list(extracted.get("include_dirs", [])),
         "source": extracted.get("source", _real_source(icon_src)),
         "command": extracted.get("command", ""),
     }
