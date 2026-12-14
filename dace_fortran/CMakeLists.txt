@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================================
 # CMakeLists.txt  --  hlfir_bridge
 # ============================================================================
@@ -75,10 +77,7 @@ endif()
 if(_FLANG_VERSION)
     set(LLVM_VERSION "${_FLANG_VERSION}")
 elseif(NOT LLVM_VERSION)
-    # No flang on PATH: fall back to the newest supported major so LLVM_DIR /
-    # the distro paths below still get a version to substitute.
-    list(GET LLVM_SUPPORTED_VERSIONS -1 LLVM_VERSION)
-    message(STATUS "No flang found for LLVM ${LLVM_SUPPORTED_VERSIONS}; assuming ${LLVM_VERSION}")
+    message(FATAL_ERROR "No flang found for LLVM ${LLVM_SUPPORTED_VERSIONS}.  Install one or pass -DFLANG_BIN.")
 endif()
 
 # --- Discover LLVM prefix from flang -----------------------------------------
