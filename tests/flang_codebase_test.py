@@ -100,6 +100,17 @@ def test_prepare_translation_unit_rejects_unknown_patch():
 # ---------------------------------------------------------------------------
 
 
+def test_extract_make_compile_args_takes_the_compile_line_not_the_preprocessor_line(tmp_path: Path) -> None:
+    """A ``-cpp`` preprocessing line also names the source; only the line with the ``-c`` flag is the compile line."""
+    (tmp_path / "Makefile").write_text(
+        "mo_x.o:\n\tgfortran -cpp -E -DSKIP=1 mo_x.f90 -o mo_x.i\n\tgfortran -c -DKEEP=1 -Iinc mo_x.f90 -o mo_x.o\n"
+    )
+    args = extract_make_compile_args(tmp_path, "mo_x.o")
+    assert args["defines"] == ["KEEP=1"]
+    assert args["include_dirs"] == [Path("inc")]
+    assert args["source"] == Path("mo_x.f90")
+
+
 def test_extract_make_compile_args_for_icon_velocity(icon_build):
     """``make -n`` against an ICON build dir yields the same ``-D``/``-I`` set ICON's own
     gfortran uses for the velocity object; ``icon_build`` fixture builds ICON on demand."""

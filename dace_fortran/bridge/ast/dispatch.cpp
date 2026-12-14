@@ -3695,8 +3695,6 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
       init.target = std::get<0>(e);       // symbol name
       init.expr = std::get<1>(e);         // source array name
       init.pos_indices = std::get<2>(e);  // per-dim 1-based indices
-      // Back-compat scalar mirror for any reader still keying on it.
-      init.loop_lower = init.pos_indices.empty() ? 0 : init.pos_indices.front();
       initNodes.push_back(std::move(init));
     }
     initNodes.insert(initNodes.end(), result.begin(), result.end());

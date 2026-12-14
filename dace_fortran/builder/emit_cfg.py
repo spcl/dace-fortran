@@ -386,9 +386,7 @@ def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: Contro
     # the real flattened SDFG symbol/array; read the symbol-init value from
     # there so the interstate edge doesn't carry an unregistered name.
     arr = resolve_object_member(builder, n.expr) or n.expr
-    idxs = list(n.pos_indices or [])
-    if not idxs:  # back-compat: scalar mirror on loop_lower
-        idxs = [int(n.loop_lower)]
+    idxs = list(n.pos_indices)
     if sym not in ctx.sdfg.symbols:
         ctx.sdfg.add_symbol(sym, dace.int64)
     ctx.flush(builder, region)
@@ -409,6 +407,8 @@ def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: Contro
     src_desc = ctx.sdfg.arrays.get(arr)
     if arr in ctx.sdfg.symbols or isinstance(src_desc, Scalar):
         read_expr = arr
+    elif not idxs:
+        raise ValueError(f"symbol_init {sym!r}: {arr!r} is an array, but the bridge gave no element index")
     else:
         # A one-element member has no offset symbol: its lower bound is 1.
         lower = [f"offset_{arr}_d{d}" if f"offset_{arr}_d{d}" in ctx.sdfg.symbols else "1" for d in range(len(idxs))]

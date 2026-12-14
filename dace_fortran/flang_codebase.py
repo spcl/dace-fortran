@@ -304,17 +304,10 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
     )
     # Pick the first line that mentions a Fortran source -- ICON's
     # ``mpifort -c ... mo_velocity_advection.f90`` style.
-    compile_line = None
-    for ln in out.splitlines():
-        if _FORTRAN_SOURCE_RE.search(ln) and (" -c " in ln or "-c " in ln.split()[0:]):
-            compile_line = ln
-            break
-    if compile_line is None:
-        # Fallback: any line with both ``-c`` and a .f90.
-        for ln in out.splitlines():
-            if "-c" in ln and _FORTRAN_SOURCE_RE.search(ln):
-                compile_line = ln
-                break
+    compile_line = next(
+        (ln for ln in out.splitlines() if "-c" in ln.split() and _FORTRAN_SOURCE_RE.search(ln)),
+        None,
+    )
     if compile_line is None:
         raise RuntimeError(
             f"could not find a Fortran compile line for {target!r} in the output of `{make_program} -n -B`"
