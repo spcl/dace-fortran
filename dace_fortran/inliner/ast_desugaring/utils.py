@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from copy import deepcopy
 from typing import NamedTuple, Union
 
 import fparser.two.Fortran2003 as f03
@@ -228,14 +227,11 @@ def remove_children(par: Base, children: Union[Base, list[Base]]) -> None:
 
 
 def copy_fparser_node(n: Base) -> Base:
-    """Copies a node by re-parsing its Fortran text; falls back to deepcopy on failure."""
-    try:
-        nstr = n.tofortran()
-        x = Base.__new__(type(n), get_reader(nstr)) if isinstance(n, BlockBase) else Base.__new__(type(n), nstr)
-        assert x is not None
-        return x
-    except (RuntimeError, AssertionError):
-        return deepcopy(n)
+    """Copies a node by re-parsing its Fortran text."""
+    nstr = n.tofortran()
+    x = Base.__new__(type(n), get_reader(nstr)) if isinstance(n, BlockBase) else Base.__new__(type(n), nstr)
+    assert x is not None
+    return x
 
 
 class ModuleParts(NamedTuple):
