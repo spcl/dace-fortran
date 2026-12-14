@@ -1252,9 +1252,12 @@ def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowR
     cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
     will_lift = bool(cond_array_reads)
     if will_lift and not _cond_access_counts_match(cond, cond_array_reads, builder):
-        will_lift = False
+        raise NotImplementedError(
+            f"DO WHILE condition {cond!r} reads arrays whose access list does not cover every occurrence; "
+            "the tasklet lift does not apply"
+        )
     if not will_lift:
-        # Legacy path: rewrite intent(out)/inout scalars to ``nm[0]``
+        # No array reads: rewrite intent(out)/inout scalars to ``nm[0]``
         # so the LoopRegion's condition_expr reads the size-1
         # backing array's element 0.
         cond = _rewrite_out_scalar_refs(builder, cond)
