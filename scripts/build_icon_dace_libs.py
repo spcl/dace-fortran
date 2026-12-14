@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build the DaCe-backed ``libvelocity_inner_wrap.so`` (bindings, bind(c) shim, SDFG) that ICON links against.
 
 The build steps of the ``test_dycore_velocity_external_e2e`` fixture, runnable outside ``pytest``; see
@@ -8,9 +10,9 @@ Usage::
     python -m scripts.build_icon_dace_libs --icon-src $ICON_SRC --icon-build $ICON_SRC/build/dace_cpu \
         --out-dir $WORK/dace-icon-libs
 
-For a library ICON links, ``--icon-src`` and ``--icon-build`` are required: the SDFG is then lowered from ICON's
-real ``mo_velocity_advection.f90`` with that configuration's defines and ``.mod`` files. Without them the default
-``--velocity-source``, the stub-typed ``tests/icon/full/velocity_full.f90`` the e2e tests drive, is lowered.
+``--icon-src`` and ``--icon-build`` are required: the SDFG is lowered from ICON's real ``mo_velocity_advection.f90``
+with that configuration's defines and ``.mod`` files. ``--velocity-source``, the stub-typed
+``tests/icon/full/velocity_full.f90`` the e2e tests drive, feeds only the ``--with-dycore`` outer SDFG.
 
 Every layer (DaCe C++, the gfortran builds of the bind(c) shim and the bindings wrapper) is built with
 ``-O0 -fno-fast-math -ffp-contract=off`` so the ICON-vs-DaCe comparison stays bit-exact; ``--release`` uses ``-O3``
@@ -294,18 +296,13 @@ def _icon_mod_dirs(icon_build: Path) -> list:
 def build_velocity_sdfg_from_icon_source(icon_src: Path, icon_build: Path, sdfg_dir: Path):
     """Lower ICON's REAL ``mo_velocity_advection.f90`` to an SDFG.
 
-    The pre-merged ``velocity_full.f90`` route below builds a STUB-TYPED kernel:
-    its ``t_patch`` / ``t_nh_prog`` are self-contained stand-ins, NOT ICON's real
-    layout, so a lib built from it SEGVs inside the first ``velocity_tendencies``
-    call in a real ICON run.  This route instead resolves the real source's USE
-    closure across the ICON tree and lowers THAT, so the marshalling matches the
-    struct layout ICON actually passes.
+    Resolves the real source's USE closure across the ICON tree and lowers THAT, so
+    the marshalling matches the struct layout ICON actually passes.
 
     ``icon_build`` must be the build of the SAME ICON CONFIGURATION the lib will
     be linked into: its ``-D`` set decides conditional type layouts
     (``__NO_ICON_OCEAN__``, ``__NO_JSBACH__``, ...), so defines from a
-    differently-configured build would reintroduce the very layout mismatch this
-    route exists to remove."""
+    differently-configured build would reintroduce the very layout mismatch."""
     args = dace_fortran.extract_make_compile_args(makefile_dir=icon_build, target=_VELOCITY_TARGET)
     print(
         f"[build_icon_dace_libs] ICON defines from {icon_build}: {len(args['defines'])} -D, "
@@ -343,11 +340,10 @@ def build_velocity_sdfg_from_icon_source(icon_src: Path, icon_build: Path, sdfg_
 
 
 def build_velocity_inner_wrap(
-    velocity_source: Path,
     out_dir: Path,
     release: bool,
-    icon_src: Path | None = None,
-    icon_build: Path | None = None,
+    icon_src: Path,
+    icon_build: Path,
     acc_residency: Path | None = None,
 ):
     """Build ``libvelocity_inner_wrap.so`` from
@@ -356,11 +352,10 @@ def build_velocity_inner_wrap(
     Fortran-compile time + the .f90 sources kept around for
     inspection.
 
-    With ``icon_src`` + ``icon_build`` the SDFG is lowered from ICON's REAL
-    velocity source (see :func:`build_velocity_sdfg_from_icon_source`) and the
-    bind_c shim's ``USE``s resolve against that build's real ``.mod`` via ``-I``
-    instead of against a self-contained prelude -- ICON's modules ARE the
-    prelude.  Without them, the legacy pre-merged (stub-typed) route is used.
+    The SDFG is lowered from ICON's REAL velocity source (see
+    :func:`build_velocity_sdfg_from_icon_source`) and the bindings' ``USE``s
+    resolve against that build's real ``.mod`` via ``-I`` -- ICON's modules ARE
+    the prelude.
 
     ``acc_residency`` points at the ``<routine>.acc_residency.json``
     sidecar :mod:`dace_fortran.acc_residency` writes at parse time.  Given
@@ -369,20 +364,16 @@ def build_velocity_inner_wrap(
     -- the ICON wrapper stages ICON's device-resident arguments across
     the boundary before and after the SDFG call; without one the wrapper
     is the unchanged CPU-only form."""
-    velocity_source = velocity_source.resolve()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     fflags = _RELEASE_FFLAGS if release else _O0_FFLAGS
     cxx_flags = _RELEASE_CXX_FLAGS if release else _O0_CXX_FLAGS
 
-    print(f"[build_icon_dace_libs] velocity source: {velocity_source}", flush=True)
     print(f"[build_icon_dace_libs] output dir:      {out_dir}", flush=True)
     print(f"[build_icon_dace_libs] FP flags ({'release' if release else 'debug'}): {' '.join(fflags)}", flush=True)
 
     sdfg_dir = out_dir / "_sdfg_build"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
-
-    velocity_src = velocity_source.read_text()
 
     icon_wrapper_f90 = out_dir / "icon_wrapper.f90"
 
@@ -390,17 +381,9 @@ def build_velocity_inner_wrap(
     orig_cxx_args = dace.Config.get("compiler", "cpu", "args")
     dace.Config.set("compiler", "cpu", "args", value=" ".join(cxx_flags))
 
-    real_source = icon_src is not None and icon_build is not None
+    icon_build = icon_build.resolve()
     try:
-        if real_source:
-            sdfg = build_velocity_sdfg_from_icon_source(icon_src.resolve(), icon_build.resolve(), sdfg_dir)
-        else:
-            sdfg = build_sdfg(
-                velocity_src,
-                sdfg_dir,
-                name="velocity_tendencies",
-                entry="_QMmo_velocity_advectionPvelocity_tendencies",
-            ).build()
+        sdfg = build_velocity_sdfg_from_icon_source(icon_src.resolve(), icon_build, sdfg_dir)
         sdfg.name = "velocity_tendencies"
         sdfg.build_folder = str(sdfg_dir / "dacecache")
         # Drop the ICON-side wrapper next to the binding source.  Written
@@ -424,27 +407,27 @@ def build_velocity_inner_wrap(
         # hand-authored ``_velocity_iface`` carries no ``struct_types``).
         callee_ptr_members = scalar_pointer_members(iface)
         plan = FlattenPlan.from_dict(sdfg._flatten_plan_raw or {})
-        # Real-source route: ICON's own compiled modules ARE the prelude, so the
+        # ICON's own compiled modules ARE the prelude, so the
         # Fortran-ABI bindings' ``USE mo_model_domain`` / ``mo_nonhydro_types``
         # resolve via -I against ICON's real .mod (scattered across its own
         # ``mod/`` plus each bundled external's build tree), not a stub prelude.
-        # NO C-ABI shim on this route: ICON calls the Fortran-ABI
+        # NO C-ABI shim: ICON calls the Fortran-ABI
         # ``velocity_tendencies_dace`` (whole structs, via icon_wrapper), never
         # the flat ``velocity_tendencies_c``.  The bindings truncate-and-hash deep
         # member names to Fortran's 63-char limit; the C shim does not, so the
         # real t_patch's ``..._decomp_info_glb2loc_index_..._lb0`` (66 chars) would
         # only break a shim ICON does not link.  Dropping it also moots the
         # module-symbol-forward table (a C-shim-only detail).
-        icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build)) if real_source else ()
+        icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build))
         lib = build_fortran_library(
             sdfg,
             iface=iface,
             plan=plan,
             out_dir=str(out_dir),
             name="velocity_inner_wrap",
-            prelude_sources=[] if real_source else [velocity_source],
+            prelude_sources=[],
             extra_sources=[icon_wrapper_f90],
-            bind_c_shim=not real_source,
+            bind_c_shim=False,
             bind_c_shim_module_symbol_forward=_VELOCITY_MODULE_FORWARD,
             flags=(*fflags, *icon_incs),
         )
@@ -591,22 +574,21 @@ def main():
         "--velocity-source",
         type=Path,
         default=(Path(__file__).resolve().parents[1] / "tests" / "icon" / "full" / "velocity_full.f90"),
-        help="Pre-merged self-contained ICON ``mo_velocity_advection`` "
-        "source.  Defaults to the e2e test's ``velocity_full.f90``.",
+        help="Pre-merged self-contained ICON ``mo_velocity_advection`` source for the "
+        "``--with-dycore`` outer SDFG only.  Defaults to the e2e test's ``velocity_full.f90``.",
     )
     ap.add_argument(
         "--icon-src",
         type=Path,
         default=None,
-        help="ICON source tree (e.g. tests/icon/full/icon-model).  With --icon-build, "
-        "builds the SDFG from ICON's REAL mo_velocity_advection.f90 instead of the "
-        "pre-merged stub-typed --velocity-source.  Required for an in-ICON run: a lib "
-        "built from the stub types SEGVs in the first velocity_tendencies call.",
+        required=True,
+        help="ICON source tree (e.g. tests/icon/full/icon-model).  The SDFG is built from "
+        "ICON's REAL mo_velocity_advection.f90.",
     )
     ap.add_argument(
         "--icon-build",
         type=Path,
-        default=None,
+        required=True,
         help="Build dir of the ICON CONFIGURATION this lib will be linked into.  Supplies "
         "the real -D defines (which decide conditional type layouts) and the real .mod "
         "the bind_c shim compiles against.  MUST match the target ICON's configure "
@@ -649,7 +631,7 @@ def main():
     )
     args = ap.parse_args()
 
-    if not args.velocity_source.exists():
+    if args.with_dycore and not args.velocity_source.exists():
         print(f"error: velocity source not found: {args.velocity_source}", file=sys.stderr)
         return 1
     if args.acc_residency is not None and not Path(args.acc_residency).is_file():
@@ -659,15 +641,11 @@ def main():
         print("error: need gfortran + an LLVM flang on PATH", file=sys.stderr)
         return 1
 
-    if (args.icon_src is None) != (args.icon_build is None):
-        print("error: --icon-src and --icon-build must be given together", file=sys.stderr)
-        return 1
-    if args.icon_src is not None and not (args.icon_build / "Makefile").is_file():
+    if not (args.icon_build / "Makefile").is_file():
         print(f"error: no ICON build at {args.icon_build} (expected a configured Makefile)", file=sys.stderr)
         return 1
 
     inner_lib, callee_ptr_members = build_velocity_inner_wrap(
-        args.velocity_source,
         args.out_dir,
         release=args.release,
         icon_src=args.icon_src,
