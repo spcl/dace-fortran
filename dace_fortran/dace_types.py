@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import Any, TypeAlias, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 import dace.library
 from dace import dtypes
@@ -17,7 +17,7 @@ T = TypeVar("T")
 
 #: ``map_ranges`` / ``ndrange`` argument of ``add_map`` / ``add_mapped_tasklet``: dict is invariant in its value
 #: type, so a ``dict[str, str]`` literal needs this declared value type to be accepted.
-MapRanges: TypeAlias = dict[str, str | Subset]
+type MapRanges = dict[str, str | Subset]
 
 
 def connectors(names: Iterable[str]) -> dict[str, dtypes.typeclass]:
@@ -29,7 +29,7 @@ def connectors(names: Iterable[str]) -> dict[str, dtypes.typeclass]:
     return cast(dict[str, dtypes.typeclass], dict.fromkeys(names))
 
 
-def library_node(cls: type[T]) -> type[T]:
+def library_node[T](cls: type[T]) -> type[T]:
     """``@dace.library.node`` that keeps the decorated class's type.
 
     DaCe leaves the decorator unannotated, so type checkers lose the class and see a bare ``LibraryNode``.
@@ -43,7 +43,7 @@ def register_expansion(node_cls: type[LibraryNode], name: str) -> Callable[[type
     return cast(Callable[[type[T]], type[T]], dace.library.register_expansion(cast(Any, node_cls), name))
 
 
-def explicit_cf_compatible(cls: type[T]) -> type[T]:
+def explicit_cf_compatible[T](cls: type[T]) -> type[T]:
     """``@explicit_cf_compatible`` taking and returning the pass class (DaCe annotates it as taking an instance)."""
     return cast(type[T], transformation.explicit_cf_compatible(cast(Any, cls)))
 

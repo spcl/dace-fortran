@@ -9,9 +9,8 @@ import importlib
 import json
 import subprocess
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 
 def _run_cli(*argv: str, expect_rc: int = 0) -> tuple:

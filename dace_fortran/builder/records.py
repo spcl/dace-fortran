@@ -11,7 +11,6 @@ either kind instead of probing with ``getattr(..., default)``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TypeAlias
 
 from dace_fortran.bridge_types import AccessRecord, NodeRecord, VarRecord
 
@@ -104,11 +103,11 @@ class SyntheticNode:
 
 
 #: A variable record: bridge-produced or emitter-synthesised (both satisfy :class:`VarRecord`).
-VarLike: TypeAlias = VarRecord
+type VarLike = VarRecord
 #: An access record: bridge-produced or emitter-synthesised.
-AccessLike: TypeAlias = AccessRecord
+type AccessLike = AccessRecord
 #: A statement node: bridge-produced or emitter-synthesised.
-NodeLike: TypeAlias = NodeRecord
+type NodeLike = NodeRecord
 
 
 def global_is_baked_constant(v: VarLike) -> bool:

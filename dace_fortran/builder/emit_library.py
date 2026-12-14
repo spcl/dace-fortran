@@ -14,7 +14,7 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from enum import Enum
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import dace.symbolic
 from dace import InterstateEdge, Memlet, dtypes
@@ -32,10 +32,8 @@ if TYPE_CHECKING:
     from dace_fortran.builder import SDFGBuilder
     from dace_fortran.builder.context import Ctx
 
-_N = TypeVar("_N", bound="LibraryNode")
 
-
-def pin_sequential(node: _N) -> _N:
+def pin_sequential[N: LibraryNode](node: N) -> N:
     """Pin a compute library node to a sequential schedule, and return it.
 
     Bridge output is single-threaded by contract: OpenMP directives in the Fortran are ignored and

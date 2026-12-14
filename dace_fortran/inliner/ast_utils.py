@@ -10,22 +10,20 @@ helpers there aren't needed here.  Kept import-compatible so the copied
 """
 
 from collections.abc import Iterator
-from typing import Literal, TypeVar, Union, overload
+from typing import Literal, Union, overload
 
 import fparser.two.Fortran2003 as f03
 from fparser.two.utils import Base
 
-T = TypeVar("T")
 
-
-def singular(items: Iterator[T]) -> T:
+def singular[T](items: Iterator[T]) -> T:
     """Asserts `items` has exactly 1 item and returns it."""
     it = atmost_one(items)
     assert it is not None, "`items` must not be empty."
     return it
 
 
-def atmost_one(items: Iterator[T]) -> T | None:
+def atmost_one[T](items: Iterator[T]) -> T | None:
     """Asserts `items` has at most 1 item; returns it or `None`."""
     try:
         it = next(items)
@@ -43,14 +41,14 @@ def children_of_type(node: Base, typ: str) -> Iterator[Base]: ...
 
 
 @overload
-def children_of_type(node: Base, typ: type[T]) -> Iterator[T]: ...
+def children_of_type[T](node: Base, typ: type[T]) -> Iterator[T]: ...
 
 
 @overload
-def children_of_type(node: Base, typ: tuple[type[T], ...]) -> Iterator[T]: ...
+def children_of_type[T](node: Base, typ: tuple[type[T], ...]) -> Iterator[T]: ...
 
 
-def children_of_type(node: Base, typ: Union[str, type[T], tuple[type[T], ...]]) -> Iterator[Base] | Iterator[T]:
+def children_of_type[T](node: Base, typ: Union[str, type[T], tuple[type[T], ...]]) -> Iterator[Base] | Iterator[T]:
     """Generator over `node`'s children that are of type `typ`."""
     if isinstance(typ, str):
         return (c for c in node.children if type(c).__name__ == typ)
