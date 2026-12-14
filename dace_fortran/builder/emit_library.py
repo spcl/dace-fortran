@@ -2695,10 +2695,7 @@ def _value_record_companion_names(builder) -> frozenset:
     ``aos_alloc`` recipes (a ragged allocatable AoR member) match the same
     shape but are rebuilt with real lower bounds, so they are not extent-only.
     """
-    mod = getattr(builder, "module", None)
-    if mod is None:
-        return frozenset()
-    plan = mod.get_flatten_plan() or {}
+    plan = builder.module.get_flatten_plan() or {}
     out: set[str] = set()
     for entry in plan.get("entries") or []:
         recipe = entry.get("recipe") or {}
