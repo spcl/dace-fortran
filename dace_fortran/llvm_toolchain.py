@@ -107,11 +107,9 @@ def intrinsic_modules_path(flang_binary: str) -> Path:
     """``-fintrinsic-modules-path`` for a flang binary: ``<prefix>/include/flang``.
 
     Debian's ``/usr/lib/llvm-<major>`` and spack/upstream prefixes share this layout,
-    so deriving it beats hardcoding either one.  LLVM 23 moved the modules to the
-    resource directory, ``<prefix>/lib/clang/<major>/finclude/flang/<triple>``.
+    so deriving it beats hardcoding either one.
     """
-    prefix = llvm_prefix(flang_binary)
-    legacy = prefix / "include" / "flang"
-    if (legacy / "iso_c_binding.mod").exists():
-        return legacy
-    return next((m.parent for m in sorted(prefix.glob("lib/clang/*/finclude/flang/*/iso_c_binding.mod"))), legacy)
+    modules = llvm_prefix(flang_binary) / "include" / "flang"
+    if not (modules / "iso_c_binding.mod").exists():
+        raise FileNotFoundError(f"flang intrinsic modules not found: {modules / 'iso_c_binding.mod'} does not exist")
+    return modules
