@@ -14,13 +14,11 @@ license = "GPL-3.0-or-later"
 authors = [
     { name = "ETH Zurich and the dace-fortran authors" }
 ]
-requires-python = ">=3.10, <3.15"
+requires-python = ">=3.12, <3.15"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -46,14 +44,16 @@ dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 # The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
 # users stay on dace-fortran<2.
 [project.optional-dependencies]
-extended = ["dace-extended>=1.1.2; python_version >= '3.12'"]
+extended = ["dace-extended>=1.1.2"]
 
 [dependency-groups]
 testing = [
     # CI and a checkout test against DaCe extended, which carries the DaCe-core pieces the frontend needs
     # (specialize_symbols, SDFG.set_symbol_scale). Groups are never published.
-    "dace-extended>=1.1.2; python_version >= '3.12'",
+    "dace-extended>=1.1.2",
     "pytest",
+    # tests/cshift imports sympy directly.
+    "sympy",
     "pytest-cov",
     "pytest-timeout",
     "pytest-xdist",
@@ -96,7 +96,7 @@ Issues = "https://github.com/spcl/dace-fortran/issues"
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
 extend-exclude = ["tests/icon/full/icon-model", "tests/cloudsc/variants/dwarf-p-cloudsc"]
 
 [tool.ruff.lint]
