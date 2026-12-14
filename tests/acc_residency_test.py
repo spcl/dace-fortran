@@ -225,6 +225,13 @@ def test_cpp_arm_selection_respects_explicit_defines():
     assert payload["args"]["b"]["clause"] == "DELETE"
 
 
+def test_unparseable_cpp_guard_raises():
+    # Reproducer (never remove): an unparseable #if guard used to silently count as false
+    src = "#if 1 +\nsubroutine s(a)\n  real :: a(:)\nend subroutine s\n#endif\n"
+    with pytest.raises(ValueError, match="unparseable cpp #if guard"):
+        classify(src, "s", "bad_guard.f90")
+
+
 def test_write_sidecar(tmp_path):
     src = tmp_path / "fixture.f90"
     src.write_text(FIXTURE)

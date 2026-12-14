@@ -126,15 +126,15 @@ def _strip_comment(line: str) -> str:
 
 def _cpp_expr_true(expr: str, defines: frozenset) -> bool:
     """Best-effort truth of a ``#if`` expression: ``defined(X)`` resolves against
-    ``defines``, unknown identifiers count as 0, unparseable means False."""
+    ``defines``, unknown identifiers count as 0, unparseable raises ``ValueError``."""
     e = re.sub(r"defined\s*\(\s*(\w+)\s*\)", lambda m: "1" if m.group(1) in defines else "0", expr)
     e = re.sub(r"defined\s+(\w+)", lambda m: "1" if m.group(1) in defines else "0", e)
     e = re.sub(r"\b[A-Za-z_]\w*\b", "0", e)
     e = e.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
     try:
         return bool(eval(e))  # arithmetic/logic over literals only after the rewrites
-    except Exception:
-        return False
+    except (SyntaxError, TypeError, ArithmeticError) as err:
+        raise ValueError(f"unparseable cpp #if guard: {expr!r}") from err
 
 
 def _mask_cpp(source: str, defines: frozenset) -> str:
