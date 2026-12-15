@@ -133,12 +133,13 @@ std::string allocAliasFor(const std::string& raw) {
   return it == kAllocAlias.end() ? raw : it->second;
 }
 
-void setAllocAlias(const std::string& raw, const std::string& alias) {
-  if (alias == raw)
-    kAllocAlias.erase(raw);
-  else
-    kAllocAlias[raw] = alias;
-}
+void setAllocAlias(const std::string& raw, const std::string& alias) { kAllocAlias[raw] = alias; }
+
+void clearAllocAlias(const std::string& raw) { kAllocAlias.erase(raw); }
+
+std::unordered_map<std::string, std::string> snapshotAllocAliases() { return kAllocAlias; }
+
+void restoreAllocAliases(std::unordered_map<std::string, std::string> aliases) { kAllocAlias = std::move(aliases); }
 
 void clearAllocAliases() { kAllocAlias.clear(); }
 

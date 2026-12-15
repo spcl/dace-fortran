@@ -13,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -116,8 +117,15 @@ std::string traceToDecl(mlir::Value val, int max = limits::kTraceToDeclMax);
 /// Look up the active alias for a raw allocatable name; returns the raw name unchanged if none set.
 std::string allocAliasFor(const std::string& raw);
 
-/// Bind raw (allocatable base name) to alias for subsequent traceToDecl calls; alias == raw resets. Per thread.
+/// Bind raw (allocatable base name) to alias for subsequent traceToDecl calls. Per thread.
 void setAllocAlias(const std::string& raw, const std::string& alias);
+
+/// Remove the active alias for raw (on DEALLOCATE, so branch joins know this arm freed it). Per thread.
+void clearAllocAlias(const std::string& raw);
+
+/// Snapshot/restore the thread-local alloc-alias map across conditional arms.
+std::unordered_map<std::string, std::string> snapshotAllocAliases();
+void restoreAllocAliases(std::unordered_map<std::string, std::string> aliases);
 
 /// Drop every alloc-alias binding (module-walk start, so each extractAST call sees a clean state).
 void clearAllocAliases();

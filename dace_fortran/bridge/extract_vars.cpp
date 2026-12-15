@@ -320,6 +320,89 @@ bool allocSitesInExclusiveBranches(const std::vector<fir::AllocMemOp>& sites) {
   return true;
 }
 
+/// Trace a ``fir.freemem`` operand back to its owning ``hlfir.declare`` / ``fir.declare`` mangled ``uniq_name``.
+static std::string freememDeclUniqName(fir::FreeMemOp fm) {
+  mlir::Value cur = fm.getHeapref();
+  for (int i = 0; i < limits::kConvertChainDepth && cur; ++i) {
+    auto* cd = cur.getDefiningOp();
+    if (!cd) break;
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(cd)) {
+      cur = cv.getValue();
+      continue;
+    }
+    if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(cd)) {
+      cur = ba.getVal();
+      continue;
+    }
+    if (auto ld = mlir::dyn_cast<fir::LoadOp>(cd)) {
+      cur = ld.getMemref();
+      continue;
+    }
+    break;
+  }
+  if (!cur) return {};
+  if (auto* cd = cur.getDefiningOp()) {
+    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(cd)) return decl.getUniqName().str();
+    if (auto decl = mlir::dyn_cast<fir::DeclareOp>(cd)) return decl.getUniqName().str();
+  }
+  return {};
+}
+
+/// True iff ``cond`` tests ``ALLOCATED(declName)`` (``box_addr(load(declName)) != 0``).
+static bool isAllocatedGuardFor(mlir::Value cond, const std::string& declName) {
+  auto cmp = mlir::dyn_cast_or_null<mlir::arith::CmpIOp>(cond.getDefiningOp());
+  if (!cmp || cmp.getPredicate() != mlir::arith::CmpIPredicate::ne) return false;
+  auto checkSide = [&](mlir::Value v, mlir::Value other) {
+    auto c = traceConstInt(other);
+    if (!c || *c != 0) return false;
+    for (int i = 0; i < limits::kConvertChainDepth && v; ++i) {
+      auto* d = v.getDefiningOp();
+      if (!d) break;
+      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+        v = cv.getValue();
+        continue;
+      }
+      if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
+        v = ba.getVal();
+        continue;
+      }
+      if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+        v = ld.getMemref();
+        continue;
+      }
+      break;
+    }
+    if (!v) return false;
+    if (auto* d = v.getDefiningOp()) {
+      if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(d)) return decl.getUniqName().str() == declName;
+      if (auto decl = mlir::dyn_cast<fir::DeclareOp>(d)) return decl.getUniqName().str() == declName;
+    }
+    return false;
+  };
+  return checkSide(cmp.getLhs(), cmp.getRhs()) || checkSide(cmp.getRhs(), cmp.getLhs());
+}
+
+/// True iff ``if (allocated(declName)) { fir.freemem(declName); reset box }`` with an empty else: unconditionally
+/// leaves ``declName`` unallocated at the join.
+static bool isAllocCleanupFor(mlir::Region& thenReg, mlir::Region& elseReg, mlir::Value cond,
+                              const std::string& declName) {
+  if (thenReg.empty() || !elseReg.empty() || !isAllocatedGuardFor(cond, declName)) return false;
+  bool freesTarget = false;
+  for (auto& op : thenReg.front()) {
+    if (auto fm = mlir::dyn_cast<fir::FreeMemOp>(&op)) {
+      if (freememDeclUniqName(fm) == declName) freesTarget = true;
+      continue;
+    }
+    auto nm = op.getName().getStringRef();
+    if (nm == "fir.box_addr" || nm == "fir.zero_bits" || nm == "fir.embox" || nm == "fir.shape" || nm == "fir.store" ||
+        nm == "fir.load" || nm == "fir.convert" || nm == "fir.result" || nm == "scf.yield" || nm == "arith.constant" ||
+        nm == "arith.cmpi")
+      continue;
+    return false;
+  }
+  return freesTarget;
+}
+
 std::vector<std::vector<fir::AllocMemOp>> groupAllocSites(const std::string& declName, mlir::ModuleOp module,
                                                           const AllocSitesIndex* idx) {
   auto sites = collectAllocSites(declName, module, idx);
@@ -347,11 +430,12 @@ std::vector<std::vector<fir::AllocMemOp>> groupAllocSites(const std::string& dec
   auto unite = [&](unsigned a, unsigned b) { parent[find(a)] = find(b); };
 
   // Structured reaching-set walk.  A new ALLOCATE replaces the current
-  // buffer (Fortran allows only one live buffer per name); an scf.if /
-  // fir.if whose two branches BOTH stay live at the join merges their
-  // sites (they are alternatives for the post-IF buffer).  No explicit
-  // DEALLOCATE handling is needed: re-ALLOCATE already replaces, and a
-  // branch that allocates-then-frees still ends with no extra live site.
+  // buffer (Fortran allows only one live buffer per name); a DEALLOCATE
+  // (bare ``fir.freemem`` or guarded ``if (allocated(a)) deallocate(a)``)
+  // kills the reaching set so independent branch-local or post-deallocate
+  // lifetimes split into distinct transients; an scf.if / fir.if whose two
+  // branches BOTH stay live at the join merges their sites (they are
+  // alternatives for the post-IF buffer).
   using Reaching = std::set<unsigned>;
   std::function<Reaching(mlir::Block&, Reaching)> walk = [&](mlir::Block& blk, Reaching reaching) -> Reaching {
     auto mergeBranches = [&](const Reaching& t, const Reaching& e) {
@@ -368,7 +452,15 @@ std::vector<std::vector<fir::AllocMemOp>> groupAllocSites(const std::string& dec
           continue;
         }
       }
+      if (auto fm = mlir::dyn_cast<fir::FreeMemOp>(&op)) {
+        if (freememDeclUniqName(fm) == declName) reaching.clear();
+        continue;
+      }
       if (auto sif = mlir::dyn_cast<mlir::scf::IfOp>(&op)) {
+        if (isAllocCleanupFor(sif.getThenRegion(), sif.getElseRegion(), sif.getCondition(), declName)) {
+          reaching.clear();
+          continue;
+        }
         Reaching const rt = walk(sif.getThenRegion().front(), reaching);
         Reaching const re = sif.getElseRegion().empty() ? reaching : walk(sif.getElseRegion().front(), reaching);
         mergeBranches(rt, re);
@@ -378,6 +470,10 @@ std::vector<std::vector<fir::AllocMemOp>> groupAllocSites(const std::string& dec
         continue;
       }
       if (auto fif = mlir::dyn_cast<fir::IfOp>(&op)) {
+        if (isAllocCleanupFor(fif.getThenRegion(), fif.getElseRegion(), fif.getCondition(), declName)) {
+          reaching.clear();
+          continue;
+        }
         Reaching const rt = walk(fif.getThenRegion().front(), reaching);
         Reaching const re = fif.getElseRegion().empty() ? reaching : walk(fif.getElseRegion().front(), reaching);
         mergeBranches(rt, re);
