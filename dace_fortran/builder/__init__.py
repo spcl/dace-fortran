@@ -1163,6 +1163,11 @@ class SDFGBuilder:
         # (and warning-silencing) semantics.  See :func:`dace_fortran.builder.zero_init.zero_init_unwritten_transients`.
         zero_init_unwritten_transients(sdfg, self._value_symbol_provenance)
         reject_unlowered_expressions(sdfg)
+        # Hoist branch-computed extent sizing before conditionals that dominate a transient's accesses
+        # (QE ``qgm`` summed in ``IF (okvan)`` and ``tg_v`` sized per arm of ``IF/ELSE``).
+        from dace_fortran.builder.hoist_conditional_sizing import hoist_conditional_sizing
+
+        hoist_conditional_sizing(sdfg)
         # Arrays private to one loop live on the stack (a VLA when their size is symbolic).
         from dace_fortran.builder.loop_local_arrays import place_loop_local_arrays_on_stack
 
