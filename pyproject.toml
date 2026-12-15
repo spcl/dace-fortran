@@ -79,7 +79,7 @@ config-settings = { editable_mode = "compat" }
 # CI and a checkout test against a fixed commit of the DaCe FaCe branch; a git install is never replaced by dace_setup.
 # Sources are never published.
 [tool.uv.sources]
-dace = { git = "https://github.com/spcl/dace.git", rev = "273cab699e87452e452c60d1b1e383c4e68e1e85" }
+dace = { git = "https://github.com/spcl/dace.git", rev = "415a7a30d3adae91b3472fa48b3189f3a556900c" }
 
 [project.scripts]
 dace-fortran-setup-dace = "dace_fortran.dace_setup:main"

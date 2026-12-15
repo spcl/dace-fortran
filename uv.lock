@@ -215,7 +215,7 @@ toml = [
 [[package]]
 name = "dace"
 version = "2.0.0b2"
-source = { git = "https://github.com/spcl/dace.git?rev=273cab699e87452e452c60d1b1e383c4e68e1e85#273cab699e87452e452c60d1b1e383c4e68e1e85" }
+source = { git = "https://github.com/spcl/dace.git?rev=415a7a30d3adae91b3472fa48b3189f3a556900c#415a7a30d3adae91b3472fa48b3189f3a556900c" }
 dependencies = [
     { name = "astunparse" },
     { name = "click" },
@@ -292,7 +292,7 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace", git = "https://github.com/spcl/dace.git?rev=273cab699e87452e452c60d1b1e383c4e68e1e85" },
+    { name = "dace", git = "https://github.com/spcl/dace.git?rev=415a7a30d3adae91b3472fa48b3189f3a556900c" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },

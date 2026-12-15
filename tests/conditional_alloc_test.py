@@ -485,5 +485,77 @@ end module probe_mod
     assert {"a", "a_alloc1"} <= set(sdfg.arrays)
 
 
+def test_cond_alloc_filled_in_arms_read_after(tmp_path):
+    """QE ``vloc_psi_tg_nc``'s ``tg_v``: each arm of an ``IF/ELSE`` allocates ``a`` with its own size and fills it,
+    and post-``IF`` code reads it. Hoisting the sizing prefix lets DaCe allocate ``a`` once at the right size."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(cond, n, m, out)
+  implicit none
+  integer, intent(in) :: cond, n, m
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: a(:)
+  integer :: i
+  if (cond > 0) then
+    allocate(a(n))
+    do i = 1, n
+      a(i) = real(i, 8)
+    end do
+  else
+    allocate(a(m))
+    do i = 1, m
+      a(i) = real(10 + i, 8)
+    end do
+  end if
+  out(1) = a(1)
+  out(2) = a(size(a))
+  out(3) = real(size(a), 8)
+  deallocate(a)
+end subroutine probe
+end module probe_mod
+"""
+    _run(tmp_path, src, [(1, 5, 3), (0, 5, 3), (1, 2, 7), (0, 2, 7)], ["cond", "n", "m"])
+
+
+def test_loop_counted_branch_alloc_read_in_second_branch(tmp_path):
+    """QE ``qvan_init`` / ``addusxx_g``'s ``qgm``: inside a loop, a first ``IF (cond)`` counts ``nij``, allocates
+    ``qgm(nij)``, and fills it; a second ``IF (cond)`` reads it; a third ``IF (cond)`` deallocates it."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(cond, n, out)
+  implicit none
+  integer, intent(in) :: cond, n
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: qgm(:)
+  integer :: k, j, nij
+  do k = 1, 2
+    if (cond > 0) then
+      nij = 0
+      do j = 1, n
+        if (j > 0) nij = nij + 1
+      end do
+      allocate(qgm(nij))
+      do j = 1, nij
+        qgm(j) = real(j + k, 8)
+      end do
+    end if
+    if (cond > 0) then
+      out(1) = qgm(1)
+      out(2) = qgm(nij)
+    end if
+    if (cond > 0) then
+      deallocate(qgm)
+    end if
+  end do
+end subroutine probe
+end module probe_mod
+"""
+    _run(tmp_path, src, [(1, 5), (0, 5), (1, 8)], ["cond", "n"])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
