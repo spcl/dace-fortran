@@ -347,5 +347,143 @@ end module probe_mod
     assert str(entry.data.assignments.get("a_d0")) == "0", entry.data.assignments
 
 
+def test_arm_local_alloc_dealloc_splits_buffers(tmp_path):
+    """Both arms allocate, use, and deallocate ``a`` locally (QE ``fwfft_orbital_gamma``'s ``psio``): ``DEALLOCATE``
+    kills the reaching set before the join, so each arm gets its own transient (``a``, ``a_alloc1``)."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(cond, n, m, out)
+  implicit none
+  integer, intent(in) :: cond, n, m
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: a(:)
+  integer :: i
+  if (cond > 0) then
+    allocate(a(n))
+    do i = 1, n
+      a(i) = real(i, 8)
+    end do
+    out(1) = a(n)
+    deallocate(a)
+  else
+    allocate(a(m))
+    do i = 1, m
+      a(i) = real(2 * i, 8)
+    end do
+    out(1) = a(m)
+    deallocate(a)
+  end if
+end subroutine probe
+end module probe_mod
+"""
+    sdfg = _run(tmp_path, src, [(1, 5, 3), (0, 5, 3), (1, 2, 7), (0, 2, 7)], ["cond", "n", "m"])
+    assert {"a", "a_alloc1"} <= set(sdfg.arrays)
+
+
+def test_seq_alloc_dealloc_then_conditional_alloc_dealloc_splits_buffers(tmp_path):
+    """``ALLOCATE; DEALLOCATE`` followed by ``IF (c) ALLOCATE; DEALLOCATE`` splits into two transients."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(cond, n, m, out)
+  implicit none
+  integer, intent(in) :: cond, n, m
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: a(:)
+  integer :: i
+  allocate(a(n))
+  do i = 1, n
+    a(i) = real(i, 8)
+  end do
+  out(1) = a(n)
+  deallocate(a)
+  if (cond > 0) then
+    allocate(a(m))
+    do i = 1, m
+      a(i) = real(10 + i, 8)
+    end do
+    out(2) = a(m)
+    deallocate(a)
+  end if
+end subroutine probe
+end module probe_mod
+"""
+    sdfg = _run(tmp_path, src, [(1, 4, 7), (0, 4, 7), (1, 6, 2)], ["cond", "n", "m"])
+    assert {"a", "a_alloc1"} <= set(sdfg.arrays)
+
+
+def test_guarded_deallocate_splits_buffers(tmp_path):
+    """``IF (ALLOCATED(a)) DEALLOCATE(a)`` unconditionally kills ``a`` so independent arm lifetimes split."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(cond, n, m, out)
+  implicit none
+  integer, intent(in) :: cond, n, m
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: a(:)
+  integer :: i
+  if (cond > 0) then
+    allocate(a(n))
+    do i = 1, n
+      a(i) = real(i, 8)
+    end do
+    out(1) = a(n)
+    if (allocated(a)) deallocate(a)
+  else
+    allocate(a(m))
+    do i = 1, m
+      a(i) = real(3 * i, 8)
+    end do
+    out(1) = a(m)
+    if (allocated(a)) deallocate(a)
+  end if
+end subroutine probe
+end module probe_mod
+"""
+    sdfg = _run(tmp_path, src, [(1, 5, 3), (0, 5, 3)], ["cond", "n", "m"])
+    assert {"a", "a_alloc1"} <= set(sdfg.arrays)
+
+
+def test_branch_local_alloc_dealloc_does_not_clobber_else_alias(tmp_path):
+    """A ``then`` arm that frees ``a``, allocates a new local buffer, and frees it must not clobber the ``else``
+    arm's alias for the outer ``a``."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(cond, n, m, out)
+  implicit none
+  integer, intent(in) :: cond, n, m
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: a(:)
+  integer :: i
+  allocate(a(n))
+  do i = 1, n
+    a(i) = real(i, 8)
+  end do
+  if (cond > 0) then
+    deallocate(a)
+    allocate(a(m))
+    do i = 1, m
+      a(i) = real(100 + i, 8)
+    end do
+    out(1) = a(m)
+    deallocate(a)
+  else
+    out(1) = a(n)
+    deallocate(a)
+  end if
+end subroutine probe
+end module probe_mod
+"""
+    sdfg = _run(tmp_path, src, [(1, 4, 6), (0, 4, 6)], ["cond", "n", "m"])
+    assert {"a", "a_alloc1"} <= set(sdfg.arrays)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
