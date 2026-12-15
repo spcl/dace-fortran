@@ -1124,6 +1124,13 @@ class SDFGBuilder:
             f for e in (_plan_raw.get("entries") or []) for f in (e.get("recipe", {}).get("flat_names") or [])
         }
         prune_unused_arrays(sdfg, binding_names=_binding_keep)
+        # Hoist branch-computed extent sizing before conditionals that dominate a transient's accesses
+        # (QE ``qgm`` summed in ``IF (okvan)`` and ``tg_v`` sized per arm of ``IF/ELSE``).  Run before
+        # ``_define_local_symbols_at_entry`` / ``_attach_frozen_signature`` so the frozen signature
+        # captures the final CFG.
+        from dace_fortran.builder.hoist_conditional_sizing import hoist_conditional_sizing
+
+        hoist_conditional_sizing(sdfg)
         self._define_local_symbols_at_entry(sdfg)
         self._attach_frozen_signature(sdfg)
         # Stash the pre-flatten caller interface + the post-flatten plan so
@@ -1147,11 +1154,6 @@ class SDFGBuilder:
         # (and warning-silencing) semantics.  See :func:`dace_fortran.builder.zero_init.zero_init_unwritten_transients`.
         zero_init_unwritten_transients(sdfg, self._value_symbol_provenance)
         reject_unlowered_expressions(sdfg)
-        # Hoist branch-computed extent sizing before conditionals that dominate a transient's accesses
-        # (QE ``qgm`` summed in ``IF (okvan)`` and ``tg_v`` sized per arm of ``IF/ELSE``).
-        from dace_fortran.builder.hoist_conditional_sizing import hoist_conditional_sizing
-
-        hoist_conditional_sizing(sdfg)
         # Arrays private to one loop live on the stack (a VLA when their size is symbolic).
         from dace_fortran.builder.loop_local_arrays import place_loop_local_arrays_on_stack
 

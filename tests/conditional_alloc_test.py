@@ -557,5 +557,39 @@ end module probe_mod
     _run(tmp_path, src, [(1, 5), (0, 5), (1, 8)], ["cond", "n"])
 
 
+def test_hoist_sizing_does_not_leak_nested_condition_symbol(tmp_path):
+    """Splitting an outer conditional whose prefix defines a nested branch condition consumed in the remainder
+    must be refused so the condition symbol cannot leak into ``sdfg.free_symbols`` (regression for ICON
+    ``solve_nh``)."""
+    src = """
+module probe_mod
+  implicit none
+contains
+subroutine probe(flag, n, out)
+  implicit none
+  integer, intent(in) :: flag, n
+  real(8), intent(inout) :: out(10)
+  real(8), allocatable :: buf(:)
+  integer :: m, j
+  logical :: do_work
+  if (flag > 0) then
+    do_work = (n > 2)
+    m = n
+    if (do_work) then
+      allocate(buf(m))
+      do j = 1, m
+        buf(j) = real(j, 8)
+      end do
+      out(1) = buf(1)
+      out(2) = buf(m)
+      deallocate(buf)
+    end if
+  end if
+end subroutine probe
+end module probe_mod
+"""
+    _run(tmp_path, src, [(1, 5), (1, 1), (0, 5)], ["flag", "n"])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

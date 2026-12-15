@@ -3485,9 +3485,11 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
   kLibTmpCounter = 0;
   kPosSymbolRegistry.clear();
   kSynthTransientCounter = 0;
-  // Defensive: kBoolExprNoSubscripts should be false at module-walk start; a previous extractAST aborted mid-walk
-  // (exception) could leave it set despite the RAII guard.
+  // Defensive: kBoolExprNoSubscripts / kForceSubscripts / indexStack() should be clean at module-walk start; a
+  // previous extractAST aborted mid-walk (exception) could leave stale entries across tests in the same worker.
   kBoolExprNoSubscripts = false;
+  kForceSubscripts = false;
+  indexStack().clear();
 
   // Reseeds per-thread extraction state; without this, calling extractAST standalone or on a different module than the
   // prior extractVariables would leak stale kEntryScope/kShortNameCollisions. Shares the same helper extractVariables
