@@ -5573,11 +5573,10 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // ONLY when (a) no member is an allocatable array -- the Phase-5c
     // alloc-member AoS path still needs a static outer extent to size its 2D
     // companion -- (b) the declare's shape is a plain ``fir.shape`` so the
-    // extents are recoverable, and (c) every member is directly flattenable
-    // (the single-level companion path threads the runtime extents; the
-    // nested-leaf path still bakes static shapes, so a runtime-sized nested
-    // struct stays deferred).  Otherwise fall through to the loud downstream
-    // path rather than emit a mistyped companion.
+    // extents are recoverable.  Both the single-level and nested-leaf
+    // companion paths thread runtime outer extents; member extents remain
+    // static.  Otherwise fall through to the loud downstream path rather
+    // than emit a mistyped companion.
     bool runtimeSized = alloca.getNumOperands() != 0;
     for (auto d : outerShape)
       if (d == fir::SequenceType::getUnknownExtent()) runtimeSized = true;
@@ -5585,7 +5584,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       for (auto& pair : rec.getTypeList())
         if (isAllocatableArrayMember(pair.second)) return false;
       if (!decl.getShape() || !decl.getShape().getDefiningOp<fir::ShapeOp>()) return false;
-      if (!allMembersFlattenable(rec)) return false;
     }
     // Phase 5c-A: AoS + allocatable member.  Permitted when every
     // ``allocate(A(i)%<member>(M))`` site uses the SAME compile-
@@ -5741,10 +5739,29 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
       llvm::StringMap<mlir::Value> leafBase;
       llvm::SmallVector<CompanionLeaf, 8> companions;
+      bool const outerDynamic = llvm::is_contained(outerShape, fir::SequenceType::getUnknownExtent());
       for (auto& leaf : leaves) {
         auto memTy = leaf.leafTy;
-        auto newAlloca = b.create<fir::AllocaOp>(loc, memTy);
         auto declTy = fir::ReferenceType::get(memTy);
+        // As in the single-level path, a runtime-sized outer array needs a
+        // box variable form and live extents on both the alloca and declare.
+        // The leaf type is outer dims followed by static member dims.
+        mlir::Type res0Ty = declTy;
+        llvm::SmallVector<mlir::Value, 6> fullExtVals;
+        if (outerDynamic) {
+          fullExtVals = outerExtentValues(decl);
+          if (fullExtVals.size() != outerShape.size()) return;
+          auto seq = mlir::dyn_cast<fir::SequenceType>(memTy);
+          if (!seq || seq.getShape().size() < outerShape.size()) return;
+          for (auto d : seq.getShape().drop_front(outerShape.size())) {
+            if (d == fir::SequenceType::getUnknownExtent()) return;
+            fullExtVals.push_back(
+                b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(d)));
+          }
+          res0Ty = fir::BoxType::get(memTy);
+        }
+        auto newAlloca = outerDynamic ? makeCompanionAlloca(b, loc, memTy, fullExtVals)
+                                      : b.create<fir::AllocaOp>(loc, memTy);
         std::string suffix;
         std::string joinedKey;
         for (unsigned i = 0; i < leaf.path.size(); ++i) {
@@ -5756,23 +5773,26 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           joinedKey += leaf.path[i];
         }
 
-        // Array leaves need a fir.shape operand on the declare.
-        // ``hlfir.declare op of array entity with a raw address
-        // base must have a shape operand``.  We derive extents
-        // from the leaf type itself; static extents only.
+        // Array leaves need a fir.shape operand on the declare.  Reuse live
+        // outer extents for a dynamic companion; preserve the static path.
         mlir::Value leafShape;
         if (auto seq = mlir::dyn_cast<fir::SequenceType>(memTy)) {
-          llvm::SmallVector<int64_t, 4> exts;
-          bool allStatic = true;
-          for (auto d : seq.getShape()) {
-            if (d == fir::SequenceType::getUnknownExtent()) {
-              allStatic = false;
-              break;
+          if (outerDynamic) {
+            auto shapeTy = fir::ShapeType::get(ctx, fullExtVals.size());
+            leafShape = b.create<fir::ShapeOp>(loc, shapeTy, fullExtVals);
+          } else {
+            llvm::SmallVector<int64_t, 4> exts;
+            bool allStatic = true;
+            for (auto d : seq.getShape()) {
+              if (d == fir::SequenceType::getUnknownExtent()) {
+                allStatic = false;
+                break;
+              }
+              exts.push_back(d);
             }
-            exts.push_back(d);
+            if (!allStatic) return;
+            leafShape = emitStaticShape(b, loc, exts);
           }
-          if (!allStatic) return;  // dynamic extent unsupported
-          leafShape = emitStaticShape(b, loc, exts);
         }
 
         llvm::SmallVector<mlir::Value, 2> operands{newAlloca};
@@ -5784,7 +5804,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         attrs.append("uniq_name", mlir::StringAttr::get(ctx, mintCompanionName(companionName)));
         attrs.append(declareSegments(b, /*hasShape=*/leafShape != nullptr));
         auto newDecl =
-            b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{declTy, declTy}, mlir::ValueRange(operands), attrs);
+            b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{res0Ty, declTy}, mlir::ValueRange(operands), attrs);
         leafBase[joinedKey] = newDecl.getResult(0);
         companions.push_back({leaf.path, newDecl.getResult(0)});
       }
