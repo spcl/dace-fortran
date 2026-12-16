@@ -490,6 +490,13 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         effective_in_conns.append("_mask")
     effective_args = list(n.call_args)
     if spec.node_cls == "Dot":
+        # Section aliases are descriptor-less: resolve them to their source before
+        # inspecting dtypes or constructing the type-promotion memlets.  The final
+        # connector loop used to be the only place that performed this rewrite.
+        for arg_i, src in enumerate(effective_args):
+            if slab := section_alias_slab(builder, ctx, src):
+                effective_args[arg_i], arg_subsets[arg_i] = slab
+
         # BLAS Dot requires equal operand dtypes.  Fortran numeric operands
         # follow the result's usual type promotion instead, so stage the lower
         # precision operand through a same-shaped converted transient.  The
@@ -499,7 +506,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             other = effective_args[1 - arg_i]
             src_desc = ctx.sdfg.arrays[src]
             other_desc = ctx.sdfg.arrays[other]
-            if src_desc.dtype == other_desc.dtype or src_desc.dtype == tgt_desc.dtype:
+            if src_desc.dtype in (other_desc.dtype, tgt_desc.dtype):
                 continue
             if other_desc.dtype != tgt_desc.dtype:
                 raise NotImplementedError("DOT_PRODUCT cannot infer a common result dtype")
@@ -527,7 +534,10 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             state.add_edge(map_entry, "OUT_src", tasklet, "_in", Memlet(data=src, subset=source_indices))
             state.add_edge(tasklet, "_out", map_exit, "IN_dst", Memlet(data=converted, subset=", ".join(iters)))
             state.add_edge(
-                map_exit, "OUT_dst", acc(builder, state, converted), None,
+                map_exit,
+                "OUT_dst",
+                acc(builder, state, converted),
+                None,
                 Memlet.from_array(converted, ctx.sdfg.arrays[converted]),
             )
             effective_args[arg_i] = converted

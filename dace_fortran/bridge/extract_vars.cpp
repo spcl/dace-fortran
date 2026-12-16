@@ -2833,51 +2833,57 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               // zero designates (QE's vcut shape) and the
               // per-field synthesis emits nothing.
               llvm::SmallVector<mlir::Value, 4> scanRoots;
-              scanRoots.push_back(designateResult);
-              for (auto ad : aliasDeclaresOf(designateResult)) scanRoots.push_back(ad.getResult(0));
-              // Component designates indexed under this declare also provide
-              // alias roots (including whole-record POINTER rebinds).
-              for (auto dg : allDesignates)
-                if (dg.getComponentAttr()) scanRoots.push_back(dg.getMemref());
-              for (auto* u : designateResult.getUsers()) {
-                // Fixed-shape array-of-records module-level case: a
-                // non-component designate selects a record element directly
-                // from the declare.  Follow it so the component designates
-                // below are discovered just like the pointer/allocatable path.
-                if (auto edg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(u))
-                  if (!edg.getComponentAttr()) scanRoots.push_back(edg.getResult());
-                // Pointer / allocatable AoR module-level case
-                // (QE's ``tabxx(ia) % box(ir)`` -- ``tabxx`` is
-                // ``type(t), pointer :: tabxx(:)`` at module scope).
-                // Access chain is ``fir.load %declare ; designate
-                // %loaded (ia) ; designate %elem {"box"}``.  Walk
-                // through the load -- then through any non-component
-                // (element) designate -- to find the component
-                // designates that name the actual struct fields.
-                if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(u)) {
-                  scanRoots.push_back(ld.getResult());
-                  for (auto* lu : ld.getResult().getUsers())
-                    if (auto edg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(lu))
-                      if (!edg.getComponentAttr()) scanRoots.push_back(edg.getResult());
-                }
-                // Whole-record POINTER rebind re-root (RewritePointerAssigns
-                // ``params_oce => v_params``): the re-rooted member reads/writes
-                // root on a ``fir.convert %declare : (ref<record>) -> ptr<record>``
-                // reinterpret (the ``box_addr`` retag), not the declare result
-                // directly.  Follow the convert so its component designates are
-                // discovered and each accessed field gets a VarInfo -- else the
-                // access NAME is minted (``traceToDecl`` peels the convert) but no
-                // DESCRIPTOR is registered, and the SDFG build fails with a
-                // KeyError on ``<base>_<member>``.
-                if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(u)) {
-                  mlir::Type inner = cv.getResult().getType();
-                  if (auto r = mlir::dyn_cast<fir::ReferenceType>(inner))
-                    inner = r.getEleTy();
-                  else if (auto p = mlir::dyn_cast<fir::PointerType>(inner))
-                    inner = p.getElementType();
-                  else if (auto h = mlir::dyn_cast<fir::HeapType>(inner))
-                    inner = h.getElementType();
-                  if (mlir::isa<fir::RecordType>(inner)) scanRoots.push_back(cv.getResult());
+              auto addScanRoot = [&](mlir::Value root) {
+                if (!llvm::is_contained(scanRoots, root)) scanRoots.push_back(root);
+              };
+              addScanRoot(designateResult);
+              for (auto ad : aliasDeclaresOf(designateResult)) addScanRoot(ad.getResult(0));
+              // Follow only storage-selection hops reachable from THIS record path.  Adding every
+              // component memref indexed under the module declare would also scan sibling records:
+              // while visiting ``g%i2``, that made the unused ``g%i2%y`` appear used merely because
+              // ``g%i1%y`` was accessed.  A worklist still reaches array-element POINTER rebinds
+              // (``g(i)`` -> ``fir.convert`` -> component) without crossing into another field path.
+              for (size_t rootIndex = 0; rootIndex < scanRoots.size(); ++rootIndex) {
+                for (auto* u : scanRoots[rootIndex].getUsers()) {
+                  // Fixed-shape array-of-records module-level case: a
+                  // non-component designate selects a record element directly
+                  // from the declare.  Follow it so the component designates
+                  // below are discovered just like the pointer/allocatable path.
+                  if (auto edg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(u))
+                    if (!edg.getComponentAttr()) addScanRoot(edg.getResult());
+                  // Pointer / allocatable AoR module-level case
+                  // (QE's ``tabxx(ia) % box(ir)`` -- ``tabxx`` is
+                  // ``type(t), pointer :: tabxx(:)`` at module scope).
+                  // Access chain is ``fir.load %declare ; designate
+                  // %loaded (ia) ; designate %elem {"box"}``.  Walk
+                  // through the load -- then through any non-component
+                  // (element) designate -- to find the component
+                  // designates that name the actual struct fields.
+                  if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(u)) {
+                    addScanRoot(ld.getResult());
+                    for (auto* lu : ld.getResult().getUsers())
+                      if (auto edg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(lu))
+                        if (!edg.getComponentAttr()) addScanRoot(edg.getResult());
+                  }
+                  // Whole-record POINTER rebind re-root (RewritePointerAssigns
+                  // ``params_oce => v_params``): the re-rooted member reads/writes
+                  // root on a ``fir.convert %declare : (ref<record>) -> ptr<record>``
+                  // reinterpret (the ``box_addr`` retag), not the declare result
+                  // directly.  Follow the convert so its component designates are
+                  // discovered and each accessed field gets a VarInfo -- else the
+                  // access NAME is minted (``traceToDecl`` peels the convert) but no
+                  // DESCRIPTOR is registered, and the SDFG build fails with a
+                  // KeyError on ``<base>_<member>``.
+                  if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(u)) {
+                    mlir::Type inner = cv.getResult().getType();
+                    if (auto r = mlir::dyn_cast<fir::ReferenceType>(inner))
+                      inner = r.getEleTy();
+                    else if (auto p = mlir::dyn_cast<fir::PointerType>(inner))
+                      inner = p.getElementType();
+                    else if (auto h = mlir::dyn_cast<fir::HeapType>(inner))
+                      inner = h.getElementType();
+                    if (mlir::isa<fir::RecordType>(inner)) addScanRoot(cv.getResult());
+                  }
                 }
               }
               for (auto root : scanRoots)

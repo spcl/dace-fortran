@@ -975,8 +975,8 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
       mr = rb.getBox();
       continue;
     }
-    // A WHOLE-ARRAY SECTION actual (``call sub(arr(:,:,:))``): the designate covers every element exactly, so peel it to
-    // its base and keep walking.  Without this the walk stops on the section and the dummy is classified against a
+    // A WHOLE-ARRAY SECTION actual (``call sub(arr(:,:,:))``): the designate covers every element exactly, so peel it
+    // to its base and keep walking.  Without this the walk stops on the section and the dummy is classified against a
     // sibling ALIAS (a ``section_alias`` / another inlined dummy) rather than the root array, so a later
     // ``view_alias`` on it names a descriptor no SDFG has (``CALL hor_adv(..., rhodz_now = rhodz_ast(:,:,:), ...)``).
     // A genuine sub-range / strided / component section fails ``isWholeArraySection`` and falls through to ``break``,

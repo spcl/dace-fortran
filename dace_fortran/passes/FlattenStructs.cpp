@@ -5755,13 +5755,12 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           if (!seq || seq.getShape().size() < outerShape.size()) return;
           for (auto d : seq.getShape().drop_front(outerShape.size())) {
             if (d == fir::SequenceType::getUnknownExtent()) return;
-            fullExtVals.push_back(
-                b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(d)));
+            fullExtVals.push_back(b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(d)));
           }
           res0Ty = fir::BoxType::get(memTy);
         }
-        auto newAlloca = outerDynamic ? makeCompanionAlloca(b, loc, memTy, fullExtVals)
-                                      : b.create<fir::AllocaOp>(loc, memTy);
+        auto newAlloca =
+            outerDynamic ? makeCompanionAlloca(b, loc, memTy, fullExtVals) : b.create<fir::AllocaOp>(loc, memTy);
         std::string suffix;
         std::string joinedKey;
         for (unsigned i = 0; i < leaf.path.size(); ++i) {

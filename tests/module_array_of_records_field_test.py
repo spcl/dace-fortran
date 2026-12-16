@@ -35,9 +35,13 @@ end module
     sdfg.arglist()
 
     out = np.zeros(1)
-    sdfg(i=np.int32(0), g_a=np.array([1.0, 2.0, 4.0]),
-         g_w=np.array([[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]], order="F"),
-         g_inner_z=np.array([100.0, 200.0, 400.0]), out=out)
+    sdfg(
+        i=np.int32(0),
+        g_a=np.array([1.0, 2.0, 4.0]),
+        g_w=np.array([[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]], order="F"),
+        g_inner_z=np.array([100.0, 200.0, 400.0]),
+        out=out,
+    )
     assert out[0] == 242.0
 
 

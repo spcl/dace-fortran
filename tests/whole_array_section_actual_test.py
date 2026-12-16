@@ -20,6 +20,7 @@ import pytest
 
 from tests._util import build_sdfg, have_flang
 
+
 def _no_flang() -> bool:
     return not have_flang()
 
@@ -90,9 +91,7 @@ def test_whole_array_section_and_plain_actual_lower_identically(tmp_path: Path):
 @pytest.mark.skipif(_no_flang(), reason="needs flang")
 def test_whole_array_section_actual_numerical(tmp_path: Path):
     """``sum(x(:, 2:9, :))`` through the section-actual chain matches numpy exactly."""
-    sdfg = build_sdfg(
-        _CHAIN, tmp_path, name="whole_section_num", entry="whole_section_actual_mod::outer"
-    ).build()
+    sdfg = build_sdfg(_CHAIN, tmp_path, name="whole_section_num", entry="whole_section_actual_mod::outer").build()
 
     arr = np.zeros((32, 10, 1), order="F")
     for k in range(1):

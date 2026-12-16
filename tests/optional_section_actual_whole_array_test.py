@@ -4,7 +4,6 @@ import numpy as np
 
 from tests._util import build_sdfg
 
-
 _SRC = """
 MODULE optional_section_mod
 CONTAINS
@@ -77,9 +76,7 @@ END MODULE optional_zero_section_mod
 
 def test_optional_section_actual_whole_array_write(tmp_path):
     """Splice a whole-array zero fill into its rank-4 destination section."""
-    sdfg = build_sdfg(
-        _ZERO_SRC, tmp_path / "sdfg", name="run", entry="optional_zero_section_mod::run"
-    ).build()
+    sdfg = build_sdfg(_ZERO_SRC, tmp_path / "sdfg", name="run", entry="optional_zero_section_mod::run").build()
     original = np.arange(192.0).reshape((4, 3, 4, 4))
     q = np.asfortranarray(original.copy())
     sdfg(q=q, j=np.int32(2), k1=np.int32(2), k2=np.int32(3))

@@ -55,9 +55,7 @@ def test_dot_product_element_of_rank_reducing_actual(tmp_path):
     END SUBROUTINE run
     END MODULE mixed_dot_element_mod
     """
-    sdfg = build_sdfg(
-        src, tmp_path / "sdfg", name="run", entry="mixed_dot_element_mod::run"
-    ).build()
+    sdfg = build_sdfg(src, tmp_path / "sdfg", name="run", entry="mixed_dot_element_mod::run").build()
     x = np.array([1, 2, 3], dtype=np.float32, order="F")
     y = np.array([4, 5, 6], dtype=np.float64, order="F")
     out = np.asfortranarray(np.full((2, 2, 3), -1.0))

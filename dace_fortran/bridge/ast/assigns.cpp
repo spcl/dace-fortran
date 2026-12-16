@@ -1382,8 +1382,7 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
           composed.push_back({pd.scalarIdx, pd.scalarIdx});
         }
       }
-      std::vector<DimEntry> tail(
-          srcReadDims.begin() + std::min(cur, srcReadDims.size()), srcReadDims.end());
+      std::vector<DimEntry> tail(srcReadDims.begin() + std::min(cur, srcReadDims.size()), srcReadDims.end());
       srcReadDims = std::move(composed);
       srcReadDims.insert(srcReadDims.end(), tail.begin(), tail.end());
       pv = pdg.getMemref();
