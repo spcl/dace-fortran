@@ -2835,7 +2835,17 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
               llvm::SmallVector<mlir::Value, 4> scanRoots;
               scanRoots.push_back(designateResult);
               for (auto ad : aliasDeclaresOf(designateResult)) scanRoots.push_back(ad.getResult(0));
+              // Component designates indexed under this declare also provide
+              // alias roots (including whole-record POINTER rebinds).
+              for (auto dg : allDesignates)
+                if (dg.getComponentAttr()) scanRoots.push_back(dg.getMemref());
               for (auto* u : designateResult.getUsers()) {
+                // Fixed-shape array-of-records module-level case: a
+                // non-component designate selects a record element directly
+                // from the declare.  Follow it so the component designates
+                // below are discovered just like the pointer/allocatable path.
+                if (auto edg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(u))
+                  if (!edg.getComponentAttr()) scanRoots.push_back(edg.getResult());
                 // Pointer / allocatable AoR module-level case
                 // (QE's ``tabxx(ia) % box(ir)`` -- ``tabxx`` is
                 // ``type(t), pointer :: tabxx(:)`` at module scope).
