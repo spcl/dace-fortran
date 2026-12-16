@@ -572,12 +572,24 @@ void captureElementDesignateWrite(mlir::Value dest, ASTNode& node) {
         AccessInfo wa;
         wa.array_name = node.target;
         wa.is_write = true;
-        unsigned di = 0;
-        for (auto idx : dg.getIndices()) {
-          auto resolved = resolveIndex(idx);
-          wa.index_vars.push_back(resolved.empty() ? "?" : resolved);
-          wa.index_exprs.push_back(buildDesignateIndexExpr(dg, di, idx, 0));
-          ++di;
+        auto [root, chainDims] = expandDesignateChain(dg);
+        if (!root.empty() && !chainDims.empty()) {
+          // Element scalar results still need the underlying array's full
+          // rank: out(i,j) where out is passed as q(:,:,k) must retain k.
+          node.target = root;
+          wa.array_name = root;
+          for (auto const& dim : chainDims) {
+            wa.index_vars.push_back(dim.var.empty() ? "?" : dim.var);
+            wa.index_exprs.push_back(dim.expr);
+          }
+        } else {
+          unsigned di = 0;
+          for (auto idx : dg.getIndices()) {
+            auto resolved = resolveIndex(idx);
+            wa.index_vars.push_back(resolved.empty() ? "?" : resolved);
+            wa.index_exprs.push_back(buildDesignateIndexExpr(dg, di, idx, 0));
+            ++di;
+          }
         }
         node.accesses.push_back(std::move(wa));
       }

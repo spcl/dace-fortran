@@ -1323,6 +1323,7 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
   AccessInfo ra;
   ra.array_name = srcName;
   ra.is_read = true;
+  std::vector<DimEntry> srcReadDims;
   {
     unsigned tDim = 0;
     for (auto& d : srcDims) {
@@ -1334,14 +1335,63 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
         } else {
           ix = "(" + iter_names[tDim] + " + " + d.lo + " - " + blo + ")";
         }
-        ra.index_vars.push_back(iter_names[tDim]);
-        ra.index_exprs.push_back(std::move(ix));
+        srcReadDims.push_back({iter_names[tDim], std::move(ix)});
         tDim++;
       } else {
-        ra.index_vars.push_back(d.scalarIdx);
-        ra.index_exprs.push_back(d.scalarIdx);
+        srcReadDims.push_back({d.scalarIdx, d.scalarIdx});
       }
     }
+  }
+
+  // An inlined OPTIONAL dummy can fold away entirely when its actual is
+  // present, leaving its whole-array READ bound directly to the actual
+  // section (e.g. z(:,:) = opt_q(:,:) with opt_q bound to q(:,jt,:)).
+  // traceToDecl resolves that read to q, but srcDims only describes the
+  // rank-2 inner section.  Compose every parent section positionally so
+  // the AccessInfo addresses q's full rank and retains scalar dims (jt).
+  {
+    mlir::Value pv = srcDg ? srcDg.getMemref() : mlir::Value{};
+    for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
+      if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
+        pv = peeled;
+        continue;
+      }
+      auto* pdop = pv.getDefiningOp();
+      if (!pdop) break;
+      if (auto pdecl = mlir::dyn_cast<hlfir::DeclareOp>(pdop)) {
+        if (!pdecl.getDummyScope()) {
+          pv = pdecl.getMemref();
+          continue;
+        }
+        break;
+      }
+      auto pdg = mlir::dyn_cast<hlfir::DesignateOp>(pdop);
+      if (!pdg) break;
+      if (pdg.getIsTriplet().empty()) {
+        pv = pdg.getMemref();
+        continue;
+      }
+      std::vector<DesignateDim> pdims;
+      if (!parseDesignateDims(pdg, pdims)) break;
+      std::vector<DimEntry> composed;
+      size_t cur = 0;
+      for (auto& pd : pdims) {
+        if (pd.isTriplet) {
+          composed.push_back(cur < srcReadDims.size() ? srcReadDims[cur++] : DimEntry{"?", "?"});
+        } else {
+          composed.push_back({pd.scalarIdx, pd.scalarIdx});
+        }
+      }
+      std::vector<DimEntry> tail(
+          srcReadDims.begin() + std::min(cur, srcReadDims.size()), srcReadDims.end());
+      srcReadDims = std::move(composed);
+      srcReadDims.insert(srcReadDims.end(), tail.begin(), tail.end());
+      pv = pdg.getMemref();
+    }
+  }
+  for (auto& de : srcReadDims) {
+    ra.index_vars.push_back(de.var);
+    ra.index_exprs.push_back(de.expr);
   }
 
   // ``inner.expr`` is just the bare source name  --  emit_tasklet's regex

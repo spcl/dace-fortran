@@ -488,7 +488,52 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     effective_in_conns = list(in_conns)
     if has_mask and spec.node_cls in ("ArgMin", "ArgMax"):
         effective_in_conns.append("_mask")
-    for conn, src, sub in zip(effective_in_conns, n.call_args, arg_subsets, strict=False):
+    effective_args = list(n.call_args)
+    if spec.node_cls == "Dot":
+        # BLAS Dot requires equal operand dtypes.  Fortran numeric operands
+        # follow the result's usual type promotion instead, so stage the lower
+        # precision operand through a same-shaped converted transient.  The
+        # bridge property returns a fresh list, hence the local effective_args.
+        for arg_i in (0, 1):
+            src = effective_args[arg_i]
+            other = effective_args[1 - arg_i]
+            src_desc = ctx.sdfg.arrays[src]
+            other_desc = ctx.sdfg.arrays[other]
+            if src_desc.dtype == other_desc.dtype or src_desc.dtype == tgt_desc.dtype:
+                continue
+            if other_desc.dtype != tgt_desc.dtype:
+                raise NotImplementedError("DOT_PRODUCT cannot infer a common result dtype")
+            sub = arg_subsets[arg_i]
+            source_memlet = Memlet(f"{src}[{sub}]") if sub else Memlet.from_array(src, src_desc)
+            if not isinstance(source_memlet.subset, dace.subsets.Range):
+                raise NotImplementedError("mixed-kind DOT_PRODUCT requires range-based operands")
+            extents = list(source_memlet.subset.size())
+            converted, _ = ctx.sdfg.add_array(
+                f"{src}_as_{tgt_desc.dtype}", extents, tgt_desc.dtype, transient=True, find_new_name=True
+            )
+            iters = [f"__i{k}" for k in range(len(extents))]
+            ranges = {ivar: f"0:{extent}" for ivar, extent in zip(iters, extents, strict=True)}
+            source_indices = ", ".join(
+                f"({source_memlet.subset[k][0]}) + ({ivar}) * ({source_memlet.subset[k][2]})"
+                for k, ivar in enumerate(iters)
+            )
+            map_entry, map_exit = state.add_map(f"convert_{converted}", ranges)
+            map_entry.add_in_connector("IN_src")
+            map_entry.add_out_connector("OUT_src")
+            map_exit.add_in_connector("IN_dst")
+            map_exit.add_out_connector("OUT_dst")
+            tasklet = state.add_tasklet(f"convert_{converted}", {"_in"}, {"_out"}, "_out = _in")
+            state.add_edge(acc(builder, state, src), None, map_entry, "IN_src", source_memlet)
+            state.add_edge(map_entry, "OUT_src", tasklet, "_in", Memlet(data=src, subset=source_indices))
+            state.add_edge(tasklet, "_out", map_exit, "IN_dst", Memlet(data=converted, subset=", ".join(iters)))
+            state.add_edge(
+                map_exit, "OUT_dst", acc(builder, state, converted), None,
+                Memlet.from_array(converted, ctx.sdfg.arrays[converted]),
+            )
+            effective_args[arg_i] = converted
+            arg_subsets[arg_i] = ""
+
+    for conn, src, sub in zip(effective_in_conns, effective_args, arg_subsets, strict=False):
         if slab := section_alias_slab(builder, ctx, src):
             src, sub = slab
         src_desc = ctx.sdfg.arrays[src]

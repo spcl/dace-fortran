@@ -3793,6 +3793,60 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                 v.role = "section_alias";
                 v.view_dim_map = std::move(dim_map);
               } else {
+                // A non-trivial inner section can hide scalar dims from a
+                // parent, rank-reducing actual section.  Example:
+                // q(:,:,:,j) -> opt_q -> opt_q(:,:,k1:k2) -> init.  The
+                // inner subset is rank 3 but [k1:k2] alone is not a valid
+                // subset of the rank-4 source q: the dropped j must be
+                // spliced back at its original source-dim position.
+                mlir::Value pv = sec.getMemref();
+                for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
+                  if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
+                    pv = peeled;
+                    continue;
+                  }
+                  auto* pdop = pv.getDefiningOp();
+                  if (!pdop) break;
+                  if (auto pdecl = mlir::dyn_cast<hlfir::DeclareOp>(pdop)) {
+                    if (!pdecl.getDummyScope()) {
+                      pv = pdecl.getMemref();
+                      continue;
+                    }
+                    break;
+                  }
+                  auto pdg = mlir::dyn_cast<hlfir::DesignateOp>(pdop);
+                  if (!pdg) break;
+                  auto pTrip = pdg.getIsTriplet();
+                  if (pTrip.empty()) {
+                    pv = pdg.getMemref();
+                    continue;
+                  }
+                  auto pIdx = pdg.getIndices();
+                  auto inner = std::move(subset);
+                  subset.clear();
+                  size_t cur = 0;
+                  unsigned pcursor = 0;
+                  for (bool const triplet : pTrip) {
+                    if (triplet) {
+                      subset.push_back(cur < inner.size() ? inner[cur++] : "0:?");
+                      pcursor += 3;
+                    } else {
+                      std::string const k = pcursor < pIdx.size() ? renderBound(pIdx[pcursor]) : std::string();
+                      if (k.empty()) {
+                        subset.emplace_back("?");
+                      } else if (auto off = sourceOffset(subset.size()); !off.empty()) {
+                        subset.push_back("(" + k + ")-" + off);
+                      } else if (auto c = traceConstInt(pIdx[pcursor])) {
+                        subset.push_back(std::to_string(*c - 1));
+                      } else {
+                        subset.push_back("(" + k + ")-1");
+                      }
+                      ++pcursor;
+                    }
+                  }
+                  subset.insert(subset.end(), inner.begin() + std::min(cur, inner.size()), inner.end());
+                  pv = pdg.getMemref();
+                }
                 v.role = "view_alias";
                 v.view_subset = std::move(subset);
               }
