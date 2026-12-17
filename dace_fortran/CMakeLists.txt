@@ -432,7 +432,9 @@ target_compile_options(hlfir_bridge_passes PRIVATE ${BRIDGE_MLIR_RTTI_FLAGS})
 nanobind_add_module(hlfir_bridge NB_STATIC bridge/bridge.cpp)
 # --as-needed around the monolithic pair: it is what keeps a second LLVM copy out of the process
 # when libMLIR.so already carries every llvm:: symbol (see the DT_NEEDED discussion above).  The
-# group keeps libMLIR.so/libLLVM.so mutually resolvable for the shape where both are needed.
+# group keeps libMLIR.so/libLLVM.so mutually resolvable for the shape where both are needed.  Its
+# scope covers every library inside the group (benign for the static archives there); the intent is
+# only to drop a redundant libLLVM dylib per the DT_NEEDED discussion.
 target_link_libraries(hlfir_bridge PRIVATE
     hlfir_bridge_core
     hlfir_bridge_passes

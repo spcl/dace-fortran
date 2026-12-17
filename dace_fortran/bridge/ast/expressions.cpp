@@ -1340,13 +1340,15 @@ std::string buildExpr(mlir::Value val, int d) {
     auto callee = call.getCallee();
     if (callee) {
       llvm::StringRef const cname = callee->getRootReference().getValue();
-      // Multi-object ALLOCATE/DEALLOCATE forms with a STAT= result remain runtime calls instead of becoming
-      // fir.allocmem/freemem operations. Their allocations are modelled independently by the bridge, so the Fortran
-      // status checks around them must not become opaque call expressions. The model has no allocation-failure path:
-      // it performs the successful (zero-status) control flow, which also keeps the compiler's error-reporting arm
-      // out of the SDFG instead of leaking ``?`` into its condition.
-      if (cname == "_FortranAAllocatableAllocate" || cname == "_FortranAAllocatableDeallocate" ||
-          cname == "_FortranAPointerAllocate" || cname == "_FortranAPointerDeallocate")
+      // ALLOCATE/DEALLOCATE forms with a STAT= result remain runtime calls instead of becoming
+      // fir.allocmem/freemem operations. Besides the basic entry points, flang has AllocateSource/Simple and
+      // DeallocatePolymorphic/NoFinal variants; match each complete family so no variant leaves an opaque status.
+      // Their allocations are modelled independently by the bridge, so the Fortran status checks around them must
+      // not become opaque call expressions. The model has no allocation-failure path: it performs the successful
+      // (zero-status) control flow, which also keeps the compiler's error-reporting arm out of the SDFG instead of
+      // leaking ``?`` into its condition.
+      if (cname.starts_with("_FortranAAllocatableAllocate") || cname.starts_with("_FortranAAllocatableDeallocate") ||
+          cname.starts_with("_FortranAPointerAllocate") || cname.starts_with("_FortranAPointerDeallocate"))
         return "0";
       // QE profiling timers (UtilXlib ``f_tcpu`` / ``f_wall``): external no-body routines returning
       // CPU / wall-clock seconds, called only by the ``start_clock`` / ``stop_clock`` family whose

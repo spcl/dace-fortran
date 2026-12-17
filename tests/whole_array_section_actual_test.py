@@ -1,6 +1,6 @@
 """A whole-array SECTION actual (``call sub(arr(:,:,:))``) is the same argument as ``arr``.
 
-Fortran say the two spellings are identical (13.7.1: an actual argument that is a whole array is the same however
+Fortran says the two spellings are identical (13.7.1: an actual argument that is a whole array is the same however
 it is subscripted with full ranges).  The bridge used to disagree: a callee dummy bound to ``arr`` collapsed onto the
 caller's declare (``asAssumedShapeAlias``), but one bound to ``arr(:,:,:)`` stopped at the ``hlfir.designate``.
 That left the dummy aliasing whatever the designate's base happened to be once ``hlfir-inline-all`` had spliced the

@@ -5577,6 +5577,12 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // companion paths thread runtime outer extents; member extents remain
     // static.  Otherwise fall through to the loud downstream path rather
     // than emit a mistyped companion.
+    // An ``allMembersFlattenable`` guard is deliberately absent here: it
+    // would only gate the nested-leaf path below, and ``collectFlatLeaves``
+    // accepts exactly what it checks (scalars, static seq-of-scalars,
+    // allocatable arrays) while bailing on every dynamic member extent and
+    // non-flattenable member -- so the nested path self-selects the same
+    // records the guard would have admitted, and flat records never reach it.
     bool runtimeSized = alloca.getNumOperands() != 0;
     for (auto d : outerShape)
       if (d == fir::SequenceType::getUnknownExtent()) runtimeSized = true;

@@ -497,19 +497,15 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             if slab := section_alias_slab(builder, ctx, src):
                 effective_args[arg_i], arg_subsets[arg_i] = slab
 
-        # BLAS Dot requires equal operand dtypes.  Fortran numeric operands
-        # follow the result's usual type promotion instead, so stage the lower
-        # precision operand through a same-shaped converted transient.  The
-        # bridge property returns a fresh list, hence the local effective_args.
+        # BLAS Dot requires equal operand dtypes.  Stage every operand whose
+        # dtype differs from the result's, including when both operands share
+        # the same lower precision.  The bridge property returns a fresh list,
+        # hence the local effective_args.
         for arg_i in (0, 1):
             src = effective_args[arg_i]
-            other = effective_args[1 - arg_i]
             src_desc = ctx.sdfg.arrays[src]
-            other_desc = ctx.sdfg.arrays[other]
-            if src_desc.dtype in (other_desc.dtype, tgt_desc.dtype):
+            if src_desc.dtype == tgt_desc.dtype:
                 continue
-            if other_desc.dtype != tgt_desc.dtype:
-                raise NotImplementedError("DOT_PRODUCT cannot infer a common result dtype")
             sub = arg_subsets[arg_i]
             source_memlet = Memlet(f"{src}[{sub}]") if sub else Memlet.from_array(src, src_desc)
             if not isinstance(source_memlet.subset, dace.subsets.Range):

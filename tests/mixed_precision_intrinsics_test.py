@@ -21,6 +21,23 @@ def test_dot_product_mixed_real_kinds(tmp_path):
     np.testing.assert_allclose(out[0], np.dot(x, y), rtol=1e-12, atol=1e-12)
 
 
+def test_dot_product_equal_lower_real_kinds(tmp_path):
+    """Equal lower-precision DOT_PRODUCT operands retain gfortran's intrinsic semantics."""
+    src = """
+    SUBROUTINE run(x, y, out)
+      REAL(4), INTENT(IN) :: x(3), y(3)
+      REAL(8), INTENT(OUT) :: out
+      out = DOT_PRODUCT(x, y)
+    END SUBROUTINE run
+    """
+    sdfg = build_sdfg(src, tmp_path / "sdfg", name="run", entry="run").build()
+    x = np.array([1, 2, 3], dtype=np.float32, order="F")
+    y = np.array([4, 5, 6], dtype=np.float32, order="F")
+    out = np.zeros(1, dtype=np.float64)
+    sdfg(x=x, y=y, out=out)
+    np.testing.assert_allclose(out[0], np.dot(x, y), rtol=1e-12, atol=1e-12)
+
+
 def test_dot_product_element_of_rank_reducing_actual(tmp_path):
     """Scalar libcall destination retains the caller's fixed section index."""
     src = """

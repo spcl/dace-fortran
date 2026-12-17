@@ -3853,8 +3853,25 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                   subset.insert(subset.end(), inner.begin() + std::min(cur, inner.size()), inner.end());
                   pv = pdg.getMemref();
                 }
-                v.role = "view_alias";
-                v.view_subset = std::move(subset);
+                // The ``allOk`` gate above runs BEFORE this splice, so re-apply its
+                // check to the composed subset: a parent triplet with no remaining
+                // inner dim synthesises ``0:?``, which is fine as the bail
+                // sentinel but must never reach ``descriptors.py``'s subset
+                // parser.  An unresolved splice therefore gets exactly the
+                // pre-splice bail contract (dummy stays a program arg, or a
+                // component-owned transient) instead of a mistyped view.
+                bool composedOk = !subset.empty();
+                for (auto const& s : subset)
+                  if (s.find('?') != std::string::npos) {
+                    composedOk = false;
+                    break;
+                  }
+                if (composedOk) {
+                  v.role = "view_alias";
+                  v.view_subset = std::move(subset);
+                } else if (baseIsComponent) {
+                  v.unbindable_section = true;
+                }
               }
             }
           }
