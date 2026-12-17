@@ -19,8 +19,8 @@ whose CI is green).
 - Wire `inline_external` arguments in call order instead of name order.
 
 ### Packaging and cleanup
-- Require Python `>=3.12`, declare runtime imports explicitly in `pyproject.toml`, and update typing to Python 3.12
-  PEP 695 style.
+- Require Python `>=3.12`, add `sympy` to the `testing` dependency group, drop the undeclared `ordered_set` import,
+  and update typing to Python 3.12 PEP 695 style.
 - Remove the duplicate compile-line matcher and unused `loop_lower` symbol mirror.
 
 ## 2.0.0a7 (2026-12-13)
