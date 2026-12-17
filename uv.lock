@@ -215,12 +215,13 @@ toml = [
 [[package]]
 name = "dace"
 version = "2.0.0b2"
-source = { git = "https://github.com/spcl/dace.git?rev=933a4f357c8337180596dd3bd6e6e106ebb91af7#933a4f357c8337180596dd3bd6e6e106ebb91af7" }
+source = { git = "https://github.com/spcl/dace.git?branch=main#ca302d667437d15e3b507bcf74b22161c2a14861" }
 dependencies = [
     { name = "astunparse" },
     { name = "click" },
     { name = "cmake" },
     { name = "dill" },
+    { name = "fparser" },
     { name = "ml-dtypes" },
     { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -292,7 +293,7 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace", git = "https://github.com/spcl/dace.git?rev=933a4f357c8337180596dd3bd6e6e106ebb91af7" },
+    { name = "dace", git = "https://github.com/spcl/dace.git?branch=main" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },

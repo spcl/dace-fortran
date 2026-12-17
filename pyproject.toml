@@ -76,10 +76,10 @@ default-groups = ["dev"]
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
 config-settings = { editable_mode = "compat" }
 
-# Temporary CI/checkout pin to the approved FaCe commit until it merges to dace main and 2.0.0b3 hits PyPI.
-# Sources are never published.
+# Pin dace main: it receives the FaCe merge before 2.0.0b3 hits PyPI. Re-run ``uv lock`` after the merge lands.
+# Never pin the FaCe PR head. Sources are never published.
 [tool.uv.sources]
-dace = { git = "https://github.com/spcl/dace.git", rev = "933a4f357c8337180596dd3bd6e6e106ebb91af7" }
+dace = { git = "https://github.com/spcl/dace.git", branch = "main" }
 
 [project.urls]
 Homepage = "https://github.com/spcl/dace-fortran"
