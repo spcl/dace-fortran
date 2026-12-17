@@ -35,7 +35,7 @@ from dace.libraries.comm.nodes.recv import ExpandRecvMPI, Recv
 from dace.libraries.comm.nodes.reduce import ExpandReduceMPI, Reduce
 from dace.libraries.comm.nodes.send import ExpandSendMPI, Send
 from dace.libraries.comm.nodes.wait import Wait, Waitall
-from dace.sdfg.nodes import CodeBlock, Tasklet
+from dace.sdfg.nodes import CodeBlock, LibraryNode, Tasklet
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation.transformation import ExpandTransformation
@@ -139,12 +139,13 @@ class ExpandFortranSendMPI(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: FortranSend,
+        node: LibraryNode,
         parent_state: SDFGState,
         parent_sdfg: SDFG,
         n: Any = None,
         **kwargs: Any,
     ) -> Tasklet:
+        assert isinstance(node, FortranSend)
         if "_count" not in node.in_connectors:
             return _with_return_code(
                 ExpandSendMPI.expansion, "MPI_Send", node, parent_state, parent_sdfg, n=n, **kwargs
@@ -269,12 +270,13 @@ class ExpandFortranAlltoallMPI(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: FortranAlltoall,
+        node: LibraryNode,
         parent_state: SDFGState,
         parent_sdfg: SDFG,
         n: Any = None,
         **kwargs: Any,
     ) -> Any:
+        assert isinstance(node, FortranAlltoall)
         node.validate_nonblocking(parent_sdfg, parent_state)
         _reject_noncontiguous_buffers(node, parent_sdfg, parent_state)
         (inbuffer, _), (outbuffer, _) = node.validate(parent_sdfg, parent_state)
@@ -308,12 +310,13 @@ class ExpandFortranGatherMPI(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: FortranGather,
+        node: LibraryNode,
         parent_state: SDFGState,
         parent_sdfg: SDFG,
         n: Any = None,
         **kwargs: Any,
     ) -> Any:
+        assert isinstance(node, FortranGather)
         _reject_noncontiguous_buffers(node, parent_sdfg, parent_state)
         (inbuffer, _), (outbuffer, _), _ = node.validate(parent_sdfg, parent_state)
         assert inbuffer is not None and outbuffer is not None
@@ -370,12 +373,13 @@ class ExpandFortranRecvMPI(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: FortranRecv,
+        node: LibraryNode,
         parent_state: SDFGState,
         parent_sdfg: SDFG,
         n: Any = None,
         **kwargs: Any,
     ) -> Any:
+        assert isinstance(node, FortranRecv)
         buffer_info = node.validate(parent_sdfg, parent_state)[0]
         buffer, count_str, ddt = buffer_info[0], buffer_info[1], buffer_info[3]
         assert buffer is not None
@@ -418,12 +422,13 @@ class ExpandFortranWaitMPI(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: FortranWait,
+        node: LibraryNode,
         parent_state: SDFGState,
         parent_sdfg: SDFG,
         n: Any = None,
         **kwargs: Any,
     ) -> Any:
+        assert isinstance(node, FortranWait)
         node.validate(parent_sdfg, parent_state)
         code = f"""
             MPI_Status _s;
@@ -449,12 +454,13 @@ class ExpandFortranWaitallMPI(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: FortranWaitall,
+        node: LibraryNode,
         parent_state: SDFGState,
         parent_sdfg: SDFG,
         n: Any = None,
         **kwargs: Any,
     ) -> Any:
+        assert isinstance(node, FortranWaitall)
         node.validate(parent_sdfg, parent_state)
         count = "_count"
         code = f"""
