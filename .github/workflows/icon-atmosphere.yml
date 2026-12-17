@@ -82,5 +82,15 @@ jobs:
         path: |
           ${{ runner.temp }}/solve_nh_atmosphere_e2e/*/icon_run.*.log
           ${{ runner.temp }}/solve_nh_atmosphere_e2e/solve_nh_dace_libs/**/*.f90
-          ${{ runner.temp }}/solve_nh_atmosphere_e2e/solve_nh_dace_libs/**/perf/*.json
         if-no-files-found: ignore
+
+    - name: Upload perf reports
+      if: ${{ inputs.transform != '' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: icon-atmosphere-solve-nh-perf-${{ github.run_id }}
+        path: |
+          ${{ runner.temp }}/solve_nh_atmosphere_e2e/solve_nh_dace_libs/**/perf/*.json
+        # An instrumented dispatch MUST produce a report: the logs/.f90 globs above always match, so a missing
+        # report would otherwise go green with zero diagnostics.
+        if-no-files-found: error

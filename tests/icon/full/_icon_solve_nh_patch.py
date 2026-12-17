@@ -220,6 +220,7 @@ def write_patched_solve_nh(pristine_path: Path, patched_path: Path, dace_only: b
 SOLVE_NH_FINALIZE_NAME = f"{SOLVE_NH_WRAPPER_NAME}_finalize"
 _FINALIZE_CALL = f"    CALL {SOLVE_NH_FINALIZE_NAME}()"
 _ATMO_HEADER_RE = re.compile(r"^\s*SUBROUTINE\s+atmo_nonhydrostatic\s*\(\s*\)", re.IGNORECASE)
+_ATMO_END_RE = re.compile(r"^\s*END\s+SUBROUTINE\s+atmo_nonhydrostatic\b", re.IGNORECASE)
 _AFTER_STEPPING_RE = re.compile(r"^\s*CALL\s+deleteRestartDescriptor\s*\(\s*restartDescriptor\s*\)", re.IGNORECASE)
 
 
@@ -227,15 +228,18 @@ def with_dace_finalize(pristine_source: str) -> str:
     """mo_atmo_nonhydrostatic.f90 with ``solve_nh_dace_icon_finalize`` called once the time loop is over (before the
     restart descriptor and the model state are destroyed, long before MPI is finalised).
 
-    Raises ValueError if ``atmo_nonhydrostatic`` or the end of its time stepping isn't found exactly once.
+    Raises ValueError if ``atmo_nonhydrostatic`` or the end of its time stepping isn't found exactly once inside it.
     """
     lines = pristine_source.splitlines()
     headers = [i for i, ln in enumerate(lines) if _ATMO_HEADER_RE.match(ln)]
+    closes = [i for i, ln in enumerate(lines) if _ATMO_END_RE.match(ln)]
     ends = [i for i, ln in enumerate(lines) if _AFTER_STEPPING_RE.match(ln)]
-    if len(headers) != 1 or len(ends) != 1 or ends[0] < headers[0]:
+    # The anchor must be inside atmo_nonhydrostatic; a cleanup call in a later subroutine of the module would
+    # otherwise place the finalize before any solve_nh step and silently lose the report (c_associated guard).
+    if len(headers) != 1 or len(ends) != 1 or not (headers[0] < ends[0] and any(ends[0] < i for i in closes)):
         raise ValueError(
-            f"with_dace_finalize: expected one atmo_nonhydrostatic header and one deleteRestartDescriptor call after "
-            f"it, found {len(headers)} and {len(ends)}"
+            f"with_dace_finalize: expected one atmo_nonhydrostatic header and one deleteRestartDescriptor call "
+            f"inside it, found {len(headers)} and {len(ends)}"
         )
     out = [*lines[: ends[0]], _FINALIZE_CALL, *lines[ends[0] :]]
     return "\n".join(out) + "\n"
