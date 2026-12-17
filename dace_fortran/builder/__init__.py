@@ -90,6 +90,10 @@ from dace_fortran.builder.emit_library import (
     emit_unsupported_libcall,
 )
 from dace_fortran.builder.emit_tasklet import emit_scalar_assign
+from dace_fortran.builder.logical_shift_helpers import (
+    attach_logical_shift_helpers,
+    dace_defines_logical_shift_helpers,
+)
 from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES
 from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.records import NodeLike, VarLike, global_is_baked_constant
@@ -1159,6 +1163,12 @@ class SDFGBuilder:
 
         place_loop_local_arrays_on_stack(sdfg)
         reject_loop_iterator_assignments(sdfg)
+        # ISHFT's logical shifts call helpers that dace main only gains with the
+        # FaCe merge (spcl/dace#2448). When the lowering emitted such a call and
+        # the installed DaCe does not define them, supply byte-identical copies
+        # as SDFG global code so codegen emits them in every relevant .cpp.
+        if self.module.uses_logical_shift_helpers() and not dace_defines_logical_shift_helpers():
+            attach_logical_shift_helpers(sdfg)
         # Validate the SDFG exactly as returned -- after every mutation
         # (post-gen passes, frozen-signature snapshot, auto-dim retype) --
         # so a caller never receives an unvalidated graph.

@@ -3471,9 +3471,12 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
 
 // Entry point.
 
+bool usesLogicalShiftHelpers() { return kEmittedLogicalShiftCall; }
+
 std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_symbol) {
   // Fresh synthetic-name counters/maps per module so two consecutive extractAST calls don't interleave __sc_5/__al_2
   // across unrelated SDFGs.
+  kEmittedLogicalShiftCall = false;
   kScfValueCounter = 0;
   kScfValueMap.clear();
   kUnrenderableOps.clear();

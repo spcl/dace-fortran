@@ -40,6 +40,11 @@ namespace hlfir_bridge {
 // Thread-local state
 // ============================================================================
 
+/// Set by buildExpr when it emits a ``logical_left_shift`` / ``logical_right_shift`` call (Fortran ISHFT). Read back
+/// through usesLogicalShiftHelpers() so the Python builder knows the SDFG needs those definitions when the installed
+/// DaCe does not ship them. Reset per SDFG build by extractAST setup.
+inline thread_local bool kEmittedLogicalShiftCall = false;
+
 /// Synthetic-scalar registry for scf.if results (name __sc_<N>); reset between SDFG builds by buildAST setup.
 inline thread_local int kScfValueCounter = 0;
 inline thread_local llvm::DenseMap<mlir::Value, std::string> kScfValueMap;

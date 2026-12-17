@@ -184,6 +184,10 @@ class HLFIRModule {
     return extractAST(*module_, entry_symbol_);
   }
 
+  /// True when the last get_ast() lowering emitted an ISHFT logical-shift helper call; the Python builder uses it to
+  /// decide whether to attach the helper definitions when the installed DaCe lacks them.
+  bool uses_logical_shift_helpers() { return usesLogicalShiftHelpers(); }
+
   /// Lists every top-level func.func symbol name; used by the multi-file driver to confirm the entry survived inlining
   /// + symbol-dce.
   std::vector<std::string> list_functions() {
@@ -609,6 +613,9 @@ NB_MODULE(hlfir_bridge, m) {
            "Array-element values promoted to symbols -> list[ValueSymbol] "
            "(call after get_variables)")
       .def("get_ast", &HLFIRModule::get_ast, "Recursive AST of the subroutine body -> list[ASTNode]")
+      .def("uses_logical_shift_helpers", &HLFIRModule::uses_logical_shift_helpers,
+           "Whether the last get_ast() lowering emitted an ISHFT logical-shift helper call "
+           "(call after get_ast)")
       .def("list_functions", &HLFIRModule::list_functions, "Names of every top-level func.func still in the module")
       .def("set_entry_symbol", &HLFIRModule::set_entry_symbol,
            "Mark the named function public and everything else private so "
