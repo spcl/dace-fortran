@@ -316,6 +316,12 @@ def main() -> int:
         help="Lower the run's own ICON mo_solve_nonhydro.f90 (default: the pre-merged single-TU checkpoint).",
     )
     ap.add_argument(
+        "--transform",
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="Passed to build_icon_solve_nh_libs: FUNCTION(sdfg) from MODULE changes the lifted SDFG.",
+    )
+    ap.add_argument(
         "--skip-stock", action="store_true", help="Skip the stock reference run (use existing stock binary)."
     )
     ap.add_argument(
@@ -386,7 +392,8 @@ def main() -> int:
                     str(dace_libs_dir),
                 ]
                 + (["--release"] if args.release else [])
-                + (["--real-source"] if args.real_source else []),
+                + (["--real-source"] if args.real_source else [])
+                + (["--transform", args.transform] if args.transform else []),
                 cwd=_DACE_FORTRAN,
             )
         else:
