@@ -26,11 +26,17 @@ from dace import SDFG
 #: never looks up), while these string keys do.
 _GLOBAL_CODE_LOCATIONS = ("frame", "cuda", "mpi")
 
-#: Verbatim copy of the definitions spcl/dace#2448 adds to
-#: ``dace/runtime/include/dace/math.h`` (FaCe commit 933a4f357c). ``static``
-#: gives internal linkage in every generated ``.cpp``; the feature gate
-#: guarantees dace's math.h does not also define them when we emit these.
+#: Copies of the definitions spcl/dace#2448 adds to
+#: ``dace/runtime/include/dace/math.h`` (FaCe commit 933a4f357c), under an
+#: include guard because ``generate_fileheader`` writes EVERY nested SDFG's
+#: global code into the same generated file: composition (ConfigPropagation,
+#: inline_external) otherwise emits these templates repeatedly and g++ reports
+#: a redefinition. ``static`` gives internal linkage in every generated
+#: ``.cpp``; the feature gate guarantees dace's math.h does not also define
+#: them when we emit these.
 _LOGICAL_SHIFT_HELPERS = """
+#ifndef DACE_FORTRAN_LOGICAL_SHIFT_HELPERS_DEFINED
+#define DACE_FORTRAN_LOGICAL_SHIFT_HELPERS_DEFINED
 // Fortran ISHFT: shifts on the unsigned bit pattern, so the right shift zero-fills (C++ >> sign-extends).
 template<typename T, typename TShift>
 static DACE_CONSTEXPR DACE_HDFI T logical_left_shift(const T& x, const TShift& n) {
@@ -40,6 +46,7 @@ template<typename T, typename TShift>
 static DACE_CONSTEXPR DACE_HDFI T logical_right_shift(const T& x, const TShift& n) {
     return (T)(((typename std::make_unsigned<T>::type)x) >> n);
 }
+#endif  // DACE_FORTRAN_LOGICAL_SHIFT_HELPERS_DEFINED
 """
 
 #: Marker for the idempotence check in :func:`attach_logical_shift_helpers`.
