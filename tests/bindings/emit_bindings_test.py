@@ -8,13 +8,16 @@ from pathlib import Path
 import pytest
 
 from dace_fortran.bindings import (
+    DerivedType,
     FlattenEntry,
     FlattenPlan,
     FlattenRecipe,
     FrozenArg,
     FrozenSignature,
+    Member,
     OriginalArg,
     OriginalInterface,
+    emit_bind_c_shim,
     emit_bindings,
 )
 from dace_fortran.bindings.frozen_signature import FrozenArgKind
@@ -285,6 +288,53 @@ def test_two_real_array_struct_module_boilerplate(tmp_path: Path):
     assert "use mo_fields, only: t_fields" in src
     assert "bind(c, name='__program_kernel')" in src
     assert "subroutine kernel_dace_finalize()" in src
+
+
+def _finalize_body(src: str) -> str:
+    return src.split("subroutine kernel_dace_finalize()", 1)[1].split("end subroutine kernel_dace_finalize", 1)[0]
+
+
+def test_generated_finalize_guards_a_one_shot_exit(tmp_path: Path):
+    """One finalize exits the shared handle exactly once; a second sees a null handle.  No refcount
+    may gate the exit, and the entry wrapper must allocate on the same handle's association."""
+    src = _two_real_array_struct(tmp_path)
+    body = _finalize_body(src)
+    guard = "if (c_associated(dace_handle)) then"
+    exit_call = "err = dace_exit_kernel(dace_handle)"
+    assert guard in body
+    assert body.count(exit_call) == 1
+    assert body.index(guard) < body.index(exit_call) < body.index("dace_handle = c_null_ptr")
+    assert "init_count" not in src, "refcounting would keep the first finalize from exiting"
+    assert "if (.not. c_associated(dace_handle)) then" in src
+    assert "dace_handle = dace_init_kernel(" in src
+
+
+def test_shim_finalizes_each_callback_through_the_guarded_binding(tmp_path: Path):
+    """The bind(c) shim finalizes on every callback: one call after ``kernel_dace``.  The binding it
+    imports has the same guard, so a callback after an explicit finalize cannot exit the handle twice."""
+    _, iface, _ = _two_real_array_parts()
+    shim_iface = OriginalInterface(
+        entry=iface.entry,
+        args=iface.args,
+        used_modules=iface.used_modules,
+        struct_types={
+            "t_fields": DerivedType(
+                name="t_fields",
+                module="mo_fields",
+                members=(
+                    Member(name="a", fortran_type="real(c_double)", rank=2, shape=("n", "m")),
+                    Member(name="b", fortran_type="real(c_double)", rank=2, shape=("n", "m")),
+                ),
+            )
+        },
+    )
+    shim = emit_bind_c_shim(shim_iface, str(tmp_path / "kernel_c.f90")).read_text()
+    assert "use kernel_dace_bindings, only: kernel_dace, kernel_dace_finalize" in shim
+    assert shim.count("call kernel_dace_finalize()") == 1
+    assert shim.index("call kernel_dace(fld, n, m)") < shim.index("call kernel_dace_finalize()")
+    src = _two_real_array_struct(tmp_path)
+    assert "if (c_associated(dace_handle)) then" in _finalize_body(src)
+    assert "init_count" not in src
 
 
 # --------------------------------------------------------------------------
