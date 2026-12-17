@@ -32,6 +32,7 @@
 
 #include <optional>
 
+#include "bridge/trace_utils.h"  // isAllocationRuntimeCall
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
@@ -119,6 +120,12 @@ struct LowerAllocateSourcePass
   void runOnOperation() override {
     llvm::SmallVector<fir::CallOp, 8> sources;
     getOperation().walk([&](fir::CallOp call) {
+      // Deliberately NARROWER than ``isAllocationRuntimeCall``: this pass models only the
+      // ``ALLOCATE(x, SOURCE=y)`` entry point (allocmem + assign).  Other family members (plain Allocate, the
+      // Deallocate variants) are handled inline by flang or by the bridge's own allocation model, so widening here
+      // would silently re-route them.  The family predicate is the outer gate so a renamed family member still gets
+      // a chance to be classified instead of dropping out of every pass's sight.
+      if (!isAllocationRuntimeCall(calleeName(call))) return;
       if (calleeName(call) == "_FortranAAllocatableAllocateSource") sources.push_back(call);
     });
     // Over the calls: each one this pass can model is rewritten, the rest stay for the bridge to refuse if reached

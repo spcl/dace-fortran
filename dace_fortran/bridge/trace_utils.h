@@ -7,6 +7,7 @@
 #pragma once
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 
 #include <cstdint>
 #include <functional>
@@ -108,6 +109,18 @@ void setShortNameCollisions(const std::set<std::string>& collisions);
 /// Extract the F-segment (procedure scope between last F and last E) of a mangled name; "" if absent (module globals,
 /// type-info metadata).
 std::string getFScope(const std::string& uniq);
+
+/// True iff ``name`` is one of the Fortran runtime's ALLOCATE / DEALLOCATE entry points for an allocatable or a
+/// pointer (``_FortranAAllocatableAllocate``, ``...DeallocatePolymorphic``, ``_FortranAPointerAllocate``, ...).
+///
+/// Matched by FAMILY PREFIX, not by exact symbol: flang's runtime carries several variants per family
+/// (``AllocateSource`` / ``AllocateSimple`` / ``DeallocatePolymorphic`` / ``DeallocateNoFinal``) and a new one must not
+/// silently stop being recognised as an allocation call.  Shared by the passes that rewrite these calls and by the
+/// bridge's status-result folding, so a runtime rename is a one-line edit here instead of four synchronised lists.
+///
+/// A caller that deliberately wants a NARROWER set (``LowerAllocateSource`` only rewrites ``AllocateSource``) still
+/// matches its exact name and uses this predicate as the outer family test.
+bool isAllocationRuntimeCall(llvm::StringRef name);
 
 /// Trace an SSA value back to its hlfir.declare/fir.declare, peeling fir.convert/fir.load/arith.select; returns the
 /// Fortran name or "" if the chain breaks. Consults the thread-local alloc-alias map (allocAliasFor/setAllocAlias) so

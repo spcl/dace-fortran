@@ -3805,7 +3805,19 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                 // inner subset is rank 3 but [k1:k2] alone is not a valid
                 // subset of the rank-4 source q: the dropped j must be
                 // spliced back at its original source-dim position.
+                //
+                // The offset terms are composed IN PARALLEL with ``subset``.
+                // ``srcOffsets`` holds one entry per INNER section dim, so once a
+                // parent dim is spliced in, ``subset.size()`` no longer indexes it
+                // and a spliced parent scalar on a source with non-default lower
+                // bounds would pick the wrong ``offset_<src>_d<i>`` -- or none at
+                // all.  A kept parent triplet therefore takes the inner dim's
+                // offset, and a spliced parent scalar takes the offset of ITS
+                // source dim on the parent designate (``sourceOffsetTerms`` names
+                // it against the same root declare the inner offsets use).
                 mlir::Value pv = sec.getMemref();
+                std::vector<std::string> offsets = srcOffsets;
+                if (offsets.size() < subset.size()) offsets.resize(subset.size());
                 for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
                   if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
                     pv = peeled;
@@ -3828,29 +3840,40 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                     continue;
                   }
                   auto pIdx = pdg.getIndices();
-                  auto inner = std::move(subset);
+                  auto const pOffsets = sourceOffsetTerms(pdg, value_symbols, pTrip.size(), aosElemIdx.size());
+                  auto const inner = std::move(subset);
+                  auto const innerOffsets = std::move(offsets);
                   subset.clear();
+                  offsets.clear();
                   size_t cur = 0;
                   unsigned pcursor = 0;
+                  unsigned pdim = 0;
                   for (bool const triplet : pTrip) {
                     if (triplet) {
-                      subset.push_back(cur < inner.size() ? inner[cur++] : "0:?");
+                      subset.push_back(cur < inner.size() ? inner[cur] : "0:?");
+                      offsets.push_back(cur < innerOffsets.size() ? innerOffsets[cur] : std::string());
+                      ++cur;
                       pcursor += 3;
                     } else {
                       std::string const k = pcursor < pIdx.size() ? renderBound(pIdx[pcursor]) : std::string();
+                      std::string const off = pdim < pOffsets.size() ? pOffsets[pdim] : std::string();
                       if (k.empty()) {
                         subset.emplace_back("?");
-                      } else if (auto off = sourceOffset(subset.size()); !off.empty()) {
+                      } else if (!off.empty()) {
                         subset.push_back("(" + k + ")-" + off);
                       } else if (auto c = traceConstInt(pIdx[pcursor])) {
                         subset.push_back(std::to_string(*c - 1));
                       } else {
                         subset.push_back("(" + k + ")-1");
                       }
+                      offsets.push_back(off);
                       ++pcursor;
                     }
+                    ++pdim;
                   }
-                  subset.insert(subset.end(), inner.begin() + std::min(cur, inner.size()), inner.end());
+                  size_t const keep = std::min(cur, inner.size());
+                  subset.insert(subset.end(), inner.begin() + keep, inner.end());
+                  for (size_t i = keep; i < innerOffsets.size(); ++i) offsets.push_back(innerOffsets[i]);
                   pv = pdg.getMemref();
                 }
                 // The ``allOk`` gate above runs BEFORE this splice, so re-apply its
@@ -3866,6 +3889,23 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                     composedOk = false;
                     break;
                   }
+                // Rank invariant: every consumer indexes ``view_subset``
+                // POSITIONALLY against the source's dims (descriptors.py's
+                // stride derivation, access.py's linking memlet), so a subset
+                // that is one entry short silently shifts every offset while
+                // still parsing.  The source rank is the root declare's array
+                // rank -- reliable exactly when the section reaches its storage
+                // through plain (sub)array designates.  A component / AoS hop
+                // prepends record dims whose count the root declare's rank does
+                // not describe, so those keep the composition-only guard rather
+                // than a guess that could reject valid splices.
+                if (composedOk && aosElemIdx.empty() && !baseIsComponent) {
+                  int expected = -1;
+                  if (hlfir::DeclareOp root = rootDeclareOf(sec.getMemref()))
+                    if (auto seq = mlir::dyn_cast<fir::SequenceType>(peelTypeLayers(root.getResult(0).getType())))
+                      expected = static_cast<int>(seq.getDimension());
+                  if (expected > 0 && static_cast<int>(subset.size()) != expected) composedOk = false;
+                }
                 if (composedOk) {
                   v.role = "view_alias";
                   v.view_subset = std::move(subset);

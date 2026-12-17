@@ -89,6 +89,16 @@ std::string getFScope(const std::string& uniq) {
   return uniq.substr(fP + 1, eP - fP - 1);
 }
 
+bool isAllocationRuntimeCall(llvm::StringRef name) {
+  // Four families, matched by prefix so every variant flang emits for each one is covered:
+  //   _FortranAAllocatableAllocate{,Source,Simple}
+  //   _FortranAAllocatableDeallocate{,Polymorphic,NoFinal,...}
+  //   _FortranAPointerAllocate{,Source,...}
+  //   _FortranAPointerDeallocate{,Polymorphic,...}
+  return name.starts_with("_FortranAAllocatableAllocate") || name.starts_with("_FortranAAllocatableDeallocate") ||
+         name.starts_with("_FortranAPointerAllocate") || name.starts_with("_FortranAPointerDeallocate");
+}
+
 std::string extractName(const std::string& m) {
   if (auto root = kAliasRoot.find(m); root != kAliasRoot.end()) return extractName(root->second);
   auto it = kManglingOverride.find(m);
@@ -824,9 +834,13 @@ static mlir::Type stripStockTypeWrappers(mlir::Type t) {
   return t;
 }
 
-// True iff the value is a ``box`` (assumed-shape / allocatable / pointer) once POINTER/REFERENCE layers are peeled --
+// True iff the value is a ``box`` (assumed-shape / allocatable / pointer) once ``fir.ref`` layers are peeled --
 // deliberately stopping AT the box, unlike ``stripStockTypeWrappers`` which looks through it.  This is the branch
 // selector for ``isWholeArraySection``: a boxed base has no compile-time extents to compare by type.
+//
+// Only ``fir::ReferenceType`` is peeled.  ``fir.ptr<box<...>>`` / ``fir.heap<box<...>>`` bases are NOT recognised as
+// boxed here: those take the static branch below and fail its type-identity test, which keeps the predicate
+// conservative (a whole-array section over such a base simply does not peel) rather than risk a wrong peel.
 static bool isBoxedValue(mlir::Value v) {
   mlir::Type t = v.getType();
   for (int i = 0; i < limits::kTypeWrapperPeelDepth; ++i) {
@@ -894,21 +908,37 @@ static bool isWholeArraySection(hlfir::DesignateOp sec) {
     if (v == memref) return true;
     return v && memref && v.getDefiningOp() && v.getDefiningOp() == memref.getDefiningOp();
   };
+  // A ``box_dims`` result for dim ``d``: the rank check above proved the section covers every dim, so a bound that
+  // reads ANOTHER dim's metadata is a section, not a whole-array selection.  ``getDim()`` is compared through
+  // ``traceConstInt`` (the dim operand is a commoned constant, not necessarily the same SSA value) rather than by
+  // op identity.
+  auto boxDimsAt = [&](mlir::Value v, unsigned resultNo, size_t d) -> fir::BoxDimsOp {
+    auto bd = mlir::dyn_cast_or_null<fir::BoxDimsOp>(v.getDefiningOp());
+    if (!bd || v != bd.getResult(resultNo) || !sameStorage(bd.getVal())) return {};
+    auto const dimC = traceConstInt(bd.getDim());
+    if (!dimC || *dimC != static_cast<int64_t>(d)) return {};
+    return bd;
+  };
   for (size_t d = 0; d < trips.size(); ++d) {
     mlir::Value const lo = idx[d * 3];
     mlir::Value const hi = idx[d * 3 + 1];
     auto stC = traceConstInt(idx[d * 3 + 2]);
     if (!stC || *stC != 1) return false;
-    // hi must be this box's EXTENT for the dim.
-    auto bd = mlir::dyn_cast_or_null<fir::BoxDimsOp>(hi.getDefiningOp());
-    if (!bd || hi != bd.getResult(1) || !sameStorage(bd.getVal())) return false;
-    // lo must fold to the default 1, or be this same box's LOWER BOUND for the same dim (non-default-lb allocatable).
+    // hi must be THIS dim's EXTENT of this box.
+    if (!boxDimsAt(hi, /*resultNo=*/1, d)) return false;
+    // lo must fold to the default 1, or be this same dim's LOWER BOUND (non-default-lb allocatable).
+    //
+    // Limitation: real flang output reaches the ``lbound`` form only through the closed form ``hi = lbound + extent
+    // - 1`` (an ``arith.addi``), which the extent test above rejects for a non-unit lower bound.  So a whole-array
+    // section over an allocatable with a non-default lower bound does NOT peel today -- it falls through to its
+    // section/view-alias treatment, which is correct, just not collapsed.  The ``lbound`` arm is kept because it
+    // needs no closed-form matcher and starts accepting those sections the day a fold hands flang the ``lbound``
+    // value directly.
     if (auto loC = traceConstInt(lo)) {
       if (*loC != 1) return false;
       continue;
     }
-    auto lbd = mlir::dyn_cast_or_null<fir::BoxDimsOp>(lo.getDefiningOp());
-    if (!lbd || lo != lbd.getResult(0) || !sameStorage(lbd.getVal()) || lbd.getDim() != bd.getDim()) return false;
+    if (!boxDimsAt(lo, /*resultNo=*/0, d)) return false;
   }
   return true;
 }
@@ -981,8 +1011,13 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
     // ``view_alias`` on it names a descriptor no SDFG has (``CALL hor_adv(..., rhodz_now = rhodz_ast(:,:,:), ...)``).
     // A genuine sub-range / strided / component section fails ``isWholeArraySection`` and falls through to ``break``,
     // keeping its own section/view-alias treatment.
+    //
+    // Gated on the INLINED DUMMY: the hop exists only for the argument-binding chain (a callee dummy whose actual is a
+    // spelled-out whole-array section).  A local declare never binds an actual, so its memref is storage (alloca /
+    // allocmem / block arg) and the walk ends on the FIRST declare anyway; the gate makes that structural argument
+    // explicit, so peeling a whole-array designate can never broaden the predicate beyond a bound dummy.
     if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
-      if (isWholeArraySection(dg)) {
+      if (decl.getDummyScope() && isWholeArraySection(dg)) {
         mr = dg.getMemref();
         continue;
       }

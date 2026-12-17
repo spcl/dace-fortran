@@ -165,6 +165,12 @@ std::string buildDesignateIndexExpr(hlfir::DesignateOp dg, unsigned dim, mlir::V
 struct DimEntry {
   std::string var;   // identifier for AccessInfo::index_vars
   std::string expr;  // 1-based expression for AccessInfo::index_exprs
+  // True when this entry is a SLICED dim carrying a loop iterator, false when the dim is addressed at a
+  // fixed index.  Callers that compose a rank-reduced section onto its full-rank parent need the
+  // distinction: a parent triplet slot must be filled by a sliced dim, and a fixed-index entry spliced
+  // there would silently drop that dim's loop.  Defaults to false, so the ``{var, expr}`` aggregate
+  // initialisers elsewhere stay valid.
+  bool sliced = false;
 };
 
 /// Walk an innermost hlfir.designate's parent chain (declare aliases, fir.convert reshapes, section parents) into a
