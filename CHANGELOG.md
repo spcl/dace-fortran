@@ -7,6 +7,22 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## 2.0.0a8 (2026-12-16)
+
+### Fortran lowering and builder
+- Kill reaching allocation sites on bare and guarded `DEALLOCATE` (`fir.freemem`) and scope `kAllocAlias` across
+  conditional arms so independent allocatable lifetimes split into distinct SDFG transients.
+- Hoist branch-computed transient extent sizing ahead of dominating conditionals in a linear-time builder pass
+  (`hoist_conditional_sizing`), running before entry symbol initialization and signature freeze while guarding against
+  non-size symbol leaks.
+- Reset `indexStack()` and `kForceSubscripts` at `extractAST` entry so aborted walks cannot leak thread-local state.
+- Wire `inline_external` arguments in call order instead of name order.
+
+### Packaging and cleanup
+- Require Python `>=3.12`, add `sympy` to the `testing` dependency group, drop the undeclared `ordered_set` import,
+  and update typing to Python 3.12 PEP 695 style.
+- Remove the duplicate compile-line matcher and unused `loop_lower` symbol mirror.
+
 ## 2.0.0a7 (2026-12-13)
 
 ### Dependencies and tests

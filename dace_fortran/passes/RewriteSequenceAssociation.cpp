@@ -82,6 +82,15 @@
 //      contiguous dimension (e.g. ``d(1:ldd, j)`` for ``ZGEMM(d(1,j),
 //      ldd, ...)``).
 //
+//   6. Multi-dim parent read and written element by element, where the
+//      associated elements may run past the first dimension: ICON's
+//      ``init_zero_contiguous_dp(z_rho_e(1, 1, jb), nproma * nlev * n)``.
+//      Unless constants prove ``e0 - lb0 + N <= ext0``, every element
+//      ``formal(i)`` becomes the parent element at the same position in
+//      array element order (``delineariseElementUses``), so each index
+//      stays inside its dimension and a layout change of the parent keeps
+//      the program's meaning.
+//
 // Pipeline placement
 // ------------------
 // Runs AFTER ``hlfir-inline-all`` (so the inlined callee body's
@@ -108,14 +117,11 @@
 //   uses below the declare.  The constant-N path inserts there too
 //   for symmetry  --  constants don't have dominance issues anyway.
 //
-// * Out-of-bounds slices are NOT validated.  A program like
-//   ``f(d(2, j), 10)`` with ``d(8, N)`` requests 10 elements starting
-//   at ``d(2,j)`` which crosses the column boundary; we emit the
-//   syntactic ``d(2:11, j)`` even though dim-1 only goes up to 8.
-//   Sequence association is column-major-flatten by definition (and
-//   under the strict-no-aliasing assumption the bridge already
-//   makes); the user's program is the source of truth for whether
-//   the slice is well-defined.  We don't try to multi-column unfold.
+// * A formal used whole (``sum``, GEMM, passed on as an array) over a
+//   multi-dim parent keeps the section form.  For ``f(d(2, j), 10)``
+//   with ``d(8, N)`` that is the syntactic ``d(2:11, j)``, past the
+//   end of dimension 1: correct for the column-major layout only.
+//   Element-wise formals are delinearised instead (variant 6).
 //
 // * The pass walks the WHOLE module (all ``fir.convert`` ops in every
 //   function).  Multiple sequence-association sites all rewrite
@@ -400,6 +406,82 @@ hlfir::DesignateOp matchSeqAdapter(fir::ConvertOp conv) {
   return dg;
 }
 
+/// ``x`` when ``v`` is flang's nonnegative-extent clamp ``select(cmpi sgt x, 0), x, 0``, else ``v``.  An extent
+/// that is negative gives an empty array, which no element access reaches, so the clamp is dropped from indices.
+mlir::Value peelExtentClamp(mlir::Value v) {
+  auto sel = mlir::dyn_cast_or_null<mlir::arith::SelectOp>(v.getDefiningOp());
+  if (!sel) return v;
+  auto cmp = mlir::dyn_cast_or_null<mlir::arith::CmpIOp>(sel.getCondition().getDefiningOp());
+  if (!cmp || cmp.getPredicate() != mlir::arith::CmpIPredicate::sgt) return v;
+  auto zero = traceConstIndex(sel.getFalseValue());
+  if (!zero || *zero != 0 || cmp.getLhs() != sel.getTrueValue()) return v;
+  return sel.getTrueValue();
+}
+
+/// Lower bound and extent of one parent dimension.  A null lower bound means 1.
+struct ParentDim {
+  mlir::Value lb;
+  mlir::Value extent;
+};
+
+/// The dimensions of the array an element designate indexes, read from its ``hlfir.declare`` shape operand
+/// (``fir.shape`` or ``fir.shape_shift``).  Empty when the parent is no declared array with a shape operand
+/// (a component of a derived type, a loaded allocatable box).
+llvm::SmallVector<ParentDim, 4> parentDims(hlfir::DesignateOp eltDg) {
+  auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(eltDg.getMemref().getDefiningOp());
+  if (!decl || !decl.getShape()) return {};
+  auto* shapeDef = decl.getShape().getDefiningOp();
+  llvm::SmallVector<ParentDim, 4> dims;
+  if (auto shape = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeDef)) {
+    for (mlir::Value const e : shape.getExtents()) dims.push_back({mlir::Value{}, peelExtentClamp(e)});
+  } else if (auto shift = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shapeDef)) {
+    for (auto [lb, e] : llvm::zip_equal(shift.getOrigins(), shift.getExtents()))
+      dims.push_back({lb, peelExtentClamp(e)});
+  }
+  if (dims.size() != eltDg.getIndices().size()) return {};
+  return dims;
+}
+
+/// True when the ``n`` elements from the parent element on stay inside the parent's first dimension, proven
+/// from constants: then the section ``parent(e0:e0+n-1, e1, ...)`` names exactly the associated elements.
+bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::ArrayRef<ParentDim> dims, std::optional<int64_t> n) {
+  if (eltDg.getIndices().size() == 1) return true;
+  if (!n || dims.empty()) return false;
+  auto e0 = traceConstIndex(eltDg.getIndices()[0]);
+  auto lb0 = dims[0].lb ? traceConstIndex(dims[0].lb) : std::optional<int64_t>{1};
+  auto ext0 = traceConstIndex(dims[0].extent);
+  return e0 && lb0 && ext0 && (*e0 - *lb0) + *n <= *ext0;
+}
+
+/// The element designates that reach the formal through its declare and through re-declares of the formal in
+/// inlined callees (``init_zero_contiguous_dp(var, n)`` passing ``var`` on to ``init_contiguous_dp``).  False when
+/// any other use exists, or a re-declare has lower bounds other than 1.
+bool collectElementUses(hlfir::DeclareOp decl, llvm::SmallVectorImpl<hlfir::DesignateOp>& uses,
+                        llvm::SmallVectorImpl<hlfir::DeclareOp>& redeclares) {
+  for (mlir::Value const r : {decl.getResult(0), decl.getResult(1)}) {
+    for (auto* u : r.getUsers()) {
+      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(u)) {
+        bool const element = dg.getMemref() == r && dg.getIndices().size() == 1 && !dg.getComponentAttr() &&
+                             dg.getSubstring().empty() && !dg.getComplexPart() &&
+                             llvm::none_of(dg.getIsTriplet(), [](bool t) { return t; });
+        if (!element) return false;
+        uses.push_back(dg);
+        continue;
+      }
+      if (auto inner = mlir::dyn_cast<hlfir::DeclareOp>(u)) {
+        auto shape =
+            inner.getShape() ? mlir::dyn_cast_or_null<fir::ShapeOp>(inner.getShape().getDefiningOp()) : fir::ShapeOp{};
+        if (inner.getMemref() != r || !shape || shape.getExtents().size() != 1) return false;
+        redeclares.push_back(inner);
+        if (!collectElementUses(inner, uses, redeclares)) return false;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 struct RewriteSequenceAssociationPass
     : public mlir::PassWrapper<RewriteSequenceAssociationPass, mlir::OperationPass<mlir::ModuleOp>> {
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
@@ -421,6 +503,43 @@ struct RewriteSequenceAssociationPass
   }
 
  private:
+  /// Replace each ``formal(i)`` in ``uses`` by the parent element at offset ``i - 1`` from ``eltDg`` in array
+  /// element order: carry the offset through the leading dimensions, ``j_d = lb_d + (o_d mod ext_d)``,
+  /// ``o_{d+1} = o_d div ext_d``, with ``o_0 = (i - 1) + (e_0 - lb_0)`` and ``o_d`` gaining ``e_d - lb_d``; the last
+  /// dimension takes ``e_last + o_last``.  Offsets are nonnegative, so signed division and remainder are exact.
+  static void delineariseElementUses(hlfir::DesignateOp eltDg, llvm::ArrayRef<ParentDim> dims,
+                                     llvm::ArrayRef<hlfir::DesignateOp> uses) {
+    size_t const rank = dims.size();
+    for (auto use : uses) {
+      mlir::OpBuilder b(use);
+      auto loc = use.getLoc();
+      auto idxTy = b.getIndexType();
+      auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1)).getResult();
+      mlir::Value offset = b.create<mlir::arith::SubIOp>(loc, toIndexValue(b, loc, use.getIndices()[0]), c1);
+      llvm::SmallVector<mlir::Value, 4> indices;
+      for (size_t d = 0; d < rank; ++d) {
+        mlir::Value const lb = dims[d].lb ? toIndexValue(b, loc, dims[d].lb) : c1;
+        mlir::Value const e = toIndexValue(b, loc, eltDg.getIndices()[d]);
+        if (d + 1 == rank) {
+          indices.push_back(b.create<mlir::arith::AddIOp>(loc, e, offset));
+          break;
+        }
+        mlir::Value const ext = toIndexValue(b, loc, dims[d].extent);
+        mlir::Value const start = b.create<mlir::arith::SubIOp>(loc, e, lb);
+        mlir::Value const o = b.create<mlir::arith::AddIOp>(loc, offset, start);
+        indices.push_back(b.create<mlir::arith::AddIOp>(loc, lb, b.create<mlir::arith::RemSIOp>(loc, o, ext)));
+        offset = b.create<mlir::arith::DivSIOp>(loc, o, ext);
+      }
+      llvm::SmallVector<bool, 4> const isTriplet(rank, false);
+      auto element = b.create<hlfir::DesignateOp>(
+          loc, use.getResult().getType(), eltDg.getMemref(), mlir::StringAttr{}, mlir::Value{},
+          mlir::ValueRange{indices}, b.getDenseBoolArrayAttr(isTriplet), mlir::ValueRange{}, mlir::BoolAttr{},
+          mlir::Value{}, mlir::ValueRange{}, fir::FortranVariableFlagsAttr{});
+      use.getResult().replaceAllUsesWith(element.getResult());
+      use.erase();
+    }
+  }
+
   static void rewrite(fir::ConvertOp conv) {
     auto eltDg = matchSeqAdapter(conv);
     if (!eltDg) return;
@@ -462,6 +581,27 @@ struct RewriteSequenceAssociationPass
       for (bool const t : eltDg.getIsTriplet())
         if (t) return;
     mlir::Value const lo = eltDg.getIndices()[0];
+
+    // Delinearised variant: a multi-dimensional parent whose associated elements may run past its first dimension
+    // (ICON's ``init_zero_contiguous_dp(z_rho_e(1, 1, jb), nproma * nlev * n)``), read and written element by
+    // element.  The section ``parent(e0:e0+n-1, e1, ...)`` would index the first dimension out of its bounds and
+    // hold only for the column-major layout, which a layout transformation of the parent changes.  Each element
+    // ``formal(i)`` becomes the parent element at the same position in array element order instead, every index
+    // inside its dimension.
+    {
+      auto dims = parentDims(eltDg);
+      llvm::SmallVector<hlfir::DesignateOp, 8> uses;
+      llvm::SmallVector<hlfir::DeclareOp, 4> redeclares;
+      if (!dims.empty() && !withinFirstDimension(eltDg, dims, Nopt) &&
+          collectElementUses(formalDecl, uses, redeclares)) {
+        delineariseElementUses(eltDg, dims, uses);
+        for (auto it = redeclares.rbegin(); it != redeclares.rend(); ++it) it->erase();
+        formalDecl.erase();
+        conv.erase();
+        if (eltDg.getResult().use_empty()) eltDg.erase();
+        return;
+      }
+    }
 
     // Element-access variant: an inlined callee that reads the formal's
     // individual elements (``cac (1)`` ... in ``acr3d (..., acco (1, k),
