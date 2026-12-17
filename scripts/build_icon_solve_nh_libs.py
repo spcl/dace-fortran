@@ -54,7 +54,7 @@ from dace_fortran.bindings import FlattenPlan, build_fortran_library
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
 from tests._util import build_sdfg, have_flang
-from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_WRAPPER_NAME
+from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_FINALIZE_NAME, SOLVE_NH_WRAPPER_NAME
 from tests.icon.full.test_dycore_from_icon_source import (
     _ICON_DEFINES_FALLBACK,
     _ICON_EXTERNAL_STUBS,
@@ -228,6 +228,12 @@ def render_icon_wrapper() -> str:
         "                   lprep_adv, lclean_mflx, &",
         "                   idyn_timestep, jstep, dtime, lacc)",
         f"END SUBROUTINE {name}",
+        "",
+        "! Frees the DaCe state and writes its instrumentation reports; ICON calls it once after the time loop.",
+        f"SUBROUTINE {SOLVE_NH_FINALIZE_NAME}()",
+        "  USE solve_nh_dace_bindings, ONLY: solve_nh_dace_finalize",
+        "  CALL solve_nh_dace_finalize()",
+        f"END SUBROUTINE {SOLVE_NH_FINALIZE_NAME}",
         "",
     ]
     return "\n".join(lines)

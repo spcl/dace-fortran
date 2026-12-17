@@ -36,7 +36,7 @@ import netCDF4
 import numpy as np
 
 from tests.icon.full import _icon_binding_access
-from tests.icon.full._icon_solve_nh_patch import write_patched_solve_nh
+from tests.icon.full._icon_solve_nh_patch import with_dace_finalize, write_patched_solve_nh
 
 _HERE = Path(__file__).resolve().parent
 _DACE_FORTRAN = _HERE.parent
@@ -72,6 +72,10 @@ def _stage_runscript_helpers(icon_src: Path, build_dir: Path):
             dst.symlink_to(entry)
 
 
+#: ICON's atmosphere driver, patched in the DaCe build to finalize the solve_nh binding after the time loop.
+_ATMO_NONHYDROSTATIC = Path("src") / "drivers" / "mo_atmo_nonhydrostatic.f90"
+
+
 def _build_icon(
     label: str,
     icon_src: Path,
@@ -86,6 +90,8 @@ def _build_icon(
     """Configure + build ICON; ``patched`` applies the solve_nh patch first."""
     solve_nh_f90 = icon_src / "src" / "atm_dyn_iconam" / "mo_solve_nonhydro.f90"
     solve_nh_bak = solve_nh_f90.with_suffix(".f90.bak")
+    atmo_f90 = icon_src / _ATMO_NONHYDROSTATIC
+    atmo_bak = atmo_f90.with_suffix(".f90.bak")
 
     if patched:
         if not solve_nh_bak.is_file():
@@ -96,6 +102,11 @@ def _build_icon(
             solve_nh_bak if solve_nh_bak.is_file() else solve_nh_f90, solve_nh_f90, dace_only=dace_only
         )
         print(f"[build_icon:{label}] patched {solve_nh_f90}", flush=True)
+        # Finalize the binding after the time loop, so DaCe writes its instrumentation reports.
+        if not atmo_bak.is_file():
+            shutil.copy2(atmo_f90, atmo_bak)
+        atmo_f90.write_text(with_dace_finalize(atmo_bak.read_text()))
+        print(f"[build_icon:{label}] patched {atmo_f90}", flush=True)
 
     if reuse and (build_dir / "bin" / f"icon.{label}").is_file():
         print(f"[build_icon:{label}] reusing existing binary", flush=True)
@@ -465,7 +476,14 @@ def main() -> int:
         _icon_binding_access.restore(icon_src)
         if solve_nh_bak.is_file():
             shutil.copy2(solve_nh_bak, solve_nh_f90)
+            solve_nh_bak.unlink()  # only after the restore: a hard kill before here keeps the .bak for recovery
             print("[main] restored pristine mo_solve_nonhydro.f90", flush=True)
+        atmo_f90 = icon_src / _ATMO_NONHYDROSTATIC
+        atmo_bak = atmo_f90.with_suffix(".f90.bak")
+        if atmo_bak.is_file():
+            shutil.copy2(atmo_bak, atmo_f90)
+            atmo_bak.unlink()
+            print("[main] restored pristine mo_atmo_nonhydrostatic.f90", flush=True)
 
 
 if __name__ == "__main__":
