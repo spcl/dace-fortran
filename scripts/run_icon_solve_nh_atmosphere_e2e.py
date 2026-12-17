@@ -476,10 +476,13 @@ def main() -> int:
         _icon_binding_access.restore(icon_src)
         if solve_nh_bak.is_file():
             shutil.copy2(solve_nh_bak, solve_nh_f90)
+            solve_nh_bak.unlink()  # only after the restore: a hard kill before here keeps the .bak for recovery
             print("[main] restored pristine mo_solve_nonhydro.f90", flush=True)
         atmo_f90 = icon_src / _ATMO_NONHYDROSTATIC
-        if atmo_f90.with_suffix(".f90.bak").is_file():
-            shutil.copy2(atmo_f90.with_suffix(".f90.bak"), atmo_f90)
+        atmo_bak = atmo_f90.with_suffix(".f90.bak")
+        if atmo_bak.is_file():
+            shutil.copy2(atmo_bak, atmo_f90)
+            atmo_bak.unlink()
             print("[main] restored pristine mo_atmo_nonhydrostatic.f90", flush=True)
 
 
