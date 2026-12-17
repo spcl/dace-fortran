@@ -15,14 +15,37 @@ spellings reach the same root declare.
 
 from pathlib import Path
 
+import dace
 import numpy as np
 import pytest
 
 from tests._util import build_sdfg, have_flang
 
+pytestmark = pytest.mark.skipif(not have_flang(), reason="no LLVM flang on PATH")
 
-def _no_flang() -> bool:
-    return not have_flang()
+
+def _assert_view_descriptors(sdfg):
+    """Every view alias must be a real, fully-resolved descriptor over its source storage.
+
+    ``view_source`` is bridge-side ``VarInfo`` metadata and is NOT carried on ``dace.data.ArrayView``, so there is
+    nothing source-side to assert here.  The original bug (no registered view source at all) is covered by the
+    build succeeding -- it died in ``build()`` with ``ValueError: view_alias 'src' has no usable view source``.
+    What is checkable on the SDFG side is that each view kept concrete extents, a rank consistent with its stride
+    list, and symbol-free (closed-form) spans.
+    """
+    views = {name: desc for name, desc in sdfg.arrays.items() if isinstance(desc, dace.data.ArrayView)}
+    for name, desc in views.items():
+        assert "?" not in str(desc.to_json()), f"{name!r} contains an unresolved view span: {desc.to_json()}"
+        assert len(desc.shape) == len(desc.strides), (name, desc.shape, desc.strides)
+        # A view is storage-less by construction; a source-backed alias must not own a pool or be top-level.
+        assert desc.transient, f"{name!r} is a view but not transient (it would claim its own storage)"
+        assert not desc.toplevel, f"{name!r} is a view but top-level (it would be an SDFG argument)"
+        assert set(map(str, desc.free_symbols)) <= set(map(str, sdfg.free_symbols)), (
+            name,
+            sorted(map(str, desc.free_symbols)),
+            sorted(map(str, sdfg.free_symbols)),
+        )
+    return views
 
 
 # The forwarding chain the bug needed: the OUTER actual is a whole-array section (the one that used to mis-collapse)
@@ -66,15 +89,14 @@ end module
 _CHAIN_PLAIN = _CHAIN.replace("call mid(arr(:,:,:), s)", "call mid(arr, s)")
 
 
-@pytest.mark.skipif(_no_flang(), reason="needs flang")
 def test_whole_array_section_actual_builds(tmp_path: Path):
     """``call mid(arr(:,:,:), s)`` must build -- previously a ``view_alias`` with no resolvable source."""
     builder = build_sdfg(_CHAIN, tmp_path, name="whole_section_build", entry="whole_section_actual_mod::outer")
     sdfg = builder.build()
     assert sdfg is not None
+    _assert_view_descriptors(sdfg)
 
 
-@pytest.mark.skipif(_no_flang(), reason="needs flang")
 def test_whole_array_section_and_plain_actual_lower_identically(tmp_path: Path):
     """The two spellings must produce the same descriptor set -- that IS the bug's contract."""
     sec = build_sdfg(_CHAIN, tmp_path, name="whole_section_eq_sec", entry="whole_section_actual_mod::outer").build()
@@ -82,13 +104,10 @@ def test_whole_array_section_and_plain_actual_lower_identically(tmp_path: Path):
         _CHAIN_PLAIN, tmp_path, name="whole_section_eq_plain", entry="whole_section_actual_mod::outer"
     ).build()
     assert sorted(sec.arrays) == sorted(plain.arrays)
-    # No alias may name a source the SDFG does not carry (the failure mode this guards).
-    for name, desc in sec.arrays.items():
-        src = getattr(desc, "view_source", "")
-        assert not src or src in sec.arrays, f"{name!r} aliases non-existent {src!r}"
+    # Both spellings must carry the same resolved view descriptors (the failure mode this guards).
+    assert _assert_view_descriptors(sec).keys() == _assert_view_descriptors(plain).keys()
 
 
-@pytest.mark.skipif(_no_flang(), reason="needs flang")
 def test_whole_array_section_actual_numerical(tmp_path: Path):
     """``sum(x(:, 2:9, :))`` through the section-actual chain matches numpy exactly."""
     sdfg = build_sdfg(_CHAIN, tmp_path, name="whole_section_num", entry="whole_section_actual_mod::outer").build()
@@ -107,7 +126,6 @@ def test_whole_array_section_actual_numerical(tmp_path: Path):
 
 # A genuine SUB-RANGE actual must NOT be treated as a whole-array alias: it still needs its own view, sized to the
 # section, or the callee would read past the slab it was given.
-@pytest.mark.skipif(_no_flang(), reason="needs flang")
 def test_subrange_actual_still_gets_its_own_view(tmp_path: Path):
     src = """
 module subrange_actual_mod
@@ -128,7 +146,7 @@ contains
 end module
 """
     sdfg = build_sdfg(src, tmp_path, name="subrange_actual", entry="subrange_actual_mod::outer").build()
-    views = [d for d in sdfg.arrays.values() if hasattr(d, "strides") and d.__class__.__name__ == "ArrayView"]
+    views = _assert_view_descriptors(sdfg).values()
     assert views, "a sub-range actual must still materialise a view"
     assert any(int(v.shape[0]) == 7 for v in views if len(v.shape) == 3), [v.shape for v in views]
 
@@ -137,3 +155,7 @@ end module
     s = np.zeros((1,), dtype=np.float64, order="F")
     sdfg(s=s)
     assert s[0] == pytest.approx(expect, rel=1e-12)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

@@ -1,6 +1,7 @@
 """Whole-array reads of an OPTIONAL dummy bound to a rank-reducing section."""
 
 import numpy as np
+import pytest
 
 from tests._util import build_sdfg
 
@@ -84,3 +85,7 @@ def test_optional_section_actual_whole_array_write(tmp_path):
     untouched = original.copy()
     untouched[:, :, 1:3, 1] = 0.0
     np.testing.assert_array_equal(q, untouched)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

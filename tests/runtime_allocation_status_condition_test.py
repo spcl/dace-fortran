@@ -8,6 +8,9 @@ result feeds ``fir.if (status == 0)``; treating that status as an opaque
 expression leaks ``?`` into the interstate condition.
 """
 
+import numpy as np
+import pytest
+
 from tests._util import build_sdfg
 
 
@@ -37,6 +40,9 @@ end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="multi_alloc", entry="multi_alloc").build()
     _assert_zero_status_conditions(sdfg)
+    out = np.zeros(1, dtype=np.int32)
+    sdfg(n=np.int32(4), out=out)
+    assert out[0] == 2
 
 
 def test_multi_pointer_allocation_status_condition(tmp_path):
@@ -59,6 +65,11 @@ end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="multi_pointer_alloc", entry="multi_pointer_alloc").build()
     _assert_zero_status_conditions(sdfg)
+    # ``a%values``/``b%values`` are component pointers, not SDFG arguments, so their runtime extents surface
+    # as standalone ``<arr>_d0`` symbols no array argument can bind -- pass them explicitly.
+    out = np.zeros(1, dtype=np.int32)
+    sdfg(n=np.int32(4), out=out, a_values_d0=4, b_values_d0=4)
+    assert out[0] == 2
 
 
 def test_pointer_allocate_source_status_condition(tmp_path):
@@ -79,3 +90,12 @@ end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="pointer_source_alloc", entry="pointer_source_alloc").build()
     _assert_zero_status_conditions(sdfg)
+    source = np.arange(3, dtype=np.int32)
+    out = np.zeros(1, dtype=np.int32)
+    # ``a%values`` is shaped by ``source`` but is not itself an argument; its extent symbol needs an explicit bind.
+    sdfg(source=source, out=out, a_values_d0=3)
+    assert out[0] == 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

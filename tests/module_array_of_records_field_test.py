@@ -1,6 +1,7 @@
 """Module-level fixed-shape array-of-records component discovery."""
 
 import numpy as np
+import pytest
 
 from tests._util import build_sdfg
 
@@ -75,3 +76,36 @@ end module
     assert tuple(int(s) for s in sdfg.arrays["g_w"].shape) == (3, 2)
     assert tuple(int(s) for s in sdfg.arrays["g_inner_z"].shape) == (3,)
     sdfg.arglist()
+
+
+def test_unused_nested_module_record_component_is_not_registered(tmp_path):
+    """Only the accessed nested component is registered, not its unused sibling."""
+    src = """
+module m
+  implicit none
+  type :: inner_t
+    real(8) :: z
+    real(8) :: unused(2)
+  end type
+  type :: t
+    type(inner_t) :: inner
+  end type
+  type(t), target :: g(0:2)
+contains
+  subroutine k(i, out)
+    integer, intent(in) :: i
+    real(8), intent(out) :: out
+    out = g(i)%inner%z
+  end subroutine
+end module
+"""
+    sdfg = build_sdfg(src, tmp_path / "sdfg", name="module_aor_unused", entry="m::k").build()
+    arglist = sdfg.arglist()
+
+    assert "g_inner_z" in sdfg.arrays
+    assert "g_inner_unused" not in sdfg.arrays
+    assert "g_inner_unused" not in arglist
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
