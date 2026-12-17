@@ -41,7 +41,8 @@ jobs:
       run: |
         grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
         # The runner's Open MPI 4.1 (apt) has no osc/ucx path for ICON's MPI_THREAD_MULTIPLE grid-reading window
-        # (MPI_ERR_WIN): osc/rdma over vader with CMA single copy creates it (checked on ubuntu:24.04, non-root).
+        # (MPI_ERR_WIN): osc/rdma over vader with CMA single copy creates it (checked on ubuntu:24.04, non-root), but
+        # not on a one-rank communicator (self has no RDMA), hence --nranks 3 below: two work ranks and one I/O rank.
         {
           echo "OMPI_MCA_osc=rdma"
           echo "OMPI_MCA_btl_vader_single_copy_mechanism=cma"
@@ -69,7 +70,7 @@ jobs:
         python -m scripts.run_icon_solve_nh_atmosphere_e2e \
           --icon-src tests/icon/full/icon-model \
           --work-dir "${RUNNER_TEMP}/solve_nh_atmosphere_e2e" \
-          --nranks 2 \
+          --nranks 3 \
           --jobs 2 \
           ${TRANSFORM:+--transform "$TRANSFORM"}
 
