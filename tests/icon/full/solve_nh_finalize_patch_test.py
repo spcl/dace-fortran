@@ -30,3 +30,15 @@ def test_finalize_follows_the_time_loop() -> None:
 def test_driver_without_the_time_loop_end_is_refused() -> None:
     with pytest.raises(ValueError, match="deleteRestartDescriptor"):
         with_dace_finalize(DRIVER.replace("    CALL deleteRestartDescriptor(restartDescriptor)\n", ""))
+
+
+def test_anchor_outside_the_subroutine_is_refused() -> None:
+    outside = DRIVER.replace("    CALL deleteRestartDescriptor(restartDescriptor)\n", "").replace(
+        "  END SUBROUTINE atmo_nonhydrostatic",
+        "  END SUBROUTINE atmo_nonhydrostatic\n"
+        "  SUBROUTINE later_cleanup()\n"
+        "    CALL deleteRestartDescriptor(restartDescriptor)\n"
+        "  END SUBROUTINE later_cleanup",
+    )
+    with pytest.raises(ValueError, match="deleteRestartDescriptor"):
+        with_dace_finalize(outside)
