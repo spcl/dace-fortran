@@ -38,7 +38,14 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Single-node Open MPI environment (mpi.env)
-      run: grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
+      run: |
+        grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
+        # The runner's Open MPI 4.1 (apt) has no osc/ucx path for ICON's MPI_THREAD_MULTIPLE grid-reading window
+        # (MPI_ERR_WIN): osc/rdma over vader with CMA single copy creates it (checked on ubuntu:24.04, non-root).
+        {
+          echo "OMPI_MCA_osc=rdma"
+          echo "OMPI_MCA_btl_vader_single_copy_mechanism=cma"
+        } >> "$GITHUB_ENV"
     - uses: ./.github/actions/setup
       with:
         llvm: "22"

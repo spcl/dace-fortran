@@ -21,12 +21,10 @@ END MODULE mo_atmo_nonhydrostatic
 
 def test_finalize_follows_the_time_loop() -> None:
     lines = with_dace_finalize(DRIVER).splitlines()
-    header = lines.index("  SUBROUTINE atmo_nonhydrostatic()")
-    assert lines[header + 1] == "    USE solve_nh_dace_bindings, ONLY: solve_nh_dace_finalize"
-    call = lines.index("    CALL solve_nh_dace_finalize()")
+    call = lines.index("    CALL solve_nh_dace_icon_finalize()")
     assert lines[call - 1].strip().endswith("iau_iter    = 0 )")
     assert lines[call + 1].strip() == "CALL deleteRestartDescriptor(restartDescriptor)"
-    assert sum("solve_nh_dace_finalize" in ln for ln in lines) == 2
+    assert sum("finalize" in ln for ln in lines) == 1
 
 
 def test_driver_without_the_time_loop_end_is_refused() -> None:

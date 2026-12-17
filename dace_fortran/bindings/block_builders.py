@@ -241,7 +241,7 @@ def _module_arg_aliasable(a: FrozenArg) -> bool:
 
 
 def build_handle_state(iface: OriginalInterface) -> str:
-    """Render the module-level dace_handle + init_count declarations
+    """Render the module-level dace_handle declaration
     (template: templates/handle_state.f90.in) -- save-scoped, shared by
     <entry>_dace and <entry>_dace_finalize."""
     return _load("handle_state.f90.in").format(entry=iface.entry)
