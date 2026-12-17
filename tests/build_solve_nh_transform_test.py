@@ -7,10 +7,12 @@ import json
 import pytest
 
 from scripts.build_icon_solve_nh_libs import load_transform
+from scripts.solve_nh_transforms import timed
 
 
 def test_transform_resolves_module_function() -> None:
     assert load_transform("json:dumps") is json.dumps
+    assert load_transform("scripts.solve_nh_transforms:timed") is timed
 
 
 @pytest.mark.parametrize("spec", ["json", "json:", ":dumps", "json:no_such_function"])

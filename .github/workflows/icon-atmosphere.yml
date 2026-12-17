@@ -6,6 +6,15 @@ name: ICON Atmosphere solve_nh integration
 # experiment against stock ICON (llvm22). Manual until it has passed once.
 on:
   workflow_dispatch:
+    inputs:
+      transform:
+        description: "MODULE:FUNCTION applied to the solve_nh SDFG before the binding (build --transform)"
+        required: false
+        default: ""
+      packages:
+        description: "Extra pip requirements installed over the locked environment (e.g. the transform's package)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -37,13 +46,25 @@ jobs:
     - name: Check out the icon-model submodule
       run: git submodule update --init --recursive --depth 1 tests/icon/full/icon-model
 
+    - name: Install the extra packages
+      if: ${{ inputs.packages != '' }}
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        # shellcheck disable=SC2086 # PACKAGES is a list of requirement specifiers
+        uv pip install $PACKAGES
+        uv pip freeze
+
     - name: Run solve_nh ICON atmosphere e2e
+      env:
+        TRANSFORM: ${{ inputs.transform }}
       run: |
         python -m scripts.run_icon_solve_nh_atmosphere_e2e \
           --icon-src tests/icon/full/icon-model \
           --work-dir "${RUNNER_TEMP}/solve_nh_atmosphere_e2e" \
           --nranks 2 \
-          --jobs 2
+          --jobs 2 \
+          ${TRANSFORM:+--transform "$TRANSFORM"}
 
     - name: Upload logs and artifacts
       if: always()
@@ -53,4 +74,5 @@ jobs:
         path: |
           ${{ runner.temp }}/solve_nh_atmosphere_e2e/*/icon_run.*.log
           ${{ runner.temp }}/solve_nh_atmosphere_e2e/solve_nh_dace_libs/**/*.f90
+          ${{ runner.temp }}/solve_nh_atmosphere_e2e/solve_nh_dace_libs/**/perf/*.json
         if-no-files-found: ignore
