@@ -287,11 +287,14 @@ mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl) {
   auto attrs = decl.getFortranAttrs();
   if (!attrs || !bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return {};
   if (decl.getDummyScope()) return {};
-  // Gate 2: the pointee is a whole DERIVED-TYPE OBJECT (box<ptr|heap<record>>), not scalar/array -- a scalar/array
-  // pointer VIEW is lowered by view_alias and must keep its own name.
+  // Gate 2: the pointee is a whole DERIVED-TYPE OBJECT -- either a scalar record (box<ptr|heap<record>>) or an
+  // ARRAY of records (box<ptr|heap<array<?..xrecord>>>), the rank-N ``TYPE(t), POINTER :: p(:,:,:)`` shape. A
+  // scalar/array pointer to a NON-record VIEW is lowered by view_alias and must keep its own name.
   mlir::Type pointee = decl.getResult(0).getType();
   if (auto ref = mlir::dyn_cast<fir::ReferenceType>(pointee)) pointee = ref.getEleTy();
-  if (!pointerToRecordMember(pointee)) return {};
+  fir::RecordType const recElem = pointerToRecordMember(pointee);
+  bool const isRecordArray = !recElem && static_cast<bool>(allocOrPtrArrayOfRecordsMember(pointee));
+  if (!recElem && !isRecordArray) return {};
   // Gate 3: exactly ONE non-nullify rebind store fir.store <box> to decl#0; the initial embox(zero_bits) nullify is
   // skipped, and more than one live rebind is ambiguous -> refuse.
   mlir::Value stored;
@@ -311,7 +314,20 @@ mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl) {
   // Gate 4: the source must root at a struct DUMMY (component designate or struct-dummy declare, incl. multi-hop dummy
   // chains). A rebind onto a whole named object (p => g) is left to the object_aliases mechanism instead -- following
   // it here would rename the rebind's own store target and drop the alias edge.
+  //
+  // For a pointer to an ARRAY of records the target is a rank-REDUCED SECTION of a struct component
+  // (``p => s%c(:,:,:,3)``): the section designate carries no componentAttr itself, so the component-selector test
+  // below rejects it. Accept it when the section's BASE reaches a component designate -- same storage-rooting rule,
+  // one hop further out (``sectionBaseReachesComponent``). Downstream the section is preserved as the alias's
+  // view_subset, so the record element type stays reachable; a whole-array rebind onto a bare named object still
+  // returns {} here.
   auto* sd = src.getDefiningOp();
+  if (isRecordArray) {
+    if (auto sec = asSectionOverComponent(src)) return sec.getResult();
+    if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(sd))
+      return dg.getComponentAttr() && sectionBaseReachesComponent(dg.getMemref()) ? src : mlir::Value{};
+    return {};
+  }
   if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(sd)) return dg.getComponentAttr() ? src : mlir::Value{};
   if (auto dc = mlir::dyn_cast_or_null<hlfir::DeclareOp>(sd)) return dc.getDummyScope() ? src : mlir::Value{};
   return {};
