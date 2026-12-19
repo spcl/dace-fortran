@@ -1642,9 +1642,6 @@ std::string buildExpr(mlir::Value val, int d) {
       throw std::runtime_error("ISHFT / IBITS on integer(1) or integer(2) is not lowered");
     std::string operand = buildExpr(def->getOperand(0), d + 1);
     if (resT.isInteger(32) || resT.isInteger(64)) operand = (resT.isInteger(32) ? "int32(" : "int64(") + operand + ")";
-    // The helpers only exist on dace's FaCe branch (spcl/dace#2448); when the installed DaCe lacks them, the Python
-    // builder attaches equivalent definitions as SDFG global code (see builder/logical_shift_helpers.py).
-    kEmittedLogicalShiftCall = true;
     return std::string(fn) + "(" + operand + ", " + buildExpr(def->getOperand(1), d + 1) + ")";
   }
 

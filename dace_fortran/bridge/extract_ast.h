@@ -89,8 +89,4 @@ struct UnsupportedConstruct : std::runtime_error {
 
 std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_symbol = "");
 
-/// True when the most recent extractAST() lowering emitted a logical_left_shift / logical_right_shift call. Read by
-/// HLFIRModule::get_ast() right after extraction so the Python side sees this module's result, not a later one's.
-bool usesLogicalShiftHelpers();
-
 }  // namespace hlfir_bridge

@@ -181,17 +181,8 @@ class HLFIRModule {
     if (!module_) return {};
     // Cached entry symbol re-seeds kEntryScope/kShortNameCollisions identically to extractVariables (both share
     // prepareExtractionState).
-    uses_logical_shift_helpers_ = false;
-    auto ast = extractAST(*module_, entry_symbol_);
-    // The lowering's flag is thread-local: another module's extraction on this thread would overwrite it before the
-    // Python builder reads it at build() time, so snapshot it as a property of THIS module's extraction.
-    uses_logical_shift_helpers_ = usesLogicalShiftHelpers();
-    return ast;
+    return extractAST(*module_, entry_symbol_);
   }
-
-  /// True when this module's get_ast() lowering emitted an ISHFT logical-shift helper call; the Python builder uses it
-  /// to decide whether to attach the helper definitions when the installed DaCe lacks them.
-  bool uses_logical_shift_helpers() { return uses_logical_shift_helpers_; }
 
   /// Lists every top-level func.func symbol name; used by the multi-file driver to confirm the entry survived inlining
   /// + symbol-dce.
@@ -471,7 +462,6 @@ class HLFIRModule {
   mlir::MLIRContext ctx_;
   mlir::OwningOpRef<mlir::ModuleOp> module_;
   std::vector<ValueSymbol> value_symbols_;
-  bool uses_logical_shift_helpers_ = false;
 };
 
 // nanobind bindings
@@ -619,9 +609,6 @@ NB_MODULE(hlfir_bridge, m) {
            "Array-element values promoted to symbols -> list[ValueSymbol] "
            "(call after get_variables)")
       .def("get_ast", &HLFIRModule::get_ast, "Recursive AST of the subroutine body -> list[ASTNode]")
-      .def("uses_logical_shift_helpers", &HLFIRModule::uses_logical_shift_helpers,
-           "Whether this module's get_ast() lowering emitted an ISHFT logical-shift helper call "
-           "(call after get_ast)")
       .def("list_functions", &HLFIRModule::list_functions, "Names of every top-level func.func still in the module")
       .def("set_entry_symbol", &HLFIRModule::set_entry_symbol,
            "Mark the named function public and everything else private so "
