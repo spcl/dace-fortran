@@ -36,6 +36,7 @@ dependencies = [
     "nanobind",
     "networkx",
     "numpy",
+    "ordered-set",
 ]
 
 [project.scripts]

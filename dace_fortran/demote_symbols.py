@@ -12,11 +12,11 @@ from typing import Any
 
 import dace
 from dace import SDFG, dtypes, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.replace import replace_in_codeblock, tokenize_cpp
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from ordered_set import OrderedSet
 
 from dace_fortran.dace_types import connectors, explicit_cf_compatible
 
