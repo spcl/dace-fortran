@@ -247,6 +247,7 @@ dependencies = [
     { name = "nanobind" },
     { name = "networkx" },
     { name = "numpy" },
+    { name = "ordered-set" },
 ]
 
 [package.optional-dependencies]
@@ -305,6 +306,7 @@ requires-dist = [
     { name = "nanobind" },
     { name = "networkx" },
     { name = "numpy" },
+    { name = "ordered-set" },
 ]
 provides-extras = ["extended"]
 
