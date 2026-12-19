@@ -3,7 +3,17 @@
 
 # Changelog
 
-All notable changes to dace-fortran 1.x, the line on DaCe's FaCe branch.
+All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
+
+## 1.6.0 (Unreleased)
+
+Requires `dace>=2.0.0b3`, the first DaCe release with FaCe merged.
+
+### Changes
+- Remove `dace_fortran.dace_setup` and the `dace-fortran-setup-dace` entry point now that the required DaCe changes live on DaCe `main`.
+- Bridge: kill reaching allocation sites on `DEALLOCATE`, scope branch aliases cleanly, and reset `indexStack` between `extractAST` runs (`ef24fcc4`, `a912db0f`).
+- Builder: hoist branch-computed transient sizing before allocating conditionals and guard against leaking non-size symbols (`c1b779b6`, `a912db0f`).
+- Bridge: delinearise element-wise sequence association past the first dimension (`cc2092d1`).
 
 ## 1.5.0 (2026-12-13)
 

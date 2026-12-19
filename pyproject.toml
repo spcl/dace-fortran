@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dace-fortran"
-version = "1.5.0"
+version = "1.6.0"
 description = "Fortran (HLFIR) frontend for the DaCe data-centric framework"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -23,15 +23,15 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Compilers",
 ]
 keywords = ["fortran", "flang", "hlfir", "mlir", "dace", "frontend", "dataflow"]
 
 dependencies = [
-    # The released DaCe, so the package can go on PyPI. On first import, dace_fortran.dace_setup replaces it with the
-    # tip of the DaCe FaCe branch while that branch exists.
-    "dace>=2.0.0b2,<2.1",
+    # The first DaCe release with FaCe merged.
+    "dace>=2.0.0b3,<2.1",
     # fparser AST single-TU inliner (dace_fortran.fparser_inliner).  >0.2
     # carries the Fortran2003-before-Fortran2008 import ordering needed
     # under Python 3.14 (cf. d-face commit 74110d690).
@@ -76,13 +76,10 @@ default-groups = ["dev"]
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
 config-settings = { editable_mode = "compat" }
 
-# CI and a checkout test against a fixed commit of the DaCe FaCe branch; a git install is never replaced by dace_setup.
+# The PyPI 2.0.0b3 sdist predates the FaCe merge: test the v2.0.0-beta3 tag until a fixed DaCe release is on PyPI.
 # Sources are never published.
 [tool.uv.sources]
-dace = { git = "https://github.com/spcl/dace.git", rev = "415a7a30d3adae91b3472fa48b3189f3a556900c" }
-
-[project.scripts]
-dace-fortran-setup-dace = "dace_fortran.dace_setup:main"
+dace = { git = "https://github.com/spcl/dace.git", tag = "v2.0.0-beta3" }
 
 [project.urls]
 Homepage = "https://github.com/spcl/dace-fortran"
