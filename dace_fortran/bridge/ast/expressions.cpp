@@ -572,12 +572,24 @@ void captureElementDesignateWrite(mlir::Value dest, ASTNode& node) {
         AccessInfo wa;
         wa.array_name = node.target;
         wa.is_write = true;
-        unsigned di = 0;
-        for (auto idx : dg.getIndices()) {
-          auto resolved = resolveIndex(idx);
-          wa.index_vars.push_back(resolved.empty() ? "?" : resolved);
-          wa.index_exprs.push_back(buildDesignateIndexExpr(dg, di, idx, 0));
-          ++di;
+        auto [root, chainDims] = expandDesignateChain(dg);
+        if (!root.empty() && !chainDims.empty()) {
+          // Element scalar results still need the underlying array's full
+          // rank: out(i,j) where out is passed as q(:,:,k) must retain k.
+          node.target = root;
+          wa.array_name = root;
+          for (auto const& dim : chainDims) {
+            wa.index_vars.push_back(dim.var.empty() ? "?" : dim.var);
+            wa.index_exprs.push_back(dim.expr);
+          }
+        } else {
+          unsigned di = 0;
+          for (auto idx : dg.getIndices()) {
+            auto resolved = resolveIndex(idx);
+            wa.index_vars.push_back(resolved.empty() ? "?" : resolved);
+            wa.index_exprs.push_back(buildDesignateIndexExpr(dg, di, idx, 0));
+            ++di;
+          }
         }
         node.accesses.push_back(std::move(wa));
       }
@@ -1328,6 +1340,17 @@ std::string buildExpr(mlir::Value val, int d) {
     auto callee = call.getCallee();
     if (callee) {
       llvm::StringRef const cname = callee->getRootReference().getValue();
+      // ALLOCATE/DEALLOCATE forms with a STAT= result remain runtime calls instead of becoming
+      // fir.allocmem/freemem operations. Besides the basic entry points, flang has AllocateSource/Simple and
+      // DeallocatePolymorphic/NoFinal variants; ``isAllocationRuntimeCall`` matches each complete family so no
+      // variant leaves an opaque status (one shared list, not a per-site copy).
+      // Their allocations are modelled independently by the bridge, so the Fortran status checks around them must
+      // not become opaque call expressions. The model has no allocation-failure path: it performs the successful
+      // (zero-status) control flow, which also keeps the compiler's error-reporting arm out of the SDFG instead of
+      // leaking ``?`` into its condition. This folds EVERY use of the status result -- a status stored in a
+      // variable, or passed on, reads as 0 too -- not only its use as a condition; the successful-path model makes
+      // that the only consistent reading.
+      if (isAllocationRuntimeCall(cname)) return "0";
       // QE profiling timers (UtilXlib ``f_tcpu`` / ``f_wall``): external no-body routines returning
       // CPU / wall-clock seconds, called only by the ``start_clock`` / ``stop_clock`` family whose
       // results land in timing-report bookkeeping arrays -- never read back into physics. The SDFG

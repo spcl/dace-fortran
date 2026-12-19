@@ -791,8 +791,12 @@ void cleanup(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<
     auto callee = call.getCallee();
     if (!callee) return;
     auto name = callee->getRootReference().getValue();
-    if (name != "_FortranAAllocatableAllocate" && name != "_FortranAAllocatableDeallocate" &&
-        name != "_FortranAAllocatableSetBounds")
+    // Family predicate, then the exact kinds this cleanup retires: the inline allocate/deallocate it just synthesised
+    // are the two basic entry points (see the emission above), so a Source/Polymorphic variant is deliberately left
+    // alone rather than swept.
+    if (name != "_FortranAAllocatableSetBounds" && !isAllocationRuntimeCall(name)) return;
+    if (name != "_FortranAAllocatableSetBounds" && name != "_FortranAAllocatableAllocate" &&
+        name != "_FortranAAllocatableDeallocate")
       return;
     if (call.getNumOperands() == 0) return;
     mlir::Value arg = call.getOperand(0);
