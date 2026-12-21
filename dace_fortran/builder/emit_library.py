@@ -136,6 +136,34 @@ MPI_ELEMENT_DTYPES: dict[str, type[Any]] = {
 }
 
 
+def _real_part_kind_bytes(dtype: Any) -> int:
+    """Bytes of ONE real component of ``dtype``: ``COMPLEX(k)`` counts as ``REAL(k)``, not as 2*k.
+
+    Fortran promotes a mixed-type pair by its real-part kinds, so ``REAL(8) x COMPLEX(4)`` is ``COMPLEX(8)`` although
+    both operands occupy 8 bytes.  ``bytes`` is the element size here: the bridge's DOT_PRODUCT operands are plain
+    scalar-element arrays, so the only split needed is complex-vs-real.
+    """
+    return dtype.bytes // 2 if dtype.is_complex() else dtype.bytes
+
+
+def dot_promotion_dtype(operand_dtypes: Sequence[Any]) -> Any:
+    """The dtype Fortran evaluates ``DOT_PRODUCT`` at, given the operands' dtypes.
+
+    The sum runs at the OPERAND promotion kind: the maximum REAL-part kind over the operands (``REAL(4) x REAL(8)``
+    is ``REAL(8)``, ``INTEGER(8) x COMPLEX(4)`` is ``COMPLEX(8)``), and the result is complex iff any operand is
+    complex.  Keying on ``dtype.bytes`` instead picks ``COMPLEX(4)`` for ``REAL(8) x COMPLEX(4)`` -- both operands
+    are 8 bytes -- and accumulates the ``REAL(8)`` operand as a float32.
+
+    With no complex operand the widest operand's own dtype is returned, so a REAL/REAL or INTEGER/INTEGER pair
+    keeps its type (and its integrality).  Mixed integer/real operand pairs are NOT promoted by occurrence here:
+    they keep whatever the widest operand is, exactly as before this helper existed.
+    """
+    kind = max(_real_part_kind_bytes(t) for t in operand_dtypes)
+    if not any(t.is_complex() for t in operand_dtypes):
+        return max(operand_dtypes, key=_real_part_kind_bytes)
+    return dtypes.complex128 if kind > 4 else dtypes.complex64
+
+
 def whole_memlet(ctx: Ctx, name: str) -> Memlet:
     return Memlet.from_array(name, ctx.sdfg.arrays[name])
 
@@ -507,11 +535,9 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         # max(kind(a), kind(b)) and only converted to the result's kind by the assignment.  Promoting to the
         # destination's dtype instead down-converts the higher operand (``REAL(4) x REAL(8) -> REAL(4)`` fed
         # float64 y as float32 and accumulated in float32: 1e8 + 1 - 1e8 cancels to 0 instead of 1).
-        # ``is_complex`` breaks a byte-count tie the way Fortran's type promotion does (real(8) x complex(4)
-        # is complex(8), not real(8)).
-        common_dtype = max(
-            (ctx.sdfg.arrays[src].dtype for src in effective_args), key=lambda t: (t.bytes, t.is_complex())
-        )
+        # The promotion is over REAL-part kinds, NOT total bytes, and is complex iff any operand is
+        # (real(8) x complex(4) -> complex(8), not complex(4)).  See dot_promotion_dtype.
+        common_dtype = dot_promotion_dtype([ctx.sdfg.arrays[src].dtype for src in effective_args])
         # BLAS Dot requires equal operand dtypes; stage every operand whose dtype differs from the common kind.
         # The bridge property returns a fresh list, hence the local effective_args.
         for arg_i in (0, 1):
@@ -524,8 +550,10 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             if not isinstance(source_memlet.subset, dace.subsets.Range):
                 raise NotImplementedError("mixed-kind DOT_PRODUCT requires range-based operands")
             extents = list(source_memlet.subset.size())
+            # ``str(dtype)``/``ctype`` are C spellings ("dace::complex128", "double"), unusable in an array name.
+            kind_tag = common_dtype.type.__name__
             converted, _ = ctx.sdfg.add_array(
-                f"{src}_as_{common_dtype}", extents, common_dtype, transient=True, find_new_name=True
+                f"{src}_as_{kind_tag}", extents, common_dtype, transient=True, find_new_name=True
             )
             iters = [f"__i{k}" for k in range(len(extents))]
             ranges = {ivar: f"0:{extent}" for ivar, extent in zip(iters, extents, strict=True)}

@@ -90,11 +90,15 @@ std::string getFScope(const std::string& uniq) {
 }
 
 bool isAllocationRuntimeCall(llvm::StringRef name) {
-  // Four families, matched by prefix so every variant flang emits for each one is covered:
-  //   _FortranAAllocatableAllocate{,Source,Simple}
-  //   _FortranAAllocatableDeallocate{,Polymorphic,NoFinal,...}
-  //   _FortranAPointerAllocate{,Source,...}
-  //   _FortranAPointerDeallocate{,Polymorphic,...}
+  // The ALLOCATE / DEALLOCATE entry points that RETURN a STAT= value (``int``), matched by family prefix so every
+  // variant flang emits for each one is covered:
+  //   _FortranAAllocatableAllocate{,Source}
+  //   _FortranAAllocatableDeallocate{,Polymorphic}
+  //   _FortranAPointerAllocate{,Source}
+  //   _FortranAPointerDeallocate{,Polymorphic}
+  // ``_FortranAAllocatableDeallocateNoFinal`` shares the Deallocate prefix but returns ``void`` (the runtime's
+  // finalization-free internal deallocate), so it carries no status to fold and is excluded explicitly.
+  if (name == "_FortranAAllocatableDeallocateNoFinal") return false;
   return name.starts_with("_FortranAAllocatableAllocate") || name.starts_with("_FortranAAllocatableDeallocate") ||
          name.starts_with("_FortranAPointerAllocate") || name.starts_with("_FortranAPointerDeallocate");
 }

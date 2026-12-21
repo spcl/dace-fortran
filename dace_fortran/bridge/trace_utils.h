@@ -111,12 +111,17 @@ void setShortNameCollisions(const std::set<std::string>& collisions);
 std::string getFScope(const std::string& uniq);
 
 /// True iff ``name`` is one of the Fortran runtime's ALLOCATE / DEALLOCATE entry points for an allocatable or a
-/// pointer (``_FortranAAllocatableAllocate``, ``...DeallocatePolymorphic``, ``_FortranAPointerAllocate``, ...).
+/// pointer that RETURNS a STAT= value (``_FortranAAllocatableAllocate``, ``...AllocateSource``,
+/// ``...DeallocatePolymorphic``, ``_FortranAPointerAllocateSource``, ...).
 ///
 /// Matched by FAMILY PREFIX, not by exact symbol: flang's runtime carries several variants per family
-/// (``AllocateSource`` / ``AllocateSimple`` / ``DeallocatePolymorphic`` / ``DeallocateNoFinal``) and a new one must not
-/// silently stop being recognised as an allocation call.  Shared by the passes that rewrite these calls and by the
-/// bridge's status-result folding, so a runtime rename is a one-line edit here instead of four synchronised lists.
+/// (``AllocateSource`` / ``DeallocatePolymorphic``) and a new one must not silently stop being recognised as an
+/// allocation call.  Shared by the passes that rewrite these calls and by the bridge's status-result folding, so a
+/// runtime rename is a one-line edit here instead of four synchronised lists.
+///
+/// Return kind is part of the premise: the point of the predicate is to fold a STATUS result, so a void-returning
+/// family member is excluded explicitly (``_FortranAAllocatableDeallocateNoFinal``, the finalization-free internal
+/// deallocate -- nothing to fold, and calling its "value" a status would be wrong).
 ///
 /// A caller that deliberately wants a NARROWER set (``LowerAllocateSource`` only rewrites ``AllocateSource``) still
 /// matches its exact name and uses this predicate as the outer family test.

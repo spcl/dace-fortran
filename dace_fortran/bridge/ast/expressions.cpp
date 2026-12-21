@@ -1341,9 +1341,10 @@ std::string buildExpr(mlir::Value val, int d) {
     if (callee) {
       llvm::StringRef const cname = callee->getRootReference().getValue();
       // ALLOCATE/DEALLOCATE forms with a STAT= result remain runtime calls instead of becoming
-      // fir.allocmem/freemem operations. Besides the basic entry points, flang has AllocateSource/Simple and
-      // DeallocatePolymorphic/NoFinal variants; ``isAllocationRuntimeCall`` matches each complete family so no
-      // variant leaves an opaque status (one shared list, not a per-site copy).
+      // fir.allocmem/freemem operations. Besides the basic entry points, flang has AllocateSource and
+      // DeallocatePolymorphic variants; ``isAllocationRuntimeCall`` matches each whole family that RETURNS a
+      // status, so no such variant leaves an opaque status (one shared list, not a per-site copy).  The
+      // void-returning ``AllocatableDeallocateNoFinal`` is excluded there -- it has no result to fold.
       // Their allocations are modelled independently by the bridge, so the Fortran status checks around them must
       // not become opaque call expressions. The model has no allocation-failure path: it performs the successful
       // (zero-status) control flow, which also keeps the compiler's error-reporting arm out of the SDFG instead of
