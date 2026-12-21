@@ -1098,12 +1098,12 @@ static mlir::Type peelToSequence(mlir::Type ty) {
 /// Compose a rank-reduced section's per-dim index entries onto its PARENT section's dims.
 ///
 /// ``inner`` is one entry per dim of the section ``pdims`` describes the lower-rank view of, so the result has one
-/// entry per SOURCE dim.  Two invariants keep the composed subset addressable:
+/// entry per SOURCE dim.  When the inner rank equals the parent's triplet rank, inner entries fill those triplet
+/// slots positionally; in particular, an inner fixed index collapses the corresponding view dim.  Parent scalar slots
+/// keep their own index.  Thus ``x(:, 3)`` on an ``x`` bound to ``q(:, :, 2)`` composes to ``q(:, 3, 2)``.
 ///
-///  * a parent TRIPLET slot is a source dim the parent still slices, so only an inner SLICED entry may fill it -- a
-///    fixed-index entry landing there would consume the slot and drop a loop iterator from the memlet; and
-///  * a parent SCALAR slot contributes its own index, and an inner entry that collapsed a dim the parent slices is
-///    spliced back at the source position it occupies.
+/// A smaller-rank inner section instead uses the splice path below.  There, an inner entry that collapsed a dim the
+/// parent slices is spliced back at its source position without consuming a parent triplet slot.
 ///
 /// Where ``elementals.cpp::applySectionHop`` synthesises ``{"?", "?"}`` placeholders on a rank mismatch, this throws:
 /// a placeholder would surface much later as an opaque ``?`` in a memlet, far from the section that caused it.  The
@@ -1124,6 +1124,24 @@ std::vector<DimEntry> composeParentSection(llvm::ArrayRef<DesignateDim> pdims, l
   size_t parentSliced = 0;
   for (auto const& pd : pdims)
     if (pd.isTriplet) ++parentSliced;
+
+  // Equal-rank sections describe EVERY dim of the parent view, so their entries -- fixed ones included -- fill the
+  // parent's triplet slots positionally.  Keep this dispatch separate from the rank-reducing splice path below.
+  if (inner.size() == parentSliced) {
+    std::vector<DimEntry> composed;
+    composed.reserve(pdims.size());
+    size_t ii = 0;
+    for (auto const& pd : pdims) {
+      if (pd.isTriplet) {
+        composed.push_back(inner[ii++]);
+      } else {
+        composed.push_back({pd.scalarIdx, pd.scalarIdx});
+      }
+    }
+    return composed;
+  }
+
+  // Rank-reducing inner sections compose by splicing their fixed entries back between the surviving sliced dims.
   if (innerSliced.size() > parentSliced)
     throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(innerSliced.size()) +
                              " sliced dim(s) but its parent section slices only " + std::to_string(parentSliced) +
@@ -1760,7 +1778,6 @@ std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value oper
 std::vector<DesignateDim> composeSectionChainDims(hlfir::DesignateOp dg) {
   std::vector<DesignateDim> dims;
   if (!parseDesignateDims(dg, dims)) return {};
-  std::vector<DesignateDim> const inner0 = dims;
   mlir::Value pv = dg.getMemref();
   for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
     if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
@@ -1784,6 +1801,9 @@ std::vector<DesignateDim> composeSectionChainDims(hlfir::DesignateOp dg) {
     }
     std::vector<DesignateDim> pdims;
     if (!parseDesignateDims(pdg, pdims)) break;
+    size_t parentSliced = 0;
+    for (auto const& pd : pdims)
+      if (pd.isTriplet) ++parentSliced;
     std::vector<DesignateDim> sliced;
     std::vector<std::pair<size_t, DesignateDim>> fixed;
     for (auto const& d : dims) {
@@ -1806,7 +1826,15 @@ std::vector<DesignateDim> composeSectionChainDims(hlfir::DesignateOp dg) {
         composed.push_back(pd);
         continue;
       }
-      if (ti >= sliced.size()) return inner0;  // rank does not line up -- leave the caller's dims alone
+      if (ti >= sliced.size()) {
+        std::string const innerName = traceToDecl(dg.getMemref());
+        std::string const parentName = traceToDecl(pdg.getMemref());
+        throw std::runtime_error("section chain \"" + (innerName.empty() ? std::string("?") : innerName) + "\" -> \"" +
+                                 (parentName.empty() ? std::string("?") : parentName) + "\": inner sliced rank " +
+                                 std::to_string(sliced.size()) + " does not cover parent sliced rank " +
+                                 std::to_string(parentSliced) +
+                                 " while composing the full-rank libcall destination subset");
+      }
       composed.push_back(sliced[ti]);
       ++ti;
       flushFixedAt(ti);

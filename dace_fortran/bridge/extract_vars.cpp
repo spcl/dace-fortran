@@ -3880,9 +3880,9 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                 // check to the composed subset: a parent triplet with no remaining
                 // inner dim synthesises ``0:?``, which is fine as the bail
                 // sentinel but must never reach ``descriptors.py``'s subset
-                // parser.  An unresolved splice therefore gets exactly the
-                // pre-splice bail contract (dummy stays a program arg, or a
-                // component-owned transient) instead of a mistyped view.
+                // parser.  An unresolved splice therefore refuses lowering for an ordinary array, or preserves the
+                // component-owned transient fallback, instead of emitting a mistyped view or leaking the dummy as a
+                // program argument.
                 bool composedOk = !subset.empty();
                 for (auto const& s : subset)
                   if (s.find('?') != std::string::npos) {
@@ -3911,6 +3911,10 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                   v.view_subset = std::move(subset);
                 } else if (baseIsComponent) {
                   v.unbindable_section = true;
+                } else {
+                  throw std::runtime_error("section dummy \"" + v.fortran_name + "\" bound to \"" + v.view_source +
+                                           "\": failed to compose a resolved full-rank subset (unresolved index or "
+                                           "source-rank mismatch); refusing to treat the dummy as a program argument");
                 }
               }
             }
