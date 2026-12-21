@@ -3053,6 +3053,11 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (!callee) return;
       llvm::StringRef const name = callee->getRootReference().getValue();
       bool const isSB = name == "_FortranAAllocatableSetBounds";
+      // Family gate first: ``isAllocationRuntimeCall`` is the one place the runtime's allocation entry points are
+      // listed.  The KIND then stays on the exact entry points this rewrite models -- ``AllocateSource`` carries a
+      // source operand and collapsing it into a bare allocmem would drop the copy, so it is a family member that is
+      // deliberately not an ``rt.allocate`` here.
+      if (!isSB && !isAllocationRuntimeCall(name)) return;
       bool const isAl = name == "_FortranAAllocatableAllocate";
       bool const isDe = name == "_FortranAAllocatableDeallocate";
       if (!isSB && !isAl && !isDe) return;
@@ -5573,11 +5578,22 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // ONLY when (a) no member is an allocatable array -- the Phase-5c
     // alloc-member AoS path still needs a static outer extent to size its 2D
     // companion -- (b) the declare's shape is a plain ``fir.shape`` so the
-    // extents are recoverable, and (c) every member is directly flattenable
-    // (the single-level companion path threads the runtime extents; the
-    // nested-leaf path still bakes static shapes, so a runtime-sized nested
-    // struct stays deferred).  Otherwise fall through to the loud downstream
-    // path rather than emit a mistyped companion.
+    // extents are recoverable.  Both the single-level and nested-leaf
+    // companion paths thread runtime outer extents; member extents remain
+    // static.  Otherwise fall through to the loud downstream path rather
+    // than emit a mistyped companion.
+    // An ``allMembersFlattenable`` guard is deliberately absent here: it
+    // would only gate the nested-leaf path below, and ``collectFlatLeaves``
+    // accepts exactly what it checks (scalars, static seq-of-scalars,
+    // allocatable arrays) while bailing on every dynamic member extent and
+    // non-flattenable member -- so the nested path self-selects the same
+    // records the guard would have admitted, and flat records never reach it.
+    // The nested runtime path therefore stays CONSERVATIVE: this walk checks
+    // direct members only (``rec.getTypeList()``), and nested allocatable
+    // SCALARS -- admitted as ``fir.BaseBoxType`` leaves by
+    // ``collectFlatLeaves`` -- are rejected by the ``fir::BaseBoxType``
+    // all-of gate at the end of this function, so no box-valued leaf ever
+    // reaches the companion emission.
     bool runtimeSized = alloca.getNumOperands() != 0;
     for (auto d : outerShape)
       if (d == fir::SequenceType::getUnknownExtent()) runtimeSized = true;
@@ -5585,7 +5601,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       for (auto& pair : rec.getTypeList())
         if (isAllocatableArrayMember(pair.second)) return false;
       if (!decl.getShape() || !decl.getShape().getDefiningOp<fir::ShapeOp>()) return false;
-      if (!allMembersFlattenable(rec)) return false;
     }
     // Phase 5c-A: AoS + allocatable member.  Permitted when every
     // ``allocate(A(i)%<member>(M))`` site uses the SAME compile-
@@ -5741,10 +5756,63 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
       llvm::StringMap<mlir::Value> leafBase;
       llvm::SmallVector<CompanionLeaf, 8> companions;
+      bool const outerDynamic = llvm::is_contained(outerShape, fir::SequenceType::getUnknownExtent());
+
+      // Admission PRE-PASS.  Every check that can reject a leaf runs here, before the emission loop creates a single
+      // ``fir.alloca`` / ``hlfir.declare`` and consumes a companion name.  The loop below is then all-or-nothing: a
+      // bail from inside it would leave orphaned companion declares behind (and no ``rewriteChainsRootedAt`` call),
+      // while the caller's contract is "either the struct is split or it is left untouched for the loud downstream
+      // path".
+      struct LeafPlan {
+        mlir::Type memTy;
+        // Static member dims (trailing, after the outer dims) that a runtime-sized companion threads as live extents.
+        llvm::SmallVector<int64_t, 4> staticMemberExts;
+      };
+      llvm::SmallVector<mlir::Value, 4> outerExtVals;
+      if (outerDynamic) {
+        outerExtVals = outerExtentValues(decl);
+        if (outerExtVals.size() != outerShape.size()) return;
+      }
+      llvm::SmallVector<LeafPlan, 8> plans;
+      plans.reserve(leaves.size());
       for (auto& leaf : leaves) {
-        auto memTy = leaf.leafTy;
-        auto newAlloca = b.create<fir::AllocaOp>(loc, memTy);
+        LeafPlan plan{leaf.leafTy, {}};
+        if (outerDynamic) {
+          auto seq = mlir::dyn_cast<fir::SequenceType>(leaf.leafTy);
+          if (!seq || seq.getShape().size() < outerShape.size()) return;
+          for (auto d : seq.getShape().drop_front(outerShape.size())) {
+            if (d == fir::SequenceType::getUnknownExtent()) return;
+            plan.staticMemberExts.push_back(d);
+          }
+        } else if (auto seq = mlir::dyn_cast<fir::SequenceType>(leaf.leafTy)) {
+          for (auto d : seq.getShape())
+            if (d == fir::SequenceType::getUnknownExtent()) return;
+        }
+        plans.push_back(std::move(plan));
+      }
+
+      for (size_t leafIdx = 0; leafIdx < leaves.size(); ++leafIdx) {
+        auto& leaf = leaves[leafIdx];
+        auto& plan = plans[leafIdx];
+        auto memTy = plan.memTy;
         auto declTy = fir::ReferenceType::get(memTy);
+        // As in the single-level path, a runtime-sized outer array needs a
+        // box variable form and live extents on both the alloca and declare.
+        // The leaf type is outer dims followed by static member dims.
+        mlir::Type res0Ty = declTy;
+        llvm::SmallVector<mlir::Value, 6> fullExtVals;
+        if (outerDynamic) {
+          fullExtVals.assign(outerExtVals.begin(), outerExtVals.end());
+          for (int64_t d : plan.staticMemberExts)
+            fullExtVals.push_back(b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(d)));
+          // NOT ``rewrapWith(decl.getResult(0).getType(), memTy)``, unlike the single-level non-concat case: that
+          // keeps the ORIGINAL declare's nesting (``ref<array<N x array<M x real>>>`` over the record) and only
+          // swaps the innermost type, while this companion is FLAT (outer dims ++ member dims).  ``BoxType::get``
+          // describes exactly the flat type, which is what the alloca holds.
+          res0Ty = fir::BoxType::get(memTy);
+        }
+        auto newAlloca =
+            outerDynamic ? makeCompanionAlloca(b, loc, memTy, fullExtVals) : b.create<fir::AllocaOp>(loc, memTy);
         std::string suffix;
         std::string joinedKey;
         for (unsigned i = 0; i < leaf.path.size(); ++i) {
@@ -5756,23 +5824,19 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           joinedKey += leaf.path[i];
         }
 
-        // Array leaves need a fir.shape operand on the declare.
-        // ``hlfir.declare op of array entity with a raw address
-        // base must have a shape operand``.  We derive extents
-        // from the leaf type itself; static extents only.
+        // Array leaves need a fir.shape operand on the declare.  Reuse live
+        // outer extents for a dynamic companion; preserve the static path.
         mlir::Value leafShape;
         if (auto seq = mlir::dyn_cast<fir::SequenceType>(memTy)) {
-          llvm::SmallVector<int64_t, 4> exts;
-          bool allStatic = true;
-          for (auto d : seq.getShape()) {
-            if (d == fir::SequenceType::getUnknownExtent()) {
-              allStatic = false;
-              break;
-            }
-            exts.push_back(d);
+          if (outerDynamic) {
+            auto shapeTy = fir::ShapeType::get(ctx, fullExtVals.size());
+            leafShape = b.create<fir::ShapeOp>(loc, shapeTy, fullExtVals);
+          } else {
+            // Fully static (the admission pre-pass rejected any unknown extent).
+            llvm::SmallVector<int64_t, 4> exts;
+            for (auto d : seq.getShape()) exts.push_back(d);
+            leafShape = emitStaticShape(b, loc, exts);
           }
-          if (!allStatic) return;  // dynamic extent unsupported
-          leafShape = emitStaticShape(b, loc, exts);
         }
 
         llvm::SmallVector<mlir::Value, 2> operands{newAlloca};
@@ -5784,7 +5848,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         attrs.append("uniq_name", mlir::StringAttr::get(ctx, mintCompanionName(companionName)));
         attrs.append(declareSegments(b, /*hasShape=*/leafShape != nullptr));
         auto newDecl =
-            b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{declTy, declTy}, mlir::ValueRange(operands), attrs);
+            b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{res0Ty, declTy}, mlir::ValueRange(operands), attrs);
         leafBase[joinedKey] = newDecl.getResult(0);
         companions.push_back({leaf.path, newDecl.getResult(0)});
       }
