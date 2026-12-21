@@ -261,8 +261,6 @@ uv run pytest -n 16 tests        # or: source .venv/bin/activate
 uv run pre-commit run --all-files  # the CI lint gate: ruff check + format, mypy, pyright, clang-format, fprettify
 ```
 
-Checkouts install dace from the `v2.0.0-beta3` tag through the temporary `[tool.uv.sources]` pin in `pyproject.toml`.
-
 Against a local DaCe checkout, install it over the locked one with `uv pip install -e <dace>`; `[tool.uv]` sets the
 compat editable mode so mypy and pyright resolve it, and the hooks run with `uv run --no-sync` so they keep it.
 

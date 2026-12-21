@@ -76,11 +76,6 @@ default-groups = ["dev"]
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
 config-settings = { editable_mode = "compat" }
 
-# The PyPI 2.0.0b3 sdist predates the FaCe merge: test the v2.0.0-beta3 tag until a fixed DaCe release is on PyPI.
-# Sources are never published.
-[tool.uv.sources]
-dace = { git = "https://github.com/spcl/dace.git", tag = "v2.0.0-beta3" }
-
 [project.urls]
 Homepage = "https://github.com/spcl/dace-fortran"
 Repository = "https://github.com/spcl/dace-fortran"
