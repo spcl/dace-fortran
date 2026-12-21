@@ -215,13 +215,12 @@ toml = [
 [[package]]
 name = "dace"
 version = "2.0.0b3"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/spcl/dace.git?tag=v2.0.0-beta3#be068f3b2bc6d5dc2c55267d65074e1b06f02623" }
 dependencies = [
     { name = "astunparse" },
     { name = "click" },
     { name = "cmake" },
     { name = "dill" },
-    { name = "fparser" },
     { name = "ml-dtypes" },
     { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "networkx", version = "3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -238,7 +237,6 @@ dependencies = [
     { name = "sympy" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d9/d1/5ed6d68999eb6f6fd141782d08b18896eebc5b334de46878242f41863cfd/dace-2.0.0b3.tar.gz", hash = "sha256:763f2e3f9a04c2644d8101d61f17d4b69915ed7877fa63f42a8bbd00489f654e", size = 7012102, upload-time = "2026-12-19T08:33:09.648Z" }
 
 [[package]]
 name = "dace-fortran"
@@ -294,7 +292,7 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace", specifier = ">=2.0.0b3,<2.1" },
+    { name = "dace", git = "https://github.com/spcl/dace.git?tag=v2.0.0-beta3" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },
