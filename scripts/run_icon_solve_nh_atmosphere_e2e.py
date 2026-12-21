@@ -36,7 +36,7 @@ import netCDF4
 import numpy as np
 
 from tests.icon.full import _icon_binding_access
-from tests.icon.full._icon_solve_nh_patch import write_patched_solve_nh
+from tests.icon.full._icon_solve_nh_patch import with_dace_finalize, write_patched_solve_nh
 
 _HERE = Path(__file__).resolve().parent
 _DACE_FORTRAN = _HERE.parent
@@ -72,6 +72,25 @@ def _stage_runscript_helpers(icon_src: Path, build_dir: Path):
             dst.symlink_to(entry)
 
 
+#: ICON's atmosphere driver, patched in the DaCe build to finalize the solve_nh binding after the time loop.
+_ATMO_NONHYDROSTATIC = Path("src") / "drivers" / "mo_atmo_nonhydrostatic.f90"
+
+#: Sources whose ``.f90.bak`` backups are the recovery path after a hard kill (CI timeout/cancel, SIGKILL, OOM).
+_PATCHED_SOURCES = (
+    Path("src") / "atm_dyn_iconam" / "mo_solve_nonhydro.f90",
+    _ATMO_NONHYDROSTATIC,
+)
+
+
+def _restore_backup(f90: Path) -> None:
+    """Move the backup back over the source: atomic restore and removal of the backup in one step."""
+    bak = f90.with_suffix(".f90.bak")
+    if not bak.is_file():
+        return
+    shutil.move(bak, f90)
+    print(f"[main] restored pristine {f90.name}", flush=True)
+
+
 def _build_icon(
     label: str,
     icon_src: Path,
@@ -86,6 +105,8 @@ def _build_icon(
     """Configure + build ICON; ``patched`` applies the solve_nh patch first."""
     solve_nh_f90 = icon_src / "src" / "atm_dyn_iconam" / "mo_solve_nonhydro.f90"
     solve_nh_bak = solve_nh_f90.with_suffix(".f90.bak")
+    atmo_f90 = icon_src / _ATMO_NONHYDROSTATIC
+    atmo_bak = atmo_f90.with_suffix(".f90.bak")
 
     if patched:
         if not solve_nh_bak.is_file():
@@ -96,6 +117,11 @@ def _build_icon(
             solve_nh_bak if solve_nh_bak.is_file() else solve_nh_f90, solve_nh_f90, dace_only=dace_only
         )
         print(f"[build_icon:{label}] patched {solve_nh_f90}", flush=True)
+        # Finalize the binding after the time loop, so DaCe writes its instrumentation reports.
+        if not atmo_bak.is_file():
+            shutil.copy2(atmo_f90, atmo_bak)
+        atmo_f90.write_text(with_dace_finalize(atmo_bak.read_text()))
+        print(f"[build_icon:{label}] patched {atmo_f90}", flush=True)
 
     if reuse and (build_dir / "bin" / f"icon.{label}").is_file():
         print(f"[build_icon:{label}] reusing existing binary", flush=True)
@@ -316,6 +342,12 @@ def main() -> int:
         help="Lower the run's own ICON mo_solve_nonhydro.f90 (default: the pre-merged single-TU checkpoint).",
     )
     ap.add_argument(
+        "--transform",
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="Passed to build_icon_solve_nh_libs: FUNCTION(sdfg) from MODULE changes the lifted SDFG.",
+    )
+    ap.add_argument(
         "--skip-stock", action="store_true", help="Skip the stock reference run (use existing stock binary)."
     )
     ap.add_argument(
@@ -350,11 +382,14 @@ def main() -> int:
     dace_build = work_dir / "icon_build_dace"
     grid_dir = (args.grid_dir or work_dir / "icon_grids").resolve()
 
-    solve_nh_f90 = icon_src / "src" / "atm_dyn_iconam" / "mo_solve_nonhydro.f90"
-    solve_nh_bak = solve_nh_f90.with_suffix(".f90.bak")
-
     try:
-        # 0. Make the state the binding reads public (no result changes), in both builds.
+        # 0. Recover from a hard kill before ANY build: a leftover .f90.bak means the previous run never reached
+        #    its finally, so the stock build would otherwise compile the still-patched sources.  The patched build
+        #    below recreates fresh backups from the now-pristine sources.
+        for source in _PATCHED_SOURCES:
+            _restore_backup(icon_src / source)
+
+        # 0b. Make the state the binding reads public (no result changes), in both builds.
         _icon_binding_access.apply(icon_src)
 
         # 1. Stock ICON build (also produces the .mod files the DaCe binding needs).
@@ -386,7 +421,8 @@ def main() -> int:
                     str(dace_libs_dir),
                 ]
                 + (["--release"] if args.release else [])
-                + (["--real-source"] if args.real_source else []),
+                + (["--real-source"] if args.real_source else [])
+                + (["--transform", args.transform] if args.transform else []),
                 cwd=_DACE_FORTRAN,
             )
         else:
@@ -454,11 +490,16 @@ def main() -> int:
         print("=== solve_nh ICON atmosphere e2e PASSED ===")
         return 0
     finally:
-        # Restore the pristine source so the shared tree is not left patched.
+        # Restore the pristine source so the shared tree is not left patched.  Each source gets its own attempt:
+        # one failed restore must neither skip the other nor mask the build/run exception from the try block.
+        # A backup that survives a failed restore is the recovery path for the next run's step 0.
         _icon_binding_access.restore(icon_src)
-        if solve_nh_bak.is_file():
-            shutil.copy2(solve_nh_bak, solve_nh_f90)
-            print("[main] restored pristine mo_solve_nonhydro.f90", flush=True)
+        for source in _PATCHED_SOURCES:
+            f90 = icon_src / source
+            try:
+                _restore_backup(f90)
+            except OSError as exc:
+                print(f"[main] ERROR restoring pristine {f90.name}: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

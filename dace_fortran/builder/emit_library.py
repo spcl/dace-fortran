@@ -3451,11 +3451,9 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
         state.add_edge(node, output_connector(cls), tgt_access, None, out_memlet)
         return
 
-    from dace.libraries.standard.nodes.reduce import Reduce
-
     red = pin_sequential(state.add_reduce(n.reduce_wcr, None if src_subset else axes, identity_val))
-    state.add_edge(input_node, None, red, input_connector(Reduce), input_memlet)
-    state.add_edge(red, output_connector(Reduce), tgt_access, None, out_memlet)
+    state.add_edge(input_node, None, red, input_connector(type(red)), input_memlet)
+    state.add_edge(red, output_connector(type(red)), tgt_access, None, out_memlet)
 
 
 def _emit_terminator_block(

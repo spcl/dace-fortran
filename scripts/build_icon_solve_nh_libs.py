@@ -23,6 +23,11 @@ Two SDFG sources are supported:
   to the stock Fortran implementation.  This path is more faithful but slower
   and currently fragile in the local environment.
 
+``--transform MODULE:FUNCTION`` calls ``FUNCTION(sdfg)`` from ``MODULE`` on the lifted
+SDFG before the binding is generated, e.g. a layout or precision variant for an
+experiment.  The function changes the SDFG in place and must keep the argument
+arrays' shapes and types, since the Fortran interface is derived from them.
+
 Usage::
 
     python -m scripts.build_icon_solve_nh_libs \
@@ -34,10 +39,12 @@ See ``docs/ICON_INTEGRATION.md`` for the surrounding workflow.
 """
 
 import argparse
+import importlib
 import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import dace
@@ -47,7 +54,7 @@ from dace_fortran.bindings import FlattenPlan, build_fortran_library
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
 from tests._util import build_sdfg, have_flang
-from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_WRAPPER_NAME
+from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_FINALIZE_NAME, SOLVE_NH_WRAPPER_NAME
 from tests.icon.full.test_dycore_from_icon_source import (
     _ICON_DEFINES_FALLBACK,
     _ICON_EXTERNAL_STUBS,
@@ -222,6 +229,12 @@ def render_icon_wrapper() -> str:
         "                   idyn_timestep, jstep, dtime, lacc)",
         f"END SUBROUTINE {name}",
         "",
+        "! Frees the DaCe state and writes its instrumentation reports; ICON calls it once after the time loop.",
+        f"SUBROUTINE {SOLVE_NH_FINALIZE_NAME}()",
+        "  USE solve_nh_dace_bindings, ONLY: solve_nh_dace_finalize",
+        "  CALL solve_nh_dace_finalize()",
+        f"END SUBROUTINE {SOLVE_NH_FINALIZE_NAME}",
+        "",
     ]
     return "\n".join(lines)
 
@@ -282,10 +295,29 @@ _POLYMORPHIC_MEMBERS = {
 }
 
 
+def load_transform(spec: str) -> Callable[[dace.SDFG], None]:
+    """The function ``FUNCTION`` of module ``MODULE`` named by ``spec`` (``MODULE:FUNCTION``)."""
+    module, sep, function = spec.partition(":")
+    if not sep or not module or not function:
+        raise ValueError(f"--transform expects MODULE:FUNCTION, got {spec!r}")
+    namespace = vars(importlib.import_module(module))
+    if function not in namespace:
+        raise ValueError(f"--transform: module {module!r} has no {function!r}")
+    return namespace[function]
+
+
 def build_solve_nh_binding(
-    icon_src: Path, icon_build: Path, out_dir: Path, release: bool = False, single_tu: bool = True
+    icon_src: Path,
+    icon_build: Path,
+    out_dir: Path,
+    release: bool = False,
+    single_tu: bool = True,
+    transform: Callable[[dace.SDFG], None] | None = None,
 ):
     """Build ``libsolve_nh_fortran.so`` from either the single-TU checkpoint or real source.
+
+    ``transform``, when given, changes the lifted SDFG in place before the binding is
+    generated; it must keep the argument arrays' shapes and types.
 
     The output directory receives the .so, the .mod
     (``solve_nh_dace_bindings.mod``), and the wrapper source.
@@ -326,6 +358,10 @@ def build_solve_nh_binding(
             prelude_sources = [diff_f90]
             extra_sources = [wrapper_f90]
             bind_c_shim = False
+
+        if transform is not None:
+            transform(sdfg)
+            sdfg.validate()
 
         iface = build_auto_interface(sdfg._fortran_interface_raw, "solve_nh")
         plan = FlattenPlan.from_dict(sdfg._flatten_plan_raw or {})
@@ -372,6 +408,13 @@ def main():
         help="Build the SDFG from the pre-merged single-TU checkpoint (default).",
     )
     ap.add_argument("--real-source", action="store_true", help="Build the SDFG from ICON's real mo_solve_nonhydro.f90.")
+    ap.add_argument(
+        "--transform",
+        type=load_transform,
+        default=None,
+        metavar="MODULE:FUNCTION",
+        help="Call FUNCTION(sdfg) from MODULE on the lifted SDFG before the binding is generated.",
+    )
     args = ap.parse_args()
 
     if not shutil.which("gfortran") or not have_flang():
@@ -382,7 +425,14 @@ def main():
         return 1
 
     single_tu = args.single_tu and not args.real_source
-    build_solve_nh_binding(args.icon_src, args.icon_build, args.out_dir, release=args.release, single_tu=single_tu)
+    build_solve_nh_binding(
+        args.icon_src,
+        args.icon_build,
+        args.out_dir,
+        release=args.release,
+        single_tu=single_tu,
+        transform=args.transform,
+    )
     return 0
 
 

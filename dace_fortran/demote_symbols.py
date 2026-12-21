@@ -16,6 +16,7 @@ from dace.sdfg import nodes
 from dace.sdfg.replace import replace_in_codeblock, tokenize_cpp
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from ordered_set import OrderedSet
 
 from dace_fortran.dace_types import connectors, explicit_cf_compatible
 
@@ -203,9 +204,7 @@ class DemoteNonStructuralSymbols(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         demoted = 0
         for sd in sdfg.all_sdfgs_recursive():
-            # dict keys are unique and iterate in insertion order, which is all this loop needs: dace.ordered is
-            # gone on the extended line but still present on PyPI 1.1.x.
-            assigned = dict.fromkeys(name for edge in sd.all_interstate_edges() for name in edge.data.assignments)
+            assigned = OrderedSet(name for edge in sd.all_interstate_edges() for name in edge.data.assignments)
             # A symbol entering from outside has no definition here to turn into a scalar write.
             outside = sd.free_symbols if sd.parent_nsdfg_node is None else sd.parent_nsdfg_node.symbol_mapping.keys()
             structural = None
