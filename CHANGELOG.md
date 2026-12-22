@@ -17,9 +17,12 @@ whose CI is green).
   non-size symbol leaks.
 - Reset `indexStack()` and `kForceSubscripts` at `extractAST` entry so aborted walks cannot leak thread-local state.
 - Wire `inline_external` arguments in call order instead of name order.
+- Fixes for ICON tracer advection, by Faveo Hörold (#38, #45): whole-array and rank-reducing section actuals, `STAT=`
+  results in conditions, runtime-sized nested record locals, module record component aliases, mixed-kind `DOT_PRODUCT`,
+  rebindable pointers to record arrays, and a double free of LLVM globals at interpreter exit.
 
 ### Packaging and cleanup
-- Require Python `>=3.12`, add `sympy` to the `testing` dependency group, drop the undeclared `ordered_set` import,
+- Require Python `>=3.12`, add `sympy` to the `testing` dependency group, declare the `ordered-set` dependency,
   and update typing to Python 3.12 PEP 695 style.
 - Remove the duplicate compile-line matcher and unused `loop_lower` symbol mirror.
 

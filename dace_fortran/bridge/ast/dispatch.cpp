@@ -2387,13 +2387,16 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
       return;
     }
   }
-  // An ALLOCATE(..., SOURCE=...) hlfir-lower-allocate-source left as a runtime call (a polymorphic allocatable, a
-  // lower bound no literal names): its copy has no model here, and dropping it would lose the source's values.
-  // n.callee is the printed symbol reference (``@_FortranA...``).
-  if (n.callee == "@_FortranAAllocatableAllocateSource")
-    throw std::runtime_error(
-        "ALLOCATE(..., SOURCE=...) of a polymorphic allocatable, or with a lower bound no literal names, is not "
-        "supported");
+  // An ALLOCATE(..., SOURCE=...) hlfir-lower-allocate-source left as a runtime call: its copy has no model here, and
+  // dropping it would lose the source's values.  That covers every ``*AllocateSource*`` entry point the runtime
+  // carries -- allocatable (polymorphic, or a lower bound no literal names), POINTER (never lowered: allocate(p,
+  // source=s) would otherwise build and silently drop the copy), and the CUDA ``Sync`` pair -- because the pass
+  // rewrites and erases exactly the allocatable non-polymorphic calls it can model, so anything still here is
+  // un-modelled.  n.callee is the printed symbol reference (``@_FortranA...``); name it in the message.
+  if (n.callee.compare(0, 10, "@_FortranA") == 0 && n.callee.find("AllocateSource") != std::string::npos)
+    throw std::runtime_error("ALLOCATE(..., SOURCE=...) left as the runtime call " + n.callee.substr(1) +
+                             ": not supported (a polymorphic allocatable, a pointer, or a lower bound no literal "
+                             "names -- its source copy has no model here and dropping it would lose the values)");
   // Fortran I/O runtime call: advances the open/read/write/close state machine (see recognizeIoCall); consumed here
   // either way.
   if (n.callee.find("_FortranAio") != std::string::npos) {

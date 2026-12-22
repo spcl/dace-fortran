@@ -1095,6 +1095,95 @@ static mlir::Type peelToSequence(mlir::Type ty) {
   return ty;
 }
 
+/// Compose a rank-reduced section's per-dim index entries onto its PARENT section's dims.
+///
+/// ``inner`` is one entry per dim of the section ``pdims`` describes, in source-dim order.  The result has one
+/// entry per SOURCE dim (one per parent subscript slot).  Two coverages are laid out, depending on how many entries
+/// the inner brings:
+///
+///  * **dense** (``inner.size() >= pdims.size()``): the inner already spans every parent subscript slot, one entry
+///    per SOURCE dim -- zip positionally.  A parent SCALAR slot contributes its own index for that dim (``jt`` in
+///    ``q_ubc(:,jt,:)``); a parent TRIPLET slot takes ``inner[i]`` verbatim, and a FIXED entry there rank-reduces
+///    that dim to its single index (the ICON pattern ``q_ubc(:,jt,:)`` bound to ``opt_q_ubc(:,:)``, composed onto
+///    the outer whole-array section ``q_ubc(:,:,:)``: ``[t0, jt, t1]`` over ``[T,T,T]``, identity);
+///  * **sparse** (``#triplets <= inner.size() < #slots``): the inner is rank-reduced and covers only the parent's
+///    material (sliced) dims -- parent TRIPLET slot ``k`` takes ``inner[k]`` in order, SCALAR slots contribute their
+///    own index and consume nothing.  ``q(:,:)`` composed under ``q_ubc(:,jt,:)`` lands ``[t0, jt, t1]``;
+///
+/// entries past the covered span (component / member tails) are appended as a tail.
+///
+/// Where ``elementals.cpp::applySectionHop`` synthesises ``{"?", "?"}`` placeholders on a rank mismatch, this throws:
+/// a placeholder would surface much later as an opaque ``?`` in a memlet, far from the section that caused it.  The
+/// ``what`` string names the statement (``"dst = src"`` / ``"callee arg 0"``) for that message.
+std::vector<DimEntry> composeParentSection(llvm::ArrayRef<DesignateDim> pdims, llvm::ArrayRef<DimEntry> inner,
+                                           const std::string& what) {
+  size_t innerSliced = 0;
+  for (auto const& e : inner) {
+    if (e.var == "?" || e.expr == "?")
+      throw std::runtime_error("section \"" + what + "\": unresolved inner index while composing the parent section");
+    if (e.sliced) ++innerSliced;
+  }
+  size_t parentSliced = 0;
+  for (auto const& pd : pdims)
+    if (pd.isTriplet) ++parentSliced;
+  // Hard errors preserved from the 1addda94 contract: more sliced dims than the parent's slices, or fewer entries
+  // than the parent slices, both mean the composed subset could not address the parent's full-rank space.
+  if (innerSliced > parentSliced)
+    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(innerSliced) +
+                             " sliced dim(s) but its parent section slices only " + std::to_string(parentSliced) +
+                             " (rank mismatch while composing the full-rank subset)");
+  if (inner.size() < parentSliced)
+    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(inner.size()) +
+                             " dim(s) but its parent section slices " + std::to_string(parentSliced) +
+                             " (rank mismatch while composing the full-rank subset)");
+
+  // Dense vs sparse bookkeeping: assign parent slots to inner entries either positionally (dense) or by triplet
+  // order (sparse), then append whatever tail the parent does not describe (component / member hops).
+  bool const dense = inner.size() >= pdims.size();
+  std::vector<DimEntry> composed;
+  composed.reserve(pdims.size() + inner.size());
+  size_t k = 0;  // cursor over `inner` in SPARSE mode (one step per parent TRIPLET slot)
+  for (size_t d = 0; d < pdims.size(); ++d) {
+    auto const& pd = pdims[d];
+    if (!pd.isTriplet) {
+      // Parent fixes this source dim at a single index (``jt`` in ``q_ubc(:,jt,:)``): contribute that index.
+      // The inner entry for the same dim (dense) is redundant; a parent SCALAR consumes nothing in sparse mode.
+      composed.push_back({pd.scalarIdx, pd.scalarIdx});
+      continue;
+    }
+    size_t const pick = dense ? d : k;
+    if (pick >= inner.size())
+      throw std::runtime_error("section \"" + what + "\": parent section slices a dim the inner section does not " +
+                               "cover (the composed subset would out-rank the loop nest)");
+    // Parent TRIPLET slot takes the paired inner entry verbatim -- SLICED (a surviving dim whose loop iter must
+    // reach the memlet) or FIXED (a rank-reducing collapse at its own source position, e.g. ``jt``).
+    DimEntry e = inner[pick];
+    if (!dense) ++k;
+    composed.push_back(e);
+    // A genuinely-inconsistent range: parent TRIPLET restricted to a literal ``lo:hi`` with the inner collapsing
+    // that dim to a literal index outside the slice -- that is provably out of bounds.
+    if (!e.sliced && !pd.lo.empty() && !pd.hi.empty()) {
+      std::size_t posLo = 0, posHi = 0, posIdx = 0;
+      try {
+        int64_t const lo = std::stoll(pd.lo, &posLo);
+        int64_t const hi = std::stoll(pd.hi, &posHi);
+        int64_t const idx = std::stoll(e.expr, &posIdx);
+        if (posLo == pd.lo.size() && posHi == pd.hi.size() && posIdx == e.expr.size() && (idx < lo || idx > hi))
+          throw std::runtime_error("section \"" + what + "\": parent section slices a dim to " + pd.lo + ":" + pd.hi +
+                                   " but the inner section collapses it to " + e.expr +
+                                   " (out of bounds while composing the parent section)");
+      } catch (std::runtime_error const&) {
+        throw;  // the bounds throw, not a parse failure
+      } catch (...) {
+        // Non-literal bounds or index: not provably inconsistent -- leave the composition as computed.
+      }
+    }
+  }
+  size_t const consumed = dense ? pdims.size() : k;
+  composed.insert(composed.end(), inner.begin() + static_cast<std::ptrdiff_t>(consumed), inner.end());
+  return composed;
+}
+
 std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::Value dst) {
   auto srcVal = assign.getOperand(0);
   auto* srcDef = srcVal.getDefiningOp();
@@ -1323,6 +1412,7 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
   AccessInfo ra;
   ra.array_name = srcName;
   ra.is_read = true;
+  std::vector<DimEntry> srcReadDims;
   {
     unsigned tDim = 0;
     for (auto& d : srcDims) {
@@ -1334,14 +1424,62 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
         } else {
           ix = "(" + iter_names[tDim] + " + " + d.lo + " - " + blo + ")";
         }
-        ra.index_vars.push_back(iter_names[tDim]);
-        ra.index_exprs.push_back(std::move(ix));
+        srcReadDims.push_back({iter_names[tDim], std::move(ix), /*sliced=*/true});
         tDim++;
       } else {
-        ra.index_vars.push_back(d.scalarIdx);
-        ra.index_exprs.push_back(d.scalarIdx);
+        srcReadDims.push_back({d.scalarIdx, d.scalarIdx});
       }
     }
+  }
+
+  // An inlined OPTIONAL dummy can fold away entirely when its actual is
+  // present, leaving its whole-array READ bound directly to the actual
+  // section (e.g. z(:,:) = opt_q(:,:) with opt_q bound to q(:,jt,:)).
+  // traceToDecl resolves that read to q, but srcDims only describes the
+  // rank-2 inner section.  Compose every parent section positionally so
+  // the AccessInfo addresses q's full rank and retains scalar dims (jt).
+  //
+  // A parent TRIPLET slot is a dim the source still SLICES, so it may only be
+  // filled by an inner TRIPLET (a surviving dummy dim, whose loop iter must
+  // reach the memlet).  An inner SCALAR collapses a source dim that the dummy
+  // no longer has (``opt_q(:, 3)`` under ``q(:, :, j, :)``); it is spliced at
+  // its own source position instead of consuming the triplet slot, which would
+  // otherwise drop a loop iterator and silently write a rank-deficient subset.
+  // Same invariant as ``elementals.cpp::applySectionHop``, but with a loud bail
+  // where that helper synthesises ``{"?", "?"}`` placeholders: a composed rank
+  // that does not match the parent section is a bridge bug, and a placeholder
+  // would only surface much later as an opaque ``?`` in a memlet.
+  {
+    mlir::Value pv = srcDg ? srcDg.getMemref() : mlir::Value{};
+    for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
+      if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
+        pv = peeled;
+        continue;
+      }
+      auto* pdop = pv.getDefiningOp();
+      if (!pdop) break;
+      if (auto pdecl = mlir::dyn_cast<hlfir::DeclareOp>(pdop)) {
+        if (!pdecl.getDummyScope()) {
+          pv = pdecl.getMemref();
+          continue;
+        }
+        break;
+      }
+      auto pdg = mlir::dyn_cast<hlfir::DesignateOp>(pdop);
+      if (!pdg) break;
+      if (pdg.getIsTriplet().empty()) {
+        pv = pdg.getMemref();
+        continue;
+      }
+      std::vector<DesignateDim> pdims;
+      if (!parseDesignateDims(pdg, pdims)) break;
+      srcReadDims = composeParentSection(pdims, srcReadDims, dstName + " = " + srcName);
+      pv = pdg.getMemref();
+    }
+  }
+  for (auto& de : srcReadDims) {
+    ra.index_vars.push_back(de.var);
+    ra.index_exprs.push_back(de.expr);
   }
 
   // ``inner.expr`` is just the bare source name  --  emit_tasklet's regex
@@ -1636,6 +1774,107 @@ std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value oper
   return {name, sub};
 }
 
+/// Compose a destination SECTION designate's dims onto the full rank of the array it ultimately addresses.
+///
+/// ``captureElementDesignateWrite`` names the target after the CHAIN ROOT, which can out-rank the innermost
+/// designate ``resolveDesignateSliceSubset`` renders: ``out(:, :) = DOT_PRODUCT(...)`` on an ``out`` bound to
+/// ``q(:, :, k)`` resolves the target to ``q`` (rank 3) while the innermost designate carries only two dims, so the
+/// resulting memlet is rank-deficient.  Walk the inlined-dummy parents the way the section-to-section composition
+/// does: a parent triplet slot takes the next inner TRIPLET, a parent scalar keeps its own index, and an inner
+/// scalar (a dim the dummy collapsed) is spliced back at its source position.
+///
+/// Returns the innermost dims unchanged when the chain adds no dims, so the caller's own rendering stays in charge
+/// of the common case.
+std::vector<DesignateDim> composeSectionChainDims(hlfir::DesignateOp dg) {
+  std::vector<DesignateDim> dims;
+  if (!parseDesignateDims(dg, dims)) return {};
+  mlir::Value pv = dg.getMemref();
+  for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
+    if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
+      pv = peeled;
+      continue;
+    }
+    auto* pdop = pv.getDefiningOp();
+    if (!pdop) break;
+    if (auto pdecl = mlir::dyn_cast<hlfir::DeclareOp>(pdop)) {
+      if (!pdecl.getDummyScope()) {
+        pv = pdecl.getMemref();
+        continue;
+      }
+      break;  // a real dummy scope: the section base bottoms out here
+    }
+    auto pdg = mlir::dyn_cast<hlfir::DesignateOp>(pdop);
+    if (!pdg) break;
+    if (pdg.getIsTriplet().empty()) {
+      pv = pdg.getMemref();
+      continue;
+    }
+    std::vector<DesignateDim> pdims;
+    if (!parseDesignateDims(pdg, pdims)) break;
+    size_t parentSliced = 0;
+    for (auto const& pd : pdims)
+      if (pd.isTriplet) ++parentSliced;
+    std::vector<DesignateDim> sliced;
+    std::vector<std::pair<size_t, DesignateDim>> fixed;
+    for (auto const& d : dims) {
+      if (d.isTriplet)
+        sliced.push_back(d);
+      else
+        fixed.emplace_back(sliced.size(), d);
+    }
+    std::vector<DesignateDim> composed;
+    composed.reserve(pdims.size() + fixed.size());
+    // A fixed entry flushes once, at its boundary; a parent SCALAR does not advance the sliced position.
+    size_t ti = 0;
+    auto flushFixedAt = [&](size_t slotPos) {
+      for (auto const& [at, entry] : fixed)
+        if (at == slotPos) composed.push_back(entry);
+    };
+    flushFixedAt(0);
+    for (auto const& pd : pdims) {
+      if (!pd.isTriplet) {
+        composed.push_back(pd);
+        continue;
+      }
+      if (ti >= sliced.size()) {
+        std::string const innerName = traceToDecl(dg.getMemref());
+        std::string const parentName = traceToDecl(pdg.getMemref());
+        throw std::runtime_error("section chain \"" + (innerName.empty() ? std::string("?") : innerName) + "\" -> \"" +
+                                 (parentName.empty() ? std::string("?") : parentName) + "\": inner sliced rank " +
+                                 std::to_string(sliced.size()) + " does not cover parent sliced rank " +
+                                 std::to_string(parentSliced) +
+                                 " while composing the full-rank libcall destination subset");
+      }
+      composed.push_back(sliced[ti]);
+      ++ti;
+      flushFixedAt(ti);
+    }
+    composed.insert(composed.end(), sliced.begin() + static_cast<std::ptrdiff_t>(ti), sliced.end());
+    dims = std::move(composed);
+    pv = pdg.getMemref();
+  }
+  return dims;
+}
+
+/// Render composed section dims as a DaCe-0-based subset, in ``resolveDesignateSliceSubset``'s spelling: a triplet
+/// dim is ``(lo - 1):hi`` (unit stride only -- a library node reads consecutive elements), a scalar dim is
+/// ``(idx - 1)``.  Throws on a non-unit stride rather than silently walking the wrong elements.
+std::string renderSectionDimsSubset(llvm::ArrayRef<DesignateDim> dims, llvm::StringRef calleeName, unsigned argIdx) {
+  std::string sub;
+  for (auto const& dim : dims) {
+    if (!sub.empty()) sub += ", ";
+    if (dim.isTriplet) {
+      if (!dim.strideExpr.empty() || dim.strideConst != 1)
+        throw std::runtime_error("libcall \"" + std::string(calleeName) + "\" arg " + std::to_string(argIdx) +
+                                 ": non-unit stride in a rank-reduced destination section");
+      sub += "(" + dim.lo + " - 1):" + dim.hi;
+    } else {
+      sub += "(" + dim.scalarIdx + " - 1)";
+    }
+  }
+  return sub;
+}
+
 ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::string_view callee) {
   ASTNode n;
   n.kind = "libcall";
@@ -1649,7 +1888,14 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
   if (auto dg = dest.getDefiningOp<hlfir::DesignateOp>()) {
     bool const isSection = llvm::any_of(dg.getIsTriplet(), [](bool t) { return t; });
     if (isSection && !dg.getComponentAttr()) {
-      n.target_subset = resolveDesignateSliceSubset(dest, callee, 0).second;
+      // ``n.target`` is the CHAIN ROOT (``captureElementDesignateWrite``), which can out-rank this designate: on an
+      // ``out`` bound to ``q(:, :, k)`` the innermost section carries two dims while the root ``q`` has three, so a
+      // subset in the innermost coords would leave the write memlet rank-deficient.  Compose the chain's collapsed
+      // parent dims back in, and fall back to the plain rendering when the chain adds none.
+      auto const chainDims = composeSectionChainDims(dg);
+      bool const rankReduced = !chainDims.empty() && chainDims.size() > dg.getIsTriplet().size();
+      n.target_subset = rankReduced ? renderSectionDimsSubset(chainDims, callee, 0)
+                                    : resolveDesignateSliceSubset(dest, callee, 0).second;
       if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
     }
   }

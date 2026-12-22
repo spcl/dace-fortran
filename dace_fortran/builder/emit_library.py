@@ -21,7 +21,7 @@ from dace import InterstateEdge, Memlet, dtypes
 
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.records import NodeLike, SyntheticNode
-from dace_fortran.dace_types import input_connector, output_connector
+from dace_fortran.dace_types import MapRanges, input_connector, output_connector
 from dace_fortran.external import C_TYPES, Arg, ArgKind, CAbi, Intent
 
 if TYPE_CHECKING:
@@ -134,6 +134,34 @@ MPI_ELEMENT_DTYPES: dict[str, type[Any]] = {
     "mpi_integer4": dace.int32,
     "mpi_integer8": dace.int64,
 }
+
+
+def _real_part_kind_bytes(dtype: Any) -> int:
+    """Bytes of ONE real component of ``dtype``: ``COMPLEX(k)`` counts as ``REAL(k)``, not as 2*k.
+
+    Fortran promotes a mixed-type pair by its real-part kinds, so ``REAL(8) x COMPLEX(4)`` is ``COMPLEX(8)`` although
+    both operands occupy 8 bytes.  ``bytes`` is the element size here: the bridge's DOT_PRODUCT operands are plain
+    scalar-element arrays, so the only split needed is complex-vs-real.
+    """
+    return dtype.bytes // 2 if dtype.is_complex() else dtype.bytes
+
+
+def dot_promotion_dtype(operand_dtypes: Sequence[Any]) -> Any:
+    """The dtype Fortran evaluates ``DOT_PRODUCT`` at, given the operands' dtypes.
+
+    The sum runs at the OPERAND promotion kind: the maximum REAL-part kind over the operands (``REAL(4) x REAL(8)``
+    is ``REAL(8)``, ``INTEGER(8) x COMPLEX(4)`` is ``COMPLEX(8)``), and the result is complex iff any operand is
+    complex.  Keying on ``dtype.bytes`` instead picks ``COMPLEX(4)`` for ``REAL(8) x COMPLEX(4)`` -- both operands
+    are 8 bytes -- and accumulates the ``REAL(8)`` operand as a float32.
+
+    With no complex operand the widest operand's own dtype is returned, so a REAL/REAL or INTEGER/INTEGER pair
+    keeps its type (and its integrality).  Mixed integer/real operand pairs are NOT promoted by occurrence here:
+    they keep whatever the widest operand is, exactly as before this helper existed.
+    """
+    kind = max(_real_part_kind_bytes(t) for t in operand_dtypes)
+    if not any(t.is_complex() for t in operand_dtypes):
+        return max(operand_dtypes, key=_real_part_kind_bytes)
+    return dtypes.complex128 if kind > 4 else dtypes.complex64
 
 
 def whole_memlet(ctx: Ctx, name: str) -> Memlet:
@@ -488,7 +516,71 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     effective_in_conns = list(in_conns)
     if has_mask and spec.node_cls in ("ArgMin", "ArgMax"):
         effective_in_conns.append("_mask")
-    for conn, src, sub in zip(effective_in_conns, n.call_args, arg_subsets, strict=False):
+    effective_args = list(n.call_args)
+    # Operand promotion kind of a mixed-kind DOT_PRODUCT (None when no operand staging happened).
+    common_dtype: Any = None
+    if spec.node_cls == "Dot":
+        # DOT_PRODUCT is a two-operand intrinsic: a node with any other arity is a malformed bridge node, and the
+        # operand indexing below would silently read the wrong entries.
+        if len(n.call_args) != 2:
+            raise NotImplementedError("DOT_PRODUCT expects two operands")
+        # Section aliases are descriptor-less: resolve them to their source before
+        # inspecting dtypes or constructing the type-promotion memlets.  The final
+        # connector loop used to be the only place that performed this rewrite.
+        for arg_i, src in enumerate(effective_args):
+            if slab := section_alias_slab(builder, ctx, src):
+                effective_args[arg_i], arg_subsets[arg_i] = slab
+
+        # Fortran evaluates DOT_PRODUCT at the OPERAND promotion kind: the sum is accumulated in
+        # max(kind(a), kind(b)) and only converted to the result's kind by the assignment.  Promoting to the
+        # destination's dtype instead down-converts the higher operand (``REAL(4) x REAL(8) -> REAL(4)`` fed
+        # float64 y as float32 and accumulated in float32: 1e8 + 1 - 1e8 cancels to 0 instead of 1).
+        # The promotion is over REAL-part kinds, NOT total bytes, and is complex iff any operand is
+        # (real(8) x complex(4) -> complex(8), not complex(4)).  See dot_promotion_dtype.
+        common_dtype = dot_promotion_dtype([ctx.sdfg.arrays[src].dtype for src in effective_args])
+        # BLAS Dot requires equal operand dtypes; stage every operand whose dtype differs from the common kind.
+        # The bridge property returns a fresh list, hence the local effective_args.
+        for arg_i in (0, 1):
+            src = effective_args[arg_i]
+            src_desc = ctx.sdfg.arrays[src]
+            if src_desc.dtype == common_dtype:
+                continue
+            sub = arg_subsets[arg_i]
+            source_memlet = Memlet(f"{src}[{sub}]") if sub else Memlet.from_array(src, src_desc)
+            if not isinstance(source_memlet.subset, dace.subsets.Range):
+                raise NotImplementedError("mixed-kind DOT_PRODUCT requires range-based operands")
+            extents = list(source_memlet.subset.size())
+            # ``str(dtype)``/``ctype`` are C spellings ("dace::complex128", "double"), unusable in an array name.
+            kind_tag = common_dtype.type.__name__
+            converted, _ = ctx.sdfg.add_array(
+                f"{src}_as_{kind_tag}", extents, common_dtype, transient=True, find_new_name=True
+            )
+            iters = [f"__i{k}" for k in range(len(extents))]
+            ranges: MapRanges = {ivar: f"0:{extent}" for ivar, extent in zip(iters, extents, strict=True)}
+            source_indices = ", ".join(
+                f"({source_memlet.subset[k][0]}) + ({ivar}) * ({source_memlet.subset[k][2]})"
+                for k, ivar in enumerate(iters)
+            )
+            map_entry, map_exit = state.add_map(f"convert_{converted}", ranges)
+            map_entry.add_in_connector("IN_src")
+            map_entry.add_out_connector("OUT_src")
+            map_exit.add_in_connector("IN_dst")
+            map_exit.add_out_connector("OUT_dst")
+            tasklet = state.add_tasklet(f"convert_{converted}", {"_in"}, {"_out"}, "_out = _in")
+            state.add_edge(acc(builder, state, src), None, map_entry, "IN_src", source_memlet)
+            state.add_edge(map_entry, "OUT_src", tasklet, "_in", Memlet(data=src, subset=source_indices))
+            state.add_edge(tasklet, "_out", map_exit, "IN_dst", Memlet(data=converted, subset=", ".join(iters)))
+            state.add_edge(
+                map_exit,
+                "OUT_dst",
+                acc(builder, state, converted),
+                None,
+                Memlet.from_array(converted, ctx.sdfg.arrays[converted]),
+            )
+            effective_args[arg_i] = converted
+            arg_subsets[arg_i] = ""
+
+    for conn, src, sub in zip(effective_in_conns, effective_args, arg_subsets, strict=False):
         if slab := section_alias_slab(builder, ctx, src):
             src, sub = slab
         src_desc = ctx.sdfg.arrays[src]
@@ -499,6 +591,26 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     # element -- a whole-array memlet would fail validation for scalar-output libcalls.
     write_acc = next((ac for ac in n.accesses if ac.is_write), None)
     if target_subset:
+        # ``target_subset`` is composed over the destination's CHAIN ROOT (the name in ``n.target``), which can
+        # out-rank the innermost designate.  A rank mismatch means the composition and the target name disagree; a
+        # rank-deficient memlet would only fail much later at validation, so name both numbers now.
+        from dace.subsets import Range
+
+        subset_rank = len(Range.from_string(target_subset))
+        if subset_rank != len(tgt_desc.shape):
+            raise NotImplementedError(
+                f"{n.callee.upper()} destination subset {target_subset!r} has rank {subset_rank} but "
+                f"{n.target!r} has rank {len(tgt_desc.shape)}"
+            )
+    stage = None
+    if common_dtype is not None and common_dtype != tgt_desc.dtype:
+        # The accumulation happened at the operand kind, so the result must reach the destination's kind the
+        # way Fortran does: one conversion on assignment, after the sum is complete.  A conversion transient
+        # between the libnode and the destination memlet keeps the wider accumulator intact (feeding the Dot's
+        # output straight into a narrower descriptor would round the answer, not the summands).
+        stage, _ = ctx.sdfg.add_scalar(f"{n.target}_dot", common_dtype, transient=True, find_new_name=True)
+        out_memlet = Memlet.from_array(stage, ctx.sdfg.arrays[stage])
+    elif target_subset:
         out_memlet = Memlet(f"{n.target}[{target_subset}]")
     elif write_acc is not None:
         from dace_fortran.builder.access import build_memlet_index
@@ -507,7 +619,23 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         out_memlet = Memlet(f"{n.target}[{ix}]")
     else:
         out_memlet = Memlet.from_array(n.target, tgt_desc)
-    state.add_edge(node, out_conn, acc(builder, state, n.target), None, out_memlet)
+    state.add_edge(node, out_conn, acc(builder, state, stage or n.target), None, out_memlet)
+    if stage is not None:
+        # Destination memlet as it would have been without the staging; the tasklet body's ``_out = _in`` is
+        # the Fortran assignment's kind conversion.
+        if target_subset:
+            dst_memlet = Memlet(f"{n.target}[{target_subset}]")
+        elif write_acc is not None:
+            from dace_fortran.builder.access import build_memlet_index
+
+            dst_memlet = Memlet(f"{n.target}[{build_memlet_index(builder, n.target, write_acc, ctx.iter_map)}]")
+        else:
+            dst_memlet = Memlet.from_array(n.target, tgt_desc)
+        convert = state.add_tasklet(f"convert_{n.target}_dot", {"_in"}, {"_out"}, "_out = _in")
+        state.add_edge(
+            acc(builder, state, stage), None, convert, "_in", Memlet.from_array(stage, ctx.sdfg.arrays[stage])
+        )
+        state.add_edge(convert, "_out", acc(builder, state, n.target), None, dst_memlet)
 
 
 # Fortran MPI reduction-op handle name (``use mpi`` integer handle, lower-cased)
