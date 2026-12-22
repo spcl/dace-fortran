@@ -1097,80 +1097,90 @@ static mlir::Type peelToSequence(mlir::Type ty) {
 
 /// Compose a rank-reduced section's per-dim index entries onto its PARENT section's dims.
 ///
-/// ``inner`` is one entry per dim of the section ``pdims`` describes the lower-rank view of, so the result has one
-/// entry per SOURCE dim.  When the inner rank equals the parent's triplet rank, inner entries fill those triplet
-/// slots positionally; in particular, an inner fixed index collapses the corresponding view dim.  Parent scalar slots
-/// keep their own index.  Thus ``x(:, 3)`` on an ``x`` bound to ``q(:, :, 2)`` composes to ``q(:, 3, 2)``.
+/// ``inner`` is one entry per dim of the section ``pdims`` describes, in source-dim order.  The result has one
+/// entry per SOURCE dim (one per parent subscript slot).  Two coverages are laid out, depending on how many entries
+/// the inner brings:
 ///
-/// A smaller-rank inner section instead uses the splice path below.  There, an inner entry that collapsed a dim the
-/// parent slices is spliced back at its source position without consuming a parent triplet slot.
+///  * **dense** (``inner.size() >= pdims.size()``): the inner already spans every parent subscript slot, one entry
+///    per SOURCE dim -- zip positionally.  A parent SCALAR slot contributes its own index for that dim (``jt`` in
+///    ``q_ubc(:,jt,:)``); a parent TRIPLET slot takes ``inner[i]`` verbatim, and a FIXED entry there rank-reduces
+///    that dim to its single index (the ICON pattern ``q_ubc(:,jt,:)`` bound to ``opt_q_ubc(:,:)``, composed onto
+///    the outer whole-array section ``q_ubc(:,:,:)``: ``[t0, jt, t1]`` over ``[T,T,T]``, identity);
+///  * **sparse** (``#triplets <= inner.size() < #slots``): the inner is rank-reduced and covers only the parent's
+///    material (sliced) dims -- parent TRIPLET slot ``k`` takes ``inner[k]`` in order, SCALAR slots contribute their
+///    own index and consume nothing.  ``q(:,:)`` composed under ``q_ubc(:,jt,:)`` lands ``[t0, jt, t1]``;
+///
+/// entries past the covered span (component / member tails) are appended as a tail.
 ///
 /// Where ``elementals.cpp::applySectionHop`` synthesises ``{"?", "?"}`` placeholders on a rank mismatch, this throws:
 /// a placeholder would surface much later as an opaque ``?`` in a memlet, far from the section that caused it.  The
 /// ``what`` string names the statement (``"dst = src"`` / ``"callee arg 0"``) for that message.
 std::vector<DimEntry> composeParentSection(llvm::ArrayRef<DesignateDim> pdims, llvm::ArrayRef<DimEntry> inner,
                                            const std::string& what) {
-  std::vector<DimEntry> innerSliced;
-  std::vector<std::pair<size_t, DimEntry>> innerFixed;  // (how many sliced dims precede it, entry)
+  size_t innerSliced = 0;
   for (auto const& e : inner) {
     if (e.var == "?" || e.expr == "?")
       throw std::runtime_error("section \"" + what + "\": unresolved inner index while composing the parent section");
-    if (e.sliced) {
-      innerSliced.push_back(e);
-    } else {
-      innerFixed.emplace_back(innerSliced.size(), e);
-    }
+    if (e.sliced) ++innerSliced;
   }
   size_t parentSliced = 0;
   for (auto const& pd : pdims)
     if (pd.isTriplet) ++parentSliced;
-
-  // Equal-rank sections describe EVERY dim of the parent view, so their entries -- fixed ones included -- fill the
-  // parent's triplet slots positionally.  Keep this dispatch separate from the rank-reducing splice path below.
-  if (inner.size() == parentSliced) {
-    std::vector<DimEntry> composed;
-    composed.reserve(pdims.size());
-    size_t ii = 0;
-    for (auto const& pd : pdims) {
-      if (pd.isTriplet) {
-        composed.push_back(inner[ii++]);
-      } else {
-        composed.push_back({pd.scalarIdx, pd.scalarIdx});
-      }
-    }
-    return composed;
-  }
-
-  // Rank-reducing inner sections compose by splicing their fixed entries back between the surviving sliced dims.
-  if (innerSliced.size() > parentSliced)
-    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(innerSliced.size()) +
+  // Hard errors preserved from the 1addda94 contract: more sliced dims than the parent's slices, or fewer entries
+  // than the parent slices, both mean the composed subset could not address the parent's full-rank space.
+  if (innerSliced > parentSliced)
+    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(innerSliced) +
                              " sliced dim(s) but its parent section slices only " + std::to_string(parentSliced) +
                              " (rank mismatch while composing the full-rank subset)");
+  if (inner.size() < parentSliced)
+    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(inner.size()) +
+                             " dim(s) but its parent section slices " + std::to_string(parentSliced) +
+                             " (rank mismatch while composing the full-rank subset)");
 
+  // Dense vs sparse bookkeeping: assign parent slots to inner entries either positionally (dense) or by triplet
+  // order (sparse), then append whatever tail the parent does not describe (component / member hops).
+  bool const dense = inner.size() >= pdims.size();
   std::vector<DimEntry> composed;
-  composed.reserve(pdims.size() + innerFixed.size());
-  // ``ti`` counts inner sliced dims consumed == the source position being filled.  A fixed entry is flushed
-  // exactly once, at the boundary it was recorded against -- flushing it again after a parent SCALAR (which does not
-  // advance ``ti``) would duplicate it and over-rank the subset.
-  size_t ti = 0;
-  auto flushFixedAt = [&](size_t slotPos) {
-    for (auto const& [at, entry] : innerFixed)
-      if (at == slotPos) composed.push_back(entry);
-  };
-  flushFixedAt(0);
-  for (auto const& pd : pdims) {
+  composed.reserve(pdims.size() + inner.size());
+  size_t k = 0;  // cursor over `inner` in SPARSE mode (one step per parent TRIPLET slot)
+  for (size_t d = 0; d < pdims.size(); ++d) {
+    auto const& pd = pdims[d];
     if (!pd.isTriplet) {
+      // Parent fixes this source dim at a single index (``jt`` in ``q_ubc(:,jt,:)``): contribute that index.
+      // The inner entry for the same dim (dense) is redundant; a parent SCALAR consumes nothing in sparse mode.
       composed.push_back({pd.scalarIdx, pd.scalarIdx});
       continue;
     }
-    if (ti >= innerSliced.size())
+    size_t const pick = dense ? d : k;
+    if (pick >= inner.size())
       throw std::runtime_error("section \"" + what + "\": parent section slices a dim the inner section does not " +
                                "cover (the composed subset would out-rank the loop nest)");
-    composed.push_back(innerSliced[ti]);
-    ++ti;
-    flushFixedAt(ti);
+    // Parent TRIPLET slot takes the paired inner entry verbatim -- SLICED (a surviving dim whose loop iter must
+    // reach the memlet) or FIXED (a rank-reducing collapse at its own source position, e.g. ``jt``).
+    DimEntry e = inner[pick];
+    if (!dense) ++k;
+    composed.push_back(e);
+    // A genuinely-inconsistent range: parent TRIPLET restricted to a literal ``lo:hi`` with the inner collapsing
+    // that dim to a literal index outside the slice -- that is provably out of bounds.
+    if (!e.sliced && !pd.lo.empty() && !pd.hi.empty()) {
+      std::size_t posLo = 0, posHi = 0, posIdx = 0;
+      try {
+        int64_t const lo = std::stoll(pd.lo, &posLo);
+        int64_t const hi = std::stoll(pd.hi, &posHi);
+        int64_t const idx = std::stoll(e.expr, &posIdx);
+        if (posLo == pd.lo.size() && posHi == pd.hi.size() && posIdx == e.expr.size() && (idx < lo || idx > hi))
+          throw std::runtime_error("section \"" + what + "\": parent section slices a dim to " + pd.lo + ":" + pd.hi +
+                                   " but the inner section collapses it to " + e.expr +
+                                   " (out of bounds while composing the parent section)");
+      } catch (std::runtime_error const&) {
+        throw;  // the bounds throw, not a parse failure
+      } catch (...) {
+        // Non-literal bounds or index: not provably inconsistent -- leave the composition as computed.
+      }
+    }
   }
-  composed.insert(composed.end(), innerSliced.begin() + static_cast<std::ptrdiff_t>(ti), innerSliced.end());
+  size_t const consumed = dense ? pdims.size() : k;
+  composed.insert(composed.end(), inner.begin() + static_cast<std::ptrdiff_t>(consumed), inner.end());
   return composed;
 }
 

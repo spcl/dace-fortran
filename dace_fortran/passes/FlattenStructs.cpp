@@ -3354,6 +3354,20 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (argDeclResults.contains(v)) return;  // dummy case
       auto rootDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
       if (!rootDecl || !mlir::isa_and_nonnull<fir::AllocaOp>(rootDecl.getMemref().getDefiningOp())) return;
+      // A rebindable POINTER root is NOT owned storage: its alloca holds a
+      // DESCRIPTOR that ``p => target`` overwrites, so the element access
+      // ``p(i,j,k)%lon`` reads whatever the rebind last associated -- not a
+      // per-member buffer this pass could own.  Splitting it here mints an
+      // allocatable companion (``p_lon``) that nothing ever allocates, and it
+      // does so BEFORE ``hlfir-rewrite-pointer-assigns`` can collapse the
+      // rebind onto its real source; the combined effect is a read-only
+      // transient of unbound shape symbols that DaCe constant-folds to 0.0
+      // (the ICON divide_flux_area silent-zero bug).  Leave such roots to the
+      // pointer path: the rewrite tags a section rebind as a view_alias, and
+      // ``traceLocalPointerRebindSource`` resolves the alias to the source
+      // component so the flatten pass sees a DIRECT component read.
+      if (auto attrs = rootDecl.getFortranAttrs())
+        if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return;
       // Per-member: only the ACCESSED member must be a flat leaf -- other
       // members (an EXTENDS parent record, an unaccessed allocatable, ...) are
       // irrelevant to THIS member's companion (each access is its own site).
@@ -3633,6 +3647,14 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       auto rootDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
       if (!rootDecl) return;
       if (!mlir::isa_and_nonnull<fir::AllocaOp>(rootDecl.getMemref().getDefiningOp())) return;
+      // A rebindable POINTER root is not an owned local AoR: ``p => s%c(:,:,:,k)``
+      // rebinds a DESCRIPTOR, so the element access reads the source component,
+      // not a per-member buffer this lane (or ``splitLocalNoAllocAoRMembers``)
+      // could own.  Leaving it to ``hlfir-rewrite-pointer-assigns`` is what makes
+      // the accesses collapse onto the real component; flagging it here would
+      // reject a shape the pointer path lowers correctly.
+      if (auto attrs = rootDecl.getFortranAttrs())
+        if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return;
       // Verify the element record type holds only scalar leaves -- mirrors
       // the dummy-case scalarOnly check so we only fire on the genuine
       // ``t_tangent_vectors{v1: f64, v2: f64}``-style pattern.
