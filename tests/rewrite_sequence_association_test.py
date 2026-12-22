@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone tests for the hlfir-rewrite-sequence-association pass.
 
 Fortran 2003 12.4.1.5: a caller may pass a single array element where the formal expects an
@@ -16,6 +18,7 @@ SDFG codegen.
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from tests._util import build_sdfg, compile_to_hlfir
 
@@ -305,7 +308,74 @@ end module seqassoc2d_mod
     np.testing.assert_allclose(out[0], a[0, 1] + 2.0 * a[1, 1] + 3.0 * a[2, 1], rtol=1e-6)
 
 
-if __name__ == "__main__":
-    import pytest
+_ICON_INIT_ZERO = """
+module seqassoc3d_mod
+  implicit none
+contains
+  subroutine init_contiguous(var, n, v)
+    integer, intent(in) :: n
+    real(8), intent(inout) :: var(n)
+    real(8), intent(in) :: v
+    integer :: i
+    do i = 1, n
+      var(i) = v
+    end do
+  end subroutine init_contiguous
+  subroutine init_zero_contiguous(var, n)
+    integer, intent(in) :: n
+    real(8), intent(out) :: var(n)
+    call init_contiguous(var, n, 0.0d0)
+  end subroutine init_zero_contiguous
+  subroutine apply(a, np, nl, nb, k, j0, n)
+    integer, intent(in) :: np, nl, nb, k, j0, n
+    real(8), intent(inout) :: a(np, nl, nb)
+    call init_zero_contiguous(a(j0, 1, k), n)
+  end subroutine apply
+end module seqassoc3d_mod
+"""
 
+
+def test_element_formal_past_first_dimension_is_delinearised(tmp_path):
+    """Variant 6, ICON's ``init_zero_contiguous_dp(z_rho_e(1, 1, jb), nproma * nlev * n)``: the formal is written
+    element by element through a re-declare in a second inlined callee, and its runtime extent can run past the
+    parent's first dimension. Each element becomes a parent element with every index inside its dimension
+    (``remsi`` / ``divsi`` over the leading extents), not a section past the end of dimension 1."""
+    main = """
+subroutine main(a, np, nl, nb, k, n)
+  use seqassoc3d_mod
+  integer, intent(in) :: np, nl, nb, k, n
+  real(8), intent(inout) :: a(np, nl, nb)
+  call apply(a, np, nl, nb, k, 1, n)
+end subroutine main
+"""
+    before, after = _run(_ICON_INIT_ZERO + main, tmp_path, "seq_icon_init_zero")
+    assert _count_seq_adapter(before) >= 1
+    assert _count_seq_adapter(after) == 0
+    assert "arith.remsi" in after and "arith.divsi" in after
+    sections = [ln for ln in after.splitlines() if "hlfir.designate" in ln and ":" in ln.split("(", 1)[1].split(")")[0]]
+    assert not sections, f"section designate left over the 3-D parent:\n{sections}"
+
+
+@pytest.mark.parametrize(
+    "j0, k, n",
+    [
+        (1, 2, 4 * 3 * 2),  # whole blocks 2 and 3, the ICON call
+        (2, 1, 4 + 3),  # from the middle of a column across two columns
+        (3, 2, 4 * 3 + 2),  # across the block boundary
+    ],
+)
+def test_element_formal_past_first_dimension_e2e(tmp_path, j0, k, n):
+    """Variant 6 end to end: exactly the ``n`` elements from ``a(j0, 1, k)`` on in array element order are zeroed."""
+    sdfg = build_sdfg(_ICON_INIT_ZERO, tmp_path, name=f"seq3d_{j0}_{k}_{n}", entry="seqassoc3d_mod::apply").build()
+    np_, nl, nb = 4, 3, 4
+    a = np.arange(1, np_ * nl * nb + 1, dtype=np.float64).reshape(np_, nl, nb, order="F").copy(order="F")
+    flat = a.ravel(order="F").copy()
+    start = (j0 - 1) + (k - 1) * np_ * nl
+    flat[start : start + n] = 0.0
+    want = flat.reshape(np_, nl, nb, order="F")
+    sdfg(a=a, np=np_, nl=nl, nb=nb, k=k, j0=j0, n=n)
+    np.testing.assert_array_equal(a, want)
+
+
+if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

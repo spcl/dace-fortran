@@ -10,6 +10,7 @@ low + high frequency bins, drop the middle), then IFFT back.
 
 from __future__ import annotations
 
+import copy
 import itertools
 from collections.abc import Sequence
 from enum import Enum
@@ -217,9 +218,9 @@ class FFTInterpolatePure(xf.ExpandTransformation):
         from dace.libraries.fft.nodes import FFT, IFFT
 
         sdfg = SDFG(node.label + "_sdfg")
-        in_inner = indesc.clone()
+        in_inner = copy.deepcopy(indesc)
         in_inner.transient = False
-        out_inner = outdesc.clone()
+        out_inner = copy.deepcopy(outdesc)
         out_inner.transient = False
         sdfg.add_datadesc("_inp", in_inner)
         sdfg.add_datadesc("_out", out_inner)
