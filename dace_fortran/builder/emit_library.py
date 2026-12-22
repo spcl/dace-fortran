@@ -7,6 +7,7 @@ state, add the node, attach edges -- too small individually to earn their own fi
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import importlib
 import math
@@ -1344,7 +1345,7 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         complex ``alpha`` only as a constant)."""
         nonlocal state
         desc = ctx.sdfg.arrays[op.name]
-        name = ctx.sdfg.add_datadesc(f"_op_{op.name}_{builder.nid()}", desc.clone(), find_new_name=True)
+        name = ctx.sdfg.add_datadesc(f"_op_{op.name}_{builder.nid()}", copy.deepcopy(desc), find_new_name=True)
         ctx.sdfg.arrays[name].transient = True
         index = ", ".join(f"__c{d}" for d in range(len(desc.shape)))
         inputs = {"_in": Memlet(f"{op.name}[{index}]")}
@@ -1851,7 +1852,7 @@ def fft_section_view(
             [section.size()[dim] for dim in kept],
             desc.dtype,
             storage=desc.storage,
-            strides=[desc.strides[dim] * section.ranges[dim][2] for dim in kept],
+            strides=[cast(Any, desc.strides[dim]) * section.ranges[dim][2] for dim in kept],
             find_new_name=True,
         )
     view_node = state.add_access(view)

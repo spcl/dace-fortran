@@ -5,9 +5,9 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
-## 1.6.0 (Unreleased)
+## 1.6.0 (2026-12-23)
 
-Requires `dace>=2.0.0b3`, the first DaCe release with FaCe merged.
+Requires `dace>=2.0.0b4`, the first DaCe release on PyPI with FaCe merged.
 
 ### Changes
 - Remove `dace_fortran.dace_setup` and the `dace-fortran-setup-dace` entry point now that the required DaCe changes live on DaCe `main`.

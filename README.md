@@ -244,7 +244,7 @@ Declare once with `apply_external_functions(EXTERNAL, IGNORE)`: `EXTERNAL` = lis
 
 - **LLVM/Flang 22 or 23** — auto-detected: `dace_fortran/llvm_toolchain.py` (`SUPPORTED_LLVM_VERSIONS`) probes `flang-new-<major>` / `flang-<major>` and then unversioned `flang-new` / `flang` (which must self-identify via `--version`), taking the first installed major; `LLVM_VERSION` pins one, `LLVM_DIR` overrides discovery outright. Validated on LLVM 22.1.8 and 23.1.6. Debian/Ubuntu: `llvm-N-dev libmlir-N-dev mlir-N-tools libflang-N-dev flang-N clang-N` from apt.llvm.org (N = 22 or 23). `libflang-N-dev` provides both the FIR/HLFIR static libs the bridge links and the flang headers it includes. The C++ side keeps both majors' spellings behind `LLVM_VERSION_MAJOR` in `dace_fortran/llvm_compat.h`.
 - **Python** 3.10–3.14 (CI runs 3.12).
-- **DaCe** — depends directly on `dace` (`>=2.0.0b3,<2.1`, the first DaCe release with FaCe merged). Plus `fparser > 0.2`, `networkx`, `numpy`.
+- **DaCe** — depends directly on `dace` (`>=2.0.0b4,<2.1`, the first DaCe release on PyPI with FaCe merged). Plus `fparser > 0.2`, `networkx`, `numpy`.
 - **nanobind** — bridge is a nanobind extension (in the `testing` dependency group).
 - **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's `flang-new-21` ships without `libflang_rt` → flang is emit-HLFIR-only).
 
@@ -260,8 +260,6 @@ MPICC=mpicc uv sync --group mpi  # also mpi4py, built against the system MPI (mu
 uv run pytest -n 16 tests        # or: source .venv/bin/activate
 uv run pre-commit run --all-files  # the CI lint gate: ruff check + format, mypy, pyright, clang-format, fprettify
 ```
-
-Checkouts install dace from the `v2.0.0-beta3` tag through the temporary `[tool.uv.sources]` pin in `pyproject.toml`.
 
 Against a local DaCe checkout, install it over the locked one with `uv pip install -e <dace>`; `[tool.uv]` sets the
 compat editable mode so mypy and pyright resolve it, and the hooks run with `uv run --no-sync` so they keep it.
