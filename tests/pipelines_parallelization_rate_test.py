@@ -78,7 +78,7 @@ def versioned(parallel_arm_maps: bool) -> dace.SDFG:
 
 
 # Reproducer: graupel's gate read "95.7% parallelized (3 of 48 loops left, 1 expected)": each loop
-# ParallelizeUnderConstraint versioned kept its in-order fallback, which the gate counted as a loop left
+# VersionUnderConstraintPremises versioned kept its in-order fallback, which the gate counted as a loop left
 def test_a_versioned_loop_counts_as_parallelized():
     assert parallelization_rate(versioned(parallel_arm_maps=True), loops_before=1) == 1.0
 

@@ -22,6 +22,7 @@ whose CI is green).
   rebindable pointers to record arrays, and a double free of LLVM globals at interpreter exit.
 
 ### Packaging and cleanup
+- `optimize` uses `VersionUnderConstraintPremises`, the name dace-extended 1.2.0 keeps for `ParallelizeUnderConstraint`.
 - Require Python `>=3.12`, add `sympy` to the `testing` dependency group, declare the `ordered-set` dependency,
   and update typing to Python 3.12 PEP 695 style.
 - Remove the duplicate compile-line matcher and unused `loop_lower` symbol mirror.
