@@ -202,7 +202,7 @@ wheels = [
 [[package]]
 name = "dace-extended"
 version = "2.0.0b4"
-source = { git = "https://github.com/spcl/dace.git?branch=extended#3c4e39702bb0b848841d2c8c3d663e979e269a9e" }
+source = { git = "https://github.com/spcl/dace.git?branch=extended#730a84f3b15c0a47aadf5747f1231d55d6479f95" }
 dependencies = [
     { name = "astunparse" },
     { name = "cmake" },
