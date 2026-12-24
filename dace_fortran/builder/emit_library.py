@@ -21,7 +21,7 @@ from dace import InterstateEdge, Memlet, dtypes
 
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.records import NodeLike, SyntheticNode
-from dace_fortran.dace_types import MapRanges, input_connector, output_connector
+from dace_fortran.dace_types import MapRanges, connectors, input_connector, output_connector
 from dace_fortran.external import C_TYPES, Arg, ArgKind, CAbi, Intent
 
 if TYPE_CHECKING:
@@ -768,7 +768,7 @@ def thread_mpi_token(sdfg: SDFG, state: SDFGState) -> None:
     else:
         # The first link has no writer before it: seed it so no read of the token is uninitialised.
         sdfg.add_array(MPI_TOKEN, [1], dace.int32, transient=True)
-        seed = state.add_tasklet("_mpi_order_init", {}, {"_o": None}, "_o = 0")
+        seed = state.add_tasklet("_mpi_order_init", {}, connectors(["_o"]), "_o = 0")
         src = state.add_access(MPI_TOKEN)
         state.add_edge(seed, "_o", src, None, Memlet(f"{MPI_TOKEN}[0]"))
     for node in comm_nodes:
@@ -1379,7 +1379,7 @@ def emit_mpi_op(
             source = rank_operand(data)
             desc = ctx.sdfg.arrays[source]
             try:
-                total = int(desc.total_size)
+                total = int(cast(Any, desc.total_size))
             except (TypeError, ValueError) as exc:
                 raise NotImplementedError(f"MPI {n.callee}: non-scalar runtime operand {data!r}") from exc
             if total != 1:
@@ -1444,7 +1444,7 @@ def emit_mpi_op(
         if isinstance(desc, dace.data.Scalar):
             return
         try:
-            total = int(desc.total_size)
+            total = int(cast(Any, desc.total_size))
         except (TypeError, ValueError):
             total = -1
         if total == 1:
@@ -2269,7 +2269,7 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         complex ``alpha`` only as a constant)."""
         nonlocal state
         desc = ctx.sdfg.arrays[op.name]
-        name = ctx.sdfg.add_datadesc(f"_op_{op.name}_{builder.nid()}", desc.clone(), find_new_name=True)
+        name = ctx.sdfg.add_datadesc(f"_op_{op.name}_{builder.nid()}", copy.deepcopy(desc), find_new_name=True)
         ctx.sdfg.arrays[name].transient = True
         index = ", ".join(f"__c{d}" for d in range(len(desc.shape)))
         inputs = {"_in": Memlet(f"{op.name}[{index}]")}
@@ -2776,7 +2776,7 @@ def fft_section_view(
             [section.size()[dim] for dim in kept],
             desc.dtype,
             storage=desc.storage,
-            strides=[desc.strides[dim] * section.ranges[dim][2] for dim in kept],
+            strides=[cast(Any, desc.strides[dim]) * section.ranges[dim][2] for dim in kept],
             find_new_name=True,
         )
     view_node = state.add_access(view)

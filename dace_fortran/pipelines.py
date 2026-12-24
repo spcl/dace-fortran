@@ -99,7 +99,10 @@ def convert_length_one_arrays_preserving_abi(sdfg: SDFG) -> None:
                 if (array_name, scalar_name) in staged_in:
                     continue
                 if copyin is None:
-                    copyin = graph.add_state_before(graph.start_state, "stage_copyin", is_start_block=True)
+                    # dace annotates ``add_state_before``'s anchor as an SDFGState; any control-flow block works.
+                    copyin = graph.add_state_before(
+                        cast("SDFGState", graph.start_block), "stage_copyin", is_start_block=True
+                    )
                 copyin.add_nedge(
                     copyin.add_read(array_name), copyin.add_write(scalar_name), Memlet(data=array_name, subset="0")
                 )

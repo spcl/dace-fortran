@@ -1073,10 +1073,9 @@ class SDFGBuilder:
         # its own value: a descriptor-dim stage ``buffer_cml_d0 = klon`` becomes
         # ``klon = klon`` once ``buffer_cml_d0`` collapses to the grid dim it
         # aliases. Such identity assignments define no symbol (``new_symbols``
-        # skips them) and move no value, yet they ride inertly to
-        # AssumeSymbolConstraints, whose ``replace_dict`` turns the str key into
-        # a Symbol -- validation then rejects the Symbol-keyed assignment. Drop
-        # them at the source.
+        # skips them) and move no value, yet a later ``replace_dict`` turns the
+        # str key into a Symbol -- validation then rejects the Symbol-keyed
+        # assignment. Drop them at the source.
         for e in sdfg.all_interstate_edges():
             for k in [k for k, v in e.data.assignments.items() if str(k) == str(v)]:
                 del e.data.assignments[k]
@@ -1487,8 +1486,12 @@ class SDFGBuilder:
             if fortran_local(name) or (name in assigned and name not in self.symbols)
         ]
         if local:
+            # dace annotates ``add_state_before``'s anchor as an SDFGState; any control-flow block works.
             sdfg.add_state_before(
-                sdfg.start_block, "define_local_symbols", is_start_block=True, assignments=dict.fromkeys(local, "0")
+                cast("SDFGState", sdfg.start_block),
+                "define_local_symbols",
+                is_start_block=True,
+                assignments=dict.fromkeys(local, "0"),
             )
 
     def _attach_frozen_signature(self, sdfg: SDFG) -> None:
