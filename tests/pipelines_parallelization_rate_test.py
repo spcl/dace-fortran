@@ -43,6 +43,11 @@ def test_the_gate_fails_on_an_unexpected_loop():
         assert_parallelized(two_loops(), loops_before=4, max_maps=10)
 
 
+def test_the_gate_names_the_loops_left():
+    with pytest.raises(AssertionError, match=r"(?s)two_loops/first \(while .*two_loops/second \(while "):
+        assert_parallelized(two_loops(), loops_before=4, max_maps=10)
+
+
 def test_the_gate_fails_above_the_map_bound():
     sdfg = dace.SDFG("mapped")
     state = sdfg.add_state(is_start_block=True)

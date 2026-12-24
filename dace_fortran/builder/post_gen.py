@@ -21,8 +21,8 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
 
     Currently:
         * ``UniqueLoopIterators`` -- rewrites every ``LoopRegion``'s
-          loop variable to a globally-unique ``_loop_it_<N>`` symbol
-          and propagates the rename through the body.  Where a block
+          loop variable that shares its name to a unique suffixed one
+          (``i_1``) and propagates the rename through the body.  Where a block
           after the loop reads the iterator, the pass assigns it the
           Fortran exit value (one stride past the last attained value).
         * ``ConvertLengthOneArraysToScalars`` -- leaves no length-1
@@ -59,7 +59,7 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
     UniqueLoopIterators().apply_pass(sdfg, {})
 
     # ``UniqueLoopIterators`` renames each ``LoopRegion``'s loop variable to
-    # a unique ``_loop_it_<N>``.  When the ORIGINAL name (an inlined
+    # a unique name (``i_1``).  When the ORIGINAL name (an inlined
     # helper's ``blockno`` iterating ``subset%start_block..end_block``) was
     # shared by SIBLING loops in DISJOINT ``ConditionalBlock`` branches
     # (``nonlinear_coriolis_3d_fast_scalar``'s two ``IF (.NOT.
@@ -68,7 +68,7 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
     # assignment is SKIPPED for every one of them -- each sibling reads the
     # name but sits in a non-own, non-downstream branch, so
     # ``_post_value_needed`` classifies it as an external param.  After both
-    # rename to ``_loop_it_<N>`` the old name is left DECLARED in
+    # rename to a suffixed name the old name is left DECLARED in
     # ``sdfg.symbols`` yet referenced NOWHERE -- a phantom free symbol the
     # bindings layer can't source (``block_builders`` emits an unresolved
     # ``<helper>_blockno`` TODO).  Prune every now-unused symbol.

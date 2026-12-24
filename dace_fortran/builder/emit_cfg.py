@@ -758,7 +758,7 @@ def emit_loop(
     # The bridge keeps the source loop iterator names -- the
     # ``UniqueLoopIterators`` post-pass (run from ``SDFGBuilder.build()``
     # via ``_run_post_gen_passes``) renames every ``LoopRegion.loop_var``
-    # to a globally-unique ``_loop_it_<N>`` symbol and propagates the
+    # that shares its name to a unique suffixed one and propagates the
     # rename through the body.  ``emit_loop`` therefore uses the
     # source-Fortran iter name verbatim, and ``iter_map`` is the
     # identity map kept here only so the few callers that still pipe
