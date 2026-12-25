@@ -241,10 +241,9 @@ sdist = { url = "https://files.pythonhosted.org/packages/b5/6d/504cb18a600c988e2
 
 [[package]]
 name = "dace-fortran"
-version = "1.6.2"
+version = "1.7.0"
 source = { editable = "." }
 dependencies = [
-    { name = "dace" },
     { name = "fparser" },
     { name = "nanobind" },
     { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -254,10 +253,16 @@ dependencies = [
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 
+[package.optional-dependencies]
+dace = [
+    { name = "dace" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "clang-format" },
     { name = "coverage" },
+    { name = "dace" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy" },
@@ -283,6 +288,7 @@ mpi = [
 ]
 testing = [
     { name = "coverage" },
+    { name = "dace" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
@@ -293,17 +299,19 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace", specifier = ">=2.0.0b4,<2.1" },
+    { name = "dace", marker = "extra == 'dace'", specifier = ">=2.0.0b4,<2.0.0b5" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },
     { name = "numpy" },
 ]
+provides-extras = ["dace"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "clang-format", specifier = "~=21.1" },
     { name = "coverage" },
+    { name = "dace", specifier = ">=2.0.0b4,<2.0.0b5" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy", specifier = "==1.18.2" },
@@ -327,6 +335,7 @@ linting = [
 mpi = [{ name = "mpi4py" }]
 testing = [
     { name = "coverage" },
+    { name = "dace", specifier = ">=2.0.0b4,<2.0.0b5" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },

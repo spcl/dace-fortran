@@ -5,7 +5,12 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
-## 1.6.2 (unreleased)
+## 1.7.0 (unreleased)
+
+### Breaking
+- DaCe is no longer a direct dependency: install `pip install "dace-fortran[dace]<2"`. Without DaCe, importing
+  `dace_fortran` is an error that names the extra.
+- The extra allows DaCe 2.0.0b4 only. A later DaCe with the symbol registry needs dace-fortran 2.x.
 
 ### Fixes
 - **Wrong results:** a pointer to a whole object (`p_pat => p_patch % comm_pat_e`) reads its array members with the
