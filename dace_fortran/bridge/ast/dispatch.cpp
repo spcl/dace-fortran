@@ -86,30 +86,9 @@ static bool isScfIfResultIn(mlir::Value v, mlir::Block& block) {
 
 /// Trace a ``fir.freemem`` operand to the raw Fortran name of its owning declare (or component designate).
 static std::string traceFreememRawName(fir::FreeMemOp fm) {
-  mlir::Value cur = fm.getHeapref();
-  for (int i = 0; i < limits::kConvertChainDepth && cur; ++i) {
-    auto* cd = cur.getDefiningOp();
-    if (!cd) break;
-    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(cd)) {
-      cur = cv.getValue();
-      continue;
-    }
-    if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(cd)) {
-      cur = ba.getVal();
-      continue;
-    }
-    if (auto ld = mlir::dyn_cast<fir::LoadOp>(cd)) {
-      cur = ld.getMemref();
-      continue;
-    }
-    break;
-  }
-  if (!cur) return {};
-  if (auto* cd = cur.getDefiningOp()) {
-    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(cd)) return extractName(decl.getUniqName().str());
-    if (auto decl = mlir::dyn_cast<fir::DeclareOp>(cd)) return extractName(decl.getUniqName().str());
-  }
-  return traceToDecl(cur);
+  mlir::Value const ref = peelToDescriptorRef(fm.getHeapref());
+  std::string const uniq = declareUniqName(ref);
+  return uniq.empty() && ref ? traceToDecl(ref) : extractName(uniq);
 }
 
 /// Snapshot/restore the thread-local alloc-alias map across conditional arms so one arm's local ALLOCATE/DEALLOCATE

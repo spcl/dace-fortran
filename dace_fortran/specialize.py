@@ -167,9 +167,8 @@ def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[
             cfg.loop_condition = rewrite_code(cfg.loop_condition, literals)
             cfg.init_statement = rewrite_code(cfg.init_statement, literals)
             cfg.update_statement = rewrite_code(cfg.update_statement, literals)
-            assert cfg.loop_variable not in scalars, (
-                f"Loop variable {cfg.loop_variable} cannot be the same as a specialized scalar"
-            )
+            if cfg.loop_variable in scalars:
+                raise ValueError(f"cannot specialize {cfg.loop_variable!r}: it is the variable of loop {cfg.label}")
         if isinstance(cfg, ConditionalBlock):
             for i, (n_cond, n_body) in enumerate(cfg.branches):
                 if n_cond is not None:
@@ -187,7 +186,8 @@ def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[
         # Captured before the loop above, which may have deleted the nest
         if nsdfg_node not in state.nodes():
             continue
-        assert not any(oe.data.data in scalars for oe in out_edges)
+        if written := sorted({oe.data.data for oe in out_edges if oe.data.data in scalars}):
+            raise ValueError(f"cannot specialize {', '.join(written)}: {nsdfg_node.label} writes it")
         # By connector: one scalar can feed several
         inner = {ie.dst_conn: scalars[ie.data.data] for ie in in_edges if ie.data.data in scalars}
         if inner:
@@ -212,12 +212,6 @@ def _interacting(values: Mapping[str, float | int | str]) -> bool:
     )
 
 
-def specialize_scalar(sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | str):
-    """Bake a scalar data container to a constant. Single-entry case of :func:`specialize_scalars`."""
-    assert isinstance(scalar_name, str), f"Expected scalar name to be str got {type(scalar_name)}"
-    specialize_scalars(sdfg, {scalar_name: scalar_val})
-
-
 def specialize_scalars(sdfg: "dace.SDFG", values: Mapping[str, float | int | str]):
     """Bake scalar data containers to constant values, recursively through nested SDFGs, in one walk: reads fold
     into the tasklets, edges and connectors go, and loop/branch conditions and interstate edges are rewritten.
@@ -231,7 +225,8 @@ def specialize_scalars(sdfg: "dace.SDFG", values: Mapping[str, float | int | str
     scalars: dict[str, float | int | str] = {}
     for name, val in values.items():
         # sympy registers its numbers with the ``numbers`` ABCs
-        assert isinstance(val, (str, numbers.Real)), f"Expected float, int, str or sympy.Number, got {val!r}"
+        if not isinstance(val, (str, numbers.Real)):
+            raise TypeError(f"the value of {name!r} must be a number or a string, got {val!r}")
         scalars[name] = val if isinstance(val, str) else int(val) if isinstance(val, numbers.Integral) else float(val)
 
     if _interacting(scalars):

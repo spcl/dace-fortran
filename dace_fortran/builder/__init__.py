@@ -46,7 +46,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple, cast
 
-from dace import SDFG, InterstateEdge, SDFGState, config, symbolic
+from dace import SDFG, InterstateEdge, SDFGState, config
 from dace.frontend.python import astutils
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.subsets import Subset
@@ -158,8 +158,7 @@ DEFAULT_PIPELINE = (
     # block callee into the caller's surrounding ``scf`` region
     # crashes flang's ``mlir::inlineCall``.  Stripping the call sites
     # leaves the orphan callee for ``symbol-dce`` to remove.  See
-    # ``passes/StripErrorHelpers.cpp`` for the default helper-name
-    # list and the ``HLFIR_ERROR_HELPERS`` extension knob.
+    # ``passes/StripErrorHelpers.cpp`` for the helper names.
     "hlfir-strip-error-helpers,"
     # Delete every ``fir.call @_FortranAio*`` whose cookie chain
     # does NOT touch a ``SetFile`` call -- stdout / stderr WRITEs,
@@ -1647,21 +1646,11 @@ class SDFGBuilder:
         name_map = self.dace_name_map
         for name, origin in origin_by_name.items():
             module_symbol_origins.setdefault(name_map.get(name) or name, origin)
-        # Over every array of the SDFG and its nested SDFGs: the free symbols its shape reads
-        shaped_by = {
-            str(s)
-            for sd in sdfg.all_sdfgs_recursive()
-            for desc in sd.arrays.values()
-            for extent in desc.shape
-            if symbolic.issymbolic(extent)
-            for s in extent.free_symbols
-        }
         fs = FrozenSignature(
             entry=sdfg.name,
             mangled=next((v.mangled_name for v in self.arrays.values() if v.mangled_name), sdfg.name),
             args=tuple(args_list),
             free_symbols=free_syms,
-            size_symbols=tuple(s for s in free_syms if s in shaped_by),
             module_symbol_origins=module_symbol_origins,
             module_symbol_members=module_symbol_members,
         )

@@ -16,9 +16,8 @@ pytestmark = pytest.mark.e2e
     VELOCITY_TU_VARIANTS,
     ids=[("loopexch" if le else "noloopexch") for _, le in VELOCITY_TU_VARIANTS],
 )
-def test_velocity_tendencies_pipeline_numerical_e2e(monkeypatch, tu_name, loop_exchange):
+def test_velocity_tendencies_pipeline_numerical_e2e(tu_name, loop_exchange):
     """Unoptimized and optimized bindings both match gfortran bit for bit; every loop maps."""
-    monkeypatch.delenv("OCEAN_E2E_SDFG_HOOK", raising=False)  # restored after the test, whatever the legs set
     velocity_tendencies.run_layout(tu_name, loop_exchange, optimized=False)
     velocity_tendencies.run_layout(tu_name, loop_exchange, optimized=True)
 

@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import json
 import re
@@ -5,10 +7,11 @@ import re
 import dace
 import dace.libraries.comm.nodes
 import numpy as np
+import pytest
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
-from dace_fortran.specialize import specialize_scalar, specialize_scalars, specialize_symbols
+from dace_fortran.specialize import specialize_scalars, specialize_symbols
 
 RNG = np.random.default_rng(0)
 
@@ -30,7 +33,7 @@ def test_nested_sdfg():
     copy_sdfg = copy.deepcopy(sdfg)
     copy_sdfg.validate()
     # Specialize the scalar 'scale' in the copy
-    specialize_scalar(copy_sdfg, "scale", 2.0)
+    specialize_scalars(copy_sdfg, {"scale": 2.0})
 
     # Create inputs
     y_val, x_val = 32, 16
@@ -60,7 +63,7 @@ def _scalar_into_tasklet(code, language, value):
     tasklet = state.add_tasklet("compute", {"_in"}, {"o"}, code, language=language)
     state.add_edge(state.add_read("s"), None, tasklet, "_in", dace.Memlet("s[0]"))
     state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
-    specialize_scalar(sdfg, "s", value)
+    specialize_scalars(sdfg, {"s": value})
     result = np.zeros([1])
     sdfg(out=result, s=np.float64(value))
     return result[0], tasklet.code.as_string
@@ -104,7 +107,7 @@ def test_batched_specialization_matches_one_at_a_time():
 
     looped = affine.to_sdfg()
     for name, value in values.items():
-        specialize_scalar(looped, name, value)
+        specialize_scalars(looped, {name: value})
     batched = affine.to_sdfg()
     specialize_scalars(batched, values)
     assert _canonical_json(batched) == _canonical_json(looped)
@@ -116,13 +119,21 @@ def test_batched_specialization_matches_one_at_a_time():
     np.testing.assert_allclose(B, A * 2.0 + 3.0 - 4.0)
 
 
+def test_a_loop_variable_cannot_be_specialized():
+    sdfg = dace.SDFG("loop_variable")
+    sdfg.add_node(LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1"), is_start_block=True)
+
+    with pytest.raises(ValueError, match="variable of loop"):
+        specialize_scalars(sdfg, {"i": 1})
+
+
 def test_interacting_values_keep_sequential_meaning():
     """A value naming another key cannot be applied simultaneously -- it must fall back to the loop."""
     values = {"a": "b", "b": "2.0", "c": "1.0"}
 
     looped = affine.to_sdfg()
     for name, value in values.items():
-        specialize_scalar(looped, name, value)
+        specialize_scalars(looped, {name: value})
     batched = affine.to_sdfg()
     specialize_scalars(batched, values)
     assert _canonical_json(batched) == _canonical_json(looped)
@@ -539,6 +550,7 @@ if __name__ == "__main__":
     test_cpp_tasklet_substitution_matches_unspaced_operators()
     test_float_value_round_trips_exactly()
     test_batched_specialization_matches_one_at_a_time()
+    test_a_loop_variable_cannot_be_specialized()
     test_interacting_values_keep_sequential_meaning()
     test_specialize_symbols_bakes_and_removes()
     test_specialize_symbols_batched()

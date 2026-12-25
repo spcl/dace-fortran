@@ -487,12 +487,8 @@ std::string traceToDecl(mlir::Value val, int max) {
       // Follow the select ONLY for the extent CLAMP idiom (select(cmp(x,0), x, 0), one branch a constant 0); a genuine
       // MIN/MAX select is NOT an alias to one branch (following it would drop the other operand and any subscript) and
       // is left for the min/max idiom in buildIndexExpr/buildExpr.
-      auto trueC = traceConstInt(s.getTrueValue());
-      auto falseC = traceConstInt(s.getFalseValue());
-      bool const trueZero = trueC && *trueC == 0;
-      bool const falseZero = falseC && *falseC == 0;
-      if (trueZero != falseZero && isExtentClamp(s)) {
-        val = trueZero ? s.getFalseValue() : s.getTrueValue();
+      if (mlir::Value const extent = clampedExtent(s)) {
+        val = extent;
         continue;
       }
       break;
@@ -538,9 +534,49 @@ std::optional<double> scalarConstantValue(mlir::Value v) {
   return std::nullopt;
 }
 
-bool isExtentClamp(mlir::arith::SelectOp sel) {
+mlir::Value clampedExtent(mlir::arith::SelectOp sel) {
   auto cmp = sel.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
-  return cmp && cmp.getLhs().getType().isIndex();
+  if (!cmp || !cmp.getLhs().getType().isIndex()) return {};
+  auto trueC = traceConstInt(sel.getTrueValue());
+  auto falseC = traceConstInt(sel.getFalseValue());
+  bool const trueZero = trueC && *trueC == 0;
+  bool const falseZero = falseC && *falseC == 0;
+  if (trueZero == falseZero) return {};
+  return trueZero ? sel.getFalseValue() : sel.getTrueValue();
+}
+
+mlir::Value nonnegativeExtent(mlir::arith::SelectOp sel) {
+  auto cmp = sel.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
+  if (!cmp || cmp.getLhs() != sel.getTrueValue()) return {};
+  auto const pred = cmp.getPredicate();
+  if (pred != mlir::arith::CmpIPredicate::sgt && pred != mlir::arith::CmpIPredicate::sge) return {};
+  auto isZero = [](mlir::Value v) {
+    auto c = traceConstInt(v);
+    return c && *c == 0;
+  };
+  return isZero(cmp.getRhs()) && isZero(sel.getFalseValue()) ? sel.getTrueValue() : mlir::Value{};
+}
+
+mlir::Value peelToDescriptorRef(mlir::Value v) {
+  for (int i = 0; i < limits::kConvertChainDepth && v; ++i) {
+    auto* d = v.getDefiningOp();
+    if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else if (auto ba = mlir::dyn_cast_or_null<fir::BoxAddrOp>(d))
+      v = ba.getVal();
+    else if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(d))
+      v = ld.getMemref();
+    else
+      break;
+  }
+  return v;
+}
+
+std::string declareUniqName(mlir::Value ref) {
+  auto* d = ref ? ref.getDefiningOp() : nullptr;
+  if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) return decl.getUniqName().str();
+  if (auto decl = mlir::dyn_cast_or_null<fir::DeclareOp>(d)) return decl.getUniqName().str();
+  return {};
 }
 
 std::optional<int64_t> traceConstInt(mlir::Value v) {
@@ -553,17 +589,10 @@ std::optional<int64_t> traceConstInt(mlir::Value v) {
       v = cv.getValue();
       continue;
     }
-    // Flang wraps each static extent in a select(extent>0, extent, 0) clamp; follow the true branch, but only when the
-    // false value is the constant 0 -- else it might be a genuine Fortran MAX/MIN, not a clamp.
+    // Flang wraps each static extent in a clamp to zero; any other select may be a genuine Fortran MAX/MIN.
     if (auto s = mlir::dyn_cast<mlir::arith::SelectOp>(d)) {
-      auto* fdef = s.getFalseValue().getDefiningOp();
-      bool false_is_zero = false;
-      if (fdef) {
-        if (auto c = mlir::dyn_cast<mlir::arith::ConstantOp>(fdef))
-          if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(c.getValue())) false_is_zero = (ia.getInt() == 0);
-      }
-      if (false_is_zero && isExtentClamp(s)) {
-        v = s.getTrueValue();
+      if (mlir::Value const extent = clampedExtent(s)) {
+        v = extent;
         continue;
       }
     }

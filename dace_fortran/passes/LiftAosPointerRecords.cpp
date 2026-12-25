@@ -63,6 +63,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -123,16 +124,7 @@ struct Rebind {
   mlir::Value boxValue;  ///< the pointer box assigned by the rebind (the view's target box)
 };
 
-std::optional<int64_t> constInt(mlir::Value v) {
-  if (!v) return std::nullopt;
-  auto* def = v.getDefiningOp();
-  if (!def) return std::nullopt;
-  if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-    if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) return ia.getInt();
-  return std::nullopt;
-}
-
-/// ``constInt`` that ALSO forwards through the storage-transparent + clamp +
+/// ``foldConstIntMinimal`` that ALSO forwards through the storage-transparent + clamp +
 /// store-then-load shapes Flang emits for a loop counter or a dummy bound to a
 /// literal: ``fir.convert``, the ``max(x, 0)`` automatic-array clamp
 /// (``arith.select`` with a constant-0 arm), and ``fir.load %ref`` resolved to
@@ -141,7 +133,7 @@ std::optional<int64_t> constInt(mlir::Value v) {
 /// ``mult_mixprec`` builds ``recv_dp(nfields_dp)`` and rebinds
 /// ``recv_dp(icount)%p`` via an incremented ``icount`` counter -- both the AoS
 /// extent and the per-rebind index are store-then-load literals that the
-/// arith.constant-only ``constInt`` misses (nothing in the pipeline folds them
+/// arith.constant-only ``foldConstIntMinimal`` misses (nothing in the pipeline folds them
 /// because the counter/dummy stores are never store-to-load forwarded).  The
 /// rebind setup is straight-line, so same-block nearest-store resolution is
 /// sufficient; cross-block shapes fall back to ``nullopt`` (candidate skipped).
@@ -282,7 +274,7 @@ std::optional<InnerShape> innerShapeFromTargetDecl(hlfir::DeclareOp targetDecl) 
   if (auto shapeOper = targetDecl.getShape()) {
     if (auto shapeOp = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeOper.getDefiningOp())) {
       for (auto ext : shapeOp.getExtents()) {
-        if (auto c = constInt(ext)) {
+        if (auto c = foldConstIntMinimal(ext)) {
           s.shape.push_back(*c);
           s.extentVals.push_back(mlir::Value{});
         } else {

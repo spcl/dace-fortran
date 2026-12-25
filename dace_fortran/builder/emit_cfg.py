@@ -13,7 +13,8 @@ from __future__ import annotations
 import ast
 import re
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
+from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -47,40 +48,90 @@ if TYPE_CHECKING:
 _DACE_CAST_RE = re.compile(r"dace\.(?:int32|int64|float32|float64)\(")
 
 
-def truncate_integer_divisions(expr: str, integers: Collection[str]) -> str:
-    """``expr`` with every ``a / b`` between integer operands (names in ``integers``, integer literals and their
-    ``+ - *``) spelled as Fortran's truncating division, ``int_floor(a - FtnMod(a, b), b)``. A symbol assignment's
-    right-hand side comes in tasklet form, where ``/`` is C++'s truncation; DaCe reads ``/`` in a symbolic
-    expression as true division (QE newdxx's ``numblock = (ngms + 255) / 256``). Any other ``/`` stays."""
+#: Calls whose result is an integer, and calls whose result is real; any other call has the kind of its arguments.
+_INTEGER_CALLS = frozenset({"int", "int8", "int16", "int32", "int64", "int_floor", "len"})
+_REAL_CALLS = frozenset(
+    {"float", "float32", "float64", "sqrt", "exp", "exp2", "log", "log2", "log10", "sin", "cos", "tan"}
+    | {"asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh"}
+)
+_PROMOTING_CALLS = frozenset({"abs", "Abs", "min", "max", "Min", "Max", "FtnMod", "FtnModulo", "Mod"})
+
+
+def truncate_integer_divisions(expr: str, is_integer: Callable[[str], bool | None]) -> str:
+    """``expr`` with every integer ``a / b`` spelled as Fortran's truncating division,
+    ``int_floor(a - FtnMod(a, b), b)``. A symbol assignment's right-hand side comes in tasklet form, where ``/`` is
+    C++'s truncation; DaCe reads ``/`` in a symbolic expression as true division (QE newdxx's
+    ``numblock = (ngms + 255) / 256``). A real ``/`` stays.
+
+    :param is_integer: whether a name holds integers, ``None`` for a name it does not know.
+    :raises NotImplementedError: a ``/`` that is neither provably integer nor provably real.
+    """
     if "/" not in expr:
         return expr
-    try:
-        tree = ast.parse(expr, mode="eval")
-    except SyntaxError:
-        return expr
 
-    def integral(node: ast.expr) -> bool:
+    def promoted(kinds: Iterable[bool | None]) -> bool | None:
+        """One real operand makes the result real, only integers make it an integer."""
+        kinds = list(kinds)
+        return False if False in kinds else None if None in kinds else True
+
+    def integral(node: ast.AST) -> bool | None:
         if isinstance(node, ast.Constant):
-            return isinstance(node.value, int) and not isinstance(node.value, bool)
+            return isinstance(node.value, int)
         if isinstance(node, ast.Name):
-            return node.id in integers
+            return is_integer(node.id)
+        if isinstance(node, ast.Subscript):
+            return integral(node.value)
         if isinstance(node, ast.UnaryOp):
-            return isinstance(node.op, (ast.USub, ast.UAdd)) and integral(node.operand)
+            return isinstance(node.op, ast.Not) or integral(node.operand)
         if isinstance(node, ast.BinOp):
-            return isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)) and integral(node.left) and integral(node.right)
-        if isinstance(node, ast.Call):  # a division rewritten below
-            return isinstance(node.func, ast.Name) and node.func.id == "int_floor"
-        return False
+            # Children first, so a division still standing here is a real one
+            return False if isinstance(node.op, ast.Div) else promoted([integral(node.left), integral(node.right)])
+        if isinstance(node, (ast.Compare, ast.BoolOp)):
+            return True
+        if isinstance(node, ast.IfExp):
+            return promoted([integral(node.body), integral(node.orelse)])
+        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
+            name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+            if name in _INTEGER_CALLS or name in _REAL_CALLS:
+                return name in _INTEGER_CALLS
+            if name in _PROMOTING_CALLS:
+                return promoted(map(integral, node.args))
+        return None
 
     class Truncate(ast.NodeTransformer):
         def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
             self.generic_visit(node)
-            if not (isinstance(node.op, ast.Div) and integral(node.left) and integral(node.right)):
+            if not isinstance(node.op, ast.Div):
+                return node
+            kind = promoted([integral(node.left), integral(node.right)])
+            if kind is None:
+                raise NotImplementedError(
+                    f"division {ast.unparse(node)!r} in {expr!r}: neither provably integer, which Fortran truncates, "
+                    "nor provably real"
+                )
+            if not kind:
                 return node
             a, b = ast.unparse(node.left), ast.unparse(node.right)
             return ast.parse(f"int_floor(({a}) - FtnMod({a}, {b}), {b})", mode="eval").body
 
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise NotImplementedError(f"cannot tell integer from real division in {expr!r}: {exc.msg}") from exc
     return ast.unparse(Truncate().visit(tree))
+
+
+def _is_integer_name(builder: SDFGBuilder, ctx: Ctx, name: str) -> bool | None:
+    """Whether the symbol or container ``name`` holds integers, ``None`` when the SDFG has no such name."""
+    if name in ctx.iter_map or name in ctx.iter_map.values():
+        return True
+    if name in ctx.sdfg.symbols:
+        return ctx.sdfg.symbols[name] in dace.dtypes.INTEGER_TYPES
+    if name in ctx.sdfg.arrays:
+        return ctx.sdfg.arrays[name].dtype in dace.dtypes.INTEGER_TYPES
+    if name in builder.symbols:
+        return builder.symbols[name].dtype.startswith("int")
+    return None
 
 
 def _strip_dace_casts(expr: str) -> str:
@@ -247,7 +298,7 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         indirect_syms = mint_indirect_syms(builder, ctx, region, n)
         rhs = array_read_to_dace_expr(builder, n, ctx.iter_map, ctx.sdfg, indirect_syms)
         rhs = _strip_dace_casts(rhs)
-        rhs = truncate_integer_divisions(rhs, builder.symbols)
+        rhs = truncate_integer_divisions(rhs, partial(_is_integer_name, builder, ctx))
         # No-op symbol self-assignment (``x = x``): an inlined callee dummy
         # bound to an actual that flattens to the SAME symbol name -- e.g. the
         # nested block-loop inline ``grad_fd_norm_oce_3d_onblock(.., blockno)``

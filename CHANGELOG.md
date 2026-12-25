@@ -7,7 +7,20 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
 
 ## 1.6.2 (unreleased)
 
-Cleanup only, generated SDFGs do not change.
+### Fixes
+- **No made-up binding values:** a free symbol the generated binding cannot source is an error when the binding is
+  built. Before, one that sizes no array was silently set to 0, also when a loop bound or a subset read it.
+- A module array allocated and freed under different conditions stays an argument. Before, it became scratch storage of
+  the kernel and the host lost its values.
+- An integer division assigned to a symbol truncates for array elements too (`nb = (nh(1) + 3) / 4`), and one that is
+  neither provably integer nor provably real is an error.
+- A runtime call without a lowering is an error that names it. Before, it was dropped, `ALLOCATE(p, SOURCE=y)` of a
+  pointer included.
+- An FFT on a section of a remapped pointer builds.
+- An unknown dtype in the C shim and a flang without its intrinsic modules are errors that name the cause.
+- Remove the environment variable `HLFIR_ERROR_HELPERS`. Use `apply_external_functions(do_not_emit=[...])`.
+- `specialize_scalars` raises on a loop variable or a written scalar, also under `python -O`. `specialize_scalar` is
+  gone, pass one entry to `specialize_scalars`.
 
 ### Cleanup
 - Remove the debug switches `DACE_HLFIR_DEBUG_FLATTEN`, `DACE_FLATTEN_DEBUG_DESIGNATE`, `HLFIR_INLINE_TRACE` and
