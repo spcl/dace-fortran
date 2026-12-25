@@ -5,6 +5,16 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
+## 1.6.1 (unreleased)
+
+### Fixes
+- **Wrong results:** a character flag passed as a literal (`call addusxx_g(..., 'r', ...)`) now selects the arm Fortran
+  selects. Before, every call silently computed the first arm the callee tests (`'c'`). QE `h_psi` on the gamma-only
+  exact-exchange path passes such flags.
+- A flag whose value is not known when the SDFG is built, such as a `CHARACTER` dummy of the entry, still takes the
+  first arm. The build now prints a warning that names the variable and the literal it assumes.
+- Fix a double free of LLVM globals at interpreter exit with a monolithic `libMLIR.so`, by Faveo Hörold (#38).
+
 ## 1.6.0 (2026-12-23)
 
 Requires `dace>=2.0.0b4`, the first DaCe release on PyPI with FaCe merged.
