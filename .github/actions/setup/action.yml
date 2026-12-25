@@ -8,6 +8,9 @@ inputs:
   llvm:
     description: LLVM major (22 or 23)
     required: true
+  dace:
+    description: The DaCe to run on, a dependency group of pyproject.toml (extended or upstream)
+    default: extended
 
 runs:
   using: composite
@@ -48,7 +51,8 @@ runs:
     shell: bash
     run: |
       rm -f ~/.dace.conf
-      MPICC=mpicc uv sync --frozen --no-default-groups --group testing --group mpi --group icon
+      MPICC=mpicc uv sync --frozen --no-default-groups --group testing --group mpi --group icon \
+        --group ${{ inputs.dace }}
       echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
   - name: Verify the toolchain

@@ -8,7 +8,31 @@ cheap -- the C++ bridge builds on first use, not at import time. See
 README "Building an SDFG" for worked examples.
 """
 
+from importlib import metadata
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
+
+
+def _require_one_dace() -> None:
+    """Raise unless exactly one of DaCe and DaCe extended is installed: both provide the package ``dace``."""
+    if find_spec("dace") is None:
+        raise ImportError(
+            'dace-fortran needs DaCe: pip install --pre "dace-fortran[dace]" or "dace-fortran[dace-extended]"'
+        )
+    found = []
+    for name in ("dace", "dace-extended"):
+        try:
+            found.append(f"{name} {metadata.version(name)}")
+        except metadata.PackageNotFoundError:
+            continue
+    if len(found) > 1:
+        raise ImportError(
+            f"{' and '.join(found)} both install the package `dace`, one over the other: "
+            "pip uninstall dace dace-extended, then install one of them"
+        )
+
+
+_require_one_dace()
 
 if TYPE_CHECKING:
     from dace_fortran.acc_residency import extract_acc_residency, write_acc_residency_sidecar

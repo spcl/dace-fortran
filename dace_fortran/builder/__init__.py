@@ -49,7 +49,6 @@ from typing import Any, NamedTuple, cast
 from dace import SDFG, InterstateEdge, SDFGState, config
 from dace.frontend.python import astutils
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import specialize_symbols
 from dace.subsets import Subset
 
 from dace_fortran.bindings.frozen_signature import FrozenArgKind, ModuleOrigin
@@ -97,6 +96,7 @@ from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.records import NodeLike, VarLike, global_is_baked_constant
 from dace_fortran.builder.zero_init import zero_init_unwritten_transients
 from dace_fortran.entry_names import split_qualified_entry
+from dace_fortran.specialize import specialize_symbols
 
 # Default bridge pass pipeline.  Order matters  --  see ``README.md``.
 DEFAULT_PIPELINE = (

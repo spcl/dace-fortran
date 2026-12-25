@@ -17,6 +17,7 @@ from pathlib import Path
 
 from dace.sdfg import SDFG
 
+from dace_fortran import extended
 from dace_fortran.bindings.frozen_signature import refreeze
 from dace_fortran.pipelines import assert_parallelized, num_loops
 from dace_fortran.pipelines import optimize as optimize_pipeline
@@ -35,7 +36,7 @@ SEEDS = {True: 1001, False: 1002}
 def optimize(sdfg: SDFG) -> None:
     """The hook the child runs on the built SDFG; raising here fails that run with the child's output."""
     loops_before = num_loops(sdfg)
-    optimize_pipeline(sdfg)
+    optimize_pipeline(sdfg, version_loops=extended.available())
     assert_parallelized(sdfg, loops_before=loops_before, max_maps=MAX_MAPS)
     # The binding is generated from the build-time signature snapshot; the optimized SDFG keeps the ABI
     refreeze(sdfg)

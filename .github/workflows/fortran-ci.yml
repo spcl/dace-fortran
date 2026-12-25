@@ -59,10 +59,25 @@ jobs:
         # LLVM 22 is the core version and runs every lane; LLVM 23 runs the fast lane only, so CI time does not grow.
         llvm: ['22']
         lane: [fast, e2e, e2e-cloudsc, e2e-graupel, heavy-icon, heavy-qe, heavy-atmo, heavy-ocean]
+        dace: [extended]
         include:
         - llvm: '23'
           lane: fast
-    name: test-fortran (llvm${{ matrix.llvm }}, ${{ matrix.lane }})
+          dace: extended
+        # Upstream DaCe: every construct test and the whole pipeline.
+        - llvm: '22'
+          lane: fast
+          dace: upstream
+        - llvm: '22'
+          lane: e2e
+          dace: upstream
+        - llvm: '22'
+          lane: e2e-cloudsc
+          dace: upstream
+        - llvm: '22'
+          lane: e2e-graupel
+          dace: upstream
+    name: test-fortran (llvm${{ matrix.llvm }}, ${{ matrix.lane }}${{ matrix.dace == 'upstream' && ', upstream dace' || '' }})
     runs-on: ubuntu-24.04
     # heavy-qe: test_h_psi_numerical_correctness's own pytest timeout is 120 minutes.
     timeout-minutes: ${{ matrix.lane == 'heavy-qe' && 150 || matrix.lane == 'e2e-graupel' && 45 || 75 }}
@@ -90,6 +105,7 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         llvm: ${{ matrix.llvm }}
+        dace: ${{ matrix.dace }}
 
     - name: Check out the icon-model submodule
       if: ${{ matrix.lane != 'fast' && matrix.lane != 'e2e-cloudsc' && matrix.lane != 'e2e-graupel' && matrix.lane != 'heavy-qe' }}
