@@ -1,4 +1,4 @@
-"""Reproducer for bug 1 (dace-fortran-fixes-needed-6c99810.md):
+"""Reproducer for bug 1:
 bindings emitter hard-sets ``<dummy>_present = 0`` for ARRAY optionals.
 
 These tests encode the CORRECT behavior.  At dace-fortran 6c99810 the two
@@ -7,8 +7,6 @@ These tests encode the CORRECT behavior.  At dace-fortran 6c99810 the two
 restricting presence forwarding to scalar optionals.  The ``_sdfg_side`` test
 is a CONTROL: it passes already, proving the defect is confined to the
 bindings layer, not the SDFG.
-
-Companion doc: bug1_optional_array_present.md
 """
 
 import ctypes

@@ -458,7 +458,7 @@ void collectReadAccesses(mlir::Value v, std::vector<AccessInfo>& accesses, int d
   for (auto operand : printedOperands(op)) collectReadAccesses(operand, accesses, depth + 1);
 }
 
-/// Maps an hlfir expr-producing op to its FaCe libcall callee tag (matmul/transpose/dot_product); nullptr if unknown.
+/// Maps an hlfir expr-producing op to its DaCe libcall callee tag (matmul/transpose/dot_product); nullptr if unknown.
 const char* libcallNameForExprOp(mlir::Operation* op) {
   if (!op) return nullptr;
   auto name = op->getName().getStringRef();
@@ -525,7 +525,7 @@ std::vector<std::string> exprResultShape(mlir::Type ty, mlir::Operation* produce
   return out;
 }
 
-/// Maps an hlfir.expr element type to FaCe's dtype string, default float64; i1 (COUNT/ANY/ALL boolean masks) maps to
+/// Maps an hlfir.expr element type to DaCe's dtype string, default float64; i1 (COUNT/ANY/ALL boolean masks) maps to
 /// int32 since CountLibraryNode/Reduce.atomic expect 0/1 ints.
 std::string exprDtypeString(mlir::Type ty) {
   if (auto e = mlir::dyn_cast<hlfir::ExprType>(ty)) ty = e.getElementType();

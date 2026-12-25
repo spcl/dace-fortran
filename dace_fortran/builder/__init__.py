@@ -46,7 +46,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple, cast
 
-from dace import SDFG, InterstateEdge, SDFGState, config, symbolic
+from dace import SDFG, InterstateEdge, SDFGState, config
 from dace.frontend.python import astutils
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.subsets import Subset
@@ -158,8 +158,7 @@ DEFAULT_PIPELINE = (
     # block callee into the caller's surrounding ``scf`` region
     # crashes flang's ``mlir::inlineCall``.  Stripping the call sites
     # leaves the orphan callee for ``symbol-dce`` to remove.  See
-    # ``passes/StripErrorHelpers.cpp`` for the default helper-name
-    # list and the ``HLFIR_ERROR_HELPERS`` extension knob.
+    # ``passes/StripErrorHelpers.cpp`` for the helper names.
     "hlfir-strip-error-helpers,"
     # Delete every ``fir.call @_FortranAio*`` whose cookie chain
     # does NOT touch a ``SetFile`` call -- stdout / stderr WRITEs,
@@ -506,7 +505,7 @@ def collapse_symbol_aliases(sdfg: SDFG, aliases: dict[str, str], *, keep_target_
     for alias in composed.keys() & sdfg.symbols.keys():
         sdfg.remove_symbol(alias)
     for target, dtype in target_dtypes.items():
-        cast(dict, sdfg.symbols)[target] = dtype  # FaCe types the property read-only
+        sdfg.symbols[target] = dtype
 
 
 def initial_values(v: VarLike) -> Any:
@@ -1102,7 +1101,7 @@ class SDFGBuilder:
         from dace_fortran.builder.statement_order import enforce_statement_order
 
         enforce_statement_order(sdfg)
-        # Post-gen cleanups (Stage 4b in dace_fortran/README.md).
+        # Post-gen cleanups (``builder/post_gen.py``).
         # Run BEFORE the FrozenSignature snapshot so the snapshot
         # captures the post-cleanup signature (matters for the
         # downstream codegen drift check).
@@ -1449,23 +1448,40 @@ class SDFGBuilder:
             )
 
     def _define_local_symbols_at_entry(self, sdfg: SDFG) -> None:
-        """Assign 0 at entry to every kernel-internal symbol the kernel assigns but that is still free.
+        """Assign 0 at entry to every kernel-internal symbol that is still free.
 
         A local the kernel assigns only on a conditional path (QE's ``qvan_init``'s ``nij``, under
         ``IF (okvan)``) is not defined on every path to its uses, so DaCe keeps it free and the SDFG takes
-        it as an argument the caller cannot know. A Fortran local has no value before its first
-        assignment, so defining it as 0 at entry keeps the semantics and drops it from the signature.
+        it as an argument the caller cannot know. A local the kernel never assigns (ICON-O's ``n_it_sp``,
+        the INTENT(OUT) actual of a callee stubbed empty) is free the same way. A Fortran local has no
+        value before its first assignment, so defining it as 0 at entry keeps the semantics and drops it
+        from the signature.
         """
         assigned = {k for e in sdfg.all_interstate_edges() for k in e.data.assignments}
-        # A symbol of no Fortran variable is the builder's own (a remap view's ``<view>_total_extent_d0``).
+
+        known = {v.fortran_name for v in self.variables}
+
+        def fortran_local(name: str) -> bool:
+            v = self.symbols.get(name)
+            # A presence flag the bridge adds for ``x`` (``x_allocated``, ``x_present``) is the binding's to source.
+            companion = any(name.endswith(suf) and name[: -len(suf)] in known for suf in ("_allocated", "_present"))
+            return (
+                not companion
+                and v is not None
+                and not v.intent
+                and not v.module_origin_mod
+                and "F" in (v.mangled_name or "").removeprefix("_Q")
+            )
+
+        # A symbol of no Fortran variable is the builder's own (a remap view's ``<view>_total_extent_d0``):
+        # local when the kernel assigns it, an extent the binding sources otherwise.
         local = [
             name
-            for name in sorted(set(map(str, sdfg.free_symbols)) & assigned)
-            if (v := self.symbols.get(name)) is None
-            or (not v.intent and not v.module_origin_mod and "F" in (v.mangled_name or "").removeprefix("_Q"))
+            for name in sorted(map(str, sdfg.free_symbols))
+            if fortran_local(name) or (name in assigned and name not in self.symbols)
         ]
         if local:
-            # FaCe DaCe's add_state_before takes a state only; the start block may be a region.
+            # add_state_before takes a state only; the start block may be a region.
             start = sdfg.start_block
             entry = sdfg.add_state("define_local_symbols", is_start_block=True)
             sdfg.add_edge(entry, start, InterstateEdge(assignments=dict.fromkeys(local, "0")))
@@ -1647,21 +1663,11 @@ class SDFGBuilder:
         name_map = self.dace_name_map
         for name, origin in origin_by_name.items():
             module_symbol_origins.setdefault(name_map.get(name) or name, origin)
-        # Over every array of the SDFG and its nested SDFGs: the free symbols its shape reads
-        shaped_by = {
-            str(s)
-            for sd in sdfg.all_sdfgs_recursive()
-            for desc in sd.arrays.values()
-            for extent in desc.shape
-            if symbolic.issymbolic(extent)
-            for s in extent.free_symbols
-        }
         fs = FrozenSignature(
             entry=sdfg.name,
             mangled=next((v.mangled_name for v in self.arrays.values() if v.mangled_name), sdfg.name),
             args=tuple(args_list),
             free_symbols=free_syms,
-            size_symbols=tuple(s for s in free_syms if s in shaped_by),
             module_symbol_origins=module_symbol_origins,
             module_symbol_members=module_symbol_members,
         )

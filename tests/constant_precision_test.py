@@ -136,7 +136,7 @@ def test_single_constant_emits_float32_cast(tmp_path: Path):
     sdfg.validate()
 
     code = _tasklet_code(sdfg)
-    # bridge emits bare float32(...); d-face's cppunparse lowers it to dace::float32(...) at codegen for correct single-precision rounding (verified below).
+    # bridge emits bare float32(...); DaCe's cppunparse lowers it to dace::float32(...) at codegen for correct single-precision rounding (verified below).
     assert "float32(" in code, (
         f"fp32 constant must be wrapped in a float32(...) cast for correct rounding; tasklet code was: {code}"
     )

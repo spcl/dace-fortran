@@ -1,7 +1,7 @@
 """Unit tests for :mod:`dace_fortran.flang_codebase`. Headline test exercises
 ``extract_make_compile_args`` + ``prepare_flang_translation_unit`` end-to-end against
 ICON's real ``mo_velocity_advection.f90``, asserting the merged TU lowers to HLFIR
-cleanly under flang-21. Skipped if no ICON checkout, flang, or OpenMPI.
+cleanly under flang. Skipped if no ICON checkout, flang, or OpenMPI.
 """
 
 import os
@@ -115,7 +115,7 @@ def test_extract_make_compile_args_for_icon_velocity(icon_build):
 
 
 def test_prepare_translation_unit_flang_clean_on_icon_velocity(tmp_path: Path, icon_build):
-    """Compose a TU for ICON's real mo_velocity_advection.f90 and verify flang-21 lowers it
+    """Compose a TU for ICON's real mo_velocity_advection.f90 and verify flang lowers it
     to HLFIR with zero errors -- pins the entire merge+stubs+patches+defines recipe as a gate."""
     args = extract_make_compile_args(makefile_dir=icon_build, target="src/atm_dyn_iconam/mo_velocity_advection.o")
     entry = _VELOCITY_REF.read_text()

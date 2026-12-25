@@ -14,7 +14,7 @@ Two issues sit between the fixture and a clean flang parse:
   inside ``MODULE fft_interfaces``, leaving the ``invfft`` / ``fwfft``
   call sites (reached on the local-potential path through
   ``vloc_psi_k_acc`` -> ``wave_g2r`` / ``wave_r2g``) with no specific
-  subroutine to resolve against.  ``flang-new-21`` then reports ``No
+  subroutine to resolve against.  ``flang`` then reports ``No
   specific subroutine of generic 'invfft' matches the actual
   arguments``.  ``MODULE fft_interfaces`` is also emitted BEFORE
   ``MODULE fft_types`` / ``MODULE fft_param``, so inlining the upstream
@@ -129,7 +129,7 @@ def _fix_change_data_structure_nyfft(source: str) -> str:
 
     The pruner left a ``CALL fft_type_init(..., nyfft = nyfft, ...)``
     whose ``nyfft`` local lost its declaration; under ``IMPLICIT NONE``
-    both flang-new-21 and gfortran reject it (``No explicit type
+    both flang and gfortran reject it (``No explicit type
     declared for 'nyfft'``).  The sibling ``"wave"`` ``fft_type_init``
     call in the same routine passes ``nyfft = ntask_groups``, which is
     the upstream value here too, so substitute it back.  The call lives

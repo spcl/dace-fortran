@@ -29,6 +29,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace hlfir_bridge {
 
@@ -100,17 +101,9 @@ static std::optional<std::pair<std::string, std::string>> arrayElementExtent(mli
       continue;
     }
     if (auto sel = mlir::dyn_cast<mlir::arith::SelectOp>(d)) {
-      auto* cdef = sel.getCondition().getDefiningOp();
-      auto cmp = cdef ? mlir::dyn_cast<mlir::arith::CmpIOp>(cdef) : nullptr;
-      using P = mlir::arith::CmpIPredicate;
-      if (cmp && cmp.getLhs() == sel.getTrueValue() && cmp.getRhs() == sel.getFalseValue() &&
-          (cmp.getPredicate() == P::sgt || cmp.getPredicate() == P::sge)) {
-        if (auto c = traceConstInt(sel.getFalseValue()); c && *c == 0) {
-          v = sel.getTrueValue();
-          continue;
-        }
-      }
-      return std::nullopt;  // some other conditional we don't model
+      v = nonnegativeExtent(sel);
+      if (!v) return std::nullopt;  // some other conditional we don't model
+      continue;
     }
     break;
   }
@@ -138,6 +131,19 @@ static std::optional<std::pair<std::string, std::string>> arrayElementExtent(mli
     idx += one;
   }
   return std::make_pair(array, idx);
+}
+
+/// The ``traceExtentExpr`` callback that names a runtime-indexed element inside a bound (``8 - lo(k) + 1``) by its
+/// value-symbol and records it in ``valueSyms`` for the builder to seed at entry; none without a collector.
+static ElementSymbolFn elementValueSymbols(std::vector<ValueSymbol>* valueSyms) {
+  if (!valueSyms) return {};
+  return [valueSyms](mlir::Value v) -> std::string {
+    auto ae = arrayElementExtent(v);
+    if (!ae) return "";
+    std::string sym = valueSymbolName(ae->first, ae->second);
+    valueSyms->push_back({sym, ae->first, ae->second});
+    return sym;
+  };
 }
 
 static std::vector<std::string> resolveShapeSyms(hlfir::DeclareOp decl, std::vector<ValueSymbol>* valueSyms = nullptr) {
@@ -208,7 +214,7 @@ static std::vector<std::string> resolveShapeSyms(hlfir::DeclareOp decl, std::vec
     // the dynamic gather-temp extent
     // (``arith.select(cmpi_sgt, addi(subi(load_ub, load_lb), 1), 0)``)
     // as a closed-form expression over already-promoted scalar symbols.
-    auto expr = traceExtentExpr(ext);
+    auto expr = traceExtentExpr(ext, elementValueSymbols(valueSyms));
     if (!expr.empty()) {
       syms.push_back(expr);
       return;
@@ -262,78 +268,9 @@ std::vector<fir::AllocMemOp> collectAllocSites(const std::string& declName, mlir
   return sites;
 }
 
-/// Are these ALLOCATE sites mutually exclusive  --  each in a different
-/// branch of one common ``scf.if`` / ``fir.if`` (a conditional ALLOCATE,
-/// ``IF (c) ALLOCATE(a(n)) ELSE ALLOCATE(a(m))``) rather than sequential
-/// re-allocation (``ALLOCATE; DEALLOCATE; ALLOCATE``)?
-///
-/// The two differ fundamentally: a conditional ALLOCATE stores to the same
-/// box and the array is used jointly after the IF, so it must stay ONE
-/// transient with a branch-dependent extent symbol (each branch assigns
-/// the extent; they merge at the join).  Versioning it into ``a_alloc1``
-/// would split it into two transients and bind post-IF reads statically to
-/// whichever branch ran last  --  wrong.
-///
-/// Recognised shape: every site sits inside one common enclosing if, and
-/// no two sites share that if's branch region (so exactly one alloc fires).
-bool allocSitesInExclusiveBranches(const std::vector<fir::AllocMemOp>& sites) {
-  if (sites.size() < 2) return false;
-  // Map each enclosing if of ``op`` to the region of it that holds ``op``.
-  auto ifRegions = [](mlir::Operation* op) {
-    std::map<mlir::Operation*, mlir::Region*> m;
-    for (mlir::Region* r = op->getParentRegion(); r;) {
-      mlir::Operation* p = r->getParentOp();
-      if (!p) break;
-      if (mlir::isa<mlir::scf::IfOp, fir::IfOp>(p)) m[p] = r;
-      r = p->getParentRegion();
-    }
-    return m;
-  };
-  // Two ops are mutually exclusive iff a common-ancestor if holds them in
-  // different regions (then vs else).
-  auto exclusive = [&](mlir::Operation* a, mlir::Operation* b) {
-    auto am = ifRegions(a);
-    for (auto& kv : ifRegions(b)) {
-      auto it = am.find(kv.first);
-      if (it != am.end() && it->second != kv.second) return true;
-    }
-    return false;
-  };
-  for (size_t i = 0; i < sites.size(); ++i)
-    for (size_t j = i + 1; j < sites.size(); ++j) {
-      fir::AllocMemOp si = sites[i];
-      fir::AllocMemOp sj = sites[j];
-      if (!exclusive(si.getOperation(), sj.getOperation())) return false;
-    }
-  return true;
-}
-
-/// Trace a ``fir.freemem`` operand back to its owning ``hlfir.declare`` / ``fir.declare`` mangled ``uniq_name``.
+/// The mangled ``uniq_name`` of the declare that owns the storage a ``fir.freemem`` frees.
 static std::string freememDeclUniqName(fir::FreeMemOp fm) {
-  mlir::Value cur = fm.getHeapref();
-  for (int i = 0; i < limits::kConvertChainDepth && cur; ++i) {
-    auto* cd = cur.getDefiningOp();
-    if (!cd) break;
-    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(cd)) {
-      cur = cv.getValue();
-      continue;
-    }
-    if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(cd)) {
-      cur = ba.getVal();
-      continue;
-    }
-    if (auto ld = mlir::dyn_cast<fir::LoadOp>(cd)) {
-      cur = ld.getMemref();
-      continue;
-    }
-    break;
-  }
-  if (!cur) return {};
-  if (auto* cd = cur.getDefiningOp()) {
-    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(cd)) return decl.getUniqName().str();
-    if (auto decl = mlir::dyn_cast<fir::DeclareOp>(cd)) return decl.getUniqName().str();
-  }
-  return {};
+  return declareUniqName(peelToDescriptorRef(fm.getHeapref()));
 }
 
 /// True iff ``cond`` tests ``ALLOCATED(declName)`` (``box_addr(load(declName)) != 0``).
@@ -342,30 +279,7 @@ static bool isAllocatedGuardFor(mlir::Value cond, const std::string& declName) {
   if (!cmp || cmp.getPredicate() != mlir::arith::CmpIPredicate::ne) return false;
   auto checkSide = [&](mlir::Value v, mlir::Value other) {
     auto c = traceConstInt(other);
-    if (!c || *c != 0) return false;
-    for (int i = 0; i < limits::kConvertChainDepth && v; ++i) {
-      auto* d = v.getDefiningOp();
-      if (!d) break;
-      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-        v = cv.getValue();
-        continue;
-      }
-      if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
-        v = ba.getVal();
-        continue;
-      }
-      if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
-        v = ld.getMemref();
-        continue;
-      }
-      break;
-    }
-    if (!v) return false;
-    if (auto* d = v.getDefiningOp()) {
-      if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(d)) return decl.getUniqName().str() == declName;
-      if (auto decl = mlir::dyn_cast<fir::DeclareOp>(d)) return decl.getUniqName().str() == declName;
-    }
-    return false;
+    return c && *c == 0 && declareUniqName(peelToDescriptorRef(v)) == declName;
   };
   return checkSide(cmp.getLhs(), cmp.getRhs()) || checkSide(cmp.getRhs(), cmp.getLhs());
 }
@@ -671,7 +585,7 @@ std::string allocAliasName(const std::string& fortran, unsigned site) {
   return fortran + "_alloc" + std::to_string(site);
 }
 
-static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl) {
+static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl, std::vector<ValueSymbol>* valueSyms) {
   std::vector<std::string> lbs;
 
   // ``hlfir-flatten-structs`` lb_hint: authoritative per-dim lower
@@ -699,12 +613,16 @@ static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl) {
   // both carry the authoritative explicit per-dim lower bounds for
   // an assumed-shape / pointer dummy declared with explicit local
   // bounds (``a(10:,20:)``) -- ``si.lbs`` holds them for both forms.
+  // An automatic array's bound read from an element (ICON's ``kstart_dd3d(p_patch%id)``) is frozen at entry like
+  // its extent: its value-symbol, not the bare array name traceToDecl would give.
+  auto element = elementValueSymbols(valueSyms);
   for (auto lb : si.lbs) {
     if (auto c = traceConstInt(lb)) {
       lbs.push_back(std::to_string(*c));
     } else {
-      auto n = traceToDecl(lb);
-      if (n.empty()) n = traceExtentExpr(lb);
+      std::string n = element ? element(lb) : "";
+      if (n.empty()) n = traceToDecl(lb);
+      if (n.empty()) n = traceExtentExpr(lb, element);
       lbs.push_back(n.empty() ? "?" : n);
     }
   }
@@ -1270,19 +1188,102 @@ static std::string traceToGlobalSymbol(mlir::Value memref) {
   return {};
 }
 
-/// Whether the global ``sym`` is allocated and freed within the call: its ``ALLOCATE`` and ``DEALLOCATE`` sites, in
-/// program order, alternate starting with an ``ALLOCATE`` and ending with a ``DEALLOCATE`` (QE's ``qgm``: allocated by
-/// ``qvan_init``, freed by ``qvan_clean``). Such a global is unallocated before and after the call, so it carries no
-/// host state: the kernel owns it as a scratch buffer sized where it is allocated.
-///
-/// shortcut: program order, not control flow -- an ALLOCATE and a DEALLOCATE under different conditions read as
-/// paired; upgrade to a dominance check if a kernel ever frees a global on a path that did not allocate it.
+/// Whether nothing in ``module`` writes the variable ``ref`` names.
+static bool isNeverWritten(mlir::Value ref, mlir::ModuleOp module) {
+  std::string const name = traceToDecl(ref);
+  if (name.empty()) return false;
+  bool written = false;
+  module.walk([&](mlir::Operation* op) {
+    mlir::Value target;
+    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) target = st.getMemref();
+    if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) target = as.getLhs();
+    if (target && traceToDecl(target) == name) written = true;
+    // A call may write what it is handed by reference
+    if (auto call = mlir::dyn_cast<fir::CallOp>(op))
+      for (mlir::Value const arg : call.getArgs())
+        if (fir::isa_ref_type(arg.getType()) && traceToDecl(arg) == name) written = true;
+  });
+  return !written;
+}
+
+/// Whether ``a`` and ``b`` hold the same value in every run: one value, or the same pure op over such operands, a load
+/// only of a variable the kernel never writes.
+static bool sameValue(mlir::Value a, mlir::Value b, mlir::ModuleOp module, int depth = 0) {
+  if (a == b) return true;
+  auto* x = a.getDefiningOp();
+  auto* y = b.getDefiningOp();
+  if (!x || !y || depth > limits::kConvertChainDepth) return false;
+  if (auto lx = mlir::dyn_cast<fir::LoadOp>(x)) {
+    auto ly = mlir::dyn_cast<fir::LoadOp>(y);
+    return ly && !traceToDecl(lx.getMemref()).empty() && traceToDecl(lx.getMemref()) == traceToDecl(ly.getMemref()) &&
+           sameValue(lx.getMemref(), ly.getMemref(), module, depth + 1) && isNeverWritten(lx.getMemref(), module);
+  }
+  if (x->getName() != y->getName() || x->getAttrDictionary() != y->getAttrDictionary() ||
+      x->getNumOperands() != y->getNumOperands() || x->getNumRegions() != 0 ||
+      mlir::cast<mlir::OpResult>(a).getResultNumber() != mlir::cast<mlir::OpResult>(b).getResultNumber() ||
+      !(mlir::isMemoryEffectFree(x) || mlir::isa<hlfir::DeclareOp, fir::DeclareOp, hlfir::DesignateOp>(x)))
+    return false;
+  for (auto [p, q] : llvm::zip(x->getOperands(), y->getOperands()))
+    if (!sameValue(p, q, module, depth + 1)) return false;
+  return true;
+}
+
+/// One arm of an ``if`` around an op.
+struct Guard {
+  mlir::Operation* ifOp;
+  mlir::Value cond;
+  bool inThen;
+};
+
+/// The arms of the ``if`` ops around ``op`` up to ``top``, innermost first; nullopt when another region op, a loop,
+/// is in between.
+static std::optional<std::vector<Guard>> guardsUpTo(mlir::Operation* op, mlir::Region* top) {
+  std::vector<Guard> guards;
+  for (mlir::Region* r = op->getParentRegion(); r != top; r = r->getParentRegion()) {
+    mlir::Operation* p = r->getParentOp();
+    if (auto i = mlir::dyn_cast<mlir::scf::IfOp>(p))
+      guards.push_back({p, i.getCondition(), r == &i.getThenRegion()});
+    else if (auto i = mlir::dyn_cast<fir::IfOp>(p))
+      guards.push_back({p, i.getCondition(), r == &i.getThenRegion()});
+    else
+      return std::nullopt;
+  }
+  return guards;
+}
+
+/// Whether every run that executes ``alloc`` executes ``free`` after it: the free is guarded by ``ALLOCATED`` of the
+/// array, by a guard that also encloses the ALLOCATE, or by one whose condition is the same value.
+static bool alwaysFreedAfter(mlir::Operation* alloc, fir::FreeMemOp free, mlir::ModuleOp module) {
+  mlir::Region* common = free->getParentRegion();
+  while (common && !common->isAncestor(alloc->getParentRegion())) common = common->getParentRegion();
+  if (!common || !common->hasOneBlock()) return false;
+  mlir::Block& block = common->front();
+  mlir::Operation* const allocTop = block.findAncestorOpInBlock(*alloc);
+  mlir::Operation* const freeTop = block.findAncestorOpInBlock(*free);
+  if (allocTop != freeTop && !allocTop->isBeforeInBlock(freeTop)) return false;
+  auto freeGuards = guardsUpTo(free, common);
+  auto allocGuards = guardsUpTo(alloc, common);
+  if (!freeGuards || !allocGuards) return false;
+  std::string const name = freememDeclUniqName(free);
+  return llvm::all_of(*freeGuards, [&](const Guard& g) {
+    if (g.inThen && isAllocatedGuardFor(g.cond, name)) return true;
+    return llvm::any_of(*allocGuards, [&](const Guard& other) {
+      return g.inThen == other.inThen && sameValue(g.cond, other.cond, module);
+    });
+  });
+}
+
+/// Whether the global ``sym`` is allocated and freed within the call: its ``ALLOCATE`` and ``DEALLOCATE`` sites
+/// alternate in program order, starting with an ``ALLOCATE``, and each ``DEALLOCATE`` runs whenever its ``ALLOCATE``
+/// did (QE's ``qgm``: allocated by ``qvan_init``, freed by ``qvan_clean``, both under ``IF (okvan)``). Such a global is
+/// unallocated before and after the call, so it carries no host state: the kernel owns it as a scratch buffer sized
+/// where it is allocated. Any other global stays an argument.
 static bool allocatedAndFreedWithinCall(const std::string& sym, mlir::ModuleOp module) {
   std::string const allocName = sym + ".alloc";
-  std::vector<bool> isAlloc;  // the alloc (true) / free (false) sites of ``sym``, in program order
+  std::vector<mlir::Operation*> sites;  // the alloc / free sites of ``sym``, in program order
   module.walk([&](mlir::Operation* op) {
     if (auto a = mlir::dyn_cast<fir::AllocMemOp>(op)) {
-      if (auto un = a.getUniqName(); un && un->str() == allocName) isAlloc.push_back(true);
+      if (auto un = a.getUniqName(); un && un->str() == allocName) sites.push_back(op);
       return;
     }
     auto f = mlir::dyn_cast<fir::FreeMemOp>(op);
@@ -1293,11 +1294,13 @@ static bool allocatedAndFreedWithinCall(const std::string& sym, mlir::ModuleOp m
     if (!load) return;
     mlir::Value ref = load.getMemref();
     if (auto decl = ref.getDefiningOp<hlfir::DeclareOp>()) ref = decl.getMemref();
-    if (traceToGlobalSymbol(ref) == sym) isAlloc.push_back(false);
+    if (traceToGlobalSymbol(ref) == sym) sites.push_back(op);
   });
-  if (isAlloc.empty() || isAlloc.size() % 2 != 0) return false;
-  for (size_t i = 0; i < isAlloc.size(); ++i)
-    if (isAlloc[i] != (i % 2 == 0)) return false;
+  if (sites.empty() || sites.size() % 2 != 0) return false;
+  for (size_t i = 0; i < sites.size(); i += 2) {
+    auto free = mlir::dyn_cast<fir::FreeMemOp>(sites[i + 1]);
+    if (!mlir::isa<fir::AllocMemOp>(sites[i]) || !free || !alwaysFreedAfter(sites[i], free, module)) return false;
+  }
   return true;
 }
 
@@ -1515,7 +1518,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
   const auto& rejected = kRejectedIntrinsicNames();
   const auto& sympyReserved = kSympyReservedNames();
   std::set<std::string> hardHits;
-  std::set<std::string> softHits;
 
   module.walk([&](hlfir::DeclareOp decl) {
     if (asAssumedShapeAlias(decl)) return;
@@ -1563,7 +1565,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
         return;
       }
       setManglingOverride(un, "var_" + lower);
-      softHits.insert(lower);
       return;
     }
     if (sympyReserved.count(lower)) {
@@ -1580,7 +1581,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
       // form.
       std::string const prefixed = "fortran_" + lower;
       setManglingOverride(un, prefixed);
-      softHits.insert(lower);
     }
   });
   if (!hardHits.empty()) {
@@ -1595,8 +1595,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
     }
     throw std::runtime_error(msg);
   }
-  // softHits are silent (renamed transparently) -- log only at debug.
-  (void)softHits;
 }
 
 // Pass 0b -- multi-callsite ``_call<idx>`` rename.  Mutates the IR;
@@ -1730,11 +1728,21 @@ void runMultiCallsiteDisambiguation(mlir::ModuleOp module) {
   });
   for (auto& kv : clonesByUniq) {
     if (kv.second.size() < 2) continue;
+    // A clone that aliases its actual maps the shared uniq_name to that actual (setAliasRoot), so a sibling that is a
+    // variable of its own (ICON's OPTIONAL recv2_dp bound to a POINTER member through a present test) would take
+    // that actual's name and keep its own source: it gets its own name too. An absent one (fir.absent) has no storage
+    // to confuse and keeps the shared name.
+    bool const anyAlias = llvm::any_of(kv.second, [](hlfir::DeclareOp op) { return bool(asAssumedShapeAlias(op)); });
     unsigned idx = 0;
+    unsigned own = 0;
     for (auto op : kv.second) {
-      if (!reinterpretsRank(op)) continue;
-      std::string const newUniq = op.getUniqName().str() + "_rank" + std::to_string(idx++);
-      op->setAttr("uniq_name", mlir::StringAttr::get(op.getContext(), newUniq));
+      if (reinterpretsRank(op)) {
+        std::string const newUniq = op.getUniqName().str() + "_rank" + std::to_string(idx++);
+        op->setAttr("uniq_name", mlir::StringAttr::get(op.getContext(), newUniq));
+      } else if (anyAlias && !asAssumedShapeAlias(op) && !op.getMemref().getDefiningOp<fir::AbsentOp>()) {
+        std::string const newUniq = op.getUniqName().str() + "_own" + std::to_string(own++);
+        op->setAttr("uniq_name", mlir::StringAttr::get(op.getContext(), newUniq));
+      }
     }
   }
 
@@ -2826,7 +2834,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     }
 
     v.shape_symbols = resolveShapeSyms(op, value_symbols);
-    v.lower_bounds = resolveLowerBounds(op);
+    v.lower_bounds = resolveLowerBounds(op, value_symbols);
 
     // SequenceType-extent fallback: a declare with no ``fir.shape``
     // operand (e.g. one synthesised by ``hlfir-flatten-structs`` for
@@ -2866,7 +2874,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // branches sharing one buffer with a branch-dependent extent symbol);
     // a singleton class is a plain / sequentially-versioned buffer.  The
     // base name ``a`` is class 0 (first definition); classes 1.. become
-    // ``a_alloc1``, ``a_alloc2``, ...  See ALLOC_BUFFER_SSA_DESIGN.md.
+    // ``a_alloc1``, ``a_alloc2``, ...
     auto gcIt = groupCache.find(v.mangled_name);
     if (gcIt == groupCache.end())
       gcIt = groupCache.emplace(v.mangled_name, groupAllocSites(v.mangled_name, module, &allocIdx)).first;
@@ -4009,12 +4017,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                   }
                   // flang's extent clamp ``select(x > 0, x, 0)``: a pointer remap's extent is non-negative.
                   if (auto sel = mlir::dyn_cast<mlir::arith::SelectOp>(d)) {
-                    auto cmp = sel.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
-                    auto zero = traceConstInt(sel.getFalseValue());
-                    if (!cmp || cmp.getPredicate() != mlir::arith::CmpIPredicate::sgt ||
-                        cmp.getLhs() != sel.getTrueValue() || !zero || *zero != 0)
-                      return "";
-                    vv = sel.getTrueValue();
+                    vv = nonnegativeExtent(sel);
+                    if (!vv) return "";
                     continue;
                   }
                   if (auto mul = mlir::dyn_cast<mlir::arith::MulIOp>(d)) {

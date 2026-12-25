@@ -131,8 +131,19 @@ void clearAllocAliases();
 /// Trace an SSA value to a compile-time integer constant through any number of fir.convert wrappings; nullopt if not
 /// constant-foldable.
 std::optional<int64_t> traceConstInt(mlir::Value v);
-/// True for Flang's clamp of an extent to zero: its compare runs in ``index``, which a Fortran MERGE or MAX never does.
-bool isExtentClamp(mlir::arith::SelectOp sel);
+/// ``x`` of Flang's clamp of an extent to zero, ``select(cmp(x, 0), x, 0)`` with either arm the constant 0; null for
+/// any other select. Its compare runs in ``index``, which a Fortran MERGE or MAX never does.
+mlir::Value clampedExtent(mlir::arith::SelectOp sel);
+/// ``x`` of ``select(x > 0, x, 0)`` (or ``>=``) in any integer type, null for any other select. Only for a value known
+/// to be an extent: a negative one gives an empty array, so the clamp can go. Elsewhere it may be a Fortran MAX.
+mlir::Value nonnegativeExtent(mlir::arith::SelectOp sel);
+
+/// ``v`` through any fir.convert, fir.box_addr and fir.load: from an allocatable's address or status to the reference
+/// its descriptor is loaded from.
+mlir::Value peelToDescriptorRef(mlir::Value v);
+
+/// The mangled ``uniq_name`` of the hlfir.declare / fir.declare that defines ``ref``, empty when none does.
+std::string declareUniqName(mlir::Value ref);
 
 /// The value a ``fir.global`` body hands to its ``fir.has_value`` terminator; null without an initialiser body.
 mlir::Value globalInitValue(fir::GlobalOp gop);
@@ -156,7 +167,9 @@ mlir::Value matchAssociatedStatusBoxRef(mlir::arith::CmpIOp cmp, bool* negated =
 /// ub-lb+1 -> "max((endcol - startcol) + 1, 0)") for a symbolic shape dim; leaf scalars must be separately promoted to
 /// SDFG symbols (extract_vars::symbolNames). Empty string if unrecognised -- callers fall back to the "?"
 /// synthetic-symbol path.
-std::string traceExtentExpr(mlir::Value v);
+/// ``element`` names a runtime-indexed element load (``lo(k)``) the walk meets, or returns "" to give up there.
+using ElementSymbolFn = std::function<std::string(mlir::Value)>;
+std::string traceExtentExpr(mlir::Value v, const ElementSymbolFn& element = {});
 
 /// Walk the same SSA chain traceExtentExpr recognises, appending every leaf scalar-declare name to out; used by
 /// extract_vars Pass 2 to promote those scalars so traceExtentExpr's expression string doesn't reference undeclared

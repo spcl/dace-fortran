@@ -1,6 +1,9 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared helpers for verbatim ports from ``f2dace/dev:tests/fortran/`` -- reference build, arg routing, strict-xfail marker."""
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -94,7 +97,9 @@ def f2py_build_and_import(src_files, *, out_dir, mod_name, only=None, extra_args
     filename = f"{mod_name}{sysconfig.get_config_var('EXT_SUFFIX')}"
     key = _cache.digest(
         *(Path(s).read_bytes() for s in sources),
-        repr((mod_name, tuple(extra_args), only_args, [(env or {}).get(v) for v in _F2PY_ENV])),
+        repr(
+            (mod_name, tuple(extra_args), only_args, [(os.environ if env is None else env).get(v) for v in _F2PY_ENV])
+        ),
         sys.version,
         np.__version__,
         _cache.tool_version("gfortran"),

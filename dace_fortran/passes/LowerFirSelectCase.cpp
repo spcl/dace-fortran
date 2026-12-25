@@ -29,9 +29,8 @@
 //     unit                   -> fall-through (default arm)
 //
 // Float selectors fall back to ``arith.cmpf oeq`` / ``oge`` / ``ole``.
-// String selectors are not handled  --  Fortran ``CHARACTER`` is not on the
-// FaCe roadmap and ``fir.select_case`` over CHARACTER would have arrived
-// here as a runtime-call lowering anyway.
+// String selectors are not handled  --  Fortran ``CHARACTER`` selectors
+// reach this pass as runtime-call compares, never as ``fir.select_case``.
 // ============================================================================
 
 #include "flang/Optimizer/Dialect/FIROps.h"

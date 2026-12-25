@@ -34,7 +34,7 @@ def test_fortran_frontend_product_array_dim(tmp_path):
     """PRODUCT(d, dim) with the explicit DIM= argument.
 
     Original f2dace port used logical d, but Fortran 2018 restricts PRODUCT to
-    numeric types; flang-new-21 rejects PRODUCT(LOGICAL_array, 1). Switched d
+    numeric types; flang rejects PRODUCT(LOGICAL_array, 1). Switched d
     to integer to keep exercising `dim` while satisfying the standard."""
     src = """
 SUBROUTINE intrinsic_product_array_dim_function(d, res)

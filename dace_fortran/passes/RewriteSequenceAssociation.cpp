@@ -50,7 +50,7 @@
 // adapter shape (rank-0 -> rank-1 ``fir.convert`` of an element designate)
 //  --  the variants differ only in how the formal's *extent* and the
 // *parent rank* travel into the IR.  Each row corresponds to a unit
-// test in ``tests/hlfir/rewrite_sequence_association_test.py``.
+// test in ``tests/rewrite_sequence_association_test.py``.
 //
 //   1. Constant literal extent: ``f(d(11), 5)``.
 //      Extent reaches the inlined callee through flang's
@@ -172,6 +172,7 @@
 //   https://releases.llvm.org/13.0.0/tools/flang/docs/Calls.html
 // ============================================================================
 
+#include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
@@ -406,16 +407,12 @@ hlfir::DesignateOp matchSeqAdapter(fir::ConvertOp conv) {
   return dg;
 }
 
-/// ``x`` when ``v`` is flang's nonnegative-extent clamp ``select(cmpi sgt x, 0), x, 0``, else ``v``.  An extent
-/// that is negative gives an empty array, which no element access reaches, so the clamp is dropped from indices.
+/// The extent under flang's nonnegative clamp when ``v`` is one, else ``v``.  An extent that is negative gives an
+/// empty array, which no element access reaches, so the clamp is dropped from indices.
 mlir::Value peelExtentClamp(mlir::Value v) {
-  auto sel = mlir::dyn_cast_or_null<mlir::arith::SelectOp>(v.getDefiningOp());
-  if (!sel) return v;
-  auto cmp = mlir::dyn_cast_or_null<mlir::arith::CmpIOp>(sel.getCondition().getDefiningOp());
-  if (!cmp || cmp.getPredicate() != mlir::arith::CmpIPredicate::sgt) return v;
-  auto zero = traceConstIndex(sel.getFalseValue());
-  if (!zero || *zero != 0 || cmp.getLhs() != sel.getTrueValue()) return v;
-  return sel.getTrueValue();
+  auto sel = v.getDefiningOp<mlir::arith::SelectOp>();
+  mlir::Value const extent = sel ? nonnegativeExtent(sel) : mlir::Value{};
+  return extent ? extent : v;
 }
 
 /// Lower bound and extent of one parent dimension.  A null lower bound means 1.

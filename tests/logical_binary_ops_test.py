@@ -3,7 +3,7 @@
 """``.and.`` / ``.or.`` / ``.eqv.`` / ``.neqv.`` on LOGICAL values, as a stored value and as a branch condition.
 
 LLVM 23 lowers these to ``fir.logical_and`` / ``fir.logical_or`` / ``fir.eqv`` / ``fir.neqv``, which the bridge
-rejected as unlowered ``?`` placeholders until the ``lower-fir-logical-ops`` pass rewrote them to the LLVM 21/22 shape.
+rejected as unlowered ``?`` placeholders until the ``lower-fir-logical-ops`` pass rewrote them to the LLVM 22 shape.
 """
 
 import numpy as np

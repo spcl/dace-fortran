@@ -91,7 +91,7 @@ CXXFLAGS=${CXXFLAGS-'-O2 -g1'}
 FC='mpif90'
 # Drive the MPI Fortran wrapper with flang-new so the build (and the
 # captured compile_commands.json) use flang's preprocessor + flags.
-BUILD_ENV="${BUILD_ENV} export OMPI_FC=flang-new-21;"
+BUILD_ENV="${BUILD_ENV} export OMPI_FC=flang-new-22;"
 FCFLAGS=${FCFLAGS-'-O2 -g'}" ${fc_includes}"
 
 # Detect the standard C++ library:

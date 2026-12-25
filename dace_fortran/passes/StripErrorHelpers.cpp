@@ -45,11 +45,7 @@
 //     and unmangled forms): ``errore``, ``error``, ``finish``,
 //     ``abor1``, ``upf_error``, ``radiation_abort``, ``dwarning``.
 //
-//     The list is also reachable via the ``HLFIR_ERROR_HELPERS``
-//     environment variable (comma-separated extra names appended to the
-//     default list); future Python-API plumbing can pass a per-call
-//     list through the same channel.  A name in the list that isn't
-//     present in the module is a silent no-op.
+//     A name in the list that isn't present in the module is a silent no-op.
 //
 // Safety:
 //     - The pass deletes ONLY the call op, not the callee body itself.
@@ -77,10 +73,9 @@
 //       fail loudly on invariant violations, this pass is the wrong
 //       tool (and DaCe is the wrong runtime).
 //     - Match by signature shape: a project-specific helper that isn't
-//       in the default list must be added via ``HLFIR_ERROR_HELPERS``.
+//       in the list is dropped with ``apply_external_functions(do_not_emit=...)``.
 // ============================================================================
 
-#include <cstdlib>
 #include <string>
 
 #include "flang/Optimizer/Dialect/FIROps.h"
@@ -109,10 +104,6 @@ namespace {
 // last ``P``-delimited segment of the mangled name (``_QMfooPerrore`` ->
 // ``errore``, ``_QPerrore`` -> ``errore``) so a single entry catches both
 // module-procedure and free-subroutine forms.
-//
-// Add a project-specific helper at runtime via the ``HLFIR_ERROR_HELPERS``
-// environment variable: a comma-separated list of additional lowercase
-// names appended to this default set.
 const char* const kDefaultErrorHelpers[] = {
     "errore",                // Quantum ESPRESSO
     "error",                 // generic; many codes
@@ -165,26 +156,10 @@ std::string demangleTail(llvm::StringRef sym) {
   return out;
 }
 
-/// Build the active match set: defaults plus anything appended via the
-/// ``HLFIR_ERROR_HELPERS`` env var (comma-separated, whitespace-trimmed,
-/// lowercased).
+/// The match set.
 llvm::StringSet<> buildMatchSet() {
   llvm::StringSet<> names;
   for (const char* d : kDefaultErrorHelpers) names.insert(d);
-  if (const char* extra = std::getenv("HLFIR_ERROR_HELPERS")) {
-    llvm::StringRef src(extra);
-    while (!src.empty()) {
-      auto split = src.split(',');
-      llvm::StringRef const tok = split.first.trim();
-      if (!tok.empty()) {
-        std::string lower;
-        lower.reserve(tok.size());
-        for (char const c : tok) lower.push_back(static_cast<char>(std::tolower(c)));
-        names.insert(lower);
-      }
-      src = split.second;
-    }
-  }
   return names;
 }
 

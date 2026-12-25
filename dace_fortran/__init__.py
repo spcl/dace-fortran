@@ -8,7 +8,11 @@ cheap -- the C++ bridge builds on first use, not at import time. See
 README "Building an SDFG from a real project" for worked examples.
 """
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
+
+if find_spec("dace") is None:
+    raise ImportError('dace-fortran needs DaCe: pip install "dace-fortran[dace]<2"')
 
 if TYPE_CHECKING:
     from dace_fortran.acc_residency import extract_acc_residency, write_acc_residency_sidecar

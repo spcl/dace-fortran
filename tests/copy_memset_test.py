@@ -1,7 +1,7 @@
 """Whole-array copy -> ``CopyLibraryNode`` and zero-fill -> ``FillLibraryNode``.
 
 Exercises the two ``hlfir.assign`` shapes that skip the tasklet/loop path
-and go straight to library nodes on FaCe.  Compared numerically against
+and go straight to DaCe library nodes.  Compared numerically against
 the gfortran/f2py-compiled reference on seeded random input.
 """
 

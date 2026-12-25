@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A struct member used ONLY symbolically (loop bound / array extent) is lifted by
 ``hlfir-flatten-structs`` to a free SDFG symbol with NO ``FlattenEntry`` -- the
 plan-driven sourcing in ``_build_symbol_assigns`` never sees these.
@@ -198,7 +200,6 @@ def test_a_symbol_read_through_a_pointer_record_is_sourced_under_its_association
         mangled="_QPsolve_nh",
         args=(),
         free_symbols=("p_patch_comm_pat_c_n_recv",),
-        size_symbols=("p_patch_comm_pat_c_n_recv",),
     )
 
     lines = _build_symbol_assigns(frozen, FlattenPlan(entries=()), {"p_patch"}, iface)

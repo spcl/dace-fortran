@@ -5,6 +5,44 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
+## 1.7.0 (unreleased)
+
+### Breaking
+- DaCe is no longer a direct dependency: install `pip install "dace-fortran[dace]<2"`. Without DaCe, importing
+  `dace_fortran` is an error that names the extra.
+- The extra allows DaCe 2.0.0b4 only. A later DaCe with the symbol registry needs dace-fortran 2.x.
+
+### Fixes
+- **Wrong results:** a pointer to a whole object (`p_pat => p_patch % comm_pat_e`) reads its array members with the
+  target's lower bounds. Before, the generated binding passed 0 and every read was one element off (ICON's halo exchange).
+- **Wrong results:** an OPTIONAL dummy of a procedure inlined several times no longer takes the name of another call's
+  array. In ICON's `solve_nh`, writes to `z_dwdz_dd` went to `exner`.
+- A local array whose bound is an array element (`z_dwdz_dd(nproma, kstart_dd3d(p_patch % id) : nlev, nblks)`) takes that
+  element's value at entry.
+- A Fortran local that no statement assigns is set to 0 at entry and is no longer an argument (ICON ocean's `n_it_sp`).
+- **No made-up binding values:** a free symbol the generated binding cannot source is an error when the binding is
+  built. Before, one that sizes no array was silently set to 0, also when a loop bound or a subset read it.
+- A module array allocated and freed under different conditions stays an argument. Before, it became scratch storage of
+  the kernel and the host lost its values.
+- An integer division assigned to a symbol truncates for array elements too (`nb = (nh(1) + 3) / 4`), and one that is
+  neither provably integer nor provably real is an error.
+- A runtime call without a lowering is an error that names it. Before, it was dropped, `ALLOCATE(p, SOURCE=y)` of a
+  pointer included.
+- An FFT on a section of a remapped pointer builds.
+- **Wrong results:** a pointer remap that keeps the rank (`p(1:n*m, 1:1) => a(n, m)`) uses the pointer's shape. Before, it
+  was read in the target's shape.
+- An unknown dtype in the C shim and a flang without its intrinsic modules are errors that name the cause.
+- Remove the environment variable `HLFIR_ERROR_HELPERS`. Use `apply_external_functions(do_not_emit=[...])`.
+- `specialize_scalars` raises on a loop variable or a written scalar, also under `python -O`. `specialize_scalar` is
+  gone, pass one entry to `specialize_scalars`.
+
+### Cleanup
+- Remove the debug switches `DACE_HLFIR_DEBUG_FLATTEN`, `DACE_FLATTEN_DEBUG_DESIGNATE`, `HLFIR_INLINE_TRACE` and
+  `HLFIR_BOUNDS_REMAP_TRACE`. `DACE_HLFIR_TRACE_PASSES` still prints each pass as it runs.
+- Remove unused bridge functions and other dead code, 77 vendored CloudSC files that no test reads, and references to
+  documents that do not exist.
+- Drop the wording and notes about LLVM 21 and the FaCe branch, which are no longer supported or needed.
+
 ## 1.6.1 (2026-12-25)
 
 ### Fixes

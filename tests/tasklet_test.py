@@ -1,6 +1,6 @@
 """Verbatim port of f2dace/dev:tests/fortran/tasklet_test.py.
 
-The PROGRAM wrapper is stripped  --  FaCe runs on the SUBROUTINE directly.
+The PROGRAM wrapper is stripped  --  the bridge runs on the SUBROUTINE directly.
 """
 
 import numpy as np

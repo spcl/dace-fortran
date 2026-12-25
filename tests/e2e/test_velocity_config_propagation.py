@@ -5,7 +5,6 @@ external SDFG per combination, and each variant is parallelized and checked bit 
 the same source.
 """
 
-import json
 import os
 from pathlib import Path
 
@@ -65,10 +64,6 @@ def test_cpu_pipeline_matches_gfortran(lvn_only, istep, monkeypatch):
     # The harness child imports this hook by name
     paths = [str(ROOT), os.environ.get("PYTHONPATH", "")]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in paths if p))
-    monkeypatch.setenv("OCEAN_E2E_SDFG_HOOK", "tests.e2e.velocity_config_hook:run")
-    monkeypatch.setenv(
-        "VT_CONFIG", json.dumps({"lvn_only": lvn_only, "istep": istep, "ldeepatmo": 0, "lextra_diffu": 1})
-    )
     # A random 8 x 8 block patch with locality-biased connectivity, 7 full levels
     patch = velocity_patch(refin_extent=_REFIN_CTRL_EXTENT)
     # nflatlev is a DO lower bound, so its BSS 0 would start jk at 0, out of bounds
@@ -78,6 +73,10 @@ def test_cpu_pipeline_matches_gfortran(lvn_only, istep, monkeypatch):
         ENTRY,
         seed=1001,
         scalar_overrides={"lvn_only": lvn_only, "istep": istep, "ldeepatmo": 0},
+        sdfg_hook=[
+            "tests.e2e.velocity_config_hook:run",
+            {"lvn_only": lvn_only, "istep": istep, "ldeepatmo": 0, "lextra_diffu": 1},
+        ],
         **patch,
     )
     assert result["passed"], result["output"][-3500:]

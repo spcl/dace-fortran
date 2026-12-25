@@ -34,7 +34,7 @@ from ._icon_sync_iso_c_build import (
     build_icon_sync_iso_c_so,
 )
 
-#: Per-test xfail/skip register for flang-new-21 bugs without a workaround yet.
+#: Per-test xfail/skip register for flang bugs without a workaround yet.
 #: Keys are the ``fc`` param; values are the flang issue summary.  Empty for now.
 _FLANG_KNOWN_BUGS: dict = {}
 
@@ -375,7 +375,7 @@ def test_sync_iso_c_wrapper_full_compile_link(fc, tmp_path: Path):
     ABI bugs, ``USE``-merge handling -- anything surfacing only at link time.
 
     flang needs ``LIBRARY_PATH`` pointed at a local ``libflang_rt.runtime.a`` (see
-    ``_fc.FLANG_RT_HINT``); skips cleanly when unreachable.  Known flang-21 bugs
+    ``_fc.FLANG_RT_HINT``); skips cleanly when unreachable.  Known flang bugs
     register in ``_FLANG_KNOWN_BUGS`` and xfail without poisoning other compilers."""
     fc_name, fc_path = fc
 

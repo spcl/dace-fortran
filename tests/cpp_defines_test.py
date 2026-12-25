@@ -23,7 +23,7 @@ def test_parse_compile_commands_cmake_command_string(tmp_path):
             [
                 {
                     "directory": str(tmp_path),
-                    "command": f"flang-new-21 -cpp -I/opt/inc -DUSE_DBL -D NPROMA=8 -c {src}",
+                    "command": f"flang-new-22 -cpp -I/opt/inc -DUSE_DBL -D NPROMA=8 -c {src}",
                     "file": str(src),
                 }
             ]

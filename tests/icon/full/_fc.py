@@ -92,8 +92,8 @@ def cpp_flag(fc_name: str) -> str:
 
 
 def find_flang_runtime_dir() -> str | None:
-    """Directory holding ``libflang_rt.runtime.a`` (flang-21's ``-lflang_rt.runtime`` archive) in the found flang's
-    prefix, or None.  Tests linking with flang-new-21 use this to skip cleanly or inject LIBRARY_PATH."""
+    """Directory holding ``libflang_rt.runtime.a`` (flang's ``-lflang_rt.runtime`` archive) in the found flang's
+    prefix, or None.  Tests linking with flang use this to skip cleanly or inject LIBRARY_PATH."""
     flang = find_flang()
     if flang is None:
         return None
@@ -117,7 +117,7 @@ def env_with_flang_runtime(fc_name: str) -> dict:
 
 #: pytest.skip reason for tests needing a full flang link but no runtime found.
 FLANG_RT_HINT = (
-    "flang-new-21 needs ``libflang_rt.runtime.a`` for a full link; "
+    "flang needs ``libflang_rt.runtime.a`` for a full link; "
     "build it locally with the recipe at the top of the README's "
     "Fortran-compiler matrix section into the flang install's resource directory."
 )
