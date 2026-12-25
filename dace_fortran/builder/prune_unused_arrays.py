@@ -77,7 +77,7 @@ def _collect_live_names(sdfg: SDFG) -> set[str]:
     return live
 
 
-def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
+def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str], inlined_dummies: AbstractSet[str]) -> set[str]:
     """Drop every non-persistent, non-globally-scoped descriptor with no live
     reference and no bindings-layer reference.  Returns the set of pruned names."""
     live = _collect_live_names(sdfg)
@@ -93,8 +93,8 @@ def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
         # one breaks the argument list against any caller.  A module-level
         # scalar's reads can vanish after SCCP+symbol-dce constant-folds its
         # BSS-zero init, but the caller still pre-sets it, so skip non-transients
-        # entirely; the live-name walker is transients-only.
-        if not desc.transient:
+        # entirely; the live-name walker is transients-only.  A dummy of an inlined procedure is no caller argument.
+        if not desc.transient and name not in inlined_dummies:
             continue
         # Persistent/Global lifetime descriptors are kept regardless of dataflow
         # visibility -- the runtime allocator manages them; dropping breaks codegen.
@@ -105,13 +105,16 @@ def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
     return dropped
 
 
-def prune_unused_arrays(sdfg: SDFG, binding_names: AbstractSet[str] = frozenset()) -> set[str]:
+def prune_unused_arrays(
+    sdfg: SDFG, binding_names: AbstractSet[str] = frozenset(), inlined_dummies: AbstractSet[str] = frozenset()
+) -> set[str]:
     """Recursively prune dead-descriptor arrays from ``sdfg`` and every
     NestedSDFG body reachable from it (mutated in place).  ``binding_names``
     keeps names the bindings layer needs regardless of dataflow visibility
     (FlattenPlan's ``flat_names``, writeback companions); empty set when no
-    binding-emission concern (e.g. direct-call SDFGs)."""
-    dropped = _prune_one(sdfg, binding_names)
+    binding-emission concern (e.g. direct-call SDFGs).  ``inlined_dummies`` names
+    the non-transients of ``sdfg`` itself that are pruned like transients."""
+    dropped = _prune_one(sdfg, binding_names, inlined_dummies)
     for state in sdfg.states():
         for n in state.nodes():
             if isinstance(n, _nodes.NestedSDFG):
