@@ -5,7 +5,7 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
-## 1.6.1 (unreleased)
+## 1.6.1 (2026-12-25)
 
 ### Fixes
 - **Wrong results:** a character flag passed as a literal (`call addusxx_g(..., 'r', ...)`) now selects the arm Fortran
