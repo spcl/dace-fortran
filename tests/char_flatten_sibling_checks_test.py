@@ -7,13 +7,13 @@ design).  But the SEPARATE input-validation IF statements reference the same
 folded compares, so validation branches belonging to the DEAD arms stay live:
 the SDFG keeps consulting (and marshalling) the dead arms' optionals.
 
-Fixed by folding each compare against ONE literal -- the first the entity is
-tested against -- instead of folding every compare to "equal": the baked arm's
+Fixed by folding each compare against ONE value -- the one the build states in
+``character_values`` -- instead of folding every compare to "equal": the baked arm's
 flag is TRUE, every sibling arm's flag FALSE, so the sibling clauses of the
 validation IF are dead.  ``test_char_compare_folds_per_literal`` pins that
 structurally; ``test_dead_arm_validation_cannot_gate_the_live_arm`` pins the
 call contract it buys.  The other tests are CONTROLS documenting the
-first-arm-baked contract.
+stated-arm-baked contract.
 
 Companion doc: bug2_char_flatten_sibling_checks.md
 """
@@ -81,7 +81,7 @@ end subroutine run_disp
 def _build(tmp_path: Path):
     sdfg_dir = tmp_path / "sdfg"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
-    sdfg = build_sdfg(_KERNEL, sdfg_dir, name="disp", entry="disp_mod::disp").build()
+    sdfg = build_sdfg(_KERNEL, sdfg_dir, name="disp", entry="disp_mod::disp", character_values={"flag": "c"}).build()
     sdfg.name = "disp"
     return sdfg
 

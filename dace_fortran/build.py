@@ -37,7 +37,7 @@ import contextlib
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Union
 
@@ -230,6 +230,7 @@ def make_builder(
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFGBuilder:
     """Resolve the entry, lower ``source`` to HLFIR, and return a
     configured (not yet built) :class:`SDFGBuilder`.
@@ -268,7 +269,7 @@ def make_builder(
             kind_map=kind_map,
             kind_passthrough=kind_passthrough,
         )
-        builder = SDFGBuilder(str(hlfir), pipeline=pipeline, entry=fwd)
+        builder = SDFGBuilder(str(hlfir), pipeline=pipeline, entry=fwd, character_values=character_values)
     builder.fortran_source = source
     return builder
 
@@ -285,6 +286,7 @@ def build_sdfg(
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a single inline Fortran source.
 
@@ -317,6 +319,9 @@ def build_sdfg(
     :param merge_engine: ``MergeEngine.REGEX`` (default) or ``MergeEngine.FPARSER`` -- which
         ``USE``-merge engine preprocesses the source (see
         :func:`build_sdfg_from_files`).
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     :raises ValueError: if ``entry`` is ``None`` and the source has no
         procedure or is ambiguous (more than one).
@@ -332,6 +337,7 @@ def build_sdfg(
         kind_map=kind_map,
         kind_passthrough=kind_passthrough,
         merge_engine=merge_engine,
+        character_values=character_values,
     ).build()
 
 
@@ -389,7 +395,11 @@ def _resolve_hlfir_for_entry(root: Path, entry: str) -> Path:
 
 
 def build_sdfg_from_hlfir(
-    hlfir_path: Union[str, Path], *, entry: str | None = None, pipeline: str | None = None
+    hlfir_path: Union[str, Path],
+    *,
+    entry: str | None = None,
+    pipeline: str | None = None,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a pre-emitted ``.hlfir`` file
     produced by the project's own build system (the tier-3 path; see
@@ -416,6 +426,9 @@ def build_sdfg_from_hlfir(
         (it selects which ``.hlfir`` to load).
     :param pipeline: MLIR pass pipeline; defaults to
         ``DEFAULT_PIPELINE``.
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     :raises FileNotFoundError: directory has no ``.hlfir`` containing
         ``func.func @<entry>``.
@@ -432,7 +445,7 @@ def build_sdfg_from_hlfir(
                 "build_sdfg_from_hlfir requires entry= when given a directory (it selects which .hlfir to load)"
             )
         p = _resolve_hlfir_for_entry(p, entry)
-    return SDFGBuilder(str(p), pipeline=pipeline, entry=entry).build()
+    return SDFGBuilder(str(p), pipeline=pipeline, entry=entry, character_values=character_values).build()
 
 
 def build_sdfg_from_project(
@@ -443,6 +456,7 @@ def build_sdfg_from_project(
     out_dir: Union[str, Path] | None = None,
     pipeline: str | None = None,
     flang: str | None = None,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a built project's
     ``compile_commands.json`` in one call -- tier 3.
@@ -475,6 +489,9 @@ def build_sdfg_from_project(
     :param pipeline: MLIR pass pipeline; defaults to ``DEFAULT_PIPELINE``.
     :param flang: flang binary to drive (default: the first supported
         LLVM flang on ``PATH``).
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     """
     from dace_fortran.emit_hlfir import emit
@@ -490,7 +507,7 @@ def build_sdfg_from_project(
             entry=entry,
             flang=flang,
         )
-        return build_sdfg_from_hlfir(d, entry=entry, pipeline=pipeline)
+        return build_sdfg_from_hlfir(d, entry=entry, pipeline=pipeline, character_values=character_values)
 
 
 def build_sdfg_from_files(
@@ -502,6 +519,7 @@ def build_sdfg_from_files(
     out_dir: Union[str, Path] | None = None,
     preprocess: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a multi-file Fortran project.
 
@@ -526,6 +544,9 @@ def build_sdfg_from_files(
         with the text-splicer (:func:`merge_used_modules`); ``MergeEngine.FPARSER``
         uses the fparser AST engine, which resolves ``ONLY:`` / ``=>``
         renames the splicer cannot see.  Needs ``fparser > 0.2``.
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     :raises ValueError: ``entry`` missing, or no file defines its
         procedure.
@@ -554,4 +575,5 @@ def build_sdfg_from_files(
             out_dir=d,
             preprocess=preprocess,
             merge_engine=merge_engine,
+            character_values=character_values,
         )

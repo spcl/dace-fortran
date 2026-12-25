@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 
 // MLIR core
 #include "llvm/Support/thread.h"
@@ -457,6 +458,16 @@ class HLFIRModule {
     module_->getOperation()->setAttr("hlfir.stub_symbols", mlir::ArrayAttr::get(&ctx_, attrs));
   }
 
+  /// Records the values of the entry's CHARACTER dummies as a module attribute so hlfir-strip-character-runtime folds
+  /// the compares that test them.
+  void set_character_values(const std::map<std::string, std::string>& values) {
+    if (!module_) throw std::runtime_error("set_character_values: no module parsed");
+    llvm::SmallVector<mlir::NamedAttribute, 4> attrs;
+    for (const auto& [name, value] : values)
+      attrs.emplace_back(mlir::StringAttr::get(&ctx_, name), mlir::StringAttr::get(&ctx_, value));
+    module_->getOperation()->setAttr("hlfir.character_values", mlir::DictionaryAttr::get(&ctx_, attrs));
+  }
+
  private:
   mlir::DialectRegistry registry_;
   mlir::MLIRContext ctx_;
@@ -625,6 +636,9 @@ NB_MODULE(hlfir_bridge, m) {
            "Record do_not_emit (stub) symbol names so hlfir-drop-stub-calls "
            "erases their calls up front -- a known-dead call is still an opaque "
            "use that blocks later rewrites")
+      .def("set_character_values", &HLFIRModule::set_character_values,
+           "Record the values of the entry's CHARACTER dummies so "
+           "hlfir-strip-character-runtime folds the compares that test them")
       .def("get_fortran_interface", &HLFIRModule::get_fortran_interface,
            "Describe the entry's dummies (pre-flatten) for auto-iface")
       .def("get_flatten_plan", &HLFIRModule::get_flatten_plan,

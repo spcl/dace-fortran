@@ -43,7 +43,7 @@ from __future__ import annotations
 import ast
 import gc
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 
 from dace import SDFG, InterstateEdge, SDFGState, config, symbolic
@@ -705,7 +705,13 @@ class SDFGBuilder:
         self._id_counter = 0
         self.access_caches = weakref.WeakKeyDictionary()
 
-    def __init__(self, hlfir_path: str, pipeline: str = DEFAULT_PIPELINE, entry: str | None = None) -> None:
+    def __init__(
+        self,
+        hlfir_path: str,
+        pipeline: str = DEFAULT_PIPELINE,
+        entry: str | None = None,
+        character_values: Mapping[str, str] | None = None,
+    ) -> None:
         """Parse HLFIR, run the pass pipeline, and classify variables.
 
         If ``entry`` is set, every other ``func.func`` in the module is
@@ -713,6 +719,9 @@ class SDFGBuilder:
         them after ``hlfir-inline-all`` has flattened their bodies in.
         Needed when the source contains a module-scope callee that would
         otherwise leak dummy-arg declares into ``extract_vars``.
+
+        ``character_values`` states the ``CHARACTER`` dummies the entry tests, e.g. ``{"flag": "c"}``: the SDFG models no
+        character data, so it computes the arms of these values only.
         """
         self.module = hb.HLFIRModule()
         if not self.module.parse_file(hlfir_path):
@@ -759,6 +768,13 @@ class SDFGBuilder:
             # rewrites (a dropped dbg_print holding a copy-in temp defeated
             # hlfir-fold-copy-in-out and silently dropped writes to the temp).
             self.module.set_stub_symbols([n for n in ext_names if require_external(n).stub])
+
+        if character_values:
+            stated = {name.lower(): value for name, value in character_values.items()}
+            unknown = sorted(set(stated) - {arg["name"].lower() for arg in self._fortran_interface_raw["args"]})
+            if unknown:
+                raise ValueError(f"character_values names {unknown}, which the entry has no argument for")
+            self.module.set_character_values(stated)
 
         # Run bridge passes BEFORE extracting variables so assumed-shape
         # dummies pick up real names and the rest of the rewrites have

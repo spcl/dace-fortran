@@ -7,6 +7,15 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+### Character flags
+- **Wrong results:** a character flag passed as a literal (`call addusxx_g(..., 'r', ...)`) now selects the arm Fortran
+  selects. Before, every call silently computed the first arm the callee tests (`'c'`). QE `h_psi` on the gamma-only
+  exact-exchange path passes such flags.
+- **Breaking:** an entry that tests one of its own `CHARACTER` dummies needs the value when the SDFG is built, e.g.
+  `build_sdfg(..., character_values={"flag": "c"})`. Before, the build silently took the first arm.
+
 ## 2.0.0a7 (2026-12-13)
 
 ### Dependencies and tests
