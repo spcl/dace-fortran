@@ -1121,7 +1121,7 @@ class SDFGBuilder:
         _binding_keep = {
             f for e in (_plan_raw.get("entries") or []) for f in (e.get("recipe", {}).get("flat_names") or [])
         }
-        prune_unused_arrays(sdfg, binding_names=_binding_keep)
+        prune_unused_arrays(sdfg, binding_names=_binding_keep, inlined_dummies=self._inlined_character_dummies())
         # Hoist branch-computed extent sizing before conditionals that dominate a transient's accesses
         # (QE ``qgm`` summed in ``IF (okvan)`` and ``tg_v`` sized per arm of ``IF/ELSE``).  Run before
         # ``_define_local_symbols_at_entry`` / ``_attach_frozen_signature`` so the frozen signature
@@ -1162,6 +1162,19 @@ class SDFGBuilder:
         # so a caller never receives an unvalidated graph.
         sdfg.validate()
         return sdfg
+
+    def _inlined_character_dummies(self) -> set[str]:
+        """The assumed-length ``CHARACTER`` dummies of procedures inlined into the entry.
+
+        Their compares are folded, so nothing reads them, and a caller of the SDFG cannot pass them."""
+        if self.entry is None:
+            return set()
+        # ``_QMmodPproc`` names the entry, ``_QMmodFprocEname`` a variable of it
+        host, _, procedure = self.entry.rpartition("P")
+        scope = f"{host}F{procedure}E"
+        text = [v for v in self.variables if v.dtype.startswith("!fir.boxchar<")]
+        own = {v.fortran_name for v in text if v.mangled_name.startswith(scope)}
+        return {self.dace_name_map.get(name) or name for name in {v.fortran_name for v in text} - own}
 
     def _register_constants(self, sdfg: SDFG) -> None:
         """Attach Flang's constant-pool data to the SDFG.

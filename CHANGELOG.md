@@ -13,6 +13,7 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
   exact-exchange path passes such flags.
 - A flag whose value is not known when the SDFG is built, such as a `CHARACTER` dummy of the entry, still takes the
   first arm. The build now prints a warning that names the variable and the literal it assumes.
+- A character argument that an inlined procedure only passes on no longer becomes a required argument of the SDFG.
 - Fix a double free of LLVM globals at interpreter exit with a monolithic `libMLIR.so`, by Faveo Hörold (#38).
 
 ## 1.6.0 (2026-12-23)
