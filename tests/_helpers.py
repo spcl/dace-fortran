@@ -3,6 +3,7 @@
 """Shared helpers for verbatim ports from ``f2dace/dev:tests/fortran/`` -- reference build, arg routing, strict-xfail marker."""
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
