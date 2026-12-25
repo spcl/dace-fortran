@@ -38,7 +38,7 @@ def test_parse_compile_commands_skips_missing_sources(tmp_path):
     cc = tmp_path / "compile_commands.json"
     cc.write_text(
         json.dumps(
-            [{"directory": str(tmp_path), "command": f"flang-new-21 -c {p}", "file": str(p)} for p in (real, gone)]
+            [{"directory": str(tmp_path), "command": f"flang-new-22 -c {p}", "file": str(p)} for p in (real, gone)]
         )
     )
     parsed = parse_compile_commands(cc)
@@ -53,7 +53,7 @@ def test_emit_only_closure_from_compile_commands(tmp_path):
     cc = tmp_path / "compile_commands.json"
     cc.write_text(
         json.dumps(
-            [{"directory": str(tmp_path), "command": f"flang-new-21 -c {p}", "file": str(p)} for p in (c, b, a, d)]
+            [{"directory": str(tmp_path), "command": f"flang-new-22 -c {p}", "file": str(p)} for p in (c, b, a, d)]
         )
     )
     out = emit(compile_commands=cc, out_dir=tmp_path / "hlfir", entry="run")

@@ -1003,7 +1003,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
     # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind
     # is lowered as a length-1 ``view_alias`` of the target, and a View can
     # only alias an Array source (a ``Scalar`` source is emitted ``const`` in
-    # codegen so the view write-back fails to compile).  The d-face
+    # codegen so the view write-back fails to compile).  DaCe's
     # ``ConvertLengthOneArraysToScalars`` pass skips view-sources, so the
     # length-1 Array survives the later scalar-folding cleanup.
     scalar_view_sources = {
@@ -1176,8 +1176,7 @@ def auto_declare_synth(builder: SDFGBuilder, name: str, ctx: Ctx) -> None:
     # dispatch.cpp): a tasklet writes the boolean into it and the break
     # guard reads it by its BARE name.  It is a SCALAR transient (verified
     # that a scalar reads correctly on a ConditionalBlock branch /
-    # interstate edge in d-face 2.0.0a3 -- no length-1 array needed; the
-    # earlier "scalar = free-symbol 0 on the edge" belief was wrong).
+    # interstate edge -- no length-1 array needed).
     v = SyntheticVar(fortran_name=name, dtype="int32", role="symbol" if is_sym else "scalar")
     if is_sym:
         builder.symbols[name] = v

@@ -1,6 +1,6 @@
 """Fortran ``CSHIFT`` (circular shift) end-to-end coverage.
 
-The bridge routes ``hlfir.cshift`` to d-face's ``CShift`` library node;
+The bridge routes ``hlfir.cshift`` to DaCe's ``CShift`` library node;
 ``ExpandCShiftPure`` lowers it to a single Map whose source memlet
 subset is ``Mod(Mod(i + shift, n) + n, n)`` (the doubled ``Mod`` keeps
 a negative shift in range).  These tests pin the numerics against

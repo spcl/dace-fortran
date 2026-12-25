@@ -1565,7 +1565,7 @@ def _struct_member_symbol_sources(iface: OriginalInterface) -> MemberSymbolSourc
     """Map a struct dummy's member free-symbol to the Fortran expr that reads it.
     A symbolic-only member (loop bound / array extent) gets no FlattenEntry, so this
     rebuilds its name from the static struct_types layout. Bridge naming (``%``->``_``,
-    FlattenStructs.cpp designateChainPath): scalar d%m -> d_m; array d%a extent dim i
+    FlattenStructs.cpp walkDesignateChain): scalar d%m -> d_m; array d%a extent dim i
     -> d_a_d<i> = size(d%a, dim=i+1); lbound -> offset_d_a_d<i>. Nested types recurse
     (d_inner_m <- d%inner%m). Returns (sources, member_paths); the latter backs
     _build_symbol_assigns' _allocated fold for nested struct-member pointers."""

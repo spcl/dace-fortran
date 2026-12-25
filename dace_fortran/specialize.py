@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Specialize an SDFG for known scalar and symbol values: the Fortran frontend's namelist and configuration values.
 
-Moved from the FaCe branch of DaCe, so that DaCe keeps main's ``specialize_scalar``: only dace-fortran uses the batched
-form, which folds every value in one pass and also reaches the tasklets the values feed.
+DaCe's own ``specialize_scalar`` takes one value; the batched form here folds every value in one pass
+and also reaches the tasklets the values feed.
 """
 
 import copy

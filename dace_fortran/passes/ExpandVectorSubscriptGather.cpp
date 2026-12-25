@@ -39,8 +39,7 @@
 // any other elemental.
 //
 // ----------------------------------------------------------------------------
-// SCOPE / DESIGN CONSTRAINTS  --  see also dace_fortran/README.md
-// "Future support map" for user-facing status.
+// SCOPE / DESIGN CONSTRAINTS
 // ----------------------------------------------------------------------------
 //
 // 1. **Static extent only  --  IR-rewrite limitation, not a DaCe one.**

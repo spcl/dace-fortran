@@ -18,7 +18,7 @@ This test loader (_restore_fft_interfaces) deletes the empty fft_interfaces
 block and re-emits it AFTER END MODULE fft_types so the USE statements
 forward-resolve. The fixture file itself stays untouched.
 
-The DOUBLE PRECISION :: max shadow at line 1404 is a warning under flang-21,
+The DOUBLE PRECISION :: max shadow at line 1404 is a warning under flang,
 not an error.
 
 Once the pruning pipeline emits the specifics inline, _restore_fft_interfaces

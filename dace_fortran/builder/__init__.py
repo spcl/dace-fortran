@@ -506,7 +506,7 @@ def collapse_symbol_aliases(sdfg: SDFG, aliases: dict[str, str], *, keep_target_
     for alias in composed.keys() & sdfg.symbols.keys():
         sdfg.remove_symbol(alias)
     for target, dtype in target_dtypes.items():
-        cast(dict, sdfg.symbols)[target] = dtype  # FaCe types the property read-only
+        sdfg.symbols[target] = dtype
 
 
 def initial_values(v: VarLike) -> Any:
@@ -1102,7 +1102,7 @@ class SDFGBuilder:
         from dace_fortran.builder.statement_order import enforce_statement_order
 
         enforce_statement_order(sdfg)
-        # Post-gen cleanups (Stage 4b in dace_fortran/README.md).
+        # Post-gen cleanups (``builder/post_gen.py``).
         # Run BEFORE the FrozenSignature snapshot so the snapshot
         # captures the post-cleanup signature (matters for the
         # downstream codegen drift check).
@@ -1465,7 +1465,7 @@ class SDFGBuilder:
             or (not v.intent and not v.module_origin_mod and "F" in (v.mangled_name or "").removeprefix("_Q"))
         ]
         if local:
-            # FaCe DaCe's add_state_before takes a state only; the start block may be a region.
+            # add_state_before takes a state only; the start block may be a region.
             start = sdfg.start_block
             entry = sdfg.add_state("define_local_symbols", is_start_block=True)
             sdfg.add_edge(entry, start, InterstateEdge(assignments=dict.fromkeys(local, "0")))

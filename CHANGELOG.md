@@ -5,6 +5,17 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
+## 1.6.2 (unreleased)
+
+Cleanup only, generated SDFGs do not change.
+
+### Cleanup
+- Remove the debug switches `DACE_HLFIR_DEBUG_FLATTEN`, `DACE_FLATTEN_DEBUG_DESIGNATE`, `HLFIR_INLINE_TRACE` and
+  `HLFIR_BOUNDS_REMAP_TRACE`. `DACE_HLFIR_TRACE_PASSES` still prints each pass as it runs.
+- Remove unused bridge functions and other dead code, 77 vendored CloudSC files that no test reads, and references to
+  documents that do not exist.
+- Drop the wording and notes about LLVM 21 and the FaCe branch, which are no longer supported or needed.
+
 ## 1.6.1 (2026-12-25)
 
 ### Fixes

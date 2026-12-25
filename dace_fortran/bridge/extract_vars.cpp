@@ -262,52 +262,6 @@ std::vector<fir::AllocMemOp> collectAllocSites(const std::string& declName, mlir
   return sites;
 }
 
-/// Are these ALLOCATE sites mutually exclusive  --  each in a different
-/// branch of one common ``scf.if`` / ``fir.if`` (a conditional ALLOCATE,
-/// ``IF (c) ALLOCATE(a(n)) ELSE ALLOCATE(a(m))``) rather than sequential
-/// re-allocation (``ALLOCATE; DEALLOCATE; ALLOCATE``)?
-///
-/// The two differ fundamentally: a conditional ALLOCATE stores to the same
-/// box and the array is used jointly after the IF, so it must stay ONE
-/// transient with a branch-dependent extent symbol (each branch assigns
-/// the extent; they merge at the join).  Versioning it into ``a_alloc1``
-/// would split it into two transients and bind post-IF reads statically to
-/// whichever branch ran last  --  wrong.
-///
-/// Recognised shape: every site sits inside one common enclosing if, and
-/// no two sites share that if's branch region (so exactly one alloc fires).
-bool allocSitesInExclusiveBranches(const std::vector<fir::AllocMemOp>& sites) {
-  if (sites.size() < 2) return false;
-  // Map each enclosing if of ``op`` to the region of it that holds ``op``.
-  auto ifRegions = [](mlir::Operation* op) {
-    std::map<mlir::Operation*, mlir::Region*> m;
-    for (mlir::Region* r = op->getParentRegion(); r;) {
-      mlir::Operation* p = r->getParentOp();
-      if (!p) break;
-      if (mlir::isa<mlir::scf::IfOp, fir::IfOp>(p)) m[p] = r;
-      r = p->getParentRegion();
-    }
-    return m;
-  };
-  // Two ops are mutually exclusive iff a common-ancestor if holds them in
-  // different regions (then vs else).
-  auto exclusive = [&](mlir::Operation* a, mlir::Operation* b) {
-    auto am = ifRegions(a);
-    for (auto& kv : ifRegions(b)) {
-      auto it = am.find(kv.first);
-      if (it != am.end() && it->second != kv.second) return true;
-    }
-    return false;
-  };
-  for (size_t i = 0; i < sites.size(); ++i)
-    for (size_t j = i + 1; j < sites.size(); ++j) {
-      fir::AllocMemOp si = sites[i];
-      fir::AllocMemOp sj = sites[j];
-      if (!exclusive(si.getOperation(), sj.getOperation())) return false;
-    }
-  return true;
-}
-
 /// Trace a ``fir.freemem`` operand back to its owning ``hlfir.declare`` / ``fir.declare`` mangled ``uniq_name``.
 static std::string freememDeclUniqName(fir::FreeMemOp fm) {
   mlir::Value cur = fm.getHeapref();
@@ -1515,7 +1469,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
   const auto& rejected = kRejectedIntrinsicNames();
   const auto& sympyReserved = kSympyReservedNames();
   std::set<std::string> hardHits;
-  std::set<std::string> softHits;
 
   module.walk([&](hlfir::DeclareOp decl) {
     if (asAssumedShapeAlias(decl)) return;
@@ -1563,7 +1516,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
         return;
       }
       setManglingOverride(un, "var_" + lower);
-      softHits.insert(lower);
       return;
     }
     if (sympyReserved.count(lower)) {
@@ -1580,7 +1532,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
       // form.
       std::string const prefixed = "fortran_" + lower;
       setManglingOverride(un, prefixed);
-      softHits.insert(lower);
     }
   });
   if (!hardHits.empty()) {
@@ -1595,8 +1546,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
     }
     throw std::runtime_error(msg);
   }
-  // softHits are silent (renamed transparently) -- log only at debug.
-  (void)softHits;
 }
 
 // Pass 0b -- multi-callsite ``_call<idx>`` rename.  Mutates the IR;
@@ -2866,7 +2815,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // branches sharing one buffer with a branch-dependent extent symbol);
     // a singleton class is a plain / sequentially-versioned buffer.  The
     // base name ``a`` is class 0 (first definition); classes 1.. become
-    // ``a_alloc1``, ``a_alloc2``, ...  See ALLOC_BUFFER_SSA_DESIGN.md.
+    // ``a_alloc1``, ``a_alloc2``, ...
     auto gcIt = groupCache.find(v.mangled_name);
     if (gcIt == groupCache.end())
       gcIt = groupCache.emplace(v.mangled_name, groupAllocSites(v.mangled_name, module, &allocIdx)).first;

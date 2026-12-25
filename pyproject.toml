@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dace-fortran"
-version = "1.6.1"
+version = "1.6.2"
 description = "Fortran (HLFIR) frontend for the DaCe data-centric framework"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -30,11 +30,10 @@ classifiers = [
 keywords = ["fortran", "flang", "hlfir", "mlir", "dace", "frontend", "dataflow"]
 
 dependencies = [
-    # The first DaCe release with FaCe merged.
     "dace>=2.0.0b4,<2.1",
     # fparser AST single-TU inliner (dace_fortran.fparser_inliner).  >0.2
     # carries the Fortran2003-before-Fortran2008 import ordering needed
-    # under Python 3.14 (cf. d-face commit 74110d690).
+    # under Python 3.14.
     "fparser > 0.2",
     # The bridge is a nanobind extension, built by CMake on first use.
     "nanobind",

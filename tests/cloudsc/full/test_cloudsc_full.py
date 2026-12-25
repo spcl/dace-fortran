@@ -5,7 +5,7 @@ gfortran/f2py reference compiled from the same source -- catches integration reg
 per-loopnest tests miss (state hoisting across the block loop, the 100+ scalar-arg signature,
 nested ELEMENTAL, rank-4 ``PCLV(:, :, :, JKGLO)`` per-block slicing).
 
-Source: ``cloudsc.F90``, preprocessor directives pre-expanded inline (flang-new-21
+Source: ``cloudsc.F90``, preprocessor directives pre-expanded inline (flang
 ``-emit-hlfir`` has no ``-cpp``). The DT-of-constants wrapper pattern is handled by
 ``hlfir-flatten-structs`` (minimal pinned version: ``struct_of_scalars_test.py``).
 

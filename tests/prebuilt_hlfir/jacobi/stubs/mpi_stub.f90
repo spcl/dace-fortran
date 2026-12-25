@@ -1,4 +1,4 @@
-! flang-compatible MPI stub.  flang-new-21 doesn't ship a built-in
+! flang-compatible MPI stub.  flang doesn't ship a built-in
 ! ``mpi.mod`` (only gfortran does, under
 ! ``/usr/lib/.../fortran/gfortran-mod-*/openmpi/mpi.mod``, in a
 ! binary format flang cannot consume).  We provide just enough of the

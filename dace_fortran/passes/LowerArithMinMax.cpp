@@ -4,7 +4,7 @@
 // LowerArithMinMax.cpp  --  Rewrite arith.max/min{si,ui} to arith.cmpi + arith.select (LLVM 23 only).
 // ============================================================================
 // Flang 23 emits some of its extent clamps ``select(n > 0, n, 0)`` as ``arith.maxsi(n, 0)`` (section extents)
-// and MLIR 23's canonicalizer folds the rest; LLVM 21 and 22 leave the cmpi + select pair.  The bridge's
+// and MLIR 23's canonicalizer folds the rest; LLVM 22 leaves the cmpi + select pair.  The bridge's
 // extent, shape and bound tracing (isExtentClamp, traceConstInt, the declared-shape readers) match the
 // select shape, so this pass turns the ops back into it at the start of the pipeline and again after the
 // last canonicalize.  A no-op before LLVM 23, where
@@ -28,7 +28,7 @@ struct LowerArithMinMaxPass : public mlir::PassWrapper<LowerArithMinMaxPass, mli
 
   llvm::StringRef getArgument() const final { return "lower-arith-minmax"; }
   llvm::StringRef getDescription() const final {
-    return "Rewrite arith.max/min{si,ui} into arith.cmpi + arith.select, the shape LLVM 21/22 keep (LLVM 23 only).";
+    return "Rewrite arith.max/min{si,ui} into arith.cmpi + arith.select, the shape LLVM 22 keeps (LLVM 23 only).";
   }
 
   void runOnOperation() override {

@@ -1,4 +1,4 @@
-"""Verbatim port of f2dace/dev:tests/fortran/array_test.py; harness swapped to FaCe's build_sdfg."""
+"""Verbatim port of f2dace/dev:tests/fortran/array_test.py; harness swapped to dace-fortran's build_sdfg."""
 
 import numpy as np
 

@@ -352,12 +352,6 @@ struct MarkBoundsRemapViewsPass
       // because ``setAttr`` overwrites with the same unit.
       ptrDecl->setAttr(kBoundsRemapViewAttr, mlir::UnitAttr::get(&getContext()));
       ++tagged;
-
-      if (std::getenv("HLFIR_BOUNDS_REMAP_TRACE")) {
-        llvm::errs() << "MarkBoundsRemapViews: tagged " << ptrDecl.getUniqName() << " (rebox rank " << inRank << " -> "
-                     << outRank << ")\n";
-        llvm::errs().flush();
-      }
     });
 
     LLVM_DEBUG(llvm::dbgs() << "MarkBoundsRemapViews: tagged " << tagged << " bounds-remap-view pointer declare(s)\n");

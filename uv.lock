@@ -241,7 +241,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/b5/6d/504cb18a600c988e2
 
 [[package]]
 name = "dace-fortran"
-version = "1.6.1"
+version = "1.6.2"
 source = { editable = "." }
 dependencies = [
     { name = "dace" },

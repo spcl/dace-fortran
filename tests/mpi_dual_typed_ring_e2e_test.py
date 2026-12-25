@@ -23,8 +23,7 @@ does not:
     ``_mpireq_reqs`` transient to the array extent, so the Waitall's request memlet
     covers all requests and the receives complete.  (Previously all ``reqs(k)``
     collapsed onto one slot, Waitall waited on 1, and the receives were silently
-    dropped -- the solve_nh halo-exchange bug.  See
-    memory/project_mpi_waitall_request_array_collapse_bug.md.)
+    dropped -- the solve_nh halo-exchange bug.)
 
 Run the MPI tests under mpirun with >= 2 ranks (NO ``MPI4PY_RC_INITIALIZE=0`` --
 that breaks mpi4py's auto-init under mpirun)::

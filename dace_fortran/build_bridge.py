@@ -92,7 +92,7 @@ def _prefix_builds_the_bridge(prefix: str, version: str) -> bool:
     """Whether a prefix carries what the bridge needs, beyond an ``LLVMConfig.cmake``.
 
     An LLVM install can ship the LLVM cmake package and neither flang nor MLIR --
-    ``llvm-21-dev`` without ``libmlir-21-dev``/``flang-21`` is exactly that.  Selecting it
+    ``llvm-22-dev`` without ``libmlir-22-dev``/``flang-22`` is exactly that.  Selecting it
     configures a build that cannot emit HLFIR and links against whatever MLIR happens to be
     reachable, which is how a mixed prefix reaches the linker and fails at ``dlopen``.
     """

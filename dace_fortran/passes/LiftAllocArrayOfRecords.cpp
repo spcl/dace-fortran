@@ -401,9 +401,7 @@ void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
     // counter alloca that is itself written by the loop's iter
     // arg.  When this holds, the rebind is a TEMPLATE valid for
     // any element index.
-    if (auto dl = findEnclosingDoLoop(store)) {
-      (void)dl;  // The loop op itself isn't needed; only the
-                 // counter alloca that ``elemIdx`` loads from.
+    if (findEnclosingDoLoop(store)) {
       if (auto counter = traceToCounterAlloca(em.elemIdx)) {
         info.isLoopIter = true;
         info.loopIterStorage = counter;

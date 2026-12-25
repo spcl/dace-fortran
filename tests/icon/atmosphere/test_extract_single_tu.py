@@ -19,7 +19,7 @@ committed artifact -- so the SDFG-lowering stage never silently drifts.
 
 Slow (the merged closure is ~140k lines) and memory-heavy, so ``long`` and
 serialised onto one xdist worker in a memory-capped subprocess.  Gated on
-flang-new-21 + OpenMPI + the icon-model submodule.
+flang + OpenMPI + the icon-model submodule.
 """
 
 import re

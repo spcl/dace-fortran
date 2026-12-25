@@ -1,4 +1,4 @@
-"""FaCe-native test for the Fortran MERGE intrinsic.
+"""bridge-native test for the Fortran MERGE intrinsic.
 
 merge(t, f, mask) returns t where mask is true, else f. Flang lowers it to
 arith.select (scalars) or hlfir.elemental wrapping arith.select (arrays); the

@@ -576,7 +576,6 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
                             /*realloc=*/false,
                             /*keep_lhs_length_if_realloc=*/false,
                             /*temporary_lhs=*/false);
-  (void)idxTy;
 }
 
 /// Rewrite one element designate ``q(idx)%m(i, j, ...)`` (reached through the box

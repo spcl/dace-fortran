@@ -1,4 +1,4 @@
-"""E2e companion to ``tests/hlfir/bindings/emit_bindings_test.py`` (string-match only):
+"""E2e companion to ``tests/bindings/emit_bindings_test.py`` (string-match only):
 per ``feedback_e2e_valid_fortran``, every valid-Fortran bindings test must compile-and-run.
 Each test builds the SDFG, lifts the bridge's ``hlfir.flatten_plan`` into a ``FlattenPlan``,
 emits + gfortran-compiles the bindings wrapper, and checks numerical equality against a
