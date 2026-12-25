@@ -770,11 +770,7 @@ class SDFGBuilder:
             self.module.set_stub_symbols([n for n in ext_names if require_external(n).stub])
 
         if character_values:
-            stated = {name.lower(): value for name, value in character_values.items()}
-            unknown = sorted(set(stated) - {arg["name"].lower() for arg in self._fortran_interface_raw["args"]})
-            if unknown:
-                raise ValueError(f"character_values names {unknown}, which the entry has no argument for")
-            self.module.set_character_values(stated)
+            self.module.set_character_values({name.lower(): value for name, value in character_values.items()})
 
         # Run bridge passes BEFORE extracting variables so assumed-shape
         # dummies pick up real names and the rest of the rewrites have

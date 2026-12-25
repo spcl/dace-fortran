@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <set>
 
 // MLIR core
 #include "llvm/Support/thread.h"
@@ -459,9 +460,18 @@ class HLFIRModule {
   }
 
   /// Records the values of the entry's CHARACTER dummies as a module attribute so hlfir-strip-character-runtime folds
-  /// the compares that test them.
+  /// the compares that test them. A name that is no argument of a public procedure throws (``ValueError``).
   void set_character_values(const std::map<std::string, std::string>& values) {
     if (!module_) throw std::runtime_error("set_character_values: no module parsed");
+    std::set<std::string> arguments;
+    for (auto func : module_->getOps<mlir::func::FuncOp>()) {
+      if (func.isPrivate()) continue;
+      for (unsigned i = 0; i < func.getNumArguments(); ++i)
+        if (auto name = func.getArgAttrOfType<mlir::StringAttr>(i, "fir.bindc_name")) arguments.insert(name.str());
+    }
+    for (const auto& [name, value] : values)
+      if (!arguments.count(name))
+        throw std::invalid_argument("character_values: the entry has no argument '" + name + "'");
     llvm::SmallVector<mlir::NamedAttribute, 4> attrs;
     for (const auto& [name, value] : values)
       attrs.emplace_back(mlir::StringAttr::get(&ctx_, name), mlir::StringAttr::get(&ctx_, value));
