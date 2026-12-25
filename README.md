@@ -149,8 +149,8 @@ Order = `DEFAULT_PIPELINE` in `dace_fortran/builder/__init__.py` (`MULTI_FILE_PI
 | 5 | `lift-cf-to-scf` | Structurise callees (fold early `RETURN` / CFG into `scf.if`) so inlining cannot corrupt a structured region. |
 | 6 | `hlfir-strip-error-helpers` | Delete `CALL errore` / `finish` / `abor1` etc.: their `STOP`-terminated shape stays multi-block. |
 | 7 | `hlfir-strip-runtime-io` | Delete diagnostic `_FortranAio*` calls; file-bound chains become `dace_fortran.libraries.fortran_io` nodes. |
-| 8 | `hlfir-strip-character-runtime` | Delete `_FortranACharacter*` calls (compare/Trim/Adjust): the bridge models no character data. |
-| 9 | `hlfir-inline-all` | Splice every callee body into the entry; refuses multi-block callees. |
+| 8 | `hlfir-inline-all` | Splice every callee body into the entry; refuses multi-block callees. |
+| 9 | `hlfir-strip-character-runtime` | Fold string compares, with the literals the callers pass; delete the other `_FortranACharacter*` calls (Trim/Adjust): the bridge models no character data. |
 | 10 | `hlfir-unwrap-eval-in-mem` | `hlfir.eval_in_mem` → `fir.alloca` + body + plain reads. |
 | 11 | `hlfir-fold-element-aliases` | Erase element-scoped alias declares left by inlined elementals. |
 | 12–13 | `hlfir-expand-vector-subscript-{gather,scatter}` | Noncontiguous gather temporaries / scatter destinations → explicit `do` loops. |
