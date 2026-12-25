@@ -43,7 +43,7 @@ from __future__ import annotations
 import ast
 import gc
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 
 from dace import SDFG, InterstateEdge, SDFGState, config, symbolic
@@ -173,16 +173,14 @@ DEFAULT_PIPELINE = (
     # never reach ``hlfir-inline-all``.  See
     # ``passes/StripRuntimeIo.cpp``.
     "hlfir-strip-runtime-io,"
-    # Delete every ``fir.call @_FortranACharacter*`` -- string compare
-    # (CharacterCompareScalar1), Trim, Adjust, etc.  Lowered from
-    # string-keyed dispatch helpers (QE's ``start_clock(name)`` walks
-    # a clock-name table via ``_FortranACharacterCompareScalar1``); the
-    # bridge's numerical-equivalence contract does not model character
-    # data, and the AST builder's ``leafExpr`` falls through to ``?``
-    # on these calls, so they must be elided before AST extraction.
-    # See ``passes/StripCharacterRuntime.cpp``.
-    "hlfir-strip-character-runtime,"
     "hlfir-inline-all,"
+    # Fold every string compare and delete the other
+    # ``fir.call @_FortranACharacter*`` (Trim, Adjust, ...): the bridge
+    # models no character data, and the AST builder's ``leafExpr`` falls
+    # through to ``?`` on these calls.  AFTER inline-all, so a flag compare
+    # in a callee sees the literal its caller passes (QE's
+    # ``addusxx_g(..., 'r', ...)``).  See ``passes/StripCharacterRuntime.cpp``.
+    "hlfir-strip-character-runtime,"
     # Unwrap ``hlfir.eval_in_mem`` blocks into ``fir.alloca`` + body +
     # reads.  flang's HLFIR wraps any array-valued expression that
     # has to be evaluated into pre-allocated memory in eval_in_mem;
@@ -707,7 +705,13 @@ class SDFGBuilder:
         self._id_counter = 0
         self.access_caches = weakref.WeakKeyDictionary()
 
-    def __init__(self, hlfir_path: str, pipeline: str = DEFAULT_PIPELINE, entry: str | None = None) -> None:
+    def __init__(
+        self,
+        hlfir_path: str,
+        pipeline: str = DEFAULT_PIPELINE,
+        entry: str | None = None,
+        character_values: Mapping[str, str] | None = None,
+    ) -> None:
         """Parse HLFIR, run the pass pipeline, and classify variables.
 
         If ``entry`` is set, every other ``func.func`` in the module is
@@ -715,6 +719,9 @@ class SDFGBuilder:
         them after ``hlfir-inline-all`` has flattened their bodies in.
         Needed when the source contains a module-scope callee that would
         otherwise leak dummy-arg declares into ``extract_vars``.
+
+        ``character_values`` states the ``CHARACTER`` dummies the entry tests, e.g. ``{"flag": "c"}``: the SDFG models no
+        character data, so it computes the arms of these values only.
         """
         self.module = hb.HLFIRModule()
         if not self.module.parse_file(hlfir_path):
@@ -761,6 +768,9 @@ class SDFGBuilder:
             # rewrites (a dropped dbg_print holding a copy-in temp defeated
             # hlfir-fold-copy-in-out and silently dropped writes to the temp).
             self.module.set_stub_symbols([n for n in ext_names if require_external(n).stub])
+
+        if character_values:
+            self.module.set_character_values({name.lower(): value for name, value in character_values.items()})
 
         # Run bridge passes BEFORE extracting variables so assumed-shape
         # dummies pick up real names and the rest of the rewrites have

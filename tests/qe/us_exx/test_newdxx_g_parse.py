@@ -315,7 +315,7 @@ def test_newdxx_g_numerical_correctness(tmp_path):
     src_path = tmp_path / "qe.f90"
     src_path.write_text(src)
 
-    builder = build_sdfg(src, tmp_path / "sdfg", name="newdxx_g", entry=_ENTRY)
+    builder = build_sdfg(src, tmp_path / "sdfg", name="newdxx_g", entry=_ENTRY, character_values={"flag": "c"})
     plan = FlattenPlan.from_dict(builder.module.get_flatten_plan())
     sdfg = builder.build()
     sdfg.name = "newdxx_g"

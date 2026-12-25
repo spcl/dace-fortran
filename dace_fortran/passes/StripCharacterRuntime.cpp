@@ -24,14 +24,20 @@
 //
 // Approach:
 //     Walk the module for every ``fir.call`` whose callee starts with
-//     ``_FortranACharacter`` (LLVM 22: ``hlfir.cmpchar`` too).  A COMPARE
-//     against a character literal folds per literal: the first literal a
-//     given entity is tested against is the one that reads as equal, every
-//     other literal reads as not-equal.  The canonicalizer then bakes the
-//     first dispatch arm AND drops the sibling arms -- including the
-//     separate input-validation IFs that reference them, which under the
-//     old fold-everything-equal rule stayed live and kept the dead arms'
-//     optionals on the SDFG's call surface (QE addusxx_g / newdxx_g).
+//     ``_FortranACharacter`` (LLVM 22: ``hlfir.cmpchar`` too).  A COMPARE of
+//     two known strings folds to its Fortran result: both operands are traced
+//     through the inlined dummies to the literals the callers pass, so
+//     ``CALL addusxx_g(..., 'r', ...)`` takes the ``flag == 'r'`` arm.
+//     A dummy of the entry takes the value the build gives it
+//     (``character_values``); without one the pass FAILS, as only the
+//     caller knows which arm runs.  Any other entity of unknown value (a
+//     local buffer, a module variable) folds per literal: the first literal
+//     it is tested against reads as equal, every other literal as not-equal,
+//     and the pass WARNS.  The canonicalizer then bakes the
+//     chosen dispatch arm AND drops the sibling arms -- including the
+//     separate input-validation IFs that reference them, which would otherwise
+//     keep the dead arms' optionals on the SDFG's call surface (QE addusxx_g /
+//     newdxx_g).
 //     Every other character call keeps the benign ``0``.  Calls with no result
 //     (``Trim``) get erased outright -- the destination box stays
 //     uninitialised, but the bridge doesn't model character data
@@ -50,11 +56,13 @@
 //       alone.
 //
 // Pre-requisites:
-//     Runs BEFORE ``hlfir-inline-all`` (alongside ``strip-error-
-//     helpers`` and ``strip-runtime-io``) so the inliner never has
-//     to walk the runtime-character chains, and so the AST builder
-//     never sees them.
+//     Runs AFTER ``hlfir-inline-all``: only then is the literal a caller
+//     passes visible at the compare in the callee.
 // ============================================================================
+
+#include <algorithm>
+#include <optional>
+#include <string>
 
 #include "flang/Optimizer/Builder/FIRBuilder.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
@@ -68,6 +76,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/Pass/Pass.h"
 #include "passes/Passes.h"
 
@@ -82,96 +91,160 @@ namespace {
 /// shares this prefix.
 constexpr llvm::StringLiteral kFortranCharPrefix = "_FortranACharacter";
 
-/// Strip ``fir.load`` / ``fir.convert`` / ``hlfir.declare`` wrappers so two
-/// references to the same character entity compare identical.  Loads from the
-/// same variable are keyed together: otherwise each ``flag == 'x'`` compare in
-/// a QE-style dispatch sees a distinct loaded value and every literal folds to
-/// the "selected" arm, leaving dead-arm validation branches live.
-mlir::Value charRoot(mlir::Value v) {
-  for (int hop = 0; hop < 8 && v; ++hop) {
-    auto* def = v.getDefiningOp();
-    if (!def) break;
-    if (auto load = mlir::dyn_cast<fir::LoadOp>(def)) {
-      v = load.getMemref();
-      continue;
-    }
-    if (auto conv = mlir::dyn_cast<fir::ConvertOp>(def)) {
-      v = conv.getValue();
-      continue;
-    }
-    if (auto emb = mlir::dyn_cast<fir::EmboxCharOp>(def)) {
-      v = emb.getMemref();
-      continue;
-    }
-    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) {
-      // A PARAMETER declare over a literal global is the literal itself; any
-      // other declare IS the entity, so stop there.
-      auto attrs = decl.getFortranAttrs();
-      if (!attrs || !bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::parameter)) break;
-      v = decl.getMemref();
-      continue;
-    }
-    break;
-  }
-  return v;
+/// Constant length of the character type behind ``type``, or -1.
+int64_t characterLength(mlir::Type type) {
+  auto charTy = mlir::dyn_cast<fir::CharacterType>(fir::unwrapSequenceType(fir::unwrapPassByRefType(type)));
+  return charTy && charTy.hasConstantLen() ? charTy.getLen() : -1;
 }
 
-/// The character literal ``v`` refers to, or empty when it is not a literal.
-/// Flang materialises every literal as a ``fir.address_of`` of a constant
-/// ``fir.global`` whose body is a single ``fir.string_lit``.
-std::string literalText(mlir::Value v, mlir::ModuleOp module) {
-  auto addr = mlir::dyn_cast_or_null<fir::AddrOfOp>(charRoot(v).getDefiningOp());
-  if (!addr) return {};
+/// A character operand traced to the entity that holds its value.
+struct CharSource {
+  mlir::Value root;
+  /// Shortest constant length on the way: a ``CHARACTER(LEN=1)`` dummy sees one character of its actual.
+  int64_t length = -1;
+};
+
+/// Trace ``v`` through loads, conversions, boxes and the dummies of inlined procedures, so two references to one
+/// entity get the same root and a literal actual is the root of the dummy it is passed to. A local, a global and a
+/// ``VALUE`` dummy (a copy the callee may change) are entities of their own; the entry's dummy ends at its argument.
+CharSource charSource(mlir::Value v) {
+  CharSource source;
+  while (auto* def = v.getDefiningOp()) {
+    if (auto load = mlir::dyn_cast<fir::LoadOp>(def)) {
+      v = load.getMemref();
+    } else if (auto conv = mlir::dyn_cast<fir::ConvertOp>(def)) {
+      v = conv.getValue();
+    } else if (auto emb = mlir::dyn_cast<fir::EmboxCharOp>(def)) {
+      v = emb.getMemref();
+    } else if (auto unbox = mlir::dyn_cast<fir::UnboxCharOp>(def)) {
+      v = unbox.getBoxchar();
+    } else if (auto associate = mlir::dyn_cast<hlfir::AssociateOp>(def)) {
+      v = associate.getSource();
+    } else if (auto expr = mlir::dyn_cast<hlfir::AsExprOp>(def)) {
+      v = expr.getVar();
+    } else if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) {
+      using Flags = fir::FortranVariableFlagsEnum;
+      auto const attrs = decl.getFortranAttrs().value_or(Flags::None);
+      bool const literal = bitEnumContainsAny(attrs, Flags::parameter);
+      bool const dummy = decl.getDummyScope() && !bitEnumContainsAny(attrs, Flags::value);
+      if (!literal && !dummy) {
+        v = decl.getResult(0);  // both results are the entity
+        break;
+      }
+      int64_t const length = characterLength(decl.getMemref().getType());
+      if (length >= 0 && (source.length < 0 || length < source.length)) source.length = length;
+      v = decl.getMemref();
+    } else {
+      break;
+    }
+  }
+  source.root = v;
+  return source;
+}
+
+/// The Fortran name of the character entity ``root``.
+std::string entityName(mlir::Value root) {
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(root)) {
+    if (auto func = mlir::dyn_cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp()))
+      if (auto name = func.getArgAttrOfType<mlir::StringAttr>(arg.getArgNumber(), "fir.bindc_name")) return name.str();
+  } else if (auto decl = root.getDefiningOp<hlfir::DeclareOp>()) {
+    // ``_QMmodFprocEname``: names are lower case, so the last ``E`` starts the entity
+    return decl.getUniqName().getValue().rsplit('E').second.str();
+  }
+  return "<expression>";
+}
+
+/// Whether ``root`` is a dummy of the entry, whose value only the caller of the SDFG knows.
+bool isEntryDummy(mlir::Value root) {
+  auto arg = mlir::dyn_cast<mlir::BlockArgument>(root);
+  auto func = arg ? mlir::dyn_cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp()) : mlir::func::FuncOp();
+  return func && !func.isPrivate();
+}
+
+/// The value the build states for the entry dummy ``root`` (``hlfir.character_values``), if it does.
+std::optional<std::string> statedValue(mlir::Value root, mlir::ModuleOp module) {
+  auto values = module->getAttrOfType<mlir::DictionaryAttr>("hlfir.character_values");
+  if (!values || !isEntryDummy(root)) return std::nullopt;
+  auto value = values.getAs<mlir::StringAttr>(entityName(root));
+  return value ? std::optional<std::string>(value.str()) : std::nullopt;
+}
+
+/// The text of the character literal ``root`` is, if it is one. Flang materialises every literal as a
+/// ``fir.address_of`` of a constant ``fir.global`` whose body is a single ``fir.string_lit``.
+std::optional<std::string> literalText(mlir::Value root, mlir::ModuleOp module) {
+  auto addr = root.getDefiningOp<fir::AddrOfOp>();
+  if (!addr) return std::nullopt;
   auto global = module.lookupSymbol<fir::GlobalOp>(addr.getSymbol().getLeafReference());
-  if (!global || !global.getConstant().value_or(false)) return {};
-  std::string text;
+  if (!global || !global.getConstant().value_or(false)) return std::nullopt;
+  std::optional<std::string> text;
   global.walk([&](fir::StringLitOp lit) {
     if (auto str = mlir::dyn_cast<mlir::StringAttr>(lit.getValue())) text = str.getValue().str();
   });
   return text;
 }
 
-bool equalIgnoringCase(llvm::StringRef a, llvm::StringRef b) { return a.equals_insensitive(b); }
+/// The string ``source`` holds, if it is known when the SDFG is built, cut to the length the compare sees.
+std::optional<std::string> knownText(const CharSource& source, mlir::ModuleOp module) {
+  auto text = literalText(source.root, module);
+  if (!text) text = statedValue(source.root, module);
+  if (text && source.length >= 0 && static_cast<int64_t>(text->size()) > source.length) text->resize(source.length);
+  return text;
+}
 
-/// Per-dispatch-variable record of the ONE literal its compares are folded
-/// against: the first literal the routine tests it against, which is the arm the
+/// Fortran order of two strings, the shorter one padded with blanks: negative, 0 or positive.
+int compareStrings(llvm::StringRef a, llvm::StringRef b) {
+  size_t const size = std::max(a.size(), b.size());
+  for (size_t i = 0; i < size; ++i) {
+    unsigned char const x = i < a.size() ? a[i] : ' ';
+    unsigned char const y = i < b.size() ? b[i] : ' ';
+    if (x != y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+/// The literal each entity of unknown value is taken to hold: the first one it is tested against, whose arm the
 /// canonicalizer then bakes.
 ///
-/// Folding EVERY compare to "equal" (the pass's original behaviour) makes a
-/// ``flag=='c'/'r'/'i'`` dispatch bake its first arm, but leaves the routine's
-/// SEPARATE input-validation IFs consulting the dead arms -- QE's addusxx_g then
-/// demanded the 'r' arm's optionals be present while its 'c' arm computed, and
-/// the dead arms' arrays stayed on the SDFG's call surface.  Folding against ONE
-/// literal instead is consistent everywhere the flag appears: the dead arms'
-/// validation clauses go FALSE and canonicalize away with their operands.
+/// Folding against ONE literal is consistent everywhere the entity appears. Folding EVERY compare to "equal" would
+/// leave a routine's separate input-validation IFs consulting the dead arms: QE's addusxx_g then demanded the 'r'
+/// arm's optionals be present while its 'c' arm computed, and those arrays stayed on the SDFG's call surface.
 class LiteralSelection {
  public:
-  /// Whether a compare of ``var`` against ``lit`` is the selected arm. The first
-  /// literal seen for a variable wins, so the baked arm is the source's first --
-  /// the contract the sample pipelines already document.
-  bool selects(mlir::Value var, llvm::StringRef lit) {
-    auto it = selected.find(var);
-    if (it == selected.end()) {
-      selected.try_emplace(var, lit.str());
-      return true;
+  /// Whether a compare of ``var`` against ``lit`` is the selected arm; the first literal seen wins. Reports ``var``
+  /// once: an error for a dummy of the entry, a warning otherwise.
+  bool selects(mlir::Value var, llvm::StringRef lit, mlir::Location loc) {
+    auto const [it, inserted] = selected.try_emplace(var, lit.str());
+    if (inserted && isEntryDummy(var)) {
+      failed = true;
+      mlir::emitError(loc) << "hlfir-strip-character-runtime: the entry tests its character argument '"
+                           << entityName(var) << "', whose value only the caller knows; state it when building the "
+                           << "SDFG, e.g. character_values={\"" << entityName(var) << "\": \"" << lit << "\"}";
+    } else if (inserted) {
+      mlir::emitWarning(loc) << "hlfir-strip-character-runtime: the value of character '" << entityName(var)
+                             << "' is not known when the SDFG is built; every compare is folded as if it were '" << lit
+                             << "'";
     }
-    return equalIgnoringCase(it->second, lit);
+    return llvm::StringRef(it->second).equals_insensitive(lit);
   }
+
+  /// Whether an entry dummy without a stated value was tested.
+  bool failed = false;
 
  private:
   llvm::DenseMap<mlir::Value, std::string> selected;
 };
 
-/// Classify one character compare: ``(matched, isLiteralCompare)``. A compare with
-/// no literal operand keeps the old "strings compare equal" answer.
-std::pair<bool, bool> foldCharCompare(mlir::Value lhs, mlir::Value rhs, mlir::ModuleOp module,
-                                      LiteralSelection& selection) {
-  std::string const lhsLit = literalText(lhs, module);
-  std::string const rhsLit = literalText(rhs, module);
-  if (lhsLit.empty() == rhsLit.empty()) return {true, false};  // both or neither literal
-  mlir::Value const var = charRoot(lhsLit.empty() ? lhs : rhs);
-  llvm::StringRef const lit = lhsLit.empty() ? rhsLit : lhsLit;
-  return {selection.selects(var, lit), true};
+/// Order of the operands of one character compare: negative, 0 or positive. Two known strings compare as Fortran
+/// does. An unknown one equals the literal selected for it and no other; two unknown ones count as equal.
+int foldCharCompare(mlir::Value lhs, mlir::Value rhs, mlir::ModuleOp module, mlir::Location loc,
+                    LiteralSelection& selection) {
+  CharSource const left = charSource(lhs);
+  CharSource const right = charSource(rhs);
+  auto const leftText = knownText(left, module);
+  auto const rightText = knownText(right, module);
+  if (leftText && rightText) return compareStrings(*leftText, *rightText);
+  if (!leftText && !rightText) return 0;
+  return selection.selects(leftText ? right.root : left.root, leftText ? *leftText : *rightText, loc) ? 0 : 1;
 }
 
 /// Build a benign constant of ``ty`` immediately before ``call`` to
@@ -185,38 +258,37 @@ mlir::Value makeReplacement(mlir::OpBuilder& builder, mlir::Location loc, mlir::
   return {};
 }
 
-/// Value of ``pred`` when both operands compare equal, matching the _FortranACharacterCompare call path.
-bool cmpCharEqualResult(mlir::arith::CmpIPredicate pred) {
+/// Result of ``pred`` for operands in ``order`` (negative, 0 or positive).
+bool predicateHolds(mlir::arith::CmpIPredicate pred, int order) {
   using P = mlir::arith::CmpIPredicate;
   switch (pred) {
     case P::eq:
+      return order == 0;
+    case P::ne:
+      return order != 0;
+    case P::slt:
+    case P::ult:
+      return order < 0;
     case P::sle:
     case P::ule:
+      return order <= 0;
+    case P::sgt:
+    case P::ugt:
+      return order > 0;
     case P::sge:
     case P::uge:
-      return true;
-    default:
-      return false;
+      return order >= 0;
   }
-}
-
-/// Result of ``pred`` given whether the two strings are equal. Ordering compares
-/// carry no per-literal information, so they keep the equal-strings answer.
-bool comparePredicateResult(mlir::arith::CmpIPredicate pred, bool equal) {
-  using P = mlir::arith::CmpIPredicate;
-  if (pred == P::eq) return equal;
-  if (pred == P::ne) return !equal;
-  return cmpCharEqualResult(pred);
+  llvm_unreachable("unknown integer predicate");
 }
 
 void stripCmpChar(mlir::ModuleOp module, LiteralSelection& selection) {
   llvm::SmallVector<hlfir::CmpCharOp, 8> toErase;
   module.walk([&](hlfir::CmpCharOp cmp) {
-    auto const [matched, isLiteral] = foldCharCompare(cmp.getLchr(), cmp.getRchr(), module, selection);
-    bool const result =
-        isLiteral ? comparePredicateResult(cmp.getPredicate(), matched) : cmpCharEqualResult(cmp.getPredicate());
+    int const order = foldCharCompare(cmp.getLchr(), cmp.getRchr(), module, cmp.getLoc(), selection);
     mlir::OpBuilder builder(cmp);
-    auto repl = builder.create<mlir::arith::ConstantOp>(cmp.getLoc(), builder.getBoolAttr(result));
+    auto repl = builder.create<mlir::arith::ConstantOp>(cmp.getLoc(),
+                                                        builder.getBoolAttr(predicateHolds(cmp.getPredicate(), order)));
     cmp.getResult().replaceAllUsesWith(repl);
     toErase.push_back(cmp);
   });
@@ -247,13 +319,10 @@ struct StripCharacterRuntimePass
       llvm::StringRef const name = sym->getLeafReference().getValue();
       if (!name.starts_with(kFortranCharPrefix)) return;
 
-      // ``CompareScalar<kind>(%a, %b, %la, %lb) -> i32`` returns 0 for equal.
-      // Fold it per literal, so only the arm the dispatch bakes reads as a match.
+      // ``CompareScalar<kind>(%a, %b, %la, %lb) -> i32`` returns the order of the strings, 0 for equal.
       int compareResult = 0;
-      if (name.contains("Compare") && call.getArgs().size() >= 2) {
-        auto const [matched, isLiteral] = foldCharCompare(call.getArgs()[0], call.getArgs()[1], module, selection);
-        if (isLiteral && !matched) compareResult = 1;
-      }
+      if (name.contains("Compare") && call.getArgs().size() >= 2)
+        compareResult = foldCharCompare(call.getArgs()[0], call.getArgs()[1], module, call.getLoc(), selection);
 
       mlir::OpBuilder builder(call);
       bool allReplaced = true;
@@ -275,6 +344,7 @@ struct StripCharacterRuntimePass
     LLVM_DEBUG(llvm::dbgs() << "StripCharacterRuntime: erased " << toErase.size() << " _FortranACharacter* call(s)\n");
 
     stripCmpChar(module, selection);
+    if (selection.failed) signalPassFailure();
   }
 };
 

@@ -151,8 +151,8 @@ Order = `DEFAULT_PIPELINE` in `dace_fortran/builder/__init__.py` (`MULTI_FILE_PI
 | 5 | `lift-cf-to-scf` | Structurise callees (fold early `RETURN` / CFG into `scf.if`) so inlining cannot corrupt a structured region. |
 | 6 | `hlfir-strip-error-helpers` | Delete `CALL errore` / `finish` / `abor1` etc.: their `STOP`-terminated shape stays multi-block. |
 | 7 | `hlfir-strip-runtime-io` | Delete diagnostic `_FortranAio*` calls; file-bound chains become `dace_fortran.libraries.fortran_io` nodes. |
-| 8 | `hlfir-strip-character-runtime` | Delete `_FortranACharacter*` calls (compare/Trim/Adjust): the bridge models no character data. |
-| 9 | `hlfir-inline-all` | Splice every callee body into the entry; refuses multi-block callees. |
+| 8 | `hlfir-inline-all` | Splice every callee body into the entry; refuses multi-block callees. |
+| 9 | `hlfir-strip-character-runtime` | Fold string compares, with the literals the callers pass; delete the other `_FortranACharacter*` calls (Trim/Adjust): the bridge models no character data. |
 | 10 | `hlfir-unwrap-eval-in-mem` | `hlfir.eval_in_mem` → `fir.alloca` + body + plain reads. |
 | 11 | `hlfir-fold-element-aliases` | Erase element-scoped alias declares left by inlined elementals. |
 | 12–13 | `hlfir-expand-vector-subscript-{gather,scatter}` | Noncontiguous gather temporaries / scatter destinations → explicit `do` loops. |
@@ -525,7 +525,7 @@ tests/                     test corpora (see Testing)
 ## Future work / roadmap
 
 - **`DIM=` over an expression source — WRONG RESULT, not an error.** `SUM(arr, DIM=k)` over a *named* array is correct (rank-reducing, numerically checked). With a computed source — `SUM(arr**2, DIM=1)`, QE's `SQRT(SUM(matrix**2, DIM=1))` — `emit_reduce` drops the axis and reduces the whole array, broadcasting one scalar over the result. It compiles and runs; only the values are wrong.
-- **`CHARACTER` string content** — only the enum-as-integer pattern (`rewrite_string_enum_to_integer`) is supported; arbitrary character data is not modelled.
+- **`CHARACTER` string content** — string compares fold when the SDFG is built: a literal a caller passes is used as is, and a flag of the entry needs its value in `character_values={"flag": "c"}` (one SDFG per value) or the enum-as-integer rewrite (`rewrite_string_enum_to_integer`, chosen at run time). Arbitrary character data is not modelled.
 - **Polymorphism beyond monomorphic CLASS** — `SELECT TYPE`/`CLASS(*)` with genuine runtime type discrimination is rejected; static devirtualisation handles only the resolvable case.
 - **Caller-mutable global classification** — `PreserveMutableGlobals` treats every `fir.zero_bits` (BSS-default) global as caller-mutable; a genuinely zero-initialised mutable global is indistinguishable from an uninitialised input in the IR.
 

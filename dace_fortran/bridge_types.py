@@ -9,7 +9,7 @@ protocols mirror the bound fields and methods the emitter reads; the emitter-sid
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 
@@ -234,6 +234,8 @@ class HlfirModule(Protocol):
     def set_external_symbols(self, names: Sequence[str]) -> None: ...
 
     def set_stub_symbols(self, names: Sequence[str]) -> None: ...
+
+    def set_character_values(self, values: Mapping[str, str]) -> None: ...
 
     def get_fortran_interface(self, entry: str) -> Any: ...
 
