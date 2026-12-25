@@ -380,7 +380,7 @@ if __name__ == "__main__":
     test_nested_length_one_connector_bakes_its_subscript()
     test_rank_two_flag_bakes_its_subscript()
     test_unrelated_nested_rank_two_transient_keeps_a_valid_condition()
-    test_root_keeps_argument_order_metadata_and_constants()
+    test_root_keeps_argument_order_signature_and_constants()
     test_written_structure_member_is_connected_as_output()
     test_unknown_domain_name_is_refused()
     test_relative_output_dir_survives_a_directory_change()
