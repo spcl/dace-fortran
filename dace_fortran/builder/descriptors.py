@@ -997,7 +997,14 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 builder.offset_values[sym_name] = 1
                 continue
             lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
-            builder.offset_values[sym_name] = _offset_value(lb)
+            offset = _offset_value(lb)
+            if offset is None and v.role == "view_alias" and v.view_subset == [""]:
+                # Whole-array ``p => a`` takes a's bounds: ICON's ``p_pat => p_patch % comm_pat_e`` left
+                # free bound the alias's offset to 0 and shifted every ``pelist_recv(np)`` read by one.
+                offset = f"offset_{v.view_source}_d{d}"
+                if offset not in sdfg.symbols:
+                    sdfg.add_symbol(offset, dace.int64)
+            builder.offset_values[sym_name] = offset
 
     # Scalars that are the TARGET of a scalar POINTER rebind (``tmp => x``)
     # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind

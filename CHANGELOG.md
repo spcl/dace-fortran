@@ -8,6 +8,11 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
 ## 1.6.2 (unreleased)
 
 ### Fixes
+- **Wrong results:** a pointer to a whole object (`p_pat => p_patch % comm_pat_e`) reads its array members with the
+  target's lower bounds. Before, the generated binding passed 0 and every read was one element off (ICON's halo exchange).
+- **Wrong results:** an OPTIONAL dummy of a procedure inlined several times no longer takes the name of another call's
+  array. In ICON's `solve_nh`, writes to `z_dwdz_dd` went to `exner`.
+- A Fortran local that no statement assigns is set to 0 at entry and is no longer an argument (ICON ocean's `n_it_sp`).
 - **No made-up binding values:** a free symbol the generated binding cannot source is an error when the binding is
   built. Before, one that sizes no array was silently set to 0, also when a loop bound or a subset read it.
 - A module array allocated and freed under different conditions stays an argument. Before, it became scratch storage of
