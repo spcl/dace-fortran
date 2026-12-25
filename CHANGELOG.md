@@ -9,6 +9,13 @@ whose CI is green).
 
 ## 2.0.0a8 (2026-12-16)
 
+### Character flags
+- **Wrong results:** a character flag passed as a literal (`call addusxx_g(..., 'r', ...)`) now selects the arm Fortran
+  selects. Before, every call silently computed the first arm the callee tests (`'c'`). QE `h_psi` on the gamma-only
+  exact-exchange path passes such flags.
+- **Breaking:** an entry that tests one of its own `CHARACTER` dummies needs the value when the SDFG is built, e.g.
+  `build_sdfg(..., character_values={"flag": "c"})`. Before, the build silently took the first arm.
+
 ### Fortran lowering and builder
 - Kill reaching allocation sites on bare and guarded `DEALLOCATE` (`fir.freemem`) and scope `kAllocAlias` across
   conditional arms so independent allocatable lifetimes split into distinct SDFG transients.
