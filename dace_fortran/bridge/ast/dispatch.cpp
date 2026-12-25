@@ -2256,6 +2256,8 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
     recognizeIoCall(call, n.callee, io_state, nodes);
     return;
   }
+  // These return an array through the descriptor in their first operand, and the assignment that reads it lowers them.
+  if (n.callee == "@_FortranASpread" || n.callee.rfind("@_FortranAEoshift", 0) == 0) return;
   // Resolves each operand to a decl name so the builder can lower a registered external (bind(c)) call to a tasklet
   // (harmless for unregistered callees). A by-value integer-constant operand has no decl -- emit its literal value
   // instead of an empty term.

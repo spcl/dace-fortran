@@ -102,7 +102,8 @@ def test_qe_fwfft_on_remapped_pointer_transforms_its_flat_extent(tmp_path):
     np.testing.assert_allclose(f, want, rtol=1e-12, atol=1e-12)
 
 
-# Reproducer: the View of the remapped pointer had no edge to its source, so the SDFG failed validation
+# Reproducer: the View of the remapped pointer had no edge to its source, and a remap that keeps the rank
+# (``p(1:n * m, 1:1) => f``) read f in f's own shape, so only f's first column was transformed
 def test_qe_fwfft_on_a_column_of_a_remapped_pointer(tmp_path):
     import numpy as np
 

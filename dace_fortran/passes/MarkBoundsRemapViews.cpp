@@ -311,9 +311,11 @@ struct MarkBoundsRemapViewsPass
       int const outRank = boxedArrayRank(rebox.getType());
       if (outRank <= 0) return;
 
-      // (2) Input rank must differ from output rank.
+      // (2) A rank-1 pointer onto a rank-1 target is a plain section alias.  Any other pair is a remap: with equal
+      //     ranks ``p(1:n * m, 1:1) => a(n, m)`` still reads the target's storage in the pointer's own shape, and
+      //     its target is contiguous by the standard.  (3) tells it from ``p => a``, whose rebox has no shape.
       int const inRank = boxedArrayRank(rebox.getBox().getType());
-      if (inRank <= 0 || inRank == outRank) return;
+      if (inRank <= 0 || (inRank == 1 && outRank == 1)) return;
 
       // (3) Shape operand must be a ``fir.shape_shift`` (explicit LB)
       //     not a plain ``fir.shape`` (no LB).
