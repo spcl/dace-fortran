@@ -55,8 +55,8 @@
 //   1. The op is ``fir.rebox``.
 //   2. The input box's element type has rank R_in (counted by
 //      walking ``!fir.array<?x?x...x T>``).
-//   3. The output box's element type has rank R_out, and R_out !=
-//      R_in (the rank change).
+//   3. The output box's element type has rank R_out, and R_out and
+//      R_in are not both 1 (a rank-1 section alias).
 //   4. The output box type wraps ``!fir.ptr<...>``  --  it is a
 //      pointer-typed box.
 //   5. The shape operand is a ``fir.shape_shift`` op (explicit
