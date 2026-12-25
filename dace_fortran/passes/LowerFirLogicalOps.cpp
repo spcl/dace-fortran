@@ -5,7 +5,7 @@
 // ============================================================================
 // LLVM 23 lowers ``.and.`` / ``.or.`` / ``.eqv.`` / ``.neqv.`` on LOGICAL(K) to
 // ``fir.logical_and`` / ``fir.logical_or`` / ``fir.eqv`` / ``fir.neqv`` on ``!fir.logical<K>``.
-// LLVM 21 and 22 emit ``fir.convert`` to ``i1``, ``arith.andi`` / ``ori`` / ``cmpi eq`` / ``xori``,
+// LLVM 22 emits ``fir.convert`` to ``i1``, ``arith.andi`` / ``ori`` / ``cmpi eq`` / ``xori``,
 // and ``fir.convert`` back, and the bridge's expression builders only know that shape.  Rewriting
 // the four ops into it keeps every reader unchanged.  The ops are matched by name, so this file
 // builds against any LLVM major.
@@ -28,7 +28,7 @@ struct LowerFirLogicalOpsPass : public mlir::PassWrapper<LowerFirLogicalOpsPass,
 
   llvm::StringRef getArgument() const final { return "lower-fir-logical-ops"; }
   llvm::StringRef getDescription() const final {
-    return "Lower LLVM 23's fir.logical_and/or and fir.eqv/neqv to fir.convert + arith on i1, the shape LLVM 21/22 "
+    return "Lower LLVM 23's fir.logical_and/or and fir.eqv/neqv to fir.convert + arith on i1, the shape LLVM 22 "
            "emit.";
   }
 

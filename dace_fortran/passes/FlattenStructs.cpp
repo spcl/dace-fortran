@@ -611,21 +611,6 @@ struct CompanionLeaf {
 // ``hlfir-lift-alloc-array-of-records`` share one definition (the two
 // must agree on which members are treated as opaque).
 
-/// Env-gated (``DACE_HLFIR_DEBUG_FLATTEN``) diagnostic: report the member path
-/// and type at which ``collectFlatLeaves`` bails, so the disqualifying member
-/// of a struct is visible.  Temporary aid for the ICON struct-flatten work.
-void logFlatBail(const llvm::SmallVectorImpl<std::string>& prefix, const char* reason, mlir::Type t) {
-  if (!std::getenv("DACE_HLFIR_DEBUG_FLATTEN")) return;
-  std::string path;
-  for (auto& p : prefix) {
-    path += "%";
-    path += p;
-  }
-  llvm::errs() << "[flatten bail] " << reason << " at " << path << " : ";
-  t.print(llvm::errs());
-  llvm::errs() << "\n";
-}
-
 /// True for a component token flang qualified with its defining type's mangled
 /// name (``_QM<mod>T<type>.<base>``)  --  the spelling flang emits for a
 /// component declared under a type-level ``PRIVATE`` (ICON's
@@ -698,7 +683,6 @@ bool collectFlatLeaves(fir::RecordType rec, llvm::SmallVectorImpl<std::string>& 
     // (e.g. the ocean solver's ``act__tag`` dispatch tag).  Only opt-in
     // callers pass ``liveComps``; ``nullptr`` keeps every component.
     if (liveComps && privateQualifiedComponent(pair.first) && !liveComps->contains(pair.first)) {
-      logFlatBail(prefix, "private component never designated in this function", pair.second);
       prefix.pop_back();
       continue;
     }
@@ -717,7 +701,6 @@ bool collectFlatLeaves(fir::RecordType rec, llvm::SmallVectorImpl<std::string>& 
       if (auto seq = mlir::dyn_cast<fir::SequenceType>(leafEle)) {
         for (auto d : seq.getShape()) {
           if (d == fir::SequenceType::getUnknownExtent()) {
-            logFlatBail(prefix, "dynamic-extent static array leaf", pair.second);
             prefix.pop_back();
             return false;  // dynamic extents in the
                            // leaf require a runtime
@@ -750,14 +733,12 @@ bool collectFlatLeaves(fir::RecordType rec, llvm::SmallVectorImpl<std::string>& 
       // doesn't yet emit.
       auto innerRec = mlir::dyn_cast<fir::RecordType>(seq.getEleTy());
       if (!innerRec) {
-        logFlatBail(prefix, "array member, element not a record", pair.second);
         prefix.pop_back();
         return false;
       }
       llvm::SmallVector<int64_t, 4> theseDims;
       for (auto d : seq.getShape()) {
         if (d == fir::SequenceType::getUnknownExtent()) {
-          logFlatBail(prefix, "dynamic-extent array-of-records", pair.second);
           prefix.pop_back();
           return false;
         }
@@ -775,7 +756,6 @@ bool collectFlatLeaves(fir::RecordType rec, llvm::SmallVectorImpl<std::string>& 
       // through this path.  Bail so the pass leaves the
       // struct untouched and the loud-failure throw in
       // extract_vars points at the right gap.
-      logFlatBail(prefix, "unsupported member (box/char/alloc-array-of-records)", pair.second);
       prefix.pop_back();
       if (partial) continue;  // skip this member, keep flattening siblings
       return false;
@@ -984,16 +964,6 @@ std::string walkDesignateChain(hlfir::DesignateOp leaf, llvm::SmallVectorImpl<ml
   }
   for (auto it = intermediateIdxGroupsRev.rbegin(); it != intermediateIdxGroupsRev.rend(); ++it)
     intermediateIndices.append(it->begin(), it->end());
-  return joined;
-}
-
-/// Backwards-compatible wrapper used by callers that only need the
-/// path (no merged indices)  --  keeps the original entry point shape
-/// while ``walkDesignateChain`` is the canonical implementation.
-std::string designateChainPath(hlfir::DesignateOp leaf, hlfir::DesignateOp& outAnchor) {
-  llvm::SmallVector<mlir::Value, 4> ignored;
-  auto joined = walkDesignateChain(leaf, ignored);
-  outAnchor = leaf;
   return joined;
 }
 
@@ -1921,20 +1891,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   void runOnOperation() override {
     planEntries.clear();
     getOperation().walk([this](mlir::func::FuncOp f) { flattenFunc(f); });
-
-    // DEBUG (env-gated): after flattening, run each op's own verifier and
-    // print the ones that now fail -- the exact malformation the pass-manager
-    // verifier rejects -- with the memref's defining op so the producing
-    // rewrite can be located.
-    if (std::getenv("DACE_FLATTEN_DEBUG_DESIGNATE")) {
-      getOperation().walk([](mlir::Operation* op) {
-        if (mlir::succeeded(mlir::verify(op))) return;
-        llvm::errs() << "FLATTEN_BAD_OP loc=" << op->getLoc() << "\n";
-        llvm::errs() << "  op: " << *op << "\n";
-        for (auto operand : op->getOperands())
-          if (auto* def = operand.getDefiningOp()) llvm::errs() << "  operand def: " << *def << "\n";
-      });
-    }
 
     // Collect flatten entries the AoR-scalar-inner split stamped on its
     // persistent companion declares (see ``splitMultiDimAoRScalarMembers``).
@@ -3608,8 +3564,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   /// ``fir.alloca`` companions of the right shape, and (c) rewrite the
   /// ``_FortranAAllocatableSetBounds`` + ``_FortranAAllocatableAllocate``
   /// + ``_FortranAAllocatableDeallocate`` call sequences to drive each
-  /// companion's allocation independently.  See the project memory
-  /// ``project_alloc_array_of_records_scalar_inner.md``.
+  /// companion's allocation independently.
   void diagnoseLocalAoRScalarInnerMembers(mlir::func::FuncOp func) {
     auto& block = func.front();
     // Function-arg declares -- the dummy case the existing pass handles.
@@ -5484,17 +5439,10 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
   /// Result of scanning all ``allocate(A(i)%<m>(N))`` sites for a
   /// single member: the per-batch padding size (the max of all
-  /// constant N values seen), and a uniform-flag set when every
-  /// site uses the same constant.  Returns ``nullopt`` iff any
-  /// site is non-constant or there are no sites.
-  struct AosAllocConstSize {
-    int64_t padTo;  ///< pad-to-max companion column count
-    bool uniform;   ///< true iff every allocate uses the same constant
-  };
-
-  static std::optional<AosAllocConstSize> aosAllocMaxConstSize(hlfir::DeclareOp decl, llvm::StringRef memName) {
+  /// constant N values seen), the companion's column count.  Returns
+  /// ``nullopt`` iff any site is non-constant or there are no sites.
+  static std::optional<int64_t> aosAllocMaxConstSize(hlfir::DeclareOp decl, llvm::StringRef memName) {
     std::optional<int64_t> maxSeen;
-    std::optional<int64_t> minSeen;
     bool anySite = false;
     // Walk all hlfir.designate ops that index into ``decl`` via an
     // outer-element form (``A(i)``) and then component-select the
@@ -5556,7 +5504,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
               }
               anySite = true;
               if (!maxSeen || *sz > *maxSeen) maxSeen = sz;
-              if (!minSeen || *sz < *minSeen) minSeen = sz;
               break;
             }
             if (auto eb = mlir::dyn_cast<fir::EmboxOp>(d)) {
@@ -5575,7 +5522,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (result.wasInterrupted()) return std::nullopt;
     }
     if (!anySite || !maxSeen) return std::nullopt;
-    return AosAllocConstSize{*maxSeen, *minSeen == *maxSeen};
+    return maxSeen;
   }
 
   static bool isLocallyFlattenable(hlfir::DeclareOp decl) {
@@ -5915,8 +5862,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           flattenRaggedAosMember(decl, memName, mintCompanionName(baseName + "_" + memName));
           continue;
         }
-        int64_t const M = sizeOpt->padTo;
-        bool const sizeUniform = sizeOpt->uniform;
+        int64_t const M = *sizeOpt;
         auto box = mlir::cast<fir::BoxType>(memTy);
         mlir::Type eleTy;
         if (auto heap = mlir::dyn_cast<fir::HeapType>(box.getEleTy()))
@@ -5968,9 +5914,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         // otherwise the concat path's whole-component branch
         // would replace the LHS with the bare flat 2D ref and
         // the assign would broadcast across all rows.
-        (void)sizeUniform;  // kept for potential future
-                            // gating; the per-assign size
-                            // resolution covers both cases.
         rewriteAosWholeMemberAssign(decl, memName, newDecl.getResult(0), M);
 
         // Collapse ``fir.load + hlfir.designate (loaded, j)``

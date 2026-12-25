@@ -42,7 +42,7 @@ end module
 def test_inline_cshift_in_elemental(tmp_path):
     """``2.0 - CSHIFT(arr, 1)`` -- bridge stashes the shift into ``options['shift']`` (so
     ``CShift`` gets the concrete shift, not a leaking ``__shift`` free-symbol fallback);
-    d-face's ``ExpandCShiftPure`` lowers it to a single Map with a ``Mod``-rotated index."""
+    DaCe's ``ExpandCShiftPure`` lowers it to a single Map with a ``Mod``-rotated index."""
     src = """
 module m
 contains

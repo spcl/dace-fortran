@@ -30,7 +30,7 @@ keywords = ["fortran", "flang", "hlfir", "mlir", "dace", "frontend", "dataflow"]
 dependencies = [
     # fparser AST single-TU inliner (dace_fortran.fparser_inliner).  >0.2
     # carries the Fortran2003-before-Fortran2008 import ordering needed
-    # under Python 3.14 (cf. d-face commit 74110d690).
+    # under Python 3.14.
     "fparser > 0.2",
     # The bridge is a nanobind extension, built by CMake on first use.
     "nanobind",

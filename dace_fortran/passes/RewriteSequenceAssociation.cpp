@@ -50,7 +50,7 @@
 // adapter shape (rank-0 -> rank-1 ``fir.convert`` of an element designate)
 //  --  the variants differ only in how the formal's *extent* and the
 // *parent rank* travel into the IR.  Each row corresponds to a unit
-// test in ``tests/hlfir/rewrite_sequence_association_test.py``.
+// test in ``tests/rewrite_sequence_association_test.py``.
 //
 //   1. Constant literal extent: ``f(d(11), 5)``.
 //      Extent reaches the inlined callee through flang's

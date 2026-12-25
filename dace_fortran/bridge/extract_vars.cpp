@@ -10,7 +10,6 @@
 #include <cctype>
 #include <complex>
 #include <functional>
-#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -272,52 +271,6 @@ std::vector<fir::AllocMemOp> collectAllocSites(const std::string& declName, mlir
     if (un && un->str() == allocName) sites.push_back(a);
   });
   return sites;
-}
-
-/// Are these ALLOCATE sites mutually exclusive  --  each in a different
-/// branch of one common ``scf.if`` / ``fir.if`` (a conditional ALLOCATE,
-/// ``IF (c) ALLOCATE(a(n)) ELSE ALLOCATE(a(m))``) rather than sequential
-/// re-allocation (``ALLOCATE; DEALLOCATE; ALLOCATE``)?
-///
-/// The two differ fundamentally: a conditional ALLOCATE stores to the same
-/// box and the array is used jointly after the IF, so it must stay ONE
-/// transient with a branch-dependent extent symbol (each branch assigns
-/// the extent; they merge at the join).  Versioning it into ``a_alloc1``
-/// would split it into two transients and bind post-IF reads statically to
-/// whichever branch ran last  --  wrong.
-///
-/// Recognised shape: every site sits inside one common enclosing if, and
-/// no two sites share that if's branch region (so exactly one alloc fires).
-bool allocSitesInExclusiveBranches(const std::vector<fir::AllocMemOp>& sites) {
-  if (sites.size() < 2) return false;
-  // Map each enclosing if of ``op`` to the region of it that holds ``op``.
-  auto ifRegions = [](mlir::Operation* op) {
-    std::map<mlir::Operation*, mlir::Region*> m;
-    for (mlir::Region* r = op->getParentRegion(); r;) {
-      mlir::Operation* p = r->getParentOp();
-      if (!p) break;
-      if (mlir::isa<mlir::scf::IfOp, fir::IfOp>(p)) m[p] = r;
-      r = p->getParentRegion();
-    }
-    return m;
-  };
-  // Two ops are mutually exclusive iff a common-ancestor if holds them in
-  // different regions (then vs else).
-  auto exclusive = [&](mlir::Operation* a, mlir::Operation* b) {
-    auto am = ifRegions(a);
-    for (auto& kv : ifRegions(b)) {
-      auto it = am.find(kv.first);
-      if (it != am.end() && it->second != kv.second) return true;
-    }
-    return false;
-  };
-  for (size_t i = 0; i < sites.size(); ++i)
-    for (size_t j = i + 1; j < sites.size(); ++j) {
-      fir::AllocMemOp si = sites[i];
-      fir::AllocMemOp sj = sites[j];
-      if (!exclusive(si.getOperation(), sj.getOperation())) return false;
-    }
-  return true;
 }
 
 /// Trace a ``fir.freemem`` operand back to its owning ``hlfir.declare`` / ``fir.declare`` mangled ``uniq_name``.
@@ -806,249 +759,6 @@ static bool designateRootedAt(hlfir::DesignateOp dg, hlfir::DeclareOp decl) {
   return false;
 }
 
-/// Static lower-bound inference for deferred-shape allocatable /
-/// pointer arrays whose declare carries no explicit bounds.
-///
-/// Background: ``INTEGER, ALLOCATABLE :: arr(:)`` (or the equivalent
-/// dummy-arg form) leaves the lower bound unknown at extract time --
-/// it's set at runtime by the upstream ``ALLOCATE(arr(lb:ub))``,
-/// which the bridge generally can't see.  ``resolveLowerBounds``
-/// returns empty; the caller (line 919/946) fills with ``"1"``s,
-/// which is correct iff every access in the body uses an index >= 1.
-///
-/// ICON breaks that assumption: ``p_patch%edges%start_block(:)`` is
-/// declared deferred-shape, allocated upstream with bounds
-/// ``min_rlcell_int:max_rlcell_int`` (= ~``-10:7``), and read in the
-/// kernel body via literal negative indices like ``end_block(-10)``.
-/// Without an offset correction the access lowers to ``end_block[-11]``
-/// -- invalid pointer dereference at runtime.
-///
-/// Inference: a literal index ``N`` appearing on ``arr`` in any
-/// ``hlfir.designate`` is a *lower bound on the array's actual lower
-/// bound*: the array must extend to at least ``N`` for the access to
-/// be valid.  Take the min over all literal indices per dim; if it
-/// drops below the current default, replace.  Symbolic indices
-/// (loop iterators, indirect table reads) don't contribute -- those
-/// are out of scope for this pass.
-///
-/// Backward-compatible: arrays whose body accesses use only literals
-/// ``>= 1`` keep ``lb = "1"`` unchanged.
-///
-/// Populates ``seenLit`` (out): per-dim flag for whether ANY literal
-/// index was observed.  Used by the dummy-arg-allocatable free-offset
-/// fallback to distinguish "purely symbolic access (need caller-bound
-/// offset)" from "literal-positive access (1-based default is fine)".
-/// Try to recover a constant integer that ``v`` evaluates to,
-/// peeling one or more ``fir.load %decl`` indirections by scanning
-/// the function for ``fir.store <const>, %decl`` writes.
-///
-/// Used by ``inferLowerBoundsFromLiteralAccesses`` to handle the
-/// inlined-callee pattern ICON's ``get_indices_c`` uses:
-///
-///     irl_end = opt_rl_end             ! ``fir.store -5, %irl_end_decl``
-///     i_endidx_in = arr(irl_end)       ! designate index = ``fir.load
-///     %irl_end_decl``
-///
-/// Plain ``traceConstInt`` returns nullopt for the loaded value;
-/// this helper recursively peels the inlined-callee chain:
-///   * ``hlfir.associate %c-5``        (callee arg materialised by value)
-///   * ``hlfir.declare`` aliases       (inlined dummy re-declares)
-///   * ``fir.convert``                 (i32 -> i64 index coercions)
-///   * ``fir.load %X`` -> ``fir.store <v>, %X``  (local stash)
-/// recursing on the stored value at each store.  Returns the
-/// most-negative literal that reaches the index (matching the
-/// per-dim ``min`` semantics in the caller).  Bounded recursion.
-///
-/// :param v: SSA value used as a designate index.
-/// :param func: enclosing function (scopes the store walk).
-/// :param depth: recursion guard.
-/// :returns: const value if a literal reaches the index, else nullopt.
-/// Writes (``fir.store`` / ``hlfir.assign``) to a function's memrefs, indexed
-/// once so ``traceConstIntThroughLoad`` need not re-walk every store/assign per
-/// load.  ``byValue`` keys the exact target SSA value; ``byName`` keys
-/// ``traceToDecl`` of the target -- the inlined-alias case where a load reads
-/// ``decl#1`` while the store wrote ``decl#0``.
-struct FuncWrites {
-  llvm::DenseMap<mlir::Value, llvm::SmallVector<mlir::Value, 2>> byValue;
-  std::map<std::string, std::vector<mlir::Value>> byName;
-};
-
-/// Build (once, cached per function) the store/assign target index.  This
-/// replaces two per-load ``func.walk``s that, on a large kernel, re-scanned the
-/// whole function for every loaded index -- O(declares x designates x loads x
-/// IR), the dominant ``extractVariables`` cost on ICON's ``solve_nh``.
-static const FuncWrites& funcWritesFor(mlir::func::FuncOp func, std::map<mlir::Operation*, FuncWrites>& cache) {
-  auto it = cache.find(func.getOperation());
-  if (it != cache.end()) return it->second;
-  FuncWrites& w = cache[func.getOperation()];
-  func.walk([&](fir::StoreOp st) {
-    w.byValue[st.getMemref()].push_back(st.getValue());
-    auto n = traceToDecl(st.getMemref());
-    if (!n.empty()) w.byName[n].push_back(st.getValue());
-  });
-  func.walk([&](hlfir::AssignOp as) {
-    w.byValue[as.getLhs()].push_back(as.getRhs());
-    auto n = traceToDecl(as.getLhs());
-    if (!n.empty()) w.byName[n].push_back(as.getRhs());
-  });
-  return w;
-}
-
-static std::optional<int64_t> traceConstIntThroughLoad(mlir::Value v, mlir::func::FuncOp func,
-                                                       std::map<mlir::Operation*, FuncWrites>& writeCache,
-                                                       int depth = 0,
-                                                       llvm::SmallPtrSet<mlir::Operation*, 16>* visited = nullptr) {
-  if (depth > 64 || !v) return std::nullopt;
-  if (auto c = traceConstInt(v)) return c;
-  auto* def = v.getDefiningOp();
-  if (!def) return std::nullopt;
-  // SSA def chains are DAGs (a stored value reused by several loads); mark each
-  // op once so a shared sub-chain is explored once, not re-walked per path.
-  // The most-negative literal is still reached -- each literal's op is visited
-  // exactly once and folded into the caller's running min.
-  llvm::SmallPtrSet<mlir::Operation*, 16> seen;
-  if (!visited) visited = &seen;
-  if (!visited->insert(def).second) return std::nullopt;
-
-  // hlfir.associate %c {adapt.valuebyref} -- the callee received
-  // the literal by value; its source is the constant.
-  if (auto as = mlir::dyn_cast<hlfir::AssociateOp>(def))
-    return traceConstIntThroughLoad(as.getSource(), func, writeCache, depth + 1, visited);
-  // fir.convert (kind coercion).
-  if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def))
-    return traceConstIntThroughLoad(cv.getValue(), func, writeCache, depth + 1, visited);
-  // hlfir.declare alias -- trace its backing memref.
-  if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(def))
-    return traceConstIntThroughLoad(dc.getMemref(), func, writeCache, depth + 1, visited);
-
-  auto ld = mlir::dyn_cast<fir::LoadOp>(def);
-  if (!ld) return std::nullopt;
-  auto target = ld.getMemref();
-
-  // Candidate writes to this load's target.  The precomputed index yields the
-  // same set the old per-load store/assign walks matched via ``sameTarget``:
-  // when the target has a declare name, every write to that name (covers the
-  // inlined-alias case AND exact-value writes, since a write to ``target`` has
-  // the same ``traceToDecl`` name); otherwise exact-value writes only.
-  auto targetName = traceToDecl(target);
-  const FuncWrites& w = funcWritesFor(func, writeCache);
-  std::optional<int64_t> result;
-  bool anyNonConst = false;
-  size_t nWrites = 0;
-  bool stop = false;
-  auto consider = [&](mlir::Value writeVal) {
-    ++nWrites;
-    if (auto c = traceConstIntThroughLoad(writeVal, func, writeCache, depth + 1, visited)) {
-      if (!result || *c < *result) result = c;
-    } else {
-      anyNonConst = true;
-    }
-    // Once a NON-constant write is seen with >1 write total, the return
-    // condition below (``result && (!anyNonConst || nWrites <= 1)``) can never
-    // hold and the peel fallback can't fire either (a store WAS reached), so the
-    // answer is fixed at ``nullopt``.  Stop -- otherwise a loop counter indexed
-    // through ``byName`` re-walks the writes of EVERY same-short-name inlined
-    // copy (``i`` / ``jb`` across hundreds of inlined bodies), the dominant
-    // extract-vars cost on a fully-inlined entry.
-    if (anyNonConst && nWrites > 1) stop = true;
-  };
-  if (!targetName.empty()) {
-    if (auto it = w.byName.find(targetName); it != w.byName.end())
-      for (auto wv : it->second) {
-        consider(wv);
-        if (stop) break;
-      }
-  } else if (auto it = w.byValue.find(target); it != w.byValue.end()) {
-    for (auto wv : it->second) {
-      consider(wv);
-      if (stop) break;
-    }
-  }
-  // A target WRITTEN with a NON-constant value (a mutated accumulator like
-  // ``ictr = ictr + 1``, or a runtime / module-global source) is NOT a fixed
-  // literal: its constant inits (``ictr = 0``) do NOT determine its value at the
-  // access, so folding them poisons the lower-bound inference.  ICON's
-  // ``edge2edge_viavert_coeff(.., ictr)`` (ictr initialised to 0 then
-  // incremented) otherwise mis-infers lb=0 -> offset 0 -> an off-by-one read of
-  // that pointer member.  Only a target whose EVERY write folds -- a
-  // single-store inlined-callee dummy, or several constant call-site stores --
-  // yields a bound.  A DIRECT literal index (``a(-10)``) never reaches here (it
-  // folds at ``traceConstInt`` above), so genuine explicit negative bounds are
-  // unaffected.
-  if (result && (!anyNonConst || nWrites <= 1)) return result;
-
-  // No store reached -- the load may read a declare that aliases an
-  // ``hlfir.associate`` (inlined by-value dummy with no explicit
-  // store).  Peel the load target through the declare chain.
-  if (auto* tdef = target.getDefiningOp()) {
-    if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(tdef))
-      return traceConstIntThroughLoad(dc.getMemref(), func, writeCache, depth + 1, visited);
-  }
-  return std::nullopt;
-}
-
-/// Per-``hlfir.designate`` constant index literals (one slot per index dim,
-/// nullopt when non-constant), computed once and cached.  ``designatesByDecl``
-/// registers a designate under EVERY declare in its alias/peel chain, so on a
-/// fully-inlined entry a hot root array's designate is processed under many
-/// declares -- without this memo the (expensive) ``traceConstIntThroughLoad``
-/// walk re-ran per (designate, chain-declare) pair, the dominant extraction cost
-/// on h_psi.  Pure function of the designate + entry func, so caching is exact.
-using DesignateLiterals = llvm::SmallVector<std::optional<int64_t>, 4>;
-static const DesignateLiterals& designateIndexLiterals(hlfir::DesignateOp dg, mlir::func::FuncOp func,
-                                                       std::map<mlir::Operation*, FuncWrites>& writeCache,
-                                                       llvm::DenseMap<mlir::Operation*, DesignateLiterals>& cache) {
-  auto it = cache.find(dg.getOperation());
-  if (it != cache.end()) return it->second;
-  DesignateLiterals lits;
-  // Peel a single ``fir.load %x`` indirection (inlined-callee pattern: caller
-  // passes -5, callee stores it to a local, then loads it for the index).
-  for (auto idx : dg.getIndices()) lits.push_back(traceConstIntThroughLoad(idx, func, writeCache));
-  return cache.try_emplace(dg.getOperation(), std::move(lits)).first->second;
-}
-
-static void inferLowerBoundsFromLiteralAccesses(
-    hlfir::DeclareOp decl, std::vector<std::string>& lbs, int rank, std::map<mlir::Operation*, FuncWrites>& writeCache,
-    const llvm::DenseMap<mlir::Operation*, llvm::SmallVector<hlfir::DesignateOp, 4>>& designatesByDecl,
-    llvm::DenseMap<mlir::Operation*, DesignateLiterals>& dgLitCache, std::vector<bool>* seenLitOut = nullptr) {
-  if (rank <= 0) return;
-  auto func = decl->getParentOfType<mlir::func::FuncOp>();
-  if (!func) return;
-
-  std::vector<int64_t> minLit(rank, std::numeric_limits<int64_t>::max());
-  std::vector<bool> seenLit(rank, false);
-
-  // Designates rooted at ``decl`` are looked up from the once-built index
-  // (see the builder in ``extractVariables``) instead of re-walking every
-  // designate in the function per declare; each designate's constant index
-  // literals are themselves memoised (``designateIndexLiterals``).
-  auto dit = designatesByDecl.find(decl.getOperation());
-  if (dit != designatesByDecl.end())
-    for (auto dg : dit->second) {
-      const DesignateLiterals& lits = designateIndexLiterals(dg, func, writeCache, dgLitCache);
-      unsigned const nIdx = std::min<unsigned>(lits.size(), static_cast<unsigned>(rank));
-      for (unsigned d = 0; d < nIdx; ++d)
-        if (lits[d]) {
-          minLit[d] = std::min(*lits[d], minLit[d]);
-          seenLit[d] = true;
-        }
-    }
-
-  if (static_cast<int>(lbs.size()) < rank) lbs.resize(rank, "1");
-  for (int d = 0; d < rank; ++d) {
-    if (!seenLit[d]) continue;
-    // Only adjust the current default ``"1"`` (the bridge's
-    // unknown-bound fallback).  An explicit non-default value
-    // (e.g. extracted from a fir.ShapeShiftOp on the declare)
-    // wins -- it's authoritative source-of-truth.
-    if (lbs[d] != "1") continue;
-    int const curr = 1;
-    if (minLit[d] < curr) lbs[d] = std::to_string(minLit[d]);
-  }
-
-  if (seenLitOut) *seenLitOut = std::move(seenLit);
-}
-
 /// Find the fir.do_loop induction variable's Fortran name by looking for
 /// `fir.store %block_arg, %alloca` in the loop body.
 static std::string traceLoopIter(fir::DoLoopOp loop) {
@@ -1120,8 +830,8 @@ static mlir::Value peelIndexCoercions(mlir::Value val) {
 static bool integerScalarIsSelectDefined(mlir::Value memref) {
   if (!memref) return false;
   for (auto* user : memref.getUsers()) {
-    // The scalar is written either by ``fir.store`` or ``hlfir.assign`` (both are what funcWritesFor
-    // indexes); check the stored/assigned value for a select in each.
+    // The scalar is written either by ``fir.store`` or ``hlfir.assign``; check the stored/assigned value for a select
+    // in each.
     mlir::Value val;
     if (auto st = mlir::dyn_cast<fir::StoreOp>(user)) {
       if (st.getMemref() != memref) continue;
@@ -1605,7 +1315,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
   const auto& rejected = kRejectedIntrinsicNames();
   const auto& sympyReserved = kSympyReservedNames();
   std::set<std::string> hardHits;
-  std::set<std::string> softHits;
 
   module.walk([&](hlfir::DeclareOp decl) {
     if (asAssumedShapeAlias(decl)) return;
@@ -1653,7 +1362,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
         return;
       }
       setManglingOverride(un, "var_" + lower);
-      softHits.insert(lower);
       return;
     }
     if (sympyReserved.count(lower)) {
@@ -1670,7 +1378,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
       // form.
       std::string const prefixed = "fortran_" + lower;
       setManglingOverride(un, prefixed);
-      softHits.insert(lower);
     }
   });
   if (!hardHits.empty()) {
@@ -1685,8 +1392,6 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
     }
     throw std::runtime_error(msg);
   }
-  // softHits are silent (renamed transparently) -- log only at debug.
-  (void)softHits;
 }
 
 // Pass 0b -- multi-callsite ``_call<idx>`` rename.  Mutates the IR;
@@ -2563,11 +2268,6 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   module.walk([&](fir::IfOp ifOp) { collectIntegerScalarReads(ifOp.getCondition(), symbolNames); });
   module.walk([&](mlir::scf::ConditionOp condOp) { collectIntegerScalarReads(condOp.getCondition(), symbolNames); });
 
-  // Per-function store/assign index, built lazily once per function and shared
-  // across all declares (see ``funcWritesFor``); without it the lower-bound
-  // inference below re-walked the whole function per loaded designate index.
-  std::map<mlir::Operation*, FuncWrites> writeCache;
-
   // Group every designate under each declare in its root chain, once.  The
   // chain matches ``designateRootedAt`` exactly, so a declare's bucket is the
   // set of designates ``designateRootedAt`` would have matched -- but the walk
@@ -2600,10 +2300,6 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   // otherwise re-running the whole-function reaching-set walk.  Memoise by name
   // -- O(unique names) walks instead of O(decls).
   std::map<std::string, std::vector<std::vector<fir::AllocMemOp>>> groupCache;
-  // Per-designate constant-index-literal memo, shared across all declares (see
-  // ``designateIndexLiterals``): kills the alias-chain re-registration blowup in
-  // ``inferLowerBoundsFromLiteralAccesses``.
-  llvm::DenseMap<mlir::Operation*, DesignateLiterals> dgLitCache;
   for (auto& op : decls) {
     VarInfo v;
     v.mangled_name = op.getUniqName().str();
@@ -3164,7 +2860,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // branches sharing one buffer with a branch-dependent extent symbol);
     // a singleton class is a plain / sequentially-versioned buffer.  The
     // base name ``a`` is class 0 (first definition); classes 1.. become
-    // ``a_alloc1``, ``a_alloc2``, ...  See ALLOC_BUFFER_SSA_DESIGN.md.
+    // ``a_alloc1``, ``a_alloc2``, ...
     auto gcIt = groupCache.find(v.mangled_name);
     if (gcIt == groupCache.end())
       gcIt = groupCache.emplace(v.mangled_name, groupAllocSites(v.mangled_name, module, &allocIdx)).first;
@@ -3233,9 +2929,6 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // the true lbound at call time; the dummy/global fallback below frees
     // them. Plain-ShapeOp locals keep their authoritative lb == 1 from
     // resolveLowerBounds; explicit ShapeShift bounds are never overwritten.
-    (void)writeCache;
-    (void)designatesByDecl;
-    (void)dgLitCache;
 
     // Dummy-arg deferred-shape ALLOCATABLE/POINTER fallback: the
     // declare is a function block-arg, its declared type has no

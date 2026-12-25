@@ -3,7 +3,7 @@
 """Feed flang-new an entry point from a real Fortran codebase (ICON, ECRAD,
 IFS, ...) without rebuilding it against flang's own ``.mod`` files: upstream
 libs ship gfortran-format ``.mod``s only, so :func:`prepare_flang_translation_unit`
-resolves the USE graph, stubs those libraries, patches flang-21 false positives,
+resolves the USE graph, stubs those libraries, patches flang false positives,
 and replays the project's own ``-D``/``-I`` flags.
 """
 
@@ -28,12 +28,12 @@ from .preprocess import merge_used_modules
 # 1. Library stubs.
 # ---------------------------------------------------------------------------
 
-# MODULE mpi wrapping OpenMPI's mpif-*.h. Skips mpif-sizeof.h (flang-21
+# MODULE mpi wrapping OpenMPI's mpif-*.h. Skips mpif-sizeof.h (flang
 # rejects its COMPLEX(KIND=-1)). Adds an interface for mpi_get_library_version
 # (only in mpi.h, not mpif.h). Pair with -I<openmpi-include-dir>.
 _MPI_STUB_SOURCE = """\
 ! Stub ``MODULE mpi`` for the flang frontend.  Wraps OpenMPI's
-! ``mpif-*.h`` parameter / handle / sentinel headers (a flang-21
+! ``mpif-*.h`` parameter / handle / sentinel headers (a flang
 ! compatible subset of ``mpif.h``) and adds explicit interfaces for
 ! procedures the F77 header omits.  Runtime symbols are resolved at
 ! link time against ``libmpi`` -- this module only has to satisfy
@@ -224,10 +224,10 @@ LIBRARY_STUBS: dict[str, LibraryStub] = {
 }
 
 # ---------------------------------------------------------------------------
-# 2. Flang-21 bug patches (Fortran-text rewrites).
+# 2. Flang bug patches (Fortran-text rewrites).
 # ---------------------------------------------------------------------------
 
-# ``CALL MPI_SIZEOF(arg, sz, err)`` -- flang-21's generic resolution
+# ``CALL MPI_SIZEOF(arg, sz, err)`` -- flang's generic resolution
 # can't disambiguate the overload set in OpenMPI's ``mpif-sizeof.h``.
 # Real callers use this only to learn the byte size of a built-in
 # type, which is statically known, so we substitute the constant.
@@ -250,7 +250,7 @@ def patch_mpi_sizeof(source: str) -> str:
         indent, arg, sz, err = m.group(1), m.group(2), m.group(3), m.group(4)
         small = any(k in arg.lower() for k in ("i4", "sp"))
         sz_val = 4 if small else 8
-        return f"{indent}{sz} = {sz_val}; {err} = 0  ! flang-21 stub for MPI_SIZEOF({arg})"
+        return f"{indent}{sz} = {sz_val}; {err} = 0  ! flang stub for MPI_SIZEOF({arg})"
 
     return _MPI_SIZEOF_RE.sub(_replace, source)
 
@@ -354,7 +354,7 @@ def prepare_flang_translation_unit(
     2. Prepends each opted-in :data:`LIBRARY_STUBS` entry (Fortran
        wrappers for libraries that ship only binary ``.mod`` files).
     3. Applies opted-in :data:`FLANG_BUG_PATCHES` (text rewrites
-       routing around flang-21 ICEs and false-positive errors).
+       routing around flang ICEs and false-positive errors).
     4. Returns the merged source plus the ``-D`` / ``-I`` flag list
        flang needs (the caller's own defines + the stubs' includes).
 
@@ -363,7 +363,7 @@ def prepare_flang_translation_unit(
         :func:`merge_used_modules` for sibling modules.
     :param library_stubs: names of upstream-library stubs to opt into;
         keys of :data:`LIBRARY_STUBS` (``'mpi'``, ``'netcdf'``).
-    :param patches: names of flang-21 text patches to apply; keys of
+    :param patches: names of flang text patches to apply; keys of
         :data:`FLANG_BUG_PATCHES`.  Default is the single safe one
         (``'mpi_sizeof'``) -- only matches the literal call pattern
         so it's a no-op on codebases that never call ``MPI_SIZEOF``.

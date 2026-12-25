@@ -186,7 +186,6 @@ mlir::Value maskedOutValue(fir::FirOpBuilder& b, mlir::Location loc, mlir::Type 
       auto huge = llvm::APFloat::getLargest(ft.getFloatSemantics(), /*Negative=*/isMax);
       return b.createRealConstant(loc, ft, huge);
     }
-    // The integer overload: LLVM 21 has no createRealOneConstant.
     return b.createRealConstant(loc, ft, llvm::APFloat::integerPart{std::is_same_v<ReductionOp, hlfir::ProductOp>});
   }
   unsigned const width = eleTy.getIntOrFloatBitWidth();

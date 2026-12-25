@@ -2554,7 +2554,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       callerOwned = isCallerOwnedAllocatable(callerUniq);
       // Routes this ALLOCATE to its buffer CLASS (one DaCe transient per class): sequential re-allocation -> singleton
       // class per epoch (a, a_alloc1, ...); conditional ALLOCATE -> multi-site class sharing one buffer, each branch
-      // assigning its extent symbol, merging at the IF join. See ALLOC_BUFFER_SSA_DESIGN.md.
+      // assigning its extent symbol, merging at the IF join.
       auto mod = decl->getParentOfType<mlir::ModuleOp>();
       auto classes = mod ? groupAllocSites(decl.getUniqName().str(), mod, &kAllocSitesIndex)
                          : std::vector<std::vector<fir::AllocMemOp>>{};
@@ -3081,7 +3081,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           if (auto as_expr = mlir::dyn_cast<hlfir::AsExprOp>(sop)) {
             if (auto* dop = as_expr.getVar().getDefiningOp()) {
               if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(dop)) {
-                // LLVM 21/22 save the result to the alloca, LLVM 23 to the declare.
+                // LLVM 22 saves the result to the alloca, LLVM 23 to the declare.
                 llvm::SmallVector<mlir::Operation*, 4> users(decl.getMemref().getUsers());
                 users.append(decl.getBase().getUsers().begin(), decl.getBase().getUsers().end());
                 for (auto* u : users) {

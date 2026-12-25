@@ -4,7 +4,7 @@
 ! :class:`dace.libraries.comm.nodes.alltoall.Alltoall`.
 !
 ! Uses ``external``-declared MPI symbols + ``parameter`` constants so
-! the file lowers via flang-new-21 without ``mpi.mod`` -- same
+! the file lowers viflang without ``mpi.mod`` -- same
 ! convention as ``mpi_sendrecv_test.py`` (the bridge sees an opaque
 ! ``fir.call @_QPmpi_alltoall`` either way).
 MODULE run_alltoall_mod

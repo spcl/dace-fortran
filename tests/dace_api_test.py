@@ -1,7 +1,7 @@
-"""Static check that what dace-fortran takes from FaCe dace still exists there.
+"""Static check that what dace-fortran takes from DaCe still exists there.
 
 Every ``from dace... import name`` in the package must resolve, and so must every ``blas_nodes.<Node>`` /
-``lapack_nodes.<Node>`` the library emitters reach for: FaCe drops library nodes and helpers, and the
+``lapack_nodes.<Node>`` the library emitters reach for: when DaCe drops a library node or helper, the
 frontend only finds out when a kernel that needs one is built.
 """
 
@@ -72,7 +72,7 @@ def test_every_library_node_the_emitters_use_exists():
         for local, attr in used
         if not hasattr(importlib.import_module(NODE_MODULES[local]), attr)
     )
-    assert not missing, f"library nodes FaCe no longer has: {missing}"
+    assert not missing, f"library nodes DaCe no longer has: {missing}"
 
 
 def test_every_intrinsic_library_node_exists():
@@ -83,7 +83,7 @@ def test_every_intrinsic_library_node_exists():
         for spec in [*LINALG.values(), *STANDARD.values()]
         if not hasattr(importlib.import_module(f"dace.libraries.{spec.module}.nodes"), spec.node_cls)
     )
-    assert not missing, f"library nodes FaCe no longer has: {missing}"
+    assert not missing, f"library nodes DaCe no longer has: {missing}"
 
 
 if __name__ == "__main__":

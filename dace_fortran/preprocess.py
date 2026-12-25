@@ -16,7 +16,7 @@ backend picks:
   cpp ``#include`` would otherwise crash flang (bridge doesn't run cpp).
 
 * ``preprocess_fortran`` -- ``IF (intvar)`` -> ``IF (intvar /= 0)``.
-  flang-new-21 rejects bare INTEGER as an IF condition; legacy ECRAD /
+  flang rejects bare INTEGER as an IF condition; legacy ECRAD /
   CloudSC / ICON code ships this shape.  Opt-in
   (``preprocess_fortran_source(..., if_intvar=True)``).
 

@@ -9,7 +9,7 @@ Tiers 1+2 ([README](../README.md#quick-start-graupel-and-cloudsc-optimized-end-t
   * ICON: autotools build, so `cmake --export` is out; `bear -- make` adds a dependency to the inner CI loop.
   * netcdf-fortran: ships only a gfortran-binary `.mod` on every Linux distro (flang can't consume it) -- but can ingest netcdf-fortran's *source* from github.
   * OpenMPI: same problem -- gfortran `.mod` plus a portable `mpif-config.h` / `mpif-constants.h` / ... include set.
-  * flang-21: known ICEs / false-positives a real codebase trips into immediately (`WhyNotInteroperableDerivedType` segfault on `BIND(C) INTERFACE` with an unresolved `IMPORT` target; `MPI_SIZEOF` generic-resolution false positive on OpenMPI's `mpif-sizeof.h`).
+  * flang: known ICEs / false-positives a real codebase trips into immediately (`WhyNotInteroperableDerivedType` segfault on `BIND(C) INTERFACE` with an unresolved `IMPORT` target; `MPI_SIZEOF` generic-resolution false positive on OpenMPI's `mpif-sizeof.h`).
 
 `dace_fortran.flang_codebase` turns those four into per-codebase configuration rather than per-codebase hand-rolling.
 
@@ -20,7 +20,7 @@ dace_fortran/flang_codebase.py
 ├── 1. Library stubs registry        (LIBRARY_STUBS: dict[str, LibraryStub])
 │      * mpi  -- wraps OpenMPI's mpif-*.h
 │      * netcdf -- vendors netcdf-fortran's release tarball
-├── 2. flang-21 bug-patch registry   (FLANG_BUG_PATCHES: dict[str, callable])
+├── 2. flang bug-patch registry   (FLANG_BUG_PATCHES: dict[str, callable])
 │      * mpi_sizeof -- static byte count for the MPI_SIZEOF call
 ├── 3. Compile-arg extractor         (extract_make_compile_args)
 │      Lifts -D / -I from one `make -n` recipe of any GNU-make build
@@ -39,7 +39,7 @@ The minimum adjustment set that gets flang to lower the real `mo_velocity_advect
 | 1 | 8 search dirs for `merge_used_modules` | Resolve every USE'd module ICON itself bundles (`src/`, `externals/fortran-support/src`, `externals/mtime/src`, `externals/iconmath/src`, `externals/cdi/src`, `externals/memman/src/bindings/fortran`, `support/`) |
 | 2 | `library_stubs=["mpi", "netcdf"]` | mpi wraps `mpif-*.h` (skips `mpif-sizeof.h` -- flang rejects its `COMPLEX(KIND=-1)`); netcdf vendors netcdf-fortran v4.6.2 source |
 | 3 | ICON's 15 `-D__NO_*__` defines + `-DNO_MPI_CHOICE_ARG` | Replay the same `#ifdef` gates ICON's own configure-driven build skips |
-| 4 | `patches=["mpi_sizeof"]` | Substitute the 6 `CALL MPI_SIZEOF(arg, sz, err)` lines in `mo_mpi` with a static byte count -- flang-21 generic-resolution false positive |
+| 4 | `patches=["mpi_sizeof"]` | Substitute the 6 `CALL MPI_SIZEOF(arg, sz, err)` lines in `mo_mpi` with a static byte count -- flang generic-resolution false positive |
 | 5 | `-I src/include` + the OpenMPI include dir | Resolve the `#include "handle_mpi_error.inc"` / `"omp_definitions.inc"` etc. that ICON's source uses, and the `mpif-*.h` family |
 
 All five are inputs to `emit_hlfir_from_codebase`; the only project-specific bits are (1) and (3) -- (2), (4), (5) are universal or auto-detected.

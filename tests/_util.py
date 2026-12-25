@@ -10,8 +10,6 @@ from pathlib import Path
 from dace_fortran.llvm_toolchain import flang_names, intrinsic_modules_path
 from dace_fortran.preprocess import MergeEngine
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
 # CPU flags for every DUT built for a bit-exact differential against a gfortran reference.
 # -march=native so the vectorizer sees the real ISA; -fno-math-errno + -fno-trapping-math so libm
 # calls (sin/cos) vectorize through libmvec -- neither changes a value. Deliberately NOT
@@ -104,7 +102,7 @@ def flang_binary() -> str:
 
     Every test that spawns flang goes through this rather than a literal binary name:
     the naming scheme differs per distribution and per LLVM major, so a hardcoded
-    ``flang-new-21`` fails on an install that ships only ``flang-22``.
+    ``flang-new-22`` fails on an install that ships only ``flang-22``.
     """
     if _FLANG is None:
         raise FileNotFoundError(f"no LLVM flang on PATH (tried {', '.join(_FLANG_NAMES)})")

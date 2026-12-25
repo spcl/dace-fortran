@@ -1,4 +1,4 @@
-"""Reproducer for bug 4 (dace-fortran-fixes-needed-6c99810.md):
+"""Reproducer for bug 4:
 non-unit / negative lower bounds of module arrays lost in lowering.
 
 QE declares ``eigts1/2/3(-nr:nr, nat)`` (module allocatables, allocated by
@@ -19,8 +19,6 @@ module arrays already get an ``offset_<name>_d0`` and index correctly (see
 tests/negative_lower_bound_test.py), which localizes the defect to
 DEFERRED-shape (allocatable/pointer) module arrays whose bounds only exist
 in the runtime descriptor.
-
-Companion doc: bug4_module_array_lbound.md
 """
 
 from pathlib import Path

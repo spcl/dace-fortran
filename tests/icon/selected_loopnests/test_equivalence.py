@@ -1,7 +1,7 @@
 """Struct-vs-flat numerical equivalence for the six E6 velocity-advection representative
 loopnests. Each ``loopnest_N.f90`` is self-contained: struct-typed + flattened kernel,
 driver with deterministic random inputs, exits 0 iff outputs match within 1e-12 (bit-exact
-for loopnest 6's logical mask). Compiled with gfortran (flang-new-21 lacks
+for loopnest 6's logical mask). Compiled with gfortran (flang lacks
 libflang_rt.runtime on this box)."""
 
 import shutil

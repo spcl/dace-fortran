@@ -134,7 +134,7 @@ Run before flang, on raw source. SED-style regex transforms with shared comment/
 | `rewrite_integer_powers` | on | Expands integer-valued REAL-literal powers (`x**2.0` → `x*x`). |
 | `replace_external_with_modules` | opt-in | Resolves `EXTERNAL :: name` to `USE mod, ONLY: name` against `search_dirs`. |
 | `rewrite_string_enum_to_integer` | opt-in | Converts `CHARACTER` enum-style dummies into `INTEGER`, returning a map for binding generation. |
-| `preprocess_fortran` (IF-intvar) | opt-in | Rewrites `IF (intvar)` → `IF (intvar /= 0)` for INTEGER scalars (flang-21 accepts only LOGICAL). |
+| `preprocess_fortran` (IF-intvar) | opt-in | Rewrites `IF (intvar)` → `IF (intvar /= 0)` for INTEGER scalars (flang accepts only LOGICAL). |
 
 `dace_fortran.fparser_inliner` — alternative single-TU inliner on an **fparser AST**: parses whole project, resolves `USE`/`ONLY:`/`=>` renames, prunes to the entry's reachability, consolidates surviving `USE` clauses, desugars (ASSOCIATE/GOTO/statement-functions, removes interfaces), restores cross-module `USE` so the output is legal single-file Fortran, re-emits one `.f90`. Requires `fparser > 0.2`.
 
@@ -248,7 +248,7 @@ Declare once with `apply_external_functions(EXTERNAL, IGNORE)`: `EXTERNAL` = lis
 - **Python** 3.12–3.14 (CI runs 3.12).
 - **DaCe** — DaCe extended, installed with the `[extended]` extra (below); a checkout tests against its `extended` branch (`[tool.uv.sources]` in `pyproject.toml`), which carries the DaCe-core pieces the frontend needs. Plus `fparser > 0.2`, `networkx`, `numpy`.
 - **nanobind** — bridge is a nanobind extension (in the `testing` dependency group).
-- **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's `flang-new-21` ships without `libflang_rt` → flang is emit-HLFIR-only).
+- **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's flang packages ship without `libflang_rt` → flang is emit-HLFIR-only).
 
 Bridge locates LLVM/MLIR by deriving the install prefix from the flang it detected, using `find_package(LLVM)` only (avoids the often-broken Debian `find_package(MLIR)` cmake config; finds MLIR headers/libs via LLVM's prefix).
 

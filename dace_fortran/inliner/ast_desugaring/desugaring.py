@@ -678,9 +678,6 @@ def deconstruct_goto_statements(ast: f03.Program) -> f03.Program:
 
             # NOTE: if CONTINUE came from a non-continue label, it's prepended into the original
             # node -- GOTO would then need to be in the subtree from CONTINUE's *grandparent*.
-            # goto_in_grandparent_ast = (target == target.parent.children[0]) and (utils.lineage(target.parent.parent, goto) is not None)
-            # if not (goto_in_parent_ast or goto_in_grandparent_ast):
-            #     raise NotImplementedError("Only GOTOs in the subtree from parent/grandparent of target are supported.")
 
             # Forward vs backward: whichever of goto/target is hit first in a DFS walk.
             for node in walk(ancestor_subroutine, Base):
@@ -1018,7 +1015,6 @@ def deconstruct_external_statements(ast: f03.Program) -> f03.Program:
         # TODO: Support same names according to scope.
         if subprog_name in subprograms_wo_modules:
             not_supported.append(subprog_name)
-            # warnings.warn(f"When deconstructing `EXTERNAL` statements, found duplicate names of subprogram {subprog_name} (can ignore if not referenced).")
 
         subprograms_wo_modules[subprog_name] = subprogram
 
@@ -1107,7 +1103,5 @@ def deconstruct_external_statements(ast: f03.Program) -> f03.Program:
                 nodes_to_remove += [n for n in ext_subprogram_names if (n.tostr() in new_modules_name_map)]
 
         utils.remove_self(nodes_to_remove)
-        # for node in nodes_to_remove:
-        #     utils.remove_children(node.parent, node)
 
     return ast

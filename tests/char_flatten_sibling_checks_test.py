@@ -1,4 +1,4 @@
-"""Reproducer for bug 2 (dace-fortran-fixes-needed-6c99810.md):
+"""Reproducer for bug 2:
 StripCharacterRuntime flattens sibling-arm input checks.
 
 ``hlfir-strip-character-runtime`` folds every CHARACTER compare to TRUE, so a
@@ -14,8 +14,6 @@ validation IF are dead.  ``test_char_compare_folds_per_literal`` pins that
 structurally; ``test_dead_arm_validation_cannot_gate_the_live_arm`` pins the
 call contract it buys.  The other tests are CONTROLS documenting the
 stated-arm-baked contract.
-
-Companion doc: bug2_char_flatten_sibling_checks.md
 """
 
 from pathlib import Path

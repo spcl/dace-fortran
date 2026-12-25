@@ -98,14 +98,6 @@ struct InnerShape {
   /// SSA extents.  Always null when one of the above already provides
   /// the per-dim extents.
   mlir::Value boxSource;
-
-  /// Returns true when every dim has a static int extent (so the
-  /// concat array can be allocated as a fully-typed static alloca).
-  bool allStatic() const {
-    for (auto d : shape)
-      if (d == fir::SequenceType::getUnknownExtent()) return false;
-    return !shape.empty();
-  }
 };
 
 struct Candidate {

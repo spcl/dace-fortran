@@ -16,8 +16,7 @@ if TYPE_CHECKING:
 
 def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
     """Run the post-generation cleanup passes that take a freshly-
-    emitted bridge SDFG to its canonical shape.  See Stage 4b in
-    ``dace_fortran/README.md`` for the pipeline.
+    emitted bridge SDFG to its canonical shape.
 
     Currently:
         * ``UniqueLoopIterators`` -- rewrites every ``LoopRegion``'s

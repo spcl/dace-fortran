@@ -1117,7 +1117,7 @@ class SDFGBuilder:
         from dace_fortran.builder.statement_order import enforce_statement_order
 
         enforce_statement_order(sdfg)
-        # Post-gen cleanups (Stage 4b in dace_fortran/README.md).
+        # Post-gen cleanups (``builder/post_gen.py``).
         # Run BEFORE the FrozenSignature snapshot so the snapshot
         # captures the post-cleanup signature (matters for the
         # downstream codegen drift check).

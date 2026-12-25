@@ -66,16 +66,6 @@ def scope_end(state: SDFGState, node: nodes.Node, *, forward: bool) -> nodes.Nod
     return entry_node
 
 
-def completion_anchor(state: SDFGState, node: nodes.Node) -> nodes.Node:
-    """Node whose completion implies ``node`` has run (a scope stands for its whole body)."""
-    return scope_end(state, node, forward=True)
-
-
-def start_anchor(state: SDFGState, node: nodes.Node) -> nodes.Node:
-    """Node whose start implies ``node`` has not run yet (a scope stands for its whole body)."""
-    return scope_end(state, node, forward=False)
-
-
 def walk_through(
     state: SDFGState, node: nodes.Node, *, forward: bool, seen: set[int] | None = None
 ) -> list[nodes.Node]:

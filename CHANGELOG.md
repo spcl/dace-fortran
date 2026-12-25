@@ -33,6 +33,11 @@ whose CI is green).
 - Require Python `>=3.12`, add `sympy` to the `testing` dependency group, declare the `ordered-set` dependency,
   and update typing to Python 3.12 PEP 695 style.
 - Remove the duplicate compile-line matcher and unused `loop_lower` symbol mirror.
+- Remove the debug switches `DACE_HLFIR_DEBUG_FLATTEN`, `DACE_FLATTEN_DEBUG_DESIGNATE`, `HLFIR_INLINE_TRACE` and
+  `HLFIR_BOUNDS_REMAP_TRACE`. `DACE_HLFIR_TRACE_PASSES` still prints each pass as it runs.
+- Remove unused bridge functions and other dead code, 77 vendored CloudSC files that no test reads, and references to
+  documents that do not exist.
+- Drop the wording and notes about LLVM 21 and the FaCe branch, which are no longer supported or needed.
 
 ## 2.0.0a7 (2026-12-13)
 
