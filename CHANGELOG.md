@@ -12,6 +12,8 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
   target's lower bounds. Before, the generated binding passed 0 and every read was one element off (ICON's halo exchange).
 - **Wrong results:** an OPTIONAL dummy of a procedure inlined several times no longer takes the name of another call's
   array. In ICON's `solve_nh`, writes to `z_dwdz_dd` went to `exner`.
+- A local array whose bound is an array element (`z_dwdz_dd(nproma, kstart_dd3d(p_patch % id) : nlev, nblks)`) takes that
+  element's value at entry.
 - A Fortran local that no statement assigns is set to 0 at entry and is no longer an argument (ICON ocean's `n_it_sp`).
 - **No made-up binding values:** a free symbol the generated binding cannot source is an error when the binding is
   built. Before, one that sizes no array was silently set to 0, also when a loop bound or a subset read it.
