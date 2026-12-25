@@ -37,6 +37,8 @@ whose CI is green).
   neither provably integer nor provably real is an error.
 - A runtime call without a lowering is an error that names it. Before, it was dropped.
 - An FFT on a section of a remapped pointer builds.
+- **Wrong results:** a pointer remap that keeps the rank (`p(1:n*m, 1:1) => a(n, m)`) uses the pointer's shape. Before, it
+  was read in the target's shape.
 - An unknown dtype in the C shim and a flang without its intrinsic modules are errors that name the cause.
 - Remove the environment variable `HLFIR_ERROR_HELPERS`. Use `apply_external_functions(do_not_emit=[...])`.
 
