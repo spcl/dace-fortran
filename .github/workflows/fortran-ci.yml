@@ -9,7 +9,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, integration-26]
+    branches: [main]
   merge_group:
     branches: [main]
   workflow_dispatch:

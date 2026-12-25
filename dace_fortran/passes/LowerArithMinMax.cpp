@@ -5,7 +5,7 @@
 // ============================================================================
 // Flang 23 emits some of its extent clamps ``select(n > 0, n, 0)`` as ``arith.maxsi(n, 0)`` (section extents)
 // and MLIR 23's canonicalizer folds the rest; LLVM 22 leaves the cmpi + select pair.  The bridge's
-// extent, shape and bound tracing (isExtentClamp, traceConstInt, the declared-shape readers) match the
+// extent, shape and bound tracing (clampedExtent, traceConstInt, the declared-shape readers) match the
 // select shape, so this pass turns the ops back into it at the start of the pipeline and again after the
 // last canonicalize.  A no-op before LLVM 23, where
 // an ``arith.maxsi`` is Fortran's own MAX/MIN and the bridge reads it as such.

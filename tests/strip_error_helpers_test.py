@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit coverage for the ``hlfir-strip-error-helpers`` pass: deletes every ``CALL`` to
 a known abort-style error helper (``errore``, ``finish``, ``abor1``, ``upf_error``,
 ``radiation_abort``, ``dwarning``).  Those helpers share ``IF (ierr<=0) RETURN`` +
@@ -9,7 +11,6 @@ contract (no-error path modeled, error path dead code at test time).
 Isolated single-file tests here; the QE e2e anchor is
 ``tests/qe/exx_bp/test_vexx_bp_k_gpu_parse.py``."""
 
-import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 from tests._util import flang_binary, flang_intrinsic_modules_path
 
 
-def _emit_hlfir_and_strip(src: str, *, env_extra: dict | None = None) -> str:
+def _emit_hlfir_and_strip(src: str) -> str:
     """Compile ``src`` to HLFIR with flang, parse into the bridge, run
     ``hlfir-strip-error-helpers``, return the dumped IR.  Split out from
     ``build_sdfg`` so the test can inspect pre/post IR for this pre-pipeline pass."""
@@ -40,18 +41,10 @@ def _emit_hlfir_and_strip(src: str, *, env_extra: dict | None = None) -> str:
             ],
             cwd=td,
         )
-        if env_extra:
-            for k, v in env_extra.items():
-                os.environ[k] = v
-        try:
-            mod = hb.HLFIRModule()
-            mod.parse_file(str(h))
-            mod.run_passes("hlfir-strip-error-helpers")
-            return mod.dump()
-        finally:
-            if env_extra:
-                for k in env_extra:
-                    os.environ.pop(k, None)
+        mod = hb.HLFIRModule()
+        mod.parse_file(str(h))
+        mod.run_passes("hlfir-strip-error-helpers")
+        return mod.dump()
 
 
 def _count_calls(ir: str, callee: str) -> int:
@@ -189,28 +182,6 @@ END SUBROUTINE
 """
     ir = _emit_hlfir_and_strip(src)
     assert _count_calls(ir, "_QPupf_error") == 0
-
-
-def test_strip_env_extra_helpers_appended_to_default_list():
-    """``HLFIR_ERROR_HELPERS`` extends the default list at runtime."""
-    src = """
-SUBROUTINE my_panic(routine, message)
-  CHARACTER(*), INTENT(IN) :: routine, message
-  STOP 1
-END SUBROUTINE
-SUBROUTINE run(a, n)
-  INTEGER, INTENT(IN) :: n
-  REAL(8), INTENT(INOUT) :: a(n)
-  CALL my_panic("run", "bad")
-  a(1) = 1.0d0
-END SUBROUTINE
-"""
-    # Without env var: ``my_panic`` is not in the default list -> survives.
-    ir_default = _emit_hlfir_and_strip(src)
-    assert _count_calls(ir_default, "_QPmy_panic") == 1
-    # With env var: ``my_panic`` is matched and stripped.
-    ir_extended = _emit_hlfir_and_strip(src, env_extra={"HLFIR_ERROR_HELPERS": "my_panic"})
-    assert _count_calls(ir_extended, "_QPmy_panic") == 0
 
 
 def test_strip_refuses_function_style_helper():

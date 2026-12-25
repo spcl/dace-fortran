@@ -857,7 +857,6 @@ def _index_procedures_in_modules(search_dirs: Sequence[str | Path]) -> dict[str,
     from pathlib import Path
 
     index: dict = {}
-    proc_open = _PROC_OPEN_RE
     for d in search_dirs:
         d = Path(d)
         if d.is_file():
@@ -871,7 +870,7 @@ def _index_procedures_in_modules(search_dirs: Sequence[str | Path]) -> dict[str,
                 continue
             for mod_name, blk in _module_blocks(txt):
                 for raw in blk.splitlines():
-                    m = proc_open.match(_code_of(raw))
+                    m = _PROC_OPEN_RE.match(_code_of(raw))
                     if m:
                         index.setdefault(m.group(1).lower(), mod_name)
     return index

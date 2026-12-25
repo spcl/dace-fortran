@@ -28,7 +28,20 @@ whose CI is green).
   results in conditions, runtime-sized nested record locals, module record component aliases, mixed-kind `DOT_PRODUCT`,
   rebindable pointers to record arrays, and a double free of LLVM globals at interpreter exit.
 
+### Explicit errors
+- **No made-up binding values:** a free symbol the generated binding cannot source is an error when the binding is
+  built. Before, one that sizes no array was silently set to 0, also when a loop bound or a subset read it.
+- A module array allocated and freed under different conditions stays an argument. Before, it became scratch storage of
+  the kernel and the host lost its values.
+- An integer division assigned to a symbol truncates for array elements too (`nb = (nh(1) + 3) / 4`), and one that is
+  neither provably integer nor provably real is an error.
+- A runtime call without a lowering is an error that names it. Before, it was dropped.
+- An FFT on a section of a remapped pointer builds.
+- An unknown dtype in the C shim and a flang without its intrinsic modules are errors that name the cause.
+- Remove the environment variable `HLFIR_ERROR_HELPERS`. Use `apply_external_functions(do_not_emit=[...])`.
+
 ### Packaging and cleanup
+- **Breaking:** the extra is named `dace-fortran[dace-extended]`, after the package it installs. `[extended]` is gone.
 - `optimize` uses `VersionUnderConstraintPremises`, the name dace-extended 1.2.0 keeps for `ParallelizeUnderConstraint`.
 - Require Python `>=3.12`, add `sympy` to the `testing` dependency group, declare the `ordered-set` dependency,
   and update typing to Python 3.12 PEP 695 style.

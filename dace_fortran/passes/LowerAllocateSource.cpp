@@ -48,12 +48,6 @@ namespace hlfir_bridge {
 
 namespace {
 
-std::optional<int64_t> constInt(mlir::Value v) {
-  if (auto c = peelFirConverts(v).getDefiningOp<mlir::arith::ConstantOp>())
-    if (auto attr = mlir::dyn_cast<mlir::IntegerAttr>(c.getValue())) return attr.getInt();
-  return std::nullopt;
-}
-
 /// The source's declared extent of ``dim`` when its descriptor is built from a fir.shape (an explicit-shape dummy:
 /// the extent the rest of the IR names), else null. The SetBounds bound is the same value read back through
 /// fir.box_dims, which the bridge does not trace to a symbol.
@@ -72,10 +66,10 @@ mlir::Value declaredExtent(mlir::Value source, unsigned dim) {
 /// Null when ``lb`` is no such read, a site's bound is no literal, or two sites disagree: the bridge could not name
 /// the copy's lower bound then.
 std::optional<int64_t> allocatedLowerBound(mlir::Value lb) {
-  if (std::optional<int64_t> const c = constInt(lb)) return c;
+  if (std::optional<int64_t> const c = foldConstIntMinimal(lb)) return c;
   auto dims = peelFirConverts(lb).getDefiningOp<fir::BoxDimsOp>();
   if (!dims || peelFirConverts(lb) != dims.getResult(0)) return std::nullopt;
-  std::optional<int64_t> const dim = constInt(dims.getDim());
+  std::optional<int64_t> const dim = foldConstIntMinimal(dims.getDim());
   auto load = dims.getVal().getDefiningOp<fir::LoadOp>();
   auto decl = load ? load.getMemref().getDefiningOp<hlfir::DeclareOp>() : hlfir::DeclareOp{};
   auto module = decl ? decl->getParentOfType<mlir::ModuleOp>() : mlir::ModuleOp{};
@@ -94,7 +88,7 @@ std::optional<int64_t> allocatedLowerBound(mlir::Value lb) {
       mlir::Operation* shape = embox && embox.getShape() ? embox.getShape().getDefiningOp() : nullptr;
       if (mlir::isa_and_nonnull<fir::ShapeOp>(shape)) bound = 1;
       if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shape))
-        if (2 * *dim < ss.getPairs().size()) bound = constInt(ss.getPairs()[2 * *dim]);
+        if (2 * *dim < ss.getPairs().size()) bound = foldConstIntMinimal(ss.getPairs()[2 * *dim]);
     }
     agree = agree && bound && (!found || *found == *bound);
     found = bound;
@@ -170,7 +164,7 @@ struct LowerAllocateSourcePass
       auto sb = mlir::dyn_cast<fir::CallOp>(op);
       if (!sb || calleeName(sb) != "_FortranAAllocatableSetBounds" || peelFirConverts(sb.getArgs()[0]) != boxRef)
         continue;
-      std::optional<int64_t> const dim = constInt(sb.getArgs()[1]);
+      std::optional<int64_t> const dim = foldConstIntMinimal(sb.getArgs()[1]);
       if (!dim || *dim < 0 || *dim >= rank || setBounds[*dim]) continue;
       setBounds[*dim] = sb;
     }

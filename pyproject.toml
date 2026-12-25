@@ -45,7 +45,7 @@ dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 # The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
 # users stay on dace-fortran<2.
 [project.optional-dependencies]
-extended = ["dace-extended>=1.1.2"]
+dace-extended = ["dace-extended>=1.1.2"]
 
 [dependency-groups]
 testing = [

@@ -57,7 +57,8 @@ class Member:
     """One field of a Fortran derived type."""
 
     name: str  # 'u'
-    fortran_type: str  # 'real(c_double)' | 'complex(c_double)' | 'integer(c_int)'
+    # 'real(c_double)' | 'complex(c_double)' | 'integer(c_int)'; None when the binding has no type to spell
+    fortran_type: str | None
     rank: int
     # Extents as declared; assumed-shape falls back to '?' (wrapper uses
     # size(st%u, dim=d) at call time).
@@ -126,7 +127,7 @@ def build_auto_interface(raw: dict, entry: str) -> OriginalInterface:
     the compiled SDFG exports.
 
     Members with an unnamed dtype (nested record, allocatable/pointer/
-    character, complex) carry placeholder ``fortran_type='??'`` so
+    character, complex) carry ``fortran_type=None`` so
     ``bind_c_shim`` can reject only the unsupported members and accept
     inline-flat ones from the same struct.
 
@@ -173,15 +174,15 @@ def build_auto_interface(raw: dict, entry: str) -> OriginalInterface:
             # Nested derived-type member: declared type(<nested>), consistent with a top-level derived-type arg;
             # bind_c_shim follows struct_name to recurse.
             if nested_name:
-                fortran_type = f"type({nested_name})"
+                member_type: str | None = f"type({nested_name})"
             elif m["dtype"]:
-                fortran_type = fortran_c_type(m["dtype"])
+                member_type = fortran_c_type(m["dtype"])
             else:
-                fortran_type = "??"
+                member_type = None
             members.append(
                 Member(
                     name=m["name"],
-                    fortran_type=fortran_type,
+                    fortran_type=member_type,
                     rank=int(m["rank"]),
                     shape=tuple(m["shape"]),
                     struct_name=nested_name or None,

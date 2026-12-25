@@ -237,7 +237,7 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-extended = [
+dace-extended = [
     { name = "dace-extended" },
 ]
 
@@ -287,14 +287,14 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace-extended", marker = "extra == 'extended'", git = "https://github.com/spcl/dace.git?branch=extended" },
+    { name = "dace-extended", marker = "extra == 'dace-extended'", git = "https://github.com/spcl/dace.git?branch=extended" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },
     { name = "numpy" },
     { name = "ordered-set" },
 ]
-provides-extras = ["extended"]
+provides-extras = ["dace-extended"]
 
 [package.metadata.requires-dev]
 dev = [

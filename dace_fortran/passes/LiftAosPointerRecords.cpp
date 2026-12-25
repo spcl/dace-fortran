@@ -66,6 +66,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -130,16 +131,7 @@ struct Rebind {
   mlir::Value boxValue;  ///< the pointer box assigned by the rebind (the view's target box)
 };
 
-std::optional<int64_t> constInt(mlir::Value v) {
-  if (!v) return std::nullopt;
-  auto* def = v.getDefiningOp();
-  if (!def) return std::nullopt;
-  if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-    if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) return ia.getInt();
-  return std::nullopt;
-}
-
-/// ``constInt`` that ALSO forwards through the storage-transparent + clamp +
+/// ``foldConstIntMinimal`` that ALSO forwards through the storage-transparent + clamp +
 /// store-then-load shapes Flang emits for a loop counter or a dummy bound to a
 /// literal: ``fir.convert``, the ``max(x, 0)`` automatic-array clamp
 /// (``arith.select`` with a constant-0 arm), and ``fir.load %ref`` resolved to
@@ -148,7 +140,7 @@ std::optional<int64_t> constInt(mlir::Value v) {
 /// ``mult_mixprec`` builds ``recv_dp(nfields_dp)`` and rebinds
 /// ``recv_dp(icount)%p`` via an incremented ``icount`` counter -- both the AoS
 /// extent and the per-rebind index are store-then-load literals that the
-/// arith.constant-only ``constInt`` misses (nothing in the pipeline folds them
+/// arith.constant-only ``foldConstIntMinimal`` misses (nothing in the pipeline folds them
 /// because the counter/dummy stores are never store-to-load forwarded).  The
 /// rebind setup is straight-line, so same-block nearest-store resolution is
 /// sufficient; cross-block shapes fall back to ``nullopt`` (candidate skipped).
@@ -372,7 +364,7 @@ std::optional<InnerShape> innerShapeFromTargetDecl(hlfir::DeclareOp targetDecl) 
   if (auto exts = shapeExtents(shapeVal); exts.size() == rank) {
     for (size_t d = 0; d < exts.size(); ++d) {
       auto ext = exts[d];
-      if (auto c = constInt(ext)) {
+      if (auto c = foldConstIntMinimal(ext)) {
         s.shape.push_back(*c);
         s.extentVals.push_back(mlir::Value{});
       } else {
@@ -583,7 +575,7 @@ mlir::Value lbValue(mlir::OpBuilder& b, mlir::Location loc, const InnerShape& s,
 /// ``lo + extent - 1`` -- the upper Fortran index of ``lo .. lo+extent-1``,
 /// folded to just ``extent`` for the default ``lo == 1``.
 mlir::Value upperIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value lo, mlir::Value extent) {
-  if (auto c = constInt(lo); c && *c == 1) return extent;
+  if (auto c = foldConstIntMinimal(lo); c && *c == 1) return extent;
   auto const one = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1)).getResult();
   auto const adj = b.create<mlir::arith::SubIOp>(loc, extent, one).getResult();
   return b.create<mlir::arith::AddIOp>(loc, lo, adj).getResult();
@@ -593,7 +585,7 @@ mlir::Value upperIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value lo, m
 /// common ``lo == 0`` / ``lo == 1``.
 mlir::Value spanSize(mlir::OpBuilder& b, mlir::Location loc, mlir::Value lo, mlir::Value hi) {
   auto const one = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1)).getResult();
-  if (auto c = constInt(lo)) {
+  if (auto c = foldConstIntMinimal(lo)) {
     if (*c == 1) return hi;
     if (*c == 0) return b.create<mlir::arith::AddIOp>(loc, hi, one).getResult();
   }
@@ -604,8 +596,8 @@ mlir::Value spanSize(mlir::OpBuilder& b, mlir::Location loc, mlir::Value lo, mli
 /// ``min`` of two index values, folded when they are the same or both literal.
 mlir::Value minIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value a, mlir::Value c) {
   if (a == c) return a;
-  auto ca = constInt(a);
-  auto cc = constInt(c);
+  auto ca = foldConstIntMinimal(a);
+  auto cc = foldConstIntMinimal(c);
   if (ca && cc) return *ca <= *cc ? a : c;
   return b.create<mlir::arith::MinSIOp>(loc, a, c).getResult();
 }
@@ -613,8 +605,8 @@ mlir::Value minIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value a, mlir
 /// ``max`` of two index values, folded when they are the same or both literal.
 mlir::Value maxIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value a, mlir::Value c) {
   if (a == c) return a;
-  auto ca = constInt(a);
-  auto cc = constInt(c);
+  auto ca = foldConstIntMinimal(a);
+  auto cc = foldConstIntMinimal(c);
   if (ca && cc) return *ca >= *cc ? a : c;
   return b.create<mlir::arith::MaxSIOp>(loc, a, c).getResult();
 }
@@ -641,7 +633,7 @@ mlir::Value selectByOuter(mlir::OpBuilder& b, mlir::Location loc, mlir::Value ou
                           mlir::Value fallback = {}) {
   mlir::Value val = fallback;
   if (!val && !entries.empty() && d < entries.front().second.size()) val = entries.front().second[d];
-  auto constIdx = constInt(outer);
+  auto constIdx = foldConstIntMinimal(outer);
   for (size_t e = fallback ? 0 : 1; e < entries.size(); ++e) {
     if (d >= entries[e].second.size()) continue;
     mlir::Value const own = entries[e].second[d];
@@ -706,16 +698,16 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
   for (size_t d = 0; d < rank; ++d) {
     mlir::Value minLb = ownLbs[0][d];
     mlir::Value maxHi = upperIndex(b, loc, ownLbs[0][d], ownExtents[0][d]);
-    auto const lb0 = constInt(ownLbs[0][d]);
-    auto const e0 = constInt(ownExtents[0][d]);
+    auto const lb0 = foldConstIntMinimal(ownLbs[0][d]);
+    auto const e0 = foldConstIntMinimal(ownExtents[0][d]);
     bool dimStatic = lb0 && e0;
     int64_t mn = dimStatic ? *lb0 : 0;
     int64_t mx = dimStatic ? mn + *e0 - 1 : 0;
     for (size_t i = 1; i < shapes.size(); ++i) {
       minLb = minIndex(b, loc, minLb, ownLbs[i][d]);
       maxHi = maxIndex(b, loc, maxHi, upperIndex(b, loc, ownLbs[i][d], ownExtents[i][d]));
-      auto lbC = constInt(ownLbs[i][d]);
-      auto eC = constInt(ownExtents[i][d]);
+      auto lbC = foldConstIntMinimal(ownLbs[i][d]);
+      auto eC = foldConstIntMinimal(ownExtents[i][d]);
       if (!lbC || !eC)
         dimStatic = false;
       else if (dimStatic) {
@@ -762,7 +754,7 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
   // bound as shape_shift origins, so every reparented index stays verbatim.
   bool unitShape = (!cand.outerLb && cand.outerLbStatic == 1);
   for (auto lb : minLbs)
-    if (auto c = constInt(lb); !c || *c != 1) unitShape = false;
+    if (auto c = foldConstIntMinimal(lb); !c || *c != 1) unitShape = false;
   mlir::Value shapeOper;
   if (unitShape) {
     shapeOper = b.create<fir::ShapeOp>(loc, extents).getResult();
@@ -822,7 +814,7 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
     mlir::Value const lb = lbValue(b, loc, innerShape, d);
     mlir::Value lower = c1;
     mlir::Value upper = hi;
-    auto const lbC = constInt(lb);
+    auto const lbC = foldConstIntMinimal(lb);
     if (!lbC || *lbC != 1) {
       // Real range [lb, lb + extent - 1].
       lower = lb;
@@ -843,7 +835,7 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
       if (!own) return;
       // The loop runs over [lb, lb + extent - 1] (see above), so the target's own last index is lb + own - 1.
       mlir::Value const lb = lbValue(b, loc, innerShape, d);
-      auto const lbC = constInt(lb);
+      auto const lbC = foldConstIntMinimal(lb);
       mlir::Value const last = (!lbC || *lbC != 1) ? upperIndex(b, loc, lb, own) : own;
       mlir::Value const within = b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sle, ivs[d], last);
       inBounds = inBounds ? b.create<mlir::arith::AndIOp>(loc, inBounds, within).getResult() : within;
@@ -954,7 +946,7 @@ mlir::Value buildConcatSliceBox(mlir::OpBuilder& b, mlir::Location loc, const Co
   }
   mlir::Value shape;
   if (llvm::all_of(lbs, [](mlir::Value v) {
-        auto c = constInt(v);
+        auto c = foldConstIntMinimal(v);
         return c && *c == 1;
       })) {
     shape = b.create<fir::ShapeOp>(loc, extents).getResult();
@@ -996,7 +988,7 @@ void answerShapeQueries(mlir::OpBuilder& b, mlir::Value sliceBox, llvm::ArrayRef
         continue;
       }
       auto bd = mlir::dyn_cast<fir::BoxDimsOp>(u);
-      auto dim = bd ? constInt(bd.getDim()) : std::nullopt;
+      auto dim = bd ? foldConstIntMinimal(bd.getDim()) : std::nullopt;
       if (!dim || *dim < 0 || static_cast<size_t>(*dim) >= extents.size()) continue;
       mlir::OpBuilder::InsertionGuard const g(b);
       b.setInsertionPoint(bd);

@@ -8,12 +8,11 @@ reduction).
 
 The kernel reads ICON configuration globals and derived-type dummies, so it runs through its generated Fortran
 binding next to the untouched gfortran kernel, in a child process (``run_kernel_e2e``). The child builds the SDFG and
-calls :func:`optimize` on it before compiling, via ``OCEAN_E2E_SDFG_HOOK``. Each layout runs twice on one seeded
+calls :func:`optimize` on it before compiling, as its ``sdfg_hook``. Each layout runs twice on one seeded
 input set, unoptimized and optimized, and both must match gfortran bit for bit, so they match each other too. Run from
 the repository root: ``python -m samples.velocity_tendencies``.
 """
 
-import os
 from pathlib import Path
 
 from dace.sdfg import SDFG
@@ -44,10 +43,6 @@ def optimize(sdfg: SDFG) -> None:
 
 def run_layout(tu_name: str, loop_exchange: bool, optimized: bool) -> dict:
     """One child run of ``tu_name``, optimized or as built, against the gfortran kernel."""
-    if optimized:
-        os.environ["OCEAN_E2E_SDFG_HOOK"] = HOOK
-    else:
-        os.environ.pop("OCEAN_E2E_SDFG_HOOK", None)
     result = run_kernel_e2e(
         ATMOSPHERE / tu_name,
         ENTRY,
@@ -57,6 +52,7 @@ def run_layout(tu_name: str, loop_exchange: bool, optimized: bool) -> dict:
         module_seeds={"nproma": 8, "nflatlev": 1, "nrdmax": 1},
         # a real vertical column within the n=8 buffers, so the vertical loops initialise the automatic transients
         array_overrides={"p_patch_nlev": 7, "p_patch_nlevp1": 8},
+        sdfg_hook=[HOOK] if optimized else None,
     )
     leg = f"{tu_name} {'optimized' if optimized else 'unoptimized'}"
     assert result["passed"], f"{leg} failed:\n{result['output'][-3500:]}"
@@ -66,13 +62,10 @@ def run_layout(tu_name: str, loop_exchange: bool, optimized: bool) -> dict:
 
 
 def run() -> None:
-    try:
-        for tu_name, loop_exchange in VELOCITY_TU_VARIANTS:
-            run_layout(tu_name, loop_exchange, optimized=False)
-            run_layout(tu_name, loop_exchange, optimized=True)
-            print(f"velocity_tendencies {tu_name}: at most {MAX_MAPS} maps, no loops, bit-exact against gfortran")
-    finally:
-        os.environ.pop("OCEAN_E2E_SDFG_HOOK", None)
+    for tu_name, loop_exchange in VELOCITY_TU_VARIANTS:
+        run_layout(tu_name, loop_exchange, optimized=False)
+        run_layout(tu_name, loop_exchange, optimized=True)
+        print(f"velocity_tendencies {tu_name}: at most {MAX_MAPS} maps, no loops, bit-exact against gfortran")
 
 
 if __name__ == "__main__":
