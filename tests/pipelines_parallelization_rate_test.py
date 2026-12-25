@@ -43,6 +43,11 @@ def test_the_gate_fails_on_an_unexpected_loop():
         assert_parallelized(two_loops(), loops_before=4, max_maps=10)
 
 
+def test_the_gate_names_the_loops_left():
+    with pytest.raises(AssertionError, match=r"(?s)two_loops/first \(while .*two_loops/second \(while "):
+        assert_parallelized(two_loops(), loops_before=4, max_maps=10)
+
+
 def test_the_gate_fails_above_the_map_bound():
     sdfg = dace.SDFG("mapped")
     state = sdfg.add_state(is_start_block=True)
@@ -78,7 +83,7 @@ def versioned(parallel_arm_maps: bool) -> dace.SDFG:
 
 
 # Reproducer: graupel's gate read "95.7% parallelized (3 of 48 loops left, 1 expected)": each loop
-# ParallelizeUnderConstraint versioned kept its in-order fallback, which the gate counted as a loop left
+# VersionUnderConstraintPremises versioned kept its in-order fallback, which the gate counted as a loop left
 def test_a_versioned_loop_counts_as_parallelized():
     assert parallelization_rate(versioned(parallel_arm_maps=True), loops_before=1) == 1.0
 

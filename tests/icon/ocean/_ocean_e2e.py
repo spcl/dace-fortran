@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared harness for the ICON-O ocean kernel end-to-end numerical tests.
 
 Builds two shared libs with the SAME flat C ABI and drives both from one set of
@@ -524,6 +526,7 @@ def build_dut_and_ref(
     ref_solver_allocs=None,
     ref_global_binds=None,
     fc: str = "gfortran",
+    sdfg_hook=None,
 ):
     """Build the DUT (SDFG behind a struct-flattened ``bind(c)`` shim) and the REF
     (the same shim retargeted at the original Fortran kernel), and return the
@@ -593,15 +596,11 @@ def build_dut_and_ref(
     dace.Config.set("compiler", "cpu", "args", value=cpu_args)
 
     sdfg = build_sdfg(tu_path.read_text(), entry=entry, name=tu_path.stem, out_dir=str(out / "sdfg"))
-    # Optional DUT-only transform hook (default off): OCEAN_E2E_SDFG_HOOK="module:func" imports and
-    # runs func(sdfg) on the built DUT before compile, so an external driver (the E2E paper pipeline)
-    # can optimize the SDFG while the REF stays the untouched gfortran kernel. Unset = no behaviour change.
-    hook = os.environ.get("OCEAN_E2E_SDFG_HOOK")
-    if hook:
+    if sdfg_hook:
         import importlib
 
-        modname, fn = hook.split(":", 1)
-        vars(importlib.import_module(modname))[fn](sdfg)
+        modname, fn = sdfg_hook[0].split(":", 1)
+        vars(importlib.import_module(modname))[fn](sdfg, *sdfg_hook[1:])
     clear_external_registry()  # DUT SDFG built -- drop the drop-list so it can't leak
     dace_name = sdfg.name  # bind(c) symbols + SDFG exports key off this, NOT name=
     lib = build_fortran_library(
@@ -793,6 +792,7 @@ def _build_and_compare(
     ref_solver_allocs=None,
     ref_global_binds=None,
     extents=None,
+    sdfg_hook=None,
 ):
     """Worker body (runs in a subprocess): build DUT + REF, drive both, return
     ``(max_diff, n_changed)``.  Imports deferred so the module loads cheaply in
@@ -817,6 +817,7 @@ def _build_and_compare(
         inject_use_mpi=inject_use_mpi,
         ref_solver_allocs=ref_solver_allocs,
         ref_global_binds=ref_global_binds,
+        sdfg_hook=sdfg_hook,
     )
     dut_so_path, ref_so = art["dut_so"], art["ref_so"]
     dace_name, shim = art["dace_name"], art["shim"]
@@ -908,6 +909,7 @@ def run_kernel_e2e(
     ref_global_binds=None,
     mesh_buffers=None,
     extents=None,
+    sdfg_hook=None,
 ) -> dict:
     """Run one kernel's e2e build+compare in an isolated subprocess.  Returns
     ``{passed, max_diff, n_changed, output}``; ``passed`` is False (with captured
@@ -921,6 +923,9 @@ def run_kernel_e2e(
     module-global derived type's components from a reconstructed dummy struct in
     both shims, for kernels that read the global instead of the dummy they were
     handed (see :func:`_global_bind_lines`).
+
+    ``sdfg_hook`` (``["module:func", *args]``, JSON values) runs ``func(sdfg, *args)`` in the child on the built
+    SDFG before it is compiled; the reference stays the untouched gfortran kernel.
     """
     # Builds go to the system temp dir, never the checkout; a failing run's tree is kept for inspection.
     out = Path(tempfile.mkdtemp(prefix="ocean_e2e_"))
@@ -954,6 +959,7 @@ def run_kernel_e2e(
             json.dumps(ref_solver_allocs or []),
             json.dumps(ref_global_binds or []),
             json.dumps(extents or {}),
+            json.dumps(sdfg_hook),
         ],
         check=False,
         capture_output=True,
@@ -988,7 +994,8 @@ def _main(argv):
         ref_solver_allocs_json,
         ref_global_binds_json,
         extents_json,
-    ) = argv[1:18]
+        sdfg_hook_json,
+    ) = argv[1:19]
     try:
         max_diff, n_changed = _build_and_compare(
             Path(tu_path),
@@ -1008,6 +1015,7 @@ def _main(argv):
             ref_solver_allocs=json.loads(ref_solver_allocs_json),
             ref_global_binds=json.loads(ref_global_binds_json),
             extents=json.loads(extents_json),
+            sdfg_hook=json.loads(sdfg_hook_json),
         )
         print(f"MAXDIFF: {max_diff}", flush=True)
         print(f"CHANGED: {n_changed}", flush=True)

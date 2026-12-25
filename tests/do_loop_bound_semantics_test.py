@@ -33,7 +33,10 @@ end subroutine
         for name, value in edge.data.assignments.items()
         if name.startswith("loopend") and "cnt" in value
     )
-    assert "map[_loop_it_0 - 1]" in hoist, f"inner subscript still 1-based: {hoist}"
+    # Whatever name the outer iterator carries
+    assert any(f"map[{loop.loop_variable} - 1]" in hoist for loop in _loops(sdfg)), (
+        f"inner subscript still 1-based: {hoist}"
+    )
     cnt, indirect, b = np.array([1, 2, 3, 4], dtype=np.int32), np.array([4, 1, 3, 2], dtype=np.int32), np.zeros(4)
     sdfg(n=np.int32(4), cnt=cnt, map=indirect, b=b)
     np.testing.assert_array_equal(b, [4.0, 1.0, 3.0, 2.0])

@@ -134,7 +134,7 @@ Run before flang, on raw source. SED-style regex transforms with shared comment/
 | `rewrite_integer_powers` | on | Expands integer-valued REAL-literal powers (`x**2.0` → `x*x`). |
 | `replace_external_with_modules` | opt-in | Resolves `EXTERNAL :: name` to `USE mod, ONLY: name` against `search_dirs`. |
 | `rewrite_string_enum_to_integer` | opt-in | Converts `CHARACTER` enum-style dummies into `INTEGER`, returning a map for binding generation. |
-| `preprocess_fortran` (IF-intvar) | opt-in | Rewrites `IF (intvar)` → `IF (intvar /= 0)` for INTEGER scalars (flang-21 accepts only LOGICAL). |
+| `preprocess_fortran` (IF-intvar) | opt-in | Rewrites `IF (intvar)` → `IF (intvar /= 0)` for INTEGER scalars (flang accepts only LOGICAL). |
 
 `dace_fortran.fparser_inliner` — alternative single-TU inliner on an **fparser AST**: parses whole project, resolves `USE`/`ONLY:`/`=>` renames, prunes to the entry's reachability, consolidates surviving `USE` clauses, desugars (ASSOCIATE/GOTO/statement-functions, removes interfaces), restores cross-module `USE` so the output is legal single-file Fortran, re-emits one `.f90`. Requires `fparser > 0.2`.
 
@@ -245,10 +245,10 @@ Declare once with `apply_external_functions(EXTERNAL, IGNORE)`: `EXTERNAL` = lis
 ## Prerequisites
 
 - **LLVM/Flang 22 or 23** — auto-detected: `dace_fortran/llvm_toolchain.py` (`SUPPORTED_LLVM_VERSIONS`) probes `flang-new-<major>` / `flang-<major>` and then unversioned `flang-new` / `flang` (which must self-identify via `--version`), taking the first installed major; `LLVM_VERSION` pins one, `LLVM_DIR` overrides discovery outright. Validated on LLVM 22.1.8 and 23.1.6. Debian/Ubuntu: `llvm-N-dev libmlir-N-dev mlir-N-tools libflang-N-dev flang-N clang-N` from apt.llvm.org (N = 22 or 23). `libflang-N-dev` provides both the FIR/HLFIR static libs the bridge links and the flang headers it includes. The C++ side keeps both majors' spellings behind `LLVM_VERSION_MAJOR` in `dace_fortran/llvm_compat.h`.
-- **Python** 3.10–3.14 (CI runs 3.12).
-- **DaCe** — DaCe extended, installed with the `[extended]` extra (below); a checkout tests against a commit of the FaCe branch (`[tool.uv.sources]` in `pyproject.toml`), which carries the DaCe-core pieces the frontend needs. Plus `fparser > 0.2`, `networkx`, `numpy`.
+- **Python** 3.12–3.14 (CI runs 3.12).
+- **DaCe** — DaCe extended, installed with the `[dace-extended]` extra (below); a checkout tests against its `extended` branch (`[tool.uv.sources]` in `pyproject.toml`), which carries the DaCe-core pieces the frontend needs. Plus `fparser > 0.2`, `networkx`, `numpy`.
 - **nanobind** — bridge is a nanobind extension (in the `testing` dependency group).
-- **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's `flang-new-21` ships without `libflang_rt` → flang is emit-HLFIR-only).
+- **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's flang packages ship without `libflang_rt` → flang is emit-HLFIR-only).
 
 Bridge locates LLVM/MLIR by deriving the install prefix from the flang it detected, using `find_package(LLVM)` only (avoids the often-broken Debian `find_package(MLIR)` cmake config; finds MLIR headers/libs via LLVM's prefix).
 
@@ -257,7 +257,7 @@ Bridge locates LLVM/MLIR by deriving the install prefix from the flang it detect
 From PyPI, the 2.x line builds SDFGs for DaCe extended (Python >= 3.12):
 
 ```bash
-pip install --pre "dace-fortran[extended]"
+pip install --pre "dace-fortran[dace-extended]"
 ```
 
 Upstream DaCe lacks the extended-only API the 2.x frontend calls (`specialize_symbols`), so there is no `[dace]` extra

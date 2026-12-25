@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from dace_fortran.builder.emit_cfg import truncate_integer_divisions
 from tests._util import build_sdfg
@@ -24,10 +25,24 @@ end subroutine main
 """
 
 
+KINDS = {"n": True, "nh": True, "x": False}
+
+
 def test_only_integer_divisions_truncate():
-    assert truncate_integer_divisions("(n + 3) / 4", {"n"}) == "int_floor(n + 3 - FtnMod(n + 3, 4), 4)"
-    assert truncate_integer_divisions("(n + 1.0) / 2", {"n"}) == "(n + 1.0) / 2"
-    assert truncate_integer_divisions("x / 2", {"n"}) == "x / 2"
+    assert truncate_integer_divisions("(n + 3) / 4", KINDS.get) == "int_floor(n + 3 - FtnMod(n + 3, 4), 4)"
+    assert truncate_integer_divisions("(n + 1.0) / 2", KINDS.get) == "(n + 1.0) / 2"
+    assert truncate_integer_divisions("x / 2", KINDS.get) == "x / 2"
+
+
+# Reproducer: a subscript operand (``nb = (nh(1) + 3) / 4``) kept the true division
+def test_an_integer_array_element_truncates():
+    assert truncate_integer_divisions("(nh[0] + 3) / 4", KINDS.get) == "int_floor(nh[0] + 3 - FtnMod(nh[0] + 3, 4), 4)"
+
+
+@pytest.mark.parametrize("expr", ["other / 2", "f(n) / 2", "(n + ) / 2"])
+def test_a_division_of_unknown_kind_is_an_error(expr: str):
+    with pytest.raises(NotImplementedError, match="division"):
+        truncate_integer_divisions(expr, KINDS.get)
 
 
 def test_a_block_count_truncates(tmp_path: Path):
@@ -42,5 +57,6 @@ def test_a_block_count_truncates(tmp_path: Path):
 
 if __name__ == "__main__":
     test_only_integer_divisions_truncate()
+    test_an_integer_array_element_truncates()
     with tempfile.TemporaryDirectory() as out_dir:
         test_a_block_count_truncates(Path(out_dir))

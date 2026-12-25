@@ -50,7 +50,7 @@ def _binding_text(tmp_path: Path) -> str:
     patch = DerivedType(
         name="t_patch",
         module="mo_comm",
-        handles=(Member(name="comm_pat_c", fortran_type="??", rank=0, struct_name="t_comm", alloc="pointer"),),
+        handles=(Member(name="comm_pat_c", fortran_type=None, rank=0, struct_name="t_comm", alloc="pointer"),),
     )
     iface = OriginalInterface(
         entry="kern",

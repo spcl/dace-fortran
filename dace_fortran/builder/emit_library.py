@@ -21,7 +21,7 @@ from dace import InterstateEdge, Memlet, dtypes
 
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.records import NodeLike, SyntheticNode
-from dace_fortran.dace_types import input_connector, output_connector
+from dace_fortran.dace_types import MapRanges, connectors, input_connector, output_connector
 from dace_fortran.external import C_TYPES, Arg, ArgKind, CAbi, Intent
 
 if TYPE_CHECKING:
@@ -556,7 +556,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
                 f"{src}_as_{kind_tag}", extents, common_dtype, transient=True, find_new_name=True
             )
             iters = [f"__i{k}" for k in range(len(extents))]
-            ranges = {ivar: f"0:{extent}" for ivar, extent in zip(iters, extents, strict=True)}
+            ranges: MapRanges = {ivar: f"0:{extent}" for ivar, extent in zip(iters, extents, strict=True)}
             source_indices = ", ".join(
                 f"({source_memlet.subset[k][0]}) + ({ivar}) * ({source_memlet.subset[k][2]})"
                 for k, ivar in enumerate(iters)
@@ -768,7 +768,7 @@ def thread_mpi_token(sdfg: SDFG, state: SDFGState) -> None:
     else:
         # The first link has no writer before it: seed it so no read of the token is uninitialised.
         sdfg.add_array(MPI_TOKEN, [1], dace.int32, transient=True)
-        seed = state.add_tasklet("_mpi_order_init", {}, {"_o": None}, "_o = 0")
+        seed = state.add_tasklet("_mpi_order_init", {}, connectors(["_o"]), "_o = 0")
         src = state.add_access(MPI_TOKEN)
         state.add_edge(seed, "_o", src, None, Memlet(f"{MPI_TOKEN}[0]"))
     for node in comm_nodes:
@@ -1379,7 +1379,7 @@ def emit_mpi_op(
             source = rank_operand(data)
             desc = ctx.sdfg.arrays[source]
             try:
-                total = int(desc.total_size)
+                total = int(cast(Any, desc.total_size))
             except (TypeError, ValueError) as exc:
                 raise NotImplementedError(f"MPI {n.callee}: non-scalar runtime operand {data!r}") from exc
             if total != 1:
@@ -1444,7 +1444,7 @@ def emit_mpi_op(
         if isinstance(desc, dace.data.Scalar):
             return
         try:
-            total = int(desc.total_size)
+            total = int(cast(Any, desc.total_size))
         except (TypeError, ValueError):
             total = -1
         if total == 1:
@@ -2269,7 +2269,7 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         complex ``alpha`` only as a constant)."""
         nonlocal state
         desc = ctx.sdfg.arrays[op.name]
-        name = ctx.sdfg.add_datadesc(f"_op_{op.name}_{builder.nid()}", desc.clone(), find_new_name=True)
+        name = ctx.sdfg.add_datadesc(f"_op_{op.name}_{builder.nid()}", copy.deepcopy(desc), find_new_name=True)
         ctx.sdfg.arrays[name].transient = True
         index = ", ".join(f"__c{d}" for d in range(len(desc.shape)))
         inputs = {"_in": Memlet(f"{op.name}[{index}]")}
@@ -2690,11 +2690,13 @@ def emit_fft(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowReg
     in_arr, out_arr = n.call_args[0], n.call_args[1]
     # A section buffer (QE ``invfft('Wave', temppsic_d(:, ii), dfftt)``) transforms only that section: the node reads
     # and writes a View of it, so its expansion sees the section's extent and not the whole array.
-    in_section = fft_section_view(ctx, state, in_arr, sections[0], is_read=True) if sections[0] else None
+    in_section = fft_section_view(builder, ctx, state, in_arr, sections[0], is_read=True) if sections[0] else None
     # An in-place call on one section reads and writes one View, so the transform stays in place on that section.
     in_place = (out_arr, sections[1]) == (n.call_args[0], sections[0])
     reuse = in_section.data if in_section is not None and in_place else None
-    out_section = fft_section_view(ctx, state, out_arr, sections[1], is_read=False, view=reuse) if sections[1] else None
+    out_section = (
+        fft_section_view(builder, ctx, state, out_arr, sections[1], is_read=False, view=reuse) if sections[1] else None
+    )
     if in_section:
         in_arr = in_section.data
     if out_section:
@@ -2742,26 +2744,84 @@ def emit_fft(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowReg
     state.add_edge(in_node, None, node, "_inp", Memlet.from_array(in_arr, in_desc))
     out_node = out_section or state.add_write(out_arr)
     state.add_edge(node, "_out", out_node, None, Memlet.from_array(out_arr, out_desc))
-    if in_section or out_section:
-        return
     # A View input / output (e.g. the ``bounds_remap_view`` ``prhoc_d`` flattening
     # ``rhoc_d(:, col_range)`` for an in-place FFT) needs its source linking
     # memlet on these fresh nodes -- source -> view for the read, view -> source
     # for the write -- or ``get_view_edge`` returns None at validation.  Fresh
     # (un-cached) source nodes on each side keep the in-place dataflow acyclic.
-    if isinstance(in_desc, View):
+    # A section's View is linked where it is made.
+    if in_section is None and isinstance(in_desc, View):
         ensure_view_read_link(builder, state, in_node, in_arr)
-    if isinstance(out_desc, View):
+    if out_section is None and isinstance(out_desc, View):
         ensure_view_writeback_link(builder, state, out_node, out_arr)
 
 
+#: Calls to flang's runtime and LLVM intrinsics without a data effect the SDFG needs: storage it allocates itself,
+#: program termination, and the FP environment.
+RUNTIME_CALLS_WITHOUT_DATA = frozenset(
+    {
+        *(
+            f"_FortranA{kind}{call}"
+            for kind in ("Allocatable", "Pointer")
+            for call in (
+                "SetBounds",
+                "SetDerivedLength",
+                "Allocate",
+                "Deallocate",
+                "DeallocatePolymorphic",
+                "NullifyCharacter",
+                "NullifyDerived",
+                "NullifyIntrinsic",
+            )
+        ),
+        "_FortranAAllocatableDeallocateNoFinal",
+        "_FortranAAllocatableInitCharacterForAllocate",
+        "_FortranAAllocatableInitDerivedForAllocate",
+        "_FortranAAllocatableInitIntrinsicForAllocate",
+        "_FortranAAbort",
+        "_FortranADestroy",
+        "_FortranADestroyWithoutFinalization",
+        "_FortranAExit",
+        "_FortranAFailImageStatement",
+        "_FortranAInitialize",  # component defaults, which FlattenStructs seeds into the flattened members
+        "_FortranAPauseStatement",
+        "_FortranAPauseStatementInt",
+        "_FortranAPauseStatementText",
+        "_FortranAProgramEndStatement",
+        "_FortranAProgramStart",
+        "_FortranAReportFatalUserError",
+        "_FortranAStopStatement",
+        "_FortranAStopStatementText",
+        "_FortranAfeclearexcept",
+        "_FortranAfedisableexcept",
+        "_FortranAfeenableexcept",
+        "_FortranAferaiseexcept",
+        "llvm.lifetime.end.p0",
+        "llvm.lifetime.start.p0",
+        "llvm.set.rounding",
+        "llvm.stackrestore.p0",
+        "llvm.stacksave.p0",
+    }
+)
+
+
 def fft_section_view(
-    ctx: Ctx, state: SDFGState, base: str, subset: str, is_read: bool, view: str | None = None
+    builder: SDFGBuilder,
+    ctx: Ctx,
+    state: SDFGState,
+    base: str,
+    subset: str,
+    is_read: bool,
+    view: str | None = None,
 ) -> AccessNode:
     """An access node of a View of ``base[subset]`` linked to a fresh ``base`` access node (base -> view for a read,
     view -> base for a write); the dims the subset indexes with a scalar drop out of the view's shape. ``view`` names
-    an existing View of the same section to reuse; without it a fresh View is added."""
+    an existing View of the same section to reuse; without it a fresh View is added. A ``base`` that is itself a View
+    (QE ``prhoc_d(:, ii)`` of a remapped pointer) is linked to its own source too."""
     from dace import subsets
+    from dace.data import View
+
+    from dace_fortran.builder.emit_tasklet import ensure_view_read_link, ensure_view_writeback_link
 
     desc = ctx.sdfg.arrays[base]
     # The bridge renders a whole dim whose bounds it cannot resolve as a bare ``:``.
@@ -2776,14 +2836,20 @@ def fft_section_view(
             [section.size()[dim] for dim in kept],
             desc.dtype,
             storage=desc.storage,
-            strides=[desc.strides[dim] * section.ranges[dim][2] for dim in kept],
+            strides=[cast(Any, desc.strides[dim]) * section.ranges[dim][2] for dim in kept],
             find_new_name=True,
         )
     view_node = state.add_access(view)
     if is_read:
-        state.add_edge(state.add_read(base), None, view_node, "views", Memlet(f"{base}[{subset}]"))
+        base_node = state.add_read(base)
+        state.add_edge(base_node, None, view_node, "views", Memlet(f"{base}[{subset}]"))
+        if isinstance(desc, View):
+            ensure_view_read_link(builder, state, base_node, base)
     else:
-        state.add_edge(view_node, "views", state.add_write(base), None, Memlet(f"{base}[{subset}]"))
+        base_node = state.add_write(base)
+        state.add_edge(view_node, "views", base_node, None, Memlet(f"{base}[{subset}]"))
+        if isinstance(desc, View):
+            ensure_view_writeback_link(builder, state, base_node, base)
     return view_node
 
 
@@ -2901,11 +2967,14 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
     if sig is None and callee != callee_raw:
         sig = lookup_external(callee_raw)
     if sig is None:
-        # A value call renders in its expression. Runtime calls manage memory and the FP environment, with no data
-        # effect the SDFG needs; RANDOM_NUMBER is the one that produces data.
-        runtime = callee.startswith(("_Fortran", "llvm.")) and not callee.startswith("_FortranARandom")
-        if runtime or (n.options or {}).get("renders_inline"):
+        # A value call renders in its expression.
+        if callee in RUNTIME_CALLS_WITHOUT_DATA or (n.options or {}).get("renders_inline"):
             return
+        if callee.startswith(("_Fortran", "llvm.")):
+            raise NotImplementedError(
+                f"runtime call {callee} has no lowering. The bridge drops only the calls in RUNTIME_CALLS_WITHOUT_DATA; "
+                "a call that moves data needs a pass in dace_fortran/passes, one that does not belongs in that list."
+            )
         raise NotImplementedError(f"call to {callee}: no body in the source and no registered external")
     if sig.stub:
         return  # stubbed external -> body already stripped; drop the call

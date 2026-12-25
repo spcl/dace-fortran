@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parse-stress anchor for QE's ``h_psi_module::h_psi`` Hamiltonian kernel.
 
 The fixture :file:`ast_v1_h_psi.f90` is the pre-processed flat-Fortran
@@ -14,7 +16,7 @@ Two issues sit between the fixture and a clean flang parse:
   inside ``MODULE fft_interfaces``, leaving the ``invfft`` / ``fwfft``
   call sites (reached on the local-potential path through
   ``vloc_psi_k_acc`` -> ``wave_g2r`` / ``wave_r2g``) with no specific
-  subroutine to resolve against.  ``flang-new-21`` then reports ``No
+  subroutine to resolve against.  ``flang`` then reports ``No
   specific subroutine of generic 'invfft' matches the actual
   arguments``.  ``MODULE fft_interfaces`` is also emitted BEFORE
   ``MODULE fft_types`` / ``MODULE fft_param``, so inlining the upstream
@@ -129,7 +131,7 @@ def _fix_change_data_structure_nyfft(source: str) -> str:
 
     The pruner left a ``CALL fft_type_init(..., nyfft = nyfft, ...)``
     whose ``nyfft`` local lost its declaration; under ``IMPLICIT NONE``
-    both flang-new-21 and gfortran reject it (``No explicit type
+    both flang and gfortran reject it (``No explicit type
     declared for 'nyfft'``).  The sibling ``"wave"`` ``fft_type_init``
     call in the same routine passes ``nyfft = ntask_groups``, which is
     the upstream value here too, so substitute it back.  The call lives
@@ -357,8 +359,8 @@ def test_restore_and_nyfft_unblock_flang_parse(tmp_path):
     declared for 'nyfft'`` at line 4479.  With both applied flang
     processes the file to HLFIR with only the ``DOUBLE PRECISION :: max``
     intrinsic-shadow warning.  This pins the preprocessing's correctness
-    independently of the bridge, which ``test_h_psi_numerical_correctness``
-    drives.
+    independently of the bridge: when the full SDFG path also lands,
+    ``test_h_psi_parses`` flips.
     """
     import subprocess
 
@@ -383,6 +385,21 @@ def test_restore_and_nyfft_unblock_flang_parse(tmp_path):
     )
     assert result.returncode == 0, f"flang rejected the rewritten source:\n{result.stderr[:2000]}"
     assert out.exists() and out.stat().st_size > 0, "flang did not produce a HLFIR output"
+
+
+# The full h_psi build takes ~25 minutes (h_psi inlines ~9.6k lines): a long test, run by the CI heavy lanes.
+@pytest.mark.long
+@pytest.mark.timeout(3600)
+def test_h_psi_parses(tmp_path):
+    """End-to-end SDFG build for ``h_psi``: the QE checkpoint parses,
+    inlines, and lowers to a validated SDFG, with the routines the bridge
+    does not lower kept external (see :func:`_keep_unlowerable_routines_external`)."""
+    _keep_unlowerable_routines_external()
+    src = _preprocess(_SRC.read_text())
+    sdfg = dace_fortran.build_sdfg(src, out_dir=str(tmp_path / "sdfg"), entry=_ENTRY, name="h_psi")
+    sdfg.validate()
+    assert sdfg is not None
+    assert any("h_psi" in name for name in sdfg.arrays) or "h_psi" in str(sdfg.label)
 
 
 _CALLER = _HERE / "h_psi_caller.f90"
@@ -546,7 +563,7 @@ def test_fftx_c2psi_k_tg_indexes_only_by_symbols(tmp_path):
     sdfg.compile()
 
 
-# Builds the h_psi SDFG, then compiles it and its binding.
+# Builds the same SDFG as test_h_psi_parses, then compiles it and its binding.
 # Skipped (owner, 11-26): the build exceeds CI's 2 h timeout; the test returns once DaCe builds h_psi faster.
 @pytest.mark.skip(reason="h_psi build exceeds CI's 2 h limit; returns once DaCe's h_psi build time is cut down")
 @pytest.mark.long

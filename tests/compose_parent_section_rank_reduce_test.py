@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rank-reducing parent sections must compose, not bail: the ICON ``zq_ubc(:,:) = opt_q_ubc(:,:)`` guard.
 
 Regression anchor for the ``composeParentSection`` hard-throw introduced by 1addda94::

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A whole-array SECTION actual (``call sub(arr(:,:,:))``) is the same argument as ``arr``.
 
 Fortran says the two spellings are identical (13.7.1: an actual argument that is a whole array is the same however

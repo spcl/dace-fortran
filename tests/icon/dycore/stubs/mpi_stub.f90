@@ -1,6 +1,6 @@
 ! flang-compatible ``mpi`` module stub for emitting ICON HLFIR.
 !
-! flang-new-21 ships no ``mpi.mod``; the system one (OpenMPI, under
+! flang ships no ``mpi.mod``; the system one (OpenMPI, under
 ! ``/usr/lib/.../fortran/gfortran-mod-*/openmpi/mpi.mod``) is a gfortran
 ! binary module flang cannot parse (``bad character (0x00)``).  ICON's
 ! ``mo_mpi`` / ``mo_packed_message`` / ``mo_real_timer`` /

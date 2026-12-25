@@ -206,14 +206,9 @@ std::string allocAliasName(const std::string& fortran, unsigned site);
 std::vector<fir::AllocMemOp> collectAllocSites(const std::string& declName, mlir::ModuleOp module,
                                                const AllocSitesIndex* idx = nullptr);
 
-/// True iff the ALLOCATE sites are mutually exclusive (different branches of one scf.if/fir.if) rather than sequential;
-/// such an array stays one transient with a branch-dependent extent symbol instead of versioning into x_allocK.
-bool allocSitesInExclusiveBranches(const std::vector<fir::AllocMemOp>& sites);
-
 /// Partitions an allocatable's ALLOCATE sites into buffer equivalence classes (one DaCe transient each): sites
 /// co-reaching an scf.if/fir.if join as alternatives share a class, sequential re-allocations land in separate classes.
-/// Class >1 site = conditional (branch-dependent extent symbol); singleton = concrete shape. See
-/// ALLOC_BUFFER_SSA_DESIGN.md.
+/// Class >1 site = conditional (branch-dependent extent symbol); singleton = concrete shape.
 std::vector<std::vector<fir::AllocMemOp>> groupAllocSites(const std::string& declName, mlir::ModuleOp module,
                                                           const AllocSitesIndex* idx = nullptr);
 

@@ -163,7 +163,6 @@ if __name__ == "__main__":
     test_free_symbol_sized_transient_is_promoted()
     test_the_auto_optimize_helper_delegates()
     test_free_symbol_nobody_fixed_keeps_a_per_call_size()
-    test_a_reassigned_size_symbol_blocks_promotion()
     test_constant_sized_transient_is_promoted()
     test_reassigned_size_symbol_is_not_promoted()
     test_loop_variable_sized_nested_transient_is_not_promoted()

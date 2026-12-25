@@ -1643,7 +1643,7 @@ def _struct_member_symbol_sources(iface: OriginalInterface) -> MemberSymbolSourc
     """Map a struct dummy's member free-symbol to the Fortran expr that reads it.
     A symbolic-only member (loop bound / array extent) gets no FlattenEntry, so this
     rebuilds its name from the static struct_types layout. Bridge naming (``%``->``_``,
-    FlattenStructs.cpp designateChainPath): scalar d%m -> d_m; array d%a extent dim i
+    FlattenStructs.cpp walkDesignateChain): scalar d%m -> d_m; array d%a extent dim i
     -> d_a_d<i> = size(d%a, dim=i+1); lbound -> offset_d_a_d<i>. Nested types recurse
     (d_inner_m <- d%inner%m). Returns (sources, member_paths); the latter backs
     _build_symbol_assigns' _allocated fold for nested struct-member pointers."""
@@ -1947,9 +1947,6 @@ def _build_symbol_assigns(
         if sym in _struct_member_sources:
             out.extend(_guarded_assign(sym, _struct_member_sources[sym], _member_sym_guard(sym)))
             continue
-        # An unset extent must never reach an allocate (QE's qgm(ngms, nij) was allocated at an unset nij)
-        if sym in frozen.size_symbols:
-            raise ValueError(f"the binding of {frozen.entry} has no source for the free symbol {sym!r}")
-        # A symbol that sizes nothing (a status a call the kernel keeps sets, ICON ocean's n_it_sp) gets a fixed value
-        out.append(f"    {sym} = 0  ! no caller value, and it sizes no array")
+        # Any made-up value reaches a bound, a subset or an allocation (QE's qgm(ngms, nij) was allocated at an unset nij)
+        raise ValueError(f"the binding of {frozen.entry} has no source for the free symbol {sym!r}")
     return out

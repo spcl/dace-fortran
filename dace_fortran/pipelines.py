@@ -39,14 +39,15 @@ from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
-from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import refusal_reason
 from dace.transformation.passes.full_map_fusion import FullMapFusion
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
 from dace.transformation.passes.scalar_fission import ScalarFission
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -99,7 +100,10 @@ def convert_length_one_arrays_preserving_abi(sdfg: SDFG) -> None:
                 if (array_name, scalar_name) in staged_in:
                     continue
                 if copyin is None:
-                    copyin = graph.add_state_before(graph.start_state, "stage_copyin", is_start_block=True)
+                    # dace annotates ``add_state_before``'s anchor as an SDFGState; any control-flow block works.
+                    copyin = graph.add_state_before(
+                        cast("SDFGState", graph.start_block), "stage_copyin", is_start_block=True
+                    )
                 copyin.add_nedge(
                     copyin.add_read(array_name), copyin.add_write(scalar_name), Memlet(data=array_name, subset="0")
                 )
@@ -476,7 +480,7 @@ def optimize(
     sdfg.apply_transformations_repeated(LoopToMap, validate=validate)
     # A loop LoopToMap refused only for a branch on a loop-invariant condition (CloudSC: IF (LAERICESED .AND.
     # JM == NCLDQI) around the jl loop) becomes two versions: a map when the condition is false, the loop otherwise.
-    ParallelizeUnderConstraint().apply_pass(sdfg, {})
+    VersionUnderConstraintPremises().apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(StateFusionExtended, validate=validate)
     # LoopToMap nests every loop body; pushing guards into the inner maps and inlining the bodies leaves map nests
     # that MapCollapse below turns into one multi-dimensional map (VT: nproma x nlev kernels).
@@ -530,10 +534,10 @@ def is_fallback(loop: LoopRegion) -> bool:
     return all(not any(isinstance(b, LoopRegion) for b in arm.nodes()) for _, arm in arms if arm is not region)
 
 
-def sequential_loops(sdfg: SDFG) -> int:
+def loops_in_order(sdfg: SDFG) -> list[LoopRegion]:
     """The loops ``sdfg`` runs in order on its parallel path: every loop, but for the fallback versions (and the loops
     inside them) whose parallel version runs whenever its check holds."""
-    count = 0
+    found = []
     # Over every loop: it counts unless it or a loop around it is a fallback
     for region in sdfg.all_control_flow_regions(recursive=True):
         if not isinstance(region, LoopRegion):
@@ -541,8 +545,21 @@ def sequential_loops(sdfg: SDFG) -> int:
         outer: ControlFlowBlock | None = region
         while outer is not None and not (isinstance(outer, LoopRegion) and is_fallback(outer)):
             outer = outer.parent_graph
-        count += outer is None
-    return count
+        if outer is None:
+            found.append(region)
+    return found
+
+
+def sequential_loops(sdfg: SDFG) -> int:
+    """The number of :func:`loops_in_order`."""
+    return len(loops_in_order(sdfg))
+
+
+def describe_loop(loop: LoopRegion) -> str:
+    """``loop`` with its condition and why ``LoopToMap`` refuses it, on one line."""
+    refusal = refusal_reason(loop)
+    why = refusal.message if isinstance(refusal, LoopRefusal) else refusal or "LoopToMap accepts it now"
+    return f"{loop.sdfg.name}/{loop.label} (while {loop.loop_condition.as_string}): {why}"
 
 
 def parallelization_rate(sdfg: SDFG, loops_before: int, sequential: int = 0) -> float:
@@ -561,11 +578,13 @@ def assert_parallelized(sdfg: SDFG, *, loops_before: int, max_maps: int, sequent
 
     The rate and a bound, not exact counts: a better pipeline fuses maps, and that must not read as a regression. A
     loop versioned at run time counts as parallelized: its in-order fallback (:func:`is_fallback`) is not a loop left.
+    The error names every loop left and why it was refused.
     """
     rate = parallelization_rate(sdfg, loops_before, sequential)
-    maps, loops = num_maps(sdfg), sequential_loops(sdfg)
+    maps, loops = num_maps(sdfg), loops_in_order(sdfg)
     if rate < 1.0 or maps > max_maps:
+        left = "".join(f"\n  {describe_loop(loop)}" for loop in loops)
         raise AssertionError(
-            f"{rate:.1%} parallelized ({loops} of {loops_before} loops left, {sequential} expected), "
-            f"{maps} maps with a bound of {max_maps}"
+            f"{rate:.1%} parallelized ({len(loops)} of {loops_before} loops left, {sequential} expected), "
+            f"{maps} maps with a bound of {max_maps}{left}"
         )

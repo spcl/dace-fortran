@@ -1,6 +1,6 @@
 """Frontend-recognition test for MPI_Alltoall: drives ``run_alltoall`` through the bridge
 and asserts the SDFG contains a single ``Alltoall`` lib node. Numerical correctness is
-covered separately in d-face's MPI test suite.
+covered separately in DaCe's MPI test suite.
 """
 
 from pathlib import Path

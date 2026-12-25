@@ -288,7 +288,7 @@ def acc(builder: SDFGBuilder, state: SDFGState, name: str) -> AccessNode:
             cache.setdefault(src, src_node)
             # Canonical DaCe view linking: source AccessNode ->
             # view ViewAccessNode via the ``views`` connector
-            # (see d-face/tests/numpy/reshape_test.py).  The view's
+            # (see DaCe's tests/numpy/reshape_test.py).  The view's
             # own descriptor (shape + strides set in
             # ``descriptors.py``) handles the reinterpretation;
             # the linking memlet just carries the source name with

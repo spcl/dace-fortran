@@ -160,8 +160,19 @@ void clearCallerOwnedAllocatables();
 /// Trace an SSA value to a compile-time integer constant through any number of fir.convert wrappings; nullopt if not
 /// constant-foldable.
 std::optional<int64_t> traceConstInt(mlir::Value v);
-/// True for Flang's clamp of an extent to zero: its compare runs in ``index``, which a Fortran MERGE or MAX never does.
-bool isExtentClamp(mlir::arith::SelectOp sel);
+/// ``x`` of Flang's clamp of an extent to zero, ``select(cmp(x, 0), x, 0)`` with either arm the constant 0; null for
+/// any other select. Its compare runs in ``index``, which a Fortran MERGE or MAX never does.
+mlir::Value clampedExtent(mlir::arith::SelectOp sel);
+/// ``x`` of ``select(x > 0, x, 0)`` (or ``>=``) in any integer type, null for any other select. Only for a value known
+/// to be an extent: a negative one gives an empty array, so the clamp can go. Elsewhere it may be a Fortran MAX.
+mlir::Value nonnegativeExtent(mlir::arith::SelectOp sel);
+
+/// ``v`` through any fir.convert, fir.box_addr and fir.load: from an allocatable's address or status to the reference
+/// its descriptor is loaded from.
+mlir::Value peelToDescriptorRef(mlir::Value v);
+
+/// The mangled ``uniq_name`` of the hlfir.declare / fir.declare that defines ``ref``, empty when none does.
+std::string declareUniqName(mlir::Value ref);
 
 /// The value a ``fir.global`` body hands to its ``fir.has_value`` terminator; null without an initialiser body.
 mlir::Value globalInitValue(fir::GlobalOp gop);

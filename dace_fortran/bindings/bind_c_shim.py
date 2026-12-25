@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dace_fortran.bindings.fortran_interface import (
-    FORTRAN_C_TYPE,
     DerivedType,
     Member,
     OriginalArg,
@@ -98,12 +97,12 @@ def _is_inline_flat_member(m: Member) -> bool:
     scalar, static-shape array of scalar, or dynamic-shape array of
     scalar (``'?'`` entries, from allocatable/pointer members -- extents
     ride as separate ``<name>_<member>_d<i>`` C args).  ``False`` for a
-    nested-struct member (recurse instead) or an unnamed Fortran type
-    (``fortran_type == '??'``, no element type to spell).
+    nested-struct member (recurse instead) or a member without a Fortran type
+    the binding can spell (``fortran_type is None``).
     """
     if m.struct_name:
         return False
-    if m.fortran_type == "??":
+    if m.fortran_type is None:
         return False
     return m.rank >= 0
 
@@ -353,7 +352,7 @@ def _emit_double_buffer_member(
     for sym in sym_names:
         for info in syms[sym]:
             flat, leaf, rank = info["flat"], info["leaf"], info["rank"]
-            ftype = FORTRAN_C_TYPE.get(info["dtype"], "real(c_double)")
+            ftype = fortran_c_type(info["dtype"])
             ext_names = [f"{flat}_d{i}" for i in range(rank)]
             for en in ext_names:
                 header_args.append(en)

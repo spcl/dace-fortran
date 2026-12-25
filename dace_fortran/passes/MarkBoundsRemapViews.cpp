@@ -55,8 +55,8 @@
 //   1. The op is ``fir.rebox``.
 //   2. The input box's element type has rank R_in (counted by
 //      walking ``!fir.array<?x?x...x T>``).
-//   3. The output box's element type has rank R_out, and R_out !=
-//      R_in (the rank change).
+//   3. The output box's element type has rank R_out, and R_out and
+//      R_in are not both 1 (a rank-1 section alias).
 //   4. The output box type wraps ``!fir.ptr<...>``  --  it is a
 //      pointer-typed box.
 //   5. The shape operand is a ``fir.shape_shift`` op (explicit
@@ -288,9 +288,11 @@ struct MarkBoundsRemapViewsPass
       int const outRank = boxedArrayRank(rebox.getType());
       if (outRank <= 0) return;
 
-      // (2) Input rank must differ from output rank.
+      // (2) A rank-1 pointer onto a rank-1 target is a plain section alias.  Any other pair is a remap: with equal
+      //     ranks ``p(1:n * m, 1:1) => a(n, m)`` still reads the target's storage in the pointer's own shape, and
+      //     its target is contiguous by the standard.  (3) tells it from ``p => a``, whose rebox has no shape.
       int const inRank = boxedArrayRank(rebox.getBox().getType());
-      if (inRank <= 0 || inRank == outRank) return;
+      if (inRank <= 0 || (inRank == 1 && outRank == 1)) return;
 
       // (3) Shape operand must be a ``fir.shape_shift`` (explicit LB)
       //     not a plain ``fir.shape`` (no LB).  A non-1 LB is fine:
@@ -320,12 +322,6 @@ struct MarkBoundsRemapViewsPass
       // because ``setAttr`` overwrites with the same unit.
       ptrDecl->setAttr(kBoundsRemapViewAttr, mlir::UnitAttr::get(&getContext()));
       ++tagged;
-
-      if (std::getenv("HLFIR_BOUNDS_REMAP_TRACE")) {
-        llvm::errs() << "MarkBoundsRemapViews: tagged " << ptrDecl.getUniqName() << " (rebox rank " << inRank << " -> "
-                     << outRank << ")\n";
-        llvm::errs().flush();
-      }
     });
 
     LLVM_DEBUG(llvm::dbgs() << "MarkBoundsRemapViews: tagged " << tagged << " bounds-remap-view pointer declare(s)\n");

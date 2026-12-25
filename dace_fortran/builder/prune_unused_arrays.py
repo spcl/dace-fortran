@@ -25,6 +25,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as _nodes
 from dace.sdfg.sdfg import SDFG
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 
 def _code_text(code: CodeBlock | str | None) -> str:
@@ -86,12 +87,17 @@ def _collect_live_names(sdfg: SDFG) -> set[str]:
 
 def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
     """Drop every non-persistent, non-globally-scoped descriptor with no live
-    reference and no bindings-layer reference.  Returns the set of pruned names."""
+    reference and no bindings-layer reference.  Returns the set of pruned names.
+
+    On the top-level SDFG the symbols only the pruned shapes named go too: DaCe counts a declared symbol as free, so
+    the extent of an absent optional (ICON's ``add`` in ``exchange_data_r3d``) would stay an argument without a
+    source."""
     live = _collect_live_names(sdfg)
     live |= set(sdfg.symbols.keys())  # symbol-promoted scalars
     live |= {str(s) for s in sdfg.free_symbols}  # free symbol references
     live |= binding_names  # FlattenPlan, caller ABI + module-import keepers
     dropped: set[str] = set()
+    extents: set[str] = set()
     for name in list(sdfg.arrays.keys()):
         if name in live:
             continue
@@ -100,8 +106,14 @@ def _prune_one(sdfg: SDFG, binding_names: AbstractSet[str]) -> set[str]:
         # visibility -- the runtime allocator manages them; dropping breaks codegen.
         if desc.lifetime in (dace.AllocationLifetime.Persistent, dace.AllocationLifetime.Global):
             continue
+        extents |= {str(s) for s in desc.free_symbols}
         del sdfg.arrays[name]
         dropped.add(name)
+    if extents and sdfg.parent_nsdfg_node is None:
+        unused = RemoveUnusedSymbols()
+        unused.symbols = extents
+        unused.recursive = False
+        unused.apply_pass(sdfg, {})
     return dropped
 
 

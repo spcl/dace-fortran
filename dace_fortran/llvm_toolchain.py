@@ -104,14 +104,24 @@ def llvm_prefix(flang_binary: str) -> Path:
 
 
 def intrinsic_modules_path(flang_binary: str) -> Path:
-    """``-fintrinsic-modules-path`` for a flang binary: ``<prefix>/include/flang``.
+    """The directory of the intrinsic modules (``iso_c_binding.mod``) of a flang binary, for
+    ``-fintrinsic-modules-path``: ``flang -fc1`` does not find them by itself.
 
-    Debian's ``/usr/lib/llvm-<major>`` and spack/upstream prefixes share this layout,
-    so deriving it beats hardcoding either one.  LLVM 23 moved the modules to the
-    resource directory, ``<prefix>/lib/clang/<major>/finclude/flang/<triple>``.
+    LLVM 22 and Debian's ``/usr/lib/llvm-<major>`` keep them in ``<prefix>/include/flang``, some custom builds in
+    ``<prefix>/share/flang/include``, LLVM 23 in ``<prefix>/lib/clang/<major>/finclude/flang/<triple>``.
+
+    :raises FileNotFoundError: none of them holds the modules.
     """
     prefix = llvm_prefix(flang_binary)
-    legacy = prefix / "include" / "flang"
-    if (legacy / "iso_c_binding.mod").exists():
-        return legacy
-    return next((m.parent for m in sorted(prefix.glob("lib/clang/*/finclude/flang/*/iso_c_binding.mod"))), legacy)
+    probed = [
+        prefix / "include" / "flang",
+        prefix / "share" / "flang" / "include",
+        *sorted(prefix.glob("lib/clang/*/finclude/flang/*")),
+    ]
+    for directory in probed:
+        if (directory / "iso_c_binding.mod").exists():
+            return directory
+    raise FileNotFoundError(
+        f"no iso_c_binding.mod for {flang_binary}, looked in {', '.join(map(str, probed))}. "
+        "Install the flang development package that matches it."
+    )

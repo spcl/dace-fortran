@@ -46,7 +46,7 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 
-from dace import SDFG, InterstateEdge, SDFGState, config, symbolic
+from dace import SDFG, InterstateEdge, SDFGState, config
 from dace.frontend.python import astutils
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.sdfg.utils import specialize_symbols
@@ -159,8 +159,7 @@ DEFAULT_PIPELINE = (
     # block callee into the caller's surrounding ``scf`` region
     # crashes flang's ``mlir::inlineCall``.  Stripping the call sites
     # leaves the orphan callee for ``symbol-dce`` to remove.  See
-    # ``passes/StripErrorHelpers.cpp`` for the default helper-name
-    # list and the ``HLFIR_ERROR_HELPERS`` extension knob.
+    # ``passes/StripErrorHelpers.cpp`` for the helper names.
     "hlfir-strip-error-helpers,"
     # Delete every ``fir.call @_FortranAio*`` whose cookie chain
     # does NOT touch a ``SetFile`` call -- stdout / stderr WRITEs,
@@ -1083,10 +1082,9 @@ class SDFGBuilder:
         # its own value: a descriptor-dim stage ``buffer_cml_d0 = klon`` becomes
         # ``klon = klon`` once ``buffer_cml_d0`` collapses to the grid dim it
         # aliases. Such identity assignments define no symbol (``new_symbols``
-        # skips them) and move no value, yet they ride inertly to
-        # AssumeSymbolConstraints, whose ``replace_dict`` turns the str key into
-        # a Symbol -- validation then rejects the Symbol-keyed assignment. Drop
-        # them at the source.
+        # skips them) and move no value, yet a later ``replace_dict`` turns the
+        # str key into a Symbol -- validation then rejects the Symbol-keyed
+        # assignment. Drop them at the source.
         for e in sdfg.all_interstate_edges():
             for k in [k for k, v in e.data.assignments.items() if str(k) == str(v)]:
                 del e.data.assignments[k]
@@ -1118,7 +1116,7 @@ class SDFGBuilder:
         from dace_fortran.builder.statement_order import enforce_statement_order
 
         enforce_statement_order(sdfg)
-        # Post-gen cleanups (Stage 4b in dace_fortran/README.md).
+        # Post-gen cleanups (``builder/post_gen.py``).
         # Run BEFORE the FrozenSignature snapshot so the snapshot
         # captures the post-cleanup signature (matters for the
         # downstream codegen drift check).
@@ -1497,8 +1495,12 @@ class SDFGBuilder:
             if fortran_local(name) or (name in assigned and name not in self.symbols)
         ]
         if local:
+            # dace annotates ``add_state_before``'s anchor as an SDFGState; any control-flow block works.
             sdfg.add_state_before(
-                sdfg.start_block, "define_local_symbols", is_start_block=True, assignments=dict.fromkeys(local, "0")
+                cast("SDFGState", sdfg.start_block),
+                "define_local_symbols",
+                is_start_block=True,
+                assignments=dict.fromkeys(local, "0"),
             )
 
     def _attach_frozen_signature(self, sdfg: SDFG) -> None:
@@ -1681,21 +1683,11 @@ class SDFGBuilder:
         name_map = self.dace_name_map
         for name, origin in origin_by_name.items():
             module_symbol_origins.setdefault(name_map.get(name) or name, origin)
-        # Over every array of the SDFG and its nested SDFGs: the free symbols its shape reads
-        shaped_by = {
-            str(s)
-            for sd in sdfg.all_sdfgs_recursive()
-            for desc in sd.arrays.values()
-            for extent in desc.shape
-            if symbolic.issymbolic(extent)
-            for s in extent.free_symbols
-        }
         fs = FrozenSignature(
             entry=sdfg.name,
             mangled=next((v.mangled_name for v in self.arrays.values() if v.mangled_name), sdfg.name),
             args=tuple(args_list),
             free_symbols=free_syms,
-            size_symbols=tuple(s for s in free_syms if s in shaped_by),
             module_symbol_origins=module_symbol_origins,
             module_symbol_members=module_symbol_members,
         )

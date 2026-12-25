@@ -1,6 +1,6 @@
 """BLAS routine-call frontend recognition: each test drives one ``run_<routine>`` entry of
 ``blas_probes.f90`` and asserts the SDFG contains the matching ``dace.libraries.blas`` node.
-Numerical correctness is covered separately (d-face's blas_extensions_openblas_test.py)."""
+Numerical correctness is covered separately (DaCe's blas_extensions_openblas_test.py)."""
 
 from pathlib import Path
 

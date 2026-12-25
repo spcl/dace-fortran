@@ -62,4 +62,13 @@ CONTAINS
     p(1:n * jc) => f(:, 2:1 + jc)
     CALL fwfft_y('Rho', p, n)
   END SUBROUTINE run_fwfft_remapped_columns
+  !
+  ! One column of a pointer that is itself a remap of f (QE ``prhoc_d(:, ii)``).
+  SUBROUTINE run_fwfft_column_of_remapped_pointer(n, m, f)
+    INTEGER, INTENT(IN) :: n, m
+    COMPLEX(dp), TARGET, INTENT(INOUT) :: f(n, m)
+    COMPLEX(dp), POINTER :: p(:, :)
+    p(1:n * m, 1:1) => f
+    CALL fwfft_y('Rho', p(:, 1), n * m)
+  END SUBROUTINE run_fwfft_column_of_remapped_pointer
 END MODULE qe_fft_section_probe

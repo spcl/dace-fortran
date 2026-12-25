@@ -256,7 +256,7 @@ end subroutine main
 def test_fortran_frontend_circular_type_parent_pointer_chase_is_rejected(tmp_path):
     """Circular derived types with a parent-pointer round-trip (``s%b%a%w === s%w``) are
     DELIBERATELY UNSUPPORTED -- collapsing the chase needs a ``CollapseParentPointer``
-    pre-pass ahead of FlattenStructs that we don't carry (see project_circular_type_plan.md).
+    pre-pass ahead of FlattenStructs that we don't carry.
 
     Contract pinned here: the bridge must FAIL CLEANLY (unresolved free symbol rejected
     at validation), not silently emit wrong numerics.  Flip to a numerical-correctness

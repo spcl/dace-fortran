@@ -9,10 +9,10 @@
 //     %c = fir.coordinate_of %s#0, w : (...) -> !fir.ref<!fir.box<!fir.heap<...>>>
 //     fir.store %null_box to %c
 //
-// LLVM 21 and 22 instead copy the type's ``DerivedInit`` global (``fir.copy``), which FlattenStructs'
+// LLVM 22 instead copies the type's ``DerivedInit`` global (``fir.copy``), which FlattenStructs'
 // ``seedLeafDefaults`` erases without seeding box leaves: the SDFG never models a descriptor's null state.  The
 // ``fir.coordinate_of`` users keep FlattenStructs from flattening the struct at all, so erase the stores and their
-// now-dead address and value chains, which leaves the shape 21/22 reach after that erase.  A no-op before LLVM 23.
+// now-dead address and value chains, which leaves the shape 22 reaches after that erase.  A no-op before LLVM 23.
 // ============================================================================
 
 #include "flang/Optimizer/Dialect/FIROps.h"
@@ -70,7 +70,7 @@ struct EraseComponentNullInitPass
   llvm::StringRef getArgument() const final { return "erase-component-null-init"; }
   llvm::StringRef getDescription() const final {
     return "Erase LLVM 23's fir.coordinate_of + null-box fir.store component initialisation of derived-type locals, "
-           "the shape LLVM 21/22 reach once FlattenStructs drops the DerivedInit copy.";
+           "the shape LLVM 22 reaches once FlattenStructs drops the DerivedInit copy.";
   }
 
   void runOnOperation() override {

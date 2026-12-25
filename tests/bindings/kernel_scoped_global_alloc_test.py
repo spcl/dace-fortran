@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A module global the kernel allocates and frees within one call is a kernel-owned transient, never an argument.
 
 QE's ``qgm(ngms, nij)`` is allocated by ``qvan_init`` with an ``nij`` it sums over the species, and freed by
@@ -123,12 +125,28 @@ def test_a_global_allocated_and_freed_in_the_call_matches_gfortran(tmp_path: Pat
     np.testing.assert_allclose(run("run_work_binding"), run("run_work_ref"), rtol=1e-14)
 
 
+# Reproducer: ALLOCATE and DEALLOCATE under different conditions read as a pair, so a global that outlives the call
+# became a transient and the host lost its values
+def test_a_global_freed_under_another_condition_stays_an_argument(tmp_path: Path):
+    source = _SRC.replace("sizes, out)\n    use mo_work", "sizes, last, out)\n    use mo_work").replace(
+        "    integer, intent(in) :: sizes(nt)\n    real(8), intent(out) :: out(n)",
+        "    integer, intent(in) :: sizes(nt), last\n    real(8), intent(out) :: out(n)",
+    )
+    source = source.replace("if (nt > 0) call work_clean", "if (last > 0) call work_clean")
+    assert "last, out)" in source and "sizes(nt), last" in source and "if (last > 0)" in source
+
+    sdfg = build_sdfg(source, tmp_path / "sdfg", name=_NAME, entry=_ENTRY).build()
+
+    assert not sdfg.arrays["work"].transient
+
+
 if __name__ == "__main__":
     import tempfile
 
     for test in (
         test_a_global_allocated_and_freed_in_the_call_is_no_argument,
         test_a_global_allocated_and_freed_in_the_call_matches_gfortran,
+        test_a_global_freed_under_another_condition_stays_an_argument,
     ):
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp))

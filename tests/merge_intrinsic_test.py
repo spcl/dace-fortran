@@ -1,10 +1,10 @@
-"""FaCe-native test for the Fortran MERGE intrinsic.
+"""bridge-native test for the Fortran MERGE intrinsic.
 
 merge(t, f, mask) returns t where mask is true, else f. Flang lowers it to
 arith.select (scalars) or hlfir.elemental wrapping arith.select (arrays); the
 bridge's generic arith.select fallback in buildExpr emits Python `(t if cond else f)`.
 
-FaCe-native lowering pin; the legacy port is tests/intrinsic_merge_test.py -- do not merge."""
+bridge-native lowering pin; the legacy port is tests/intrinsic_merge_test.py -- do not merge."""
 
 from pathlib import Path
 
