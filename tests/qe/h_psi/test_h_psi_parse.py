@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parse-stress anchor for QE's ``h_psi_module::h_psi`` Hamiltonian kernel.
 
 The fixture :file:`ast_v1_h_psi.f90` is the pre-processed flat-Fortran
