@@ -16,7 +16,6 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dominance.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 #include "passes/PassUtils.h"
 #include "passes/Passes.h"
@@ -25,18 +24,11 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// Static presence of an OPTIONAL dummy, resolved after ``hlfir-inline-all``.
-/// Once a call is inlined, an omitted optional flows in as ``fir.absent`` and a
-/// passed one as a concrete box/embox of the actual; only the ENTRY function's
-/// own optionals stay genuinely runtime.
+/// Static presence of an OPTIONAL dummy after ``hlfir-inline-all``: only the entry function's own optionals
+/// stay genuinely runtime.
 enum class OptPresence : std::uint8_t { Absent, Present, Unknown };
 
-/// Trace a ``fir.is_present`` operand back through the declare / convert /
-/// rebox / load / box_addr chain the inliner leaves, classifying it as
-/// statically Absent (``fir.absent``), statically Present (boxed/declared from
-/// a concrete address), or Unknown (a genuine runtime optional -- an entry-arg
-/// with ``fir.optional``, or a value we can't prove).  Sound by construction:
-/// only the two definite cases are ever returned non-Unknown.
+/// Classify a ``fir.is_present`` operand.  Only provable cases return Absent / Present.
 OptPresence traceOptionalPresence(mlir::Value v) {
   for (unsigned i = 0; i < 16 && v; ++i) {
     if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v)) {
@@ -81,26 +73,9 @@ OptPresence traceOptionalPresence(mlir::Value v) {
   return OptPresence::Unknown;
 }
 
-/// Fold every ``fir.if`` whose condition is a statically-resolvable
-/// ``PRESENT(optional)`` down to its live branch, hoisting that branch's body
-/// in front of the ``if`` and erasing the conditional.
-///
-/// ICON's ``_onBlock`` subset idiom rebinds a pointer in both arms of such a
-/// guard (``IF (PRESENT(subset_range)) cells_subset => subset_range ELSE
-/// cells_subset => patch%cells%in_domain``) -- a runtime selection between two
-/// rebind targets, which the View model can't represent.  After
-/// ``hlfir-inline-all`` each inlined copy's ``PRESENT`` is compile-time
-/// constant, so exactly one branch is live; folding it here makes the rebind
-/// straight-line (one store, its target computed BEFORE the reads it must
-/// dominate) so the per-pointer rewrite below handles it normally.
-///
-/// Done explicitly rather than via ``canonicalize`` for two reasons: plain
-/// canonicalize does NOT fold ``fir.is_present`` (the operand sits behind
-/// ``hlfir.declare``, not a bare ``fir.absent``), and a general canonicalize
-/// at this pipeline slot would run before ``hlfir-preserve-mutable-globals``
-/// and prematurely fold mutable-global loads.  This touches only
-/// ``is_present``-conditioned ``fir.if`` ops.  Fixpoint loop with a fresh walk
-/// per fold so erasing a dead branch never leaves a stale ``IfOp`` handle.
+/// Fold every ``fir.if (PRESENT(x))`` that is static after inlining.  ICON's ``_onBlock`` idiom rebinds a pointer
+/// in both arms, which the View model cannot express.  Not done with ``canonicalize``: it does not fold
+/// ``fir.is_present`` behind ``hlfir.declare`` and here would fold mutable-global loads too early.
 void foldPresenceGuardedIfs(mlir::func::FuncOp func) {
   while (true) {
     fir::IfOp target;
@@ -131,99 +106,39 @@ void foldPresenceGuardedIfs(mlir::func::FuncOp func) {
   }
 }
 
-/// One step of an ``hlfir.designate`` chain captured during a
-/// rebind-value trace.  Records the indices and per-dim triplet
-/// flags exactly as flang lowered them, so ``mergeIndices`` can
-/// recombine them with the access (the Fortran source author's
-/// ``p(i, j)``) without re-walking the IR.
-struct ChainStep {
-  /// The original designate op  --  kept for source-loc / verifier
-  /// hints; not strictly required for the merge.
-  hlfir::DesignateOp dg;
-  /// Indices in HLFIR designate operand order: each triplet dim
-  /// contributes 3 entries (lo, hi, step); each scalar dim
-  /// contributes 1.  ``triplets[d]`` says which case ``d`` is.
-  llvm::SmallVector<mlir::Value, 6> indices;
-  llvm::SmallVector<bool, 4> triplets;
-};
-
-/// Output of ``traceRebindChain``: the parent declare and the chain
-/// of designate steps that produced the rebind value.  ``parent``
-/// is null when the trace doesn't terminate at an ``hlfir.declare``
-/// (rare; the rewriter bails for those cases).
-///
-/// Chain order is walks-back: ``chain[0]`` is the OUTERMOST
-/// designate (closest to the rebind value), ``chain.back()`` is
-/// the INNERMOST (closest to the parent).  Since hlfir.designate
-/// composes inside-out (``designate(designate(parent, A), B)``
-/// applies B to the result of A), the OUTERMOST step is the one
-/// the access (the Fortran source author's ``p(i, j)``) binds
-/// against  --  its triplet positions consume access indices first.
-/// ``mergeIndices`` walks the chain in outer-first order to apply
-/// access indices at the right level.
+/// The declare a rebind value comes from and the designates walked on the way, ``chain[0]`` being the one closest
+/// to the rebind value.  ``parent`` is null when the trace does not end at an ``hlfir.declare``.
 struct RebindChain {
   hlfir::DeclareOp parent;
-  llvm::SmallVector<ChainStep, 2> chain;
+  llvm::SmallVector<hlfir::DesignateOp, 2> chain;
 };
 
-/// If ``t`` is a (ref / ptr / heap / box) wrapper around a DERIVED-TYPE
-/// (``fir.type``) value -- and NOT an array of one -- return that record
-/// type; otherwise null.  Used to distinguish a pointer rebound to a whole
-/// derived-type member (``p => x%a%in_domain``, whose reads are component
-/// selects ``p%c``) from a pointer rebound to an array section (whose reads
-/// are index access and compose through ``mergeIndices``).  The component
-/// case can't collapse to a flat index list -- it re-roots the user's
-/// designate on the target ref directly.
-fir::RecordType recordRefOf(mlir::Type t) {
-  mlir::Type inner = t;
-  for (;;) {
-    if (auto r = mlir::dyn_cast<fir::ReferenceType>(inner)) {
-      inner = r.getEleTy();
-      continue;
-    }
-    if (auto p = mlir::dyn_cast<fir::PointerType>(inner)) {
-      inner = p.getEleTy();
-      continue;
-    }
-    if (auto h = mlir::dyn_cast<fir::HeapType>(inner)) {
-      inner = h.getEleTy();
-      continue;
-    }
-    if (auto b = mlir::dyn_cast<fir::BaseBoxType>(inner)) {
-      inner = b.getEleTy();
-      continue;
-    }
-    break;
-  }
-  return mlir::dyn_cast<fir::RecordType>(inner);
-}
+/// The record behind any ref / ptr / heap / box wrappers, null for anything else (arrays of records included).
+/// Record targets are read through component selects, which ``mergeIndices`` cannot compose.
+fir::RecordType recordRefOf(mlir::Type t) { return mlir::dyn_cast<fir::RecordType>(unwrapFIRWrappers(t)); }
 
-/// True when ``slotRefTy`` is a component member SLOT holding a RECORD
-/// POINTER/ALLOCATABLE: ``!fir.ref<!fir.box<!fir.ptr|heap<record>>>``.  This is
-/// the ``this%member => target`` derived-type rebind shape whose reads are
-/// component selects.  Array-data pointer members (``box<ptr<array<T>>>``) do
-/// NOT match -- those are owned by the array / view path, never re-rooted here.
-bool isRecordPointerMemberSlot(mlir::Type slotRefTy) {
+/// ``T`` for a component slot ``ref<box<ptr|heap<T>>>``, null otherwise.
+mlir::Type memberSlotPointee(mlir::Type slotRefTy) {
   auto ref = mlir::dyn_cast<fir::ReferenceType>(slotRefTy);
-  if (!ref) return false;
+  if (!ref) return {};
   auto box = mlir::dyn_cast<fir::BaseBoxType>(ref.getEleTy());
-  if (!box) return false;
-  mlir::Type inner = box.getEleTy();
-  if (auto p = mlir::dyn_cast<fir::PointerType>(inner)) return mlir::isa<fir::RecordType>(p.getEleTy());
-  if (auto h = mlir::dyn_cast<fir::HeapType>(inner)) return mlir::isa<fir::RecordType>(h.getEleTy());
-  return false;
+  if (!box) return {};
+  mlir::Type const inner = box.getEleTy();
+  if (auto p = mlir::dyn_cast<fir::PointerType>(inner)) return p.getEleTy();
+  if (auto h = mlir::dyn_cast<fir::HeapType>(inner)) return h.getEleTy();
+  return {};
 }
 
-/// True when ``v`` roots at OWNED storage visible in this function -- a
-/// ``fir.alloca`` / ``fir.allocmem`` or a module global (``fir.address_of``) --
-/// rather than a genuine runtime dummy (a function block-argument).  Walks the
-/// ``hlfir.declare`` / ``fir.convert`` / ``fir.embox`` / ``fir.box_addr`` /
-/// ``fir.rebox`` chain.  After ``hlfir-inline-all`` an inlined callee's dummy
-/// declare threads its ``memref`` to the caller's storage, so a ``this`` bound
-/// to a LOCAL struct resolves to that local; a real entry-function dummy bottoms
-/// out at a block-argument and is rejected.  Mirrors the intent of
-/// ``FlattenStructs``'s ``isIndirectStructLocal`` (owned, not a rebindable
-/// descriptor) but discriminates on the STORAGE ROOT rather than the outer type.
+bool isRecordPointerMemberSlot(mlir::Type slotRefTy) {
+  return mlir::isa_and_nonnull<fir::RecordType>(memberSlotPointee(slotRefTy));
+}
+
+bool isArrayPointerMemberSlot(mlir::Type slotRefTy) {
+  return mlir::isa_and_nonnull<fir::SequenceType>(memberSlotPointee(slotRefTy));
+}
+
+/// True when ``v`` roots at storage owned here (alloca, allocmem, module global), not a runtime dummy.  After
+/// ``hlfir-inline-all`` an inlined dummy resolves to the caller's storage.
 bool rootsAtOwnedStorage(mlir::Value v) {
   for (int i = 0; i < 128 && v; ++i) {
     if (mlir::isa<mlir::BlockArgument>(v)) return false;
@@ -255,15 +170,7 @@ bool rootsAtOwnedStorage(mlir::Value v) {
   return false;
 }
 
-/// Trace a rebind value back through ``fir.embox``/``fir.rebox``/
-/// ``fir.convert``/``hlfir.designate`` ops to the originating
-/// ``hlfir.declare``.  Each designate encountered is captured into
-/// the chain so ``mergeIndices`` can compose them with the
-/// access indices (see the term explanation on
-/// ``mergeIndices``).  Returns ``parent == nullptr`` when the
-/// chain hits something the rewriter doesn't model (e.g. an
-/// ``hlfir.declare`` with no parent storage, or an unsupported
-/// op shape).
+/// Trace a rebind value back to its ``hlfir.declare``, recording each designate on the way.
 RebindChain traceRebindChain(mlir::Value v) {
   RebindChain out;
   for (int i = 0; i < 128 && v; ++i) {
@@ -281,31 +188,17 @@ RebindChain traceRebindChain(mlir::Value v) {
       v = cv.getValue();
       continue;
     }
+    // ALLOCATABLE / POINTER parents are reached through a loaded box and its raw address.
     if (auto ld = mlir::dyn_cast<fir::LoadOp>(def)) {
-      // ALLOCATABLE / POINTER parent: its section designate reads a LOADED
-      // box (``%b = fir.load %decl#0``).  Walk through the load to reach the
-      // declare -- without this the chain stops at the load and the rebind
-      // is reported as unsupported (parent == nullptr).  Same gap class as
-      // the bounds-remap-view source trace in extract_vars.cpp.
       v = ld.getMemref();
       continue;
     }
     if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(def)) {
-      // POINTER-to-derived parent reached through ``fir.box_addr`` of a
-      // loaded descriptor: ``designate(box_addr(load %ptr_decl)){comp}``.
-      // The box_addr unwraps the box to its raw data pointer; walk through
-      // it (like ``fir.load``) so a rebind whose target is a member of a
-      // POINTER dummy (``p => patch%verts%in_domain``) reaches the parent
-      // declare instead of bailing (parent == nullptr) at this op.
       v = ba.getVal();
       continue;
     }
     if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def)) {
-      ChainStep step;
-      step.dg = dg;
-      step.indices.assign(dg.getIndices().begin(), dg.getIndices().end());
-      for (bool const t : dg.getIsTriplet()) step.triplets.push_back(t);
-      out.chain.push_back(std::move(step));
+      out.chain.push_back(dg);
       v = dg.getMemref();
       continue;
     }
@@ -313,56 +206,16 @@ RebindChain traceRebindChain(mlir::Value v) {
       out.parent = dc;
       return out;
     }
-    // Unsupported op in the chain  --  return with parent=null so
-    // the caller bails.
-    return out;
+    return out;  // unsupported op: parent stays null
   }
   return out;
 }
 
-/// Compose ``access_indices`` with the chain's per-step indices
-/// into a flat index list over the parent's storage, suitable for
-/// ``hlfir.designate %parent (...result...)``.
-///
-/// ``access_indices``  --  the indices supplied by the Fortran source
-/// author's access through the pointer (e.g. ``p(i, j)`` ->
-/// ``access_indices = [i, j]``).  Spelt "access" rather than "user"
-/// because MLIR already uses ``user`` for the SSA-downstream
-/// consumer of a value (``Op->getUsers()``); the two are unrelated.
-///
-/// Algorithm: walk the chain INNER-first (the chain itself is
-/// stored in walks-back / outer-first order, so we iterate
-/// ``rbegin..rend``).  At each step:
-///   * triplet positions consume one access index (with rebase);
-///   * scalar  positions take the chain's literal value verbatim.
-/// The output of one step becomes the access-index list for the
-/// next-outer step.  After the outermost step's merge, the
-/// resulting list has one entry per parent dim and is ready to
-/// drop into ``hlfir.designate %parent (...)``.
-///
-/// In practice the bridge rarely sees chains of length > 1 because
-/// ``hlfir-flatten-structs`` has already collapsed component
-/// chains; the recursion is for completeness (section-of-section).
-///
-/// Empty chain -> ``access_indices`` pass through unchanged (the
-/// whole-rebind case ``ptr => x``; ``p(i, j)`` |-> ``x(i, j)``).
-///
-/// Returns ``true`` when the merge is well-defined.  ``false`` when
-/// triplet / access-index counts don't reconcile (rare; the
-/// rewriter leaves the access alone in that case).
-///
-/// Index rebase: a triplet ``(lo, hi, step)`` with ``lo == 1``
-/// passes the access index through unchanged.  Otherwise emits
-/// ``access_idx + (lo - 1)`` as plain ``arith.addi`` over
-/// ``index``.  The ``step`` and ``hi`` are not used in element
-/// rebasing (they only shape extents, which DaCe gets from the
-/// parent declare's own shape).
-bool mergeIndices(const RebindChain& c, mlir::ValueRange access_indices, mlir::OpBuilder& b, mlir::Location loc,
-                  llvm::SmallVectorImpl<mlir::Value>& out) {
-  if (c.chain.empty()) {
-    for (auto v : access_indices) out.push_back(v);
-    return true;
-  }
+/// Compose the indices of an access through the pointer with the designate steps (innermost first) into one index
+/// list over the parent.  Each triplet dim consumes one access index, shifted by ``lo - 1``; each scalar dim keeps
+/// its own index.  Returns false when the counts do not reconcile.
+bool mergeIndices(llvm::ArrayRef<hlfir::DesignateOp> steps, mlir::ValueRange access_indices, mlir::OpBuilder& b,
+                  mlir::Location loc, llvm::SmallVectorImpl<mlir::Value>& out) {
   auto idxTy = b.getIndexType();
   auto rebase = [&](mlir::Value access_idx, mlir::Value lo) -> mlir::Value {
     // Constant-fold ``lo == 1`` to keep the IR clean.
@@ -378,27 +231,22 @@ bool mergeIndices(const RebindChain& c, mlir::ValueRange access_indices, mlir::O
     return b.create<mlir::arith::AddIOp>(loc, aIdx, adj.getResult()).getResult();
   };
 
-  // Apply each chain step in INNER-first order.  Walk
-  // ``chain.back()`` (innermost) first; result becomes the input
-  // for the next-outer step (towards chain[0]).  Final result is
-  // the index list against the parent's storage.
   llvm::SmallVector<mlir::Value, 6> cur(access_indices.begin(), access_indices.end());
-  for (auto it = c.chain.rbegin(); it != c.chain.rend(); ++it) {
-    const ChainStep& s = *it;
+  for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
+    hlfir::DesignateOp dg = *it;
+    auto const indices = dg.getIndices();  // a triplet dim holds (lo, hi, step)
     llvm::SmallVector<mlir::Value, 6> next;
-    unsigned cursor = 0;        // walks s.indices
-    unsigned accessCursor = 0;  // walks cur (the access-index list)
-    for (unsigned d = 0; d < s.triplets.size(); ++d) {
-      if (s.triplets[d]) {
-        if (cursor + 2 >= s.indices.size() || accessCursor >= cur.size()) {
-          return false;
-        }
-        next.push_back(rebase(cur[accessCursor], s.indices[cursor]));
-        cursor += 3;  // lo, hi, step
+    unsigned cursor = 0;        // walks indices
+    unsigned accessCursor = 0;  // walks cur
+    for (bool const isTriplet : dg.getIsTriplet()) {
+      if (isTriplet) {
+        if (cursor + 2 >= indices.size() || accessCursor >= cur.size()) return false;
+        next.push_back(rebase(cur[accessCursor], indices[cursor]));
+        cursor += 3;
         ++accessCursor;
       } else {
-        if (cursor >= s.indices.size()) return false;
-        next.push_back(toIndexValue(b, loc, s.indices[cursor]));
+        if (cursor >= indices.size()) return false;
+        next.push_back(toIndexValue(b, loc, indices[cursor]));
         cursor += 1;
       }
     }
@@ -409,51 +257,60 @@ bool mergeIndices(const RebindChain& c, mlir::ValueRange access_indices, mlir::O
   return true;
 }
 
-// --- Shift-identity predicates (shared by the pointer-declare rewrite and the
-// array member-slot path).  flang attaches a ``fir.shift`` to every rebox even
-// for a plain ``ptr => src(..)`` with no bounds remap: the shift carries each
-// lb as either the literal ``1`` (Fortran's default) or the source box's own
-// ``fir.box_dims`` (re-asserting the runtime lb).  Both are observationally an
-// identity; the bounds-remap guards only fire when an lb is neither. ---
-bool shiftOriginIsOne(mlir::Value lb) {
-  if (!lb) return false;
-  auto* def = lb.getDefiningOp();
-  if (!def) return false;
-  if (auto c = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-    if (auto a = mlir::dyn_cast<mlir::IntegerAttr>(c.getValue())) return a.getInt() == 1;
-  return false;
-}
+bool hasTriplet(hlfir::DesignateOp dg) { return llvm::is_contained(dg.getIsTriplet(), true); }
 
-bool shiftOriginIsBoxDimsOf(mlir::Value lb, mlir::Value srcBox) {
-  // Match ``lb = fir.box_dims %srcBox, %i -> (#0, #1, #2)`` at result #0 (the
-  // lower bound); the extent/stride results are not lower bounds.
-  if (!lb || !srcBox) return false;
-  auto opRes = mlir::dyn_cast<mlir::OpResult>(lb);
-  if (!opRes || opRes.getResultNumber() != 0) return false;
-  auto bd = mlir::dyn_cast<fir::BoxDimsOp>(opRes.getOwner());
-  if (!bd) return false;
-  return bd.getVal() == srcBox;
-}
-
-bool shiftIsIdentity(mlir::Operation* shapeDef, mlir::Value srcBox) {
-  auto checkLb = [&](mlir::Value lb) { return shiftOriginIsOne(lb) || shiftOriginIsBoxDimsOf(lb, srcBox); };
-  if (auto s = mlir::dyn_cast_or_null<fir::ShiftOp>(shapeDef)) {
-    auto origins = s.getOrigins();
-    return std::all_of(origins.begin(), origins.end(), checkLb);
+/// The lower-bound operands of a ``fir.shift`` / ``fir.shape_shift``, nullopt for any other shape.
+std::optional<llvm::SmallVector<mlir::Value, 4>> shiftLowerBounds(mlir::Value shape) {
+  mlir::Operation* const def = shape ? shape.getDefiningOp() : nullptr;
+  llvm::SmallVector<mlir::Value, 4> lbs;
+  if (auto s = mlir::dyn_cast_or_null<fir::ShiftOp>(def)) {
+    lbs.append(s.getOrigins().begin(), s.getOrigins().end());
+    return lbs;
   }
-  if (auto s = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shapeDef)) {
+  if (auto s = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(def)) {
     auto pairs = s.getPairs();
-    for (size_t i = 0; i < pairs.size(); i += 2)
-      if (!checkLb(pairs[i])) return false;
-    return true;
+    for (size_t i = 0; i < pairs.size(); i += 2) lbs.push_back(pairs[i]);
+    return lbs;
   }
-  return false;
+  return std::nullopt;
 }
 
-// Recover the source box behind an ``fir.embox`` of ``fir.box_addr %srcBox``
-// (a whole-array rebind onto an allocatable/pointer member emboxes the source's
-// raw address and re-asserts its lbs via ``box_dims %srcBox``).  Null when the
-// embox memref is not that shape.
+/// flang puts a shift on every rebox, so a lower bound of literal 1 or the source box's own ``fir.box_dims`` #0
+/// is no remap.
+bool isIdentityOrigin(mlir::Value lb, mlir::Value srcBox) {
+  if (!lb) return false;
+  if (auto c = lb.getDefiningOp<mlir::arith::ConstantOp>()) {
+    auto a = mlir::dyn_cast<mlir::IntegerAttr>(c.getValue());
+    return a && a.getInt() == 1;
+  }
+  auto opRes = mlir::dyn_cast<mlir::OpResult>(lb);
+  if (!srcBox || !opRes || opRes.getResultNumber() != 0) return false;
+  auto bd = mlir::dyn_cast<fir::BoxDimsOp>(opRes.getOwner());
+  return bd && bd.getVal() == srcBox;
+}
+
+/// True when ``shape`` moves some lower bound of ``srcBox`` (``ptr(0:) => src``).
+bool isBoundsRemap(mlir::Value shape, mlir::Value srcBox) {
+  auto lbs = shiftLowerBounds(shape);
+  return lbs && !llvm::all_of(*lbs, [&](mlir::Value lb) { return isIdentityOrigin(lb, srcBox); });
+}
+
+/// Fill ``out`` with the shift's lower bounds.  False when one is not a compile-time constant.
+bool constantLowerBounds(mlir::Value shape, llvm::SmallVectorImpl<int64_t>& out) {
+  out.clear();
+  auto const lbs = shiftLowerBounds(shape);
+  for (mlir::Value const lb : *lbs) {
+    // Newer flang materialises the lb as ``fir.convert(arith.constant : i64) -> index``.
+    auto c = peelFirConverts(lb).getDefiningOp<mlir::arith::ConstantOp>();
+    auto a = c ? mlir::dyn_cast<mlir::IntegerAttr>(c.getValue()) : mlir::IntegerAttr();
+    if (!a) return false;
+    out.push_back(a.getInt());
+  }
+  return true;
+}
+
+/// The source box of an ``embox(box_addr %srcBox)`` (whole-array rebind onto an allocatable / pointer member),
+/// null for any other shape.
 mlir::Value boxBehindEmboxedAddress(fir::EmboxOp eb) {
   for (mlir::Value mem = eb.getMemref(); mem;) {
     auto* mdef = mem.getDefiningOp();
@@ -468,35 +325,18 @@ mlir::Value boxBehindEmboxedAddress(fir::EmboxOp eb) {
   return {};
 }
 
-/// True when the array member-slot rebind ``value`` carries only IDENTITY
-/// shifts (no bounds remap) and no rebox slice.  A bounds-remap / sliced array
-/// member rebind cannot be re-rooted as a whole-array View without silently
-/// shifting every read, so the array member-slot path DECLINES those (falls
-/// back to the current leaked-arg lowering rather than miscompiling).
+/// False for a bounds-remapped or sliced array rebind: re-rooting it as a whole-array View would silently shift
+/// every read.
 bool arrayMemberRebindShiftIsIdentity(mlir::Value value) {
   for (int i = 0; i < 64 && value; ++i) {
     auto* def = value.getDefiningOp();
     if (!def) return true;
     if (auto rb = mlir::dyn_cast<fir::ReboxOp>(def)) {
-      if (rb.getSlice()) return false;
-      if (mlir::Value const shape = rb.getShape()) {
-        auto* shapeDef = shape.getDefiningOp();
-        if ((mlir::isa_and_nonnull<fir::ShiftOp>(shapeDef) || mlir::isa_and_nonnull<fir::ShapeShiftOp>(shapeDef)) &&
-            !shiftIsIdentity(shapeDef, rb.getBox()))
-          return false;
-      }
+      if (rb.getSlice() || isBoundsRemap(rb.getShape(), rb.getBox())) return false;
       value = rb.getBox();
       continue;
     }
-    if (auto eb = mlir::dyn_cast<fir::EmboxOp>(def)) {
-      if (mlir::Value const shape = eb.getShape()) {
-        auto* shapeDef = shape.getDefiningOp();
-        if ((mlir::isa_and_nonnull<fir::ShiftOp>(shapeDef) || mlir::isa_and_nonnull<fir::ShapeShiftOp>(shapeDef)) &&
-            !shiftIsIdentity(shapeDef, boxBehindEmboxedAddress(eb)))
-          return false;
-      }
-      return true;
-    }
+    if (auto eb = mlir::dyn_cast<fir::EmboxOp>(def)) return !isBoundsRemap(eb.getShape(), boxBehindEmboxedAddress(eb));
     if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def)) {
       value = cv.getValue();
       continue;
@@ -510,22 +350,6 @@ bool arrayMemberRebindShiftIsIdentity(mlir::Value value) {
   return true;
 }
 
-/// True when ``slotRefTy`` is a component member SLOT holding an ARRAY
-/// POINTER/ALLOCATABLE: ``!fir.ref<!fir.box<!fir.ptr|heap<seq<T>>>>``.  The
-/// array counterpart of ``isRecordPointerMemberSlot`` -- the
-/// ``this%arr_member => target`` rebinds re-rooted (as a whole-array View of
-/// the target's storage) by the array member-slot path.
-bool isArrayPointerMemberSlot(mlir::Type slotRefTy) {
-  auto ref = mlir::dyn_cast<fir::ReferenceType>(slotRefTy);
-  if (!ref) return false;
-  auto box = mlir::dyn_cast<fir::BaseBoxType>(ref.getEleTy());
-  if (!box) return false;
-  mlir::Type inner = box.getEleTy();
-  if (auto p = mlir::dyn_cast<fir::PointerType>(inner)) return mlir::isa<fir::SequenceType>(p.getEleTy());
-  if (auto h = mlir::dyn_cast<fir::HeapType>(inner)) return mlir::isa<fir::SequenceType>(h.getEleTy());
-  return false;
-}
-
 /// The initial ``embox(zero_bits)`` nullify store flang emits before a real
 /// pointer rebind.
 bool isNullifyStore(fir::StoreOp st) {
@@ -533,12 +357,57 @@ bool isNullifyStore(fir::StoreOp st) {
   return embox && mlir::isa_and_nonnull<fir::ZeroOp>(embox.getMemref().getDefiningOp());
 }
 
-/// If ``slotRead`` designates an OWNED-LOCAL struct's pointer member that has
-/// exactly ONE non-nullify rebind in scope, return that rebind's stored value
-/// (the member's target) so a ``comp%p => free%p`` chain can be followed
-/// transitively; else null.  The owned-local + single-store guards keep this
-/// from crossing into a genuine runtime data pointer (a dummy member) or an
-/// ambiguous multi-rebind.
+mlir::Value convertTo(mlir::OpBuilder& b, mlir::Location loc, mlir::Value v, mlir::Type want) {
+  if (v.getType() == want) return v;
+  return b.create<fir::ConvertOp>(loc, want, v).getResult();
+}
+
+bool isPointerDecl(hlfir::DeclareOp d) {
+  auto attrs = d.getFortranAttrs();
+  return attrs && bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer);
+}
+
+fir::LoadOp firstUndominatedLoad(const mlir::DominanceInfo& dom, mlir::Operation* store,
+                                 llvm::ArrayRef<fir::LoadOp> loads) {
+  for (auto ld : loads)
+    if (!dom.dominates(store, ld.getOperation())) return ld;
+  return {};
+}
+
+/// Every designate of one (base, component) slot and what uses them.
+struct SlotUses {
+  llvm::SmallVector<hlfir::DesignateOp, 2> designates;
+  llvm::SmallVector<fir::StoreOp, 4> stores;
+  llvm::SmallVector<fir::StoreOp, 4> rebinds;  // the non-nullify ``stores``
+  llvm::SmallVector<fir::LoadOp, 4> loads;
+};
+
+/// nullopt when a slot has a user other than load / store.  flang usually CSEs the designates, but duplicates are
+/// tolerated so that no read is left on an unbound slot.
+std::optional<SlotUses> collectSlotUses(hlfir::DesignateOp slot) {
+  llvm::StringRef const comp = slot.getComponent()->getValue();
+  SlotUses uses;
+  for (auto* u : slot.getMemref().getUsers())
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(u)) {
+      auto c = dg.getComponent();
+      if (c.has_value() && c->getValue() == comp) uses.designates.push_back(dg);
+    }
+  for (auto dg : uses.designates)
+    for (auto* u : dg.getResult().getUsers()) {
+      if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) {
+        uses.loads.push_back(ld);
+      } else if (auto st = mlir::dyn_cast<fir::StoreOp>(u)) {
+        uses.stores.push_back(st);
+        if (!isNullifyStore(st)) uses.rebinds.push_back(st);
+      } else {
+        return std::nullopt;
+      }
+    }
+  return uses;
+}
+
+/// The stored value of the ONLY rebind of an owned-local struct's pointer member, else null, so that a
+/// ``comp%p => free%p`` chain can be followed without crossing into a runtime dummy or an ambiguous slot.
 mlir::Value memberSlotRebindValue(hlfir::DesignateOp slotRead) {
   auto comp = slotRead.getComponent();
   if (!comp) return {};
@@ -562,25 +431,16 @@ mlir::Value memberSlotRebindValue(hlfir::DesignateOp slotRead) {
   return found.getValue();
 }
 
-/// Follow an array member-slot rebind value through OWNED-LOCAL whole-member
-/// pointer rebinds to its ultimate target chain: ``comp%p => free%p`` where
-/// ``free%p => ocean_state%p_aux%p_rhs_sfc_eq`` resolves so both re-root on the
-/// real source.  Stops at a section target, a non-owned base (the true runtime
-/// pointer), or an ambiguous slot -- returning the chain traced so far.
+/// Follow ``comp%p => free%p => target`` through owned-local whole-member rebinds.  Stops at a section, a non-owned
+/// base or an ambiguous slot and returns the chain traced so far.
 RebindChain resolveMemberSlotChain(mlir::Value v) {
   for (int depth = 0; depth < 16 && v; ++depth) {
     RebindChain chain = traceRebindChain(v);
     if (!chain.parent || chain.chain.empty()) return chain;
-    ChainStep const& front = chain.chain.front();
-    bool hasTriplet = false;
-    for (bool const t : front.triplets)
-      if (t) {
-        hasTriplet = true;
-        break;
-      }
-    if (hasTriplet) return chain;  // section slab -- a real target, stop
-    mlir::Value const next = memberSlotRebindValue(front.dg);
-    if (!next) return chain;  // owned-local rebind chain exhausted -- real target
+    hlfir::DesignateOp front = chain.chain.front();
+    if (hasTriplet(front)) return chain;
+    mlir::Value const next = memberSlotRebindValue(front);
+    if (!next) return chain;
     v = next;
   }
   return traceRebindChain(v);
@@ -600,47 +460,26 @@ struct RewritePointerAssignsPass
   }
 
   void runOnOperation() override {
-    // First collapse any ``PRESENT(optional)``-guarded ``fir.if`` to its live
-    // branch (statically known post-inline) so a pointer rebound in both arms
-    // becomes a single straight-line rebind whose target dominates its reads.
+    // First, so that a pointer rebound in both arms of a PRESENT guard becomes one dominating rebind.
     getOperation().walk([](mlir::func::FuncOp f) { foldPresenceGuardedIfs(f); });
 
     // Collect candidates first; rewriting mutates the IR and would
     // invalidate a fused walk.
     llvm::SmallVector<hlfir::DeclareOp, 8> ptrDecls;
     getOperation().walk([&](hlfir::DeclareOp d) {
-      auto attrs = d.getFortranAttrs();
-      if (!attrs) return;
-      if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) ptrDecls.push_back(d);
+      if (isPointerDecl(d)) ptrDecls.push_back(d);
     });
 
-    // A rewrite erases the inlined-callee ALIASES of the pointer it collapses,
-    // and those aliases are pointer declares too -- so they are already in this
-    // snapshot.  Skip the ones a previous iteration freed rather than handing
-    // ``rewrite`` a dangling op.  Comparing addresses is safe where reading them
-    // is not: the snapshot predates every erase, so an op MLIR later allocates
-    // at a recycled address is never itself in ``ptrDecls``.
+    // A rewrite erases inlined-callee aliases that are in this snapshot too.  Comparing their addresses is safe:
+    // the snapshot predates every erase, so no op at a recycled address is in it.
     for (auto ptrDecl : ptrDecls) {
       if (erasedDecls.contains(ptrDecl.getOperation())) continue;
       rewrite(ptrDecl);
     }
 
-    // Second candidate class: struct-member RECORD pointer rebinds
-    // (``this%member => target%...(...)``) whose base is an OWNED LOCAL struct.
-    // The slot is a component-designate STORE target (not a pointer declare), so
-    // neither the pointer-declare rewrite above, nor ``LiftAosPointerRecords``
-    // (needs an array outer), nor the Python object-alias path (bare-identifier
-    // RHS only) catches it.  Re-root each such read on the rebind target so it
-    // is byte-identical to the dummy-rooted spelling the descriptor mint already
-    // resolves (see rewriteMemberSlotRebind).  Collect first; rewriting mutates.
-    // Collected in the same walk and split by target class: RECORD member
-    // slots re-root component reads (rewriteMemberSlotRebind); ARRAY member
-    // slots (``free_sfc_solver%b_loc_wp => ocean_state%p_aux%p_rhs_sfc_eq``)
-    // re-root data reads onto the target's storage as a whole-array View
-    // (rewriteMemberSlotArrayRebinds), following owned-local ``comp%p => free%p``
-    // chains transitively.  Without the array path b_loc_wp leaks as a separate
-    // kernel-arg whose data never connects to the target (wrong result + a
-    // degenerate copy-in OOB when the target is unassociated at DUT entry).
+    // Second class: component-slot rebinds ``this%member => target`` on an owned local struct, which no other path
+    // catches.  Record members re-root component reads.  Array members re-root data reads as a whole-array View,
+    // without which the member leaks as a disconnected kernel argument (wrong result, out-of-bounds copy-in).
     llvm::SmallVector<fir::StoreOp, 8> memberSlotStores;
     llvm::SmallVector<fir::StoreOp, 8> arrayMemberSlotStores;
     getOperation().walk([&](fir::StoreOp st) {
@@ -652,8 +491,7 @@ struct RewritePointerAssignsPass
       if (!isRecord && !isArray) return;
       auto baseDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(slot.getMemref().getDefiningOp());
       if (!baseDecl || !rootsAtOwnedStorage(baseDecl.getResult(0))) return;
-      // Skip the initial nullify store (``embox(zero_bits)``); the rewrite keys
-      // off the real rebind and would then process the slot twice.
+      // The initial nullify would process the slot twice.
       if (isNullifyStore(st)) return;
       if (isRecord)
         memberSlotStores.push_back(st);
@@ -663,120 +501,39 @@ struct RewritePointerAssignsPass
     for (auto st : memberSlotStores) rewriteMemberSlotRebind(st);
     rewriteMemberSlotArrayRebinds(arrayMemberSlotStores);
 
-    // Sweep: any pointer declare with use_empty results after
-    // the rewrites is dead  --  erase to keep extract_vars clean.
-    // Pointer declares that survived with live uses are passed
-    // through to extract_vars, which gates pointer-attr peeling
-    // on use-emptiness so a never-collapsed pointer stays as a
-    // scalar passthrough rather than a phantom rank>0 array.
-    // (Cross-procedure pointer dummy rebinds, complex chained
-    // targets, and other unsupported rebind shapes all flow
-    // through this path; they surface as either a working
-    // scalar passthrough or a clean downstream error rather than
-    // a hard pass-failure here.)
+    // Erase dead pointer declares.  Unsupported rebind shapes keep theirs: extract_vars peels the pointer
+    // attribute only on use-empty ones, so they stay scalar passthroughs.
     getOperation().walk([&](hlfir::DeclareOp d) {
-      auto attrs = d.getFortranAttrs();
-      if (!attrs) return;
-      if (!bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return;
-      if (d.getResult(0).use_empty() && d.getResult(1).use_empty()) d.erase();
+      if (isPointerDecl(d) && d.getResult(0).use_empty() && d.getResult(1).use_empty()) d.erase();
     });
   }
 
  private:
-  /// Pointer declares already erased by a ``rewrite``.  The candidate list is a
-  /// snapshot, so an entry can be freed by an EARLIER iteration; this keeps a
-  /// later one from dereferencing it.
+  /// Pointer declares already erased by a ``rewrite``, so the candidate snapshot never dereferences them.
   llvm::SmallPtrSet<mlir::Operation*, 16> erasedDecls;
 
   void rewrite(hlfir::DeclareOp ptrDecl) {
-    // Skip pointers that ``hlfir-mark-bounds-remap-views`` already
-    // identified as Fortran 2003 bounds-remapping views
-    // (``ptr(1:N*K) => target(:, slice)``).  Those are handled at
-    // SDFG construction by emitting a DaCe ``View`` node aliasing
-    // the parent array; the index-rewriting model below cannot
-    // express a rank reshape and would either fail (rank-mismatch
-    // in ``mergeIndices``) or, worse, silently produce wrong
-    // accesses.  Leaving the rebind IR intact lets the bridge's
-    // descriptors.py path consume it directly.
+    // Rank-changing remap views are built by descriptors.py from the intact rebind; index rewriting cannot express
+    // the reshape.
     if (ptrDecl->hasAttr("hlfir_bridge.bounds_remap_view")) return;
 
-    // Find the rebind store(s): ``fir.store %targetBox to
-    // %ptrDecl#0``.  Three forms:
-    //   * Initial nullify (``embox(zero_bits)``): skipped.
-    //   * Plain target  (``embox(declare)``):           collapse.
-    //   * Slice target  (``rebox(designate(declare))``): forward.
-    //
-    // Loud-failure cases (we abort the pass with an emitError so
-    // the bridge surfaces a clean unsupported message rather
-    // than silently producing wrong code):
-    //
-    //   * Multiple non-nullify rebinds in scope (``ptr => A; ...;
-    //     ptr => B``)  --  would silently bind every read to the
-    //     FIRST rebind's target.  Same for conditional rebinds
-    //     across branches.
-    //   * Element-form designate target (``ptr => arr(i)``,
-    //     scalar pointer rebound to one element)  --  different IR
-    //     shape than the supported slice rebind.
-    //   * Bounds remap (``ptr(0:n-1) => src(1:n)``)  --  flang adds
-    //     a ``fir.shift`` operand on the rebox to record the
-    //     remapped lower bound.  Forwarding the rebind value
-    //     as-is would silently produce off-by-(remap_lo-1)
-    //     indices on every read.
-    // Collect non-nullify rebind stores in IR order.  Multiple
-    // sequential stores before any read are fine  --  only the LAST
-    // one is observable, all earlier ones are dead-store
-    // rebinds.  Rebinds INTERLEAVED with reads (a read between
-    // two stores) bail loudly because the bridge can't pick a
-    // single coherent collapse target.
     llvm::SmallVector<fir::StoreOp, 4> nonNullifyStores;
     llvm::SmallVector<fir::LoadOp, 4> loads;
     for (auto* u : ptrDecl.getResult(0).getUsers()) {
       if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) loads.push_back(ld);
-    }
-    fir::StoreOp rebindStore;
-    for (auto* u : ptrDecl.getResult(0).getUsers()) {
-      auto st = mlir::dyn_cast<fir::StoreOp>(u);
-      if (!st) continue;
-      auto* valDef = st.getValue().getDefiningOp();
-
-      // Skip the initial nullify on either rebind form.
-      if (auto embox = mlir::dyn_cast_or_null<fir::EmboxOp>(valDef))
-        if (mlir::isa_and_nonnull<fir::ZeroOp>(embox.getMemref().getDefiningOp())) continue;
-
-      nonNullifyStores.push_back(st);
+      if (auto st = mlir::dyn_cast<fir::StoreOp>(u))
+        if (!isNullifyStore(st)) nonNullifyStores.push_back(st);
     }
 
-    // Order the non-nullify stores in IR-walk order so "last"
-    // means last observable rebind.
+    // IR order, so the last store is the effective rebind.
     std::sort(nonNullifyStores.begin(), nonNullifyStores.end(),
               [](fir::StoreOp a, fir::StoreOp b) { return a->isBeforeInBlock(b); });
 
-    // Interleaved-rebind detection: a read between two rebinds observes
-    // the EARLIER target.  The bridge lowers a rebind as a View (or a
-    // collapse) of ONE source, so this must bail loudly rather than bind
-    // every read to the last target.  DOMINANCE-based, not
-    // ``isBeforeInBlock``: the read may sit inside a nested ``scf`` region
-    // (an ``IF`` body) where IR-order comparison is undefined and a purely
-    // intra-block check silently misses it -- then the scalar/array View
-    // path would wire both reads to the last source (wrong result, no
-    // error).  If more than one rebind store exists and ANY load is not
-    // dominated by the LAST (effective) store, that load may reach an
-    // earlier rebind -> reject.  Dead-store rebinds (``p=>A; p=>B; use p``)
-    // have every read after the last store, so all loads are dominated and
-    // this does not fire.
-    //
-    // The same predicate gates the P3 View tagging below: a View is applied
-    // UNCONDITIONALLY, so a single rebind inside ``IF (c)`` that does not
-    // dominate its reads must not be tagged either (the untaken branch still
-    // reads the caller's association).
-    auto firstUndominatedLoad = [&](mlir::Operation* effective) -> fir::LoadOp {
-      mlir::DominanceInfo const dom;
-      for (auto ld : loads)
-        if (!dom.dominates(effective, ld.getOperation())) return ld;
-      return {};
-    };
+    // A read between two rebinds observes the earlier target, which one View / collapse cannot express.  Checked by
+    // dominance: a read inside a nested ``scf`` region has no IR order against the stores.
+    mlir::DominanceInfo const dom;
     if (nonNullifyStores.size() > 1) {
-      if (auto undominated = firstUndominatedLoad(nonNullifyStores.back().getOperation())) {
+      if (auto undominated = firstUndominatedLoad(dom, nonNullifyStores.back().getOperation(), loads)) {
         undominated.emitError("hlfir-rewrite-pointer-assigns: pointer ``" + ptrDecl.getUniqName().str() +
                               "`` is read between two rebind sites (interleaved "
                               "rebind)  --  the bridge lowers a rebind as a View of "
@@ -789,108 +546,29 @@ struct RewritePointerAssignsPass
       }
     }
 
-    // Pick the LAST non-nullify store as the effective rebind.
-    // Earlier stores are dead-store rebinds (no observable reads
-    // between them); the alloca-store cleanup at the end of this
-    // function will erase them.
-    if (!nonNullifyStores.empty()) rebindStore = nonNullifyStores.back();
-    if (!rebindStore) return;
+    if (nonNullifyStores.empty()) return;
+    // Earlier stores are dead-store rebinds.
+    fir::StoreOp rebindStore = nonNullifyStores.back();
 
-    // Preflight bail-loud guards on the rebind value's chain.
-    // Each guard is independent of the chain trace below so
-    // unsupported shapes surface a clean error rather than a
-    // miscompile.
-    //   * BOUNDS REMAP  --  ``fir.rebox`` with ``fir.shift`` /
-    //     ``fir.shape_shift`` operand encodes a remapped lower
-    //     bound (``ptr(0:..) => src``).  Forwarding silently
-    //     shifts every access by ``remap_lo - 1``.
-    //   * REBOX SLICE OPERAND  --  defensive; flang doesn't emit
-    //     this for pointer rebinds today, but it would mean an
-    //     extra stride/section overlay we don't model.
-    // Identity check for ``fir.shift`` / ``fir.shape_shift`` operands.
-    // flang attaches a default ``fir.shift`` to every rebox even when the
-    // user did NOT write a bounds remap (a plain ``ptr => src(..)`` with
-    // no ``ptr(<lo>:..) =>`` reshape).  The bounds-remap guard below
-    // must NOT fire for those: the shift carries every lower-bound as
-    // either (a) the literal ``1`` (Fortran's default lb) or (b) the
-    // same source box's own ``fir.box_dims %src, %i -> #0``  --  flang
-    // emits the latter to re-assert the source's runtime lower bounds.
-    // Both shapes are observationally identical to an unshifted rebind,
-    // so the guard arms only when an lb operand is neither of those.
-    // ``shiftIsIdentity`` / ``shiftOriginIsOne`` / ``shiftOriginIsBoxDimsOf``
-    // are file-scope (shared with the array member-slot path).
-
-    // Extract every lower-bound operand of a ``fir.shift`` /
-    // ``fir.shape_shift`` as a compile-time constant.  Returns false (leaving
-    // ``out`` cleared) if any lb is non-constant -- a non-default lb we cannot
-    // model as a View's access offset, so the rebind stays unsupported.
-    auto constLbValue = [](mlir::Value lb) -> std::optional<int64_t> {
-      if (!lb) return std::nullopt;
-      auto* def = lb.getDefiningOp();
-      // Newer flang materialises the lb as ``fir.convert(arith.constant : i64) -> index``.
-      while (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(def)) def = cv.getValue().getDefiningOp();
-      if (!def) return std::nullopt;
-      if (auto c = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-        if (auto a = mlir::dyn_cast<mlir::IntegerAttr>(c.getValue())) return a.getInt();
-      return std::nullopt;
-    };
-    auto tryExtractConstLbs = [&](mlir::Operation* shapeDef, llvm::SmallVectorImpl<int64_t>& out) -> bool {
-      out.clear();
-      if (auto s = mlir::dyn_cast_or_null<fir::ShiftOp>(shapeDef)) {
-        for (mlir::Value const lb : s.getOrigins()) {
-          auto cv = constLbValue(lb);
-          if (!cv) return false;
-          out.push_back(*cv);
-        }
-        return true;
-      }
-      if (auto s = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shapeDef)) {
-        auto pairs = s.getPairs();
-        for (size_t i = 0; i < pairs.size(); i += 2) {
-          auto cv = constLbValue(pairs[i]);
-          if (!cv) return false;
-          out.push_back(*cv);
-        }
-        return true;
-      }
-      return false;
-    };
-
-    // Non-default constant lower bounds from a bounds-remap rebind
-    // (``w(0:n-1) => src(1:n)``).  Captured during the value-chain walk
-    // below; stamped as ``hlfir_bridge.pointer_view_lb`` when the rebind is
-    // tagged as a View, or used to reject loudly if it falls to the rewrite.
+    // Constant lower bounds of a bounds remap (``w(0:n-1) => src(1:n)``): a View can carry them as access offsets,
+    // an index rewrite cannot.
     llvm::SmallVector<int64_t, 4> remapLbs;
 
     for (mlir::Value v = rebindStore.getValue(); v;) {
       auto* def = v.getDefiningOp();
       if (!def) break;
       if (auto rb = mlir::dyn_cast<fir::ReboxOp>(def)) {
-        if (mlir::Value const shape = rb.getShape()) {
-          auto* shapeDef = shape.getDefiningOp();
-          bool const isShift =
-              mlir::isa_and_nonnull<fir::ShiftOp>(shapeDef) || mlir::isa_and_nonnull<fir::ShapeShiftOp>(shapeDef);
-          if (isShift && !shiftIsIdentity(shapeDef, rb.getBox())) {
-            // Bounds remap (``w(0:n-1) => src(1:n)``): the rebox shift
-            // rebases the pointer's lower bound.  If every lb is a
-            // compile-time constant we model it as a View whose access
-            // offset is that lb -- capture the constants here; the tag
-            // block stamps them on ``pointer_view_lb`` and descriptors.py
-            // turns them into ``offset_<w>_d<d>``.  A non-constant /
-            // box-derived shift can't be modelled this way -> reject.
-            if (!tryExtractConstLbs(shapeDef, remapLbs)) {
-              rebindStore.emitError(
-                  "hlfir-rewrite-pointer-assigns: pointer "
-                  "rebind with non-constant bounds remap "
-                  "(``ptr(<lo>:..) => src(..)``) not supported  --  "
-                  "flang encodes the remapped lower bound on the "
-                  "rebox's shift operand and forwarding the rebound "
-                  "box would silently shift every read by "
-                  "``remap_lo - 1``.");
-              signalPassFailure();
-              return;
-            }
-          }
+        if (isBoundsRemap(rb.getShape(), rb.getBox()) && !constantLowerBounds(rb.getShape(), remapLbs)) {
+          rebindStore.emitError(
+              "hlfir-rewrite-pointer-assigns: pointer "
+              "rebind with non-constant bounds remap "
+              "(``ptr(<lo>:..) => src(..)``) not supported  --  "
+              "flang encodes the remapped lower bound on the "
+              "rebox's shift operand and forwarding the rebound "
+              "box would silently shift every read by "
+              "``remap_lo - 1``.");
+          signalPassFailure();
+          return;
         }
         if (rb.getSlice()) {
           rebindStore.emitError(
@@ -903,37 +581,16 @@ struct RewritePointerAssignsPass
         v = rb.getBox();
         continue;
       }
-      // Literal-extent section rebind (``w(0:9) => src(1:10)`` with a
-      // compile-time ``src(10)``) lowers via ``fir.embox`` carrying a
-      // ``fir.shape_shift`` rather than a ``fir.rebox``.  Same bounds-remap
-      // capture as the rebox arm: a non-identity shift's constant lb(s)
-      // become the view's access offset.  Embox is the leaf of the rebind
-      // value, so stop after inspecting it.
+      // A literal-extent section remap arrives as an embox with a shape_shift.  The embox is the leaf.
       if (auto eb = mlir::dyn_cast<fir::EmboxOp>(def)) {
-        if (mlir::Value const shape = eb.getShape()) {
-          auto* shapeDef = shape.getDefiningOp();
-          bool const isShift =
-              mlir::isa_and_nonnull<fir::ShiftOp>(shapeDef) || mlir::isa_and_nonnull<fir::ShapeShiftOp>(shapeDef);
-          // A plain whole-array rebind onto an allocatable/pointer member
-          // (``my_arr2 => my_arr%w``) is NOT a bounds remap: flang emboxes
-          // ``fir.box_addr %srcBox`` and re-asserts the source's OWN runtime
-          // lower bounds via ``fir.box_dims %srcBox`` on the shape_shift.
-          // That shift is an IDENTITY (lb = source's lb), so recover the
-          // source box behind the embox'd address and hand it to
-          // shiftIsIdentity -- mirroring the rebox arm's ``rb.getBox()`` --
-          // otherwise the box_dims-of-source lbs read as a non-constant
-          // remap and the rebind is wrongly rejected.
-          mlir::Value const srcBox = boxBehindEmboxedAddress(eb);
-          if (isShift && !shiftIsIdentity(shapeDef, srcBox)) {
-            if (!tryExtractConstLbs(shapeDef, remapLbs)) {
-              rebindStore.emitError(
-                  "hlfir-rewrite-pointer-assigns: pointer "
-                  "rebind with non-constant bounds remap "
-                  "(``ptr(<lo>:..) => src(..)``) not supported.");
-              signalPassFailure();
-              return;
-            }
-          }
+        if (isBoundsRemap(eb.getShape(), boxBehindEmboxedAddress(eb)) &&
+            !constantLowerBounds(eb.getShape(), remapLbs)) {
+          rebindStore.emitError(
+              "hlfir-rewrite-pointer-assigns: pointer "
+              "rebind with non-constant bounds remap "
+              "(``ptr(<lo>:..) => src(..)``) not supported.");
+          signalPassFailure();
+          return;
         }
         break;
       }
@@ -944,32 +601,16 @@ struct RewritePointerAssignsPass
       break;
     }
 
-    // Trace the rebind value to (parent, chain).  Bail out if the
-    // chain doesn't terminate at an ``hlfir.declare``  --  leave the
-    // pointer declare alive; downstream extract_vars treats it as
-    // a scalar passthrough.
+    // An untraceable rebind keeps its pointer declare, which extract_vars treats as a scalar passthrough.
     RebindChain chain = traceRebindChain(rebindStore.getValue());
     if (!chain.parent) return;
 
-    // Inlined-callee alias collapse: any other pointer declare in
-    // the function whose memref traces back to ``ptrDecl`` (via
-    // ``hlfir.declare`` chain) is an alias of the same storage  --
-    // typically the inlined dummy of a module-contained call that
-    // received our pointer as an argument.  Without redirecting
-    // its uses, the alias's loads stay live, extract_vars surfaces
-    // it as an independent rank>0 array, and the SDFG ends up
-    // demanding extra ``<alias>_d0`` symbols.  Collect them now
-    // so the rewrite below redirects their loads in lockstep.
+    // Inlined callee dummies declared on this pointer are the same storage.  Left alone they would surface as
+    // independent arrays with their own ``<alias>_d0`` symbols.
     llvm::SmallVector<hlfir::DeclareOp, 4> aliasDecls;
     if (auto func = ptrDecl->getParentOfType<mlir::func::FuncOp>()) {
       func.walk([&](hlfir::DeclareOp other) {
-        if (other == ptrDecl) return;
-        auto attrs = other.getFortranAttrs();
-        if (!attrs) return;
-        if (!bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return;
-        // Walk other.getMemref() back through hlfir.declare /
-        // fir.convert chain and check if it reaches ptrDecl's
-        // results.
+        if (other == ptrDecl || !isPointerDecl(other)) return;
         mlir::Value mr = other.getMemref();
         for (int i = 0; i < 128 && mr; ++i) {
           if (mr == ptrDecl.getResult(0) || mr == ptrDecl.getResult(1)) {
@@ -991,31 +632,15 @@ struct RewritePointerAssignsPass
       });
     }
 
-    // ----- P3: lower a plain SECTION rebind as a DaCe View -----
-    // A same-rank section rebind (``p => a(:, j)`` / ``p => store(2:5)``
-    // / ``p => a(:,:,k)``) aliases a slab of the parent.  Rather than the
-    // index-rewrite below, TAG the pointer declare so ``extract_vars``
-    // emits a ``view_alias`` (reusing the bounds-remap-view trace + the
-    // view_alias stride path, which gets NON-packed strides right).
-    // Scoped to the single-designate, has-a-triplet, no-inlined-alias
-    // shape; the other shapes (whole-array, scalar element, struct
-    // member, inlined alias) still rewrite below and migrate next.
+    // Section, whole-array and scalar rebinds are only TAGGED: extract_vars emits a ``view_alias``, which gets
+    // non-packed strides right.
     if (aliasDecls.empty()) {
       bool tagAsView = false;
       bool tagScalarView = false;
       if (chain.chain.size() == 1) {
-        // Section rebind (``p => a(:, j)``): a single designate with at
-        // least one triplet dim.
-        for (bool const t : chain.chain[0].triplets)
-          if (t) {
-            tagAsView = true;
-            break;
-          }
+        tagAsView = hasTriplet(chain.chain[0]);  // section: ``p => a(:, j)``
       } else if (chain.chain.empty()) {
-        // Whole-array rebind (``p => a`` / ``p => s%w``): no designate,
-        // the view spans the entire parent.  Only for an ARRAY pointer --
-        // a scalar pointer (``tmp => x`` / ``tmp => arr(i)``) is a
-        // separate not-yet-migrated shape and still rewrites below.
+        // Whole rebind (``p => a`` / ``p => s%w``).
         mlir::Type t = ptrDecl.getResult(0).getType();
         for (int i = 0; i < 6; ++i) {
           if (auto r = mlir::dyn_cast<fir::ReferenceType>(t)) {
@@ -1039,33 +664,15 @@ struct RewritePointerAssignsPass
         if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) {
           if (seq.getDimension() > 0) tagAsView = true;
         } else if (!mlir::isa<fir::RecordType>(t)) {
-          // Scalar pointer rebind (``tmp => x``, ``x`` a scalar TARGET):
-          // the pointer peeled to a non-array element type.  Lower as a
-          // length-1-array View of the target -- extract_vars emits ``tmp``
-          // as a length-1 ``view_alias`` and re-classifies the target as a
-          // length-1 Array (a View cannot alias a const Scalar source).
+          // ``tmp => x``: a length-1 View, which makes the target a length-1 Array (a View cannot alias a Scalar).
           tagScalarView = true;
         }
-        // A whole-RECORD pointer rebind (``params_oce => v_params``) is neither
-        // an array View nor a scalar View -- its reads/writes are ``p % member``
-        // component selects.  Leave it UNTAGGED so the rewrite path's
-        // ``recordTarget`` re-roots each ``p % m`` onto the target record
-        // (the empty-chain case handled alongside ``p => x % a % member``).
+        // Whole-record rebinds stay untagged: the rewrite below re-roots each ``p%m`` onto the target.
       }
-      // A View is applied UNCONDITIONALLY, so the effective rebind must
-      // dominate every read.  A CONDITIONAL rebind (``IF (c) p => a``) does
-      // not: tagging it would make the untaken branch read the rebind target
-      // instead of the caller's association.  Decline here -- leaving the
-      // pointer + conditional store intact for the downstream scalar /
-      // descriptor passthrough -- and skip the index rewrite below too, which
-      // would collapse those same reads onto the single target.
-      if (firstUndominatedLoad(rebindStore.getOperation())) return;
-      // Both View paths ``return`` below, so they never reach the store cleanup
-      // at the end of this function -- drop the DEAD-STORE rebinds here.
-      // ``extract_vars`` mints the view from the LAST store; a surviving earlier
-      // store lowers as a real assignment INTO that view, giving the View access
-      // node two in-edges, which DaCe rejects as an ambiguous view.  Interleaved
-      // reads were already rejected above, so every non-last store is dead.
+      // A View applies unconditionally, and so would the index rewrite: a conditional rebind (``IF (c) p => a``)
+      // keeps its pointer and store.
+      if (firstUndominatedLoad(dom, rebindStore.getOperation(), loads)) return;
+      // A surviving dead store would write INTO the View, which DaCe rejects as ambiguous.
       if (tagAsView || tagScalarView) {
         for (size_t i = 0; i + 1 < nonNullifyStores.size(); ++i) {
           fir::StoreOp dead = nonNullifyStores[i];
@@ -1076,11 +683,7 @@ struct RewritePointerAssignsPass
       }
       if (tagAsView) {
         ptrDecl->setAttr("hlfir_bridge.pointer_view", mlir::UnitAttr::get(&getContext()));
-        // Bounds-remap lower bound(s) captured during the value-chain
-        // walk (``w(0:n-1) => src(1:n)``): forward them to extract_vars,
-        // which surfaces them as the view's ``lower_bounds`` so
-        // descriptors.py stamps ``offset_<w>_d<d> = lb``.  Absent for a
-        // default-lb section rebind (identity shift -> remapLbs empty).
+        // descriptors.py turns these into ``offset_<w>_d<d>``.
         if (!remapLbs.empty())
           ptrDecl->setAttr("hlfir_bridge.pointer_view_lb", mlir::DenseI64ArrayAttr::get(&getContext(), remapLbs));
         return;
@@ -1091,10 +694,7 @@ struct RewritePointerAssignsPass
       }
     }
 
-    // A non-default lower-bound rebind we captured but could NOT tag as a
-    // View (scalar pointer, inlined-alias, or other not-yet-migrated shape)
-    // cannot be index-rewritten without silently shifting every read by
-    // ``lb - 1`` -- preserve the loud-failure contract.
+    // An index rewrite would silently shift every read by ``lb - 1``.
     if (!remapLbs.empty()) {
       rebindStore.emitError(
           "hlfir-rewrite-pointer-assigns: pointer rebind with bounds "
@@ -1113,147 +713,56 @@ struct RewritePointerAssignsPass
                           << "storage; if your program relies on alias semantics "
                           << "this rewrite is unsafe.";
 
-    // Unified rewrite: for every ``fir.load %ptrDecl#0`` (and
-    // every load through an aliased pointer declare  --  the
-    // inlined-callee shape), walk its users and rewrite each:
-    //
-    //   * ``hlfir.designate %loaded (access_indices)``
-    //     -> ``hlfir.designate %parent (mergeIndices(chain,
-    //                                               access_indices))``
-    //   * ``fir.box_addr %loaded``
-    //     -> ``%parent.getResult(0)`` if chain is empty (whole
-    //                                rebind), else a direct
-    //                                designate over parent
-    //                                using the chain's indices
-    //                                with no access-index
-    //                                contribution (element
-    //                                rebind / scalar view).
-    //                                Any type mismatch with
-    //                                the box_addr's result
-    //                                is bridged with a
-    //                                ``fir.convert``.
-    //
-    // SSA dominance: load sites use the loaded box AFTER the
-    // store, so substituting the store's input value is
-    // dominance-correct for any load that comes after the
-    // store.  Loads BEFORE the rebind would be reads of an
-    // unbound pointer  --  undefined behaviour we don't model.
+    // Rewrite the users of every load of the pointer and its aliases onto the parent.
     llvm::SmallVector<mlir::Operation*, 8> deadReaders;
 
-    // Helper closure: rewrites all users of one load.
     auto rewriteLoadUsers = [&](fir::LoadOp ld) {
-      // Skip loads that happen BEFORE the rebind in the same
-      // block (reads of an unbound pointer).  Loads in nested
-      // blocks (typical: inside a do_loop body) report as
-      // "different blocks"  --  treat them as "after" since they
-      // can only execute after the enclosing block reaches
-      // the loop.
+      // Loads before the rebind read an unbound pointer.  Loads in other blocks count as after.
       if (ld->getBlock() == rebindStore->getBlock() && ld->isBeforeInBlock(rebindStore)) return;
-      // When the pointer aliases a whole DERIVED-TYPE member
-      // (``p => x%a%in_domain``), the rebind target is a record ref, not an
-      // array, and its reads are component selects (``p%c``) that can't
-      // compose through ``mergeIndices`` (which collapses array sections to a
-      // flat index list and would drop the component).  Capture the target
-      // ref directly: the outermost chain designate's result is the
-      // already-computed ``x%a%in_domain``, which dominates every read after
-      // the rebind store and survives cleanup (``deadReaders`` is
-      // use_empty-swept and we add a live user below).  Reads then re-root on
-      // this target instead of on the parent's index storage.
+      // A record target (``p => x%a%in_domain``, or ``params_oce => v_params`` with an empty chain) is read through
+      // component selects, so reads re-root on the ref itself.
       mlir::Value recordTarget;
-      if (!chain.chain.empty() && recordRefOf(chain.chain.front().dg.getResult().getType()))
-        recordTarget = chain.chain.front().dg.getResult();
-      // Whole-RECORD pointer rebind (``params_oce => v_params``, empty chain):
-      // the target IS the parent declare (a module global / dummy record), and
-      // ``p % member`` reads/writes re-root onto it -- the member spelling then
-      // matches the marshalled ``v_params % member`` used directly elsewhere.
+      if (!chain.chain.empty() && recordRefOf(chain.chain.front().getResult().getType()))
+        recordTarget = chain.chain.front().getResult();
       else if (chain.chain.empty() && chain.parent && recordRefOf(ptrDecl.getResult(0).getType()))
         recordTarget = chain.parent.getResult(0);
-      // A pointer rebound to an ARRAY member reached through a
-      // MULTI-designate struct-member chain (``p => patch_3d %
-      // p_patch_1d(1) % dolic_c`` whole, or ``... % zdistance(:, :, blk)``
-      // section).  ``mergeIndices`` + ``chain.parent`` can't handle these:
-      // the parent is the ROOT struct, not an indexable array, so a flat
-      // ``designate %patch_3d (...)`` is invalid.  Re-root reads on the
-      // MEMBER instead -- the exact spelling the struct flatten + marshal
-      // path already lowers for a direct ``s % m(...)`` access elsewhere in
-      // the kernel -- so the pointer collapses with no leftover transient.
-      // Two shapes, keyed on the outermost (section) designate:
-      //   * whole member (no triplet): its result is the member's box SLOT
-      //     (``!fir.ref<!fir.box<...>>``), identical in type to the pointer's
-      //     own slot -- redirect the pointer LOAD to it; element designates
-      //     downstream read the member box unchanged.
-      //   * section (>=1 triplet): its MEMREF is the addressed member box;
-      //     compose ONLY that section's indices with the access indices
-      //     (the fixed ``blk`` / ``jc`` selectors ride along) so each read
-      //     ``p(i, j)`` becomes a single ``designate(member, i, j, blk)``.
-      // ``recordRefOf`` (whole-RECORD member) is taken above; only ARRAY
-      // members reach here.  A plain single-designate section / whole-array
-      // rebind is already a P3 View (tagged + returned before the rewrite),
-      // so only STRUCT-MEMBER designate chains (``p => s % m`` /
-      // ``p => s % m(:,:,blk)``, any depth incl. a lone member designate)
-      // reach here and need re-rooting.
+      // Array members of a struct chain cannot go through ``chain.parent`` (the root struct), so reads re-root on the
+      // member, the spelling the struct flatten path already lowers.  Whole member: its box slot.  Section
+      // (``s%m(:,:,blk)``): the addressed member box, composed with the access indices.
       mlir::Value sectionMemberBox;  // section arm: loaded member box (s % m)
       mlir::Value wholeMemberSlot;   // whole  arm: member box slot (ref<box>)
       if (!recordTarget && !chain.chain.empty()) {
-        ChainStep& front = chain.chain.front();
-        bool frontHasTriplet = false;
-        for (bool const t : front.triplets)
-          if (t) {
-            frontHasTriplet = true;
-            break;
-          }
-        if (frontHasTriplet) {
-          sectionMemberBox = front.dg.getMemref();
-        } else if (auto ref = mlir::dyn_cast<fir::ReferenceType>(front.dg.getResult().getType())) {
-          // Whole-member: the component designate yields the member's box
-          // SLOT (``!fir.ref<!fir.box<...>>``).  Accept any box element
-          // class (``ptr`` vs ``heap`` may differ from the pointer's own
-          // ``ptr`` slot) -- the reads re-root on a fresh load of it below.
-          // Restricted to an ARRAY member (the leak class); a scalar-member
-          // pointer keeps its own (scalar-view / element-rebind) path.
+        hlfir::DesignateOp front = chain.chain.front();
+        if (hasTriplet(front)) {
+          sectionMemberBox = front.getMemref();
+        } else if (auto ref = mlir::dyn_cast<fir::ReferenceType>(front.getResult().getType())) {
+          // Array members only.  Scalar-member pointers keep the scalar / element path.
           if (auto box = mlir::dyn_cast<fir::BaseBoxType>(ref.getEleTy())) {
             mlir::Type inner = box.getEleTy();
             if (auto p = mlir::dyn_cast<fir::PointerType>(inner))
               inner = p.getElementType();
             else if (auto h = mlir::dyn_cast<fir::HeapType>(inner))
               inner = h.getElementType();
-            if (mlir::isa<fir::SequenceType>(inner)) wholeMemberSlot = front.dg.getResult();
+            if (mlir::isa<fir::SequenceType>(inner)) wholeMemberSlot = front.getResult();
           }
         }
       }
-      auto retagTo = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v, mlir::Type want) -> mlir::Value {
-        if (v.getType() == want) return v;
-        return b.create<fir::ConvertOp>(loc, want, v).getResult();
-      };
-
-      // Whole-member rebind: load the member's box ONCE, right before this
-      // pointer load (the member-slot designate at the rebind dominates it),
-      // so every element designate below re-roots on the member box.  A fresh
-      // load (not an operand redirect) so a ``heap`` member box binds cleanly
-      // to a ``ptr`` pointer read -- the redirect would leave the load's
-      // result typed for the wrong box class.
+      // A fresh load rather than redirecting ``ld``: the member box may be ``heap`` where the pointer is ``ptr``.
       mlir::Value wholeMemberBox;
       if (wholeMemberSlot) {
         mlir::OpBuilder b(ld);
         wholeMemberBox = b.create<fir::LoadOp>(ld.getLoc(), wholeMemberSlot).getResult();
       }
 
-      // Snapshot users  --  we rewrite in place and the user
-      // list mutates as we go.
+      // Snapshot: the user list mutates during the rewrite.
       llvm::SmallVector<mlir::Operation*, 4> userOps;
       for (auto* uu : ld.getResult().getUsers()) userOps.push_back(uu);
       for (auto* uu : userOps) {
         if (auto userDg = mlir::dyn_cast<hlfir::DesignateOp>(uu)) {
           mlir::OpBuilder b(userDg);
           auto loc = userDg.getLoc();
-          // Record-member target: never run the index-merge path (it drops
-          // the component and emits an invalid designate).  Re-root the
-          // designate on the target ref directly -- but only when the user's
-          // memref type matches the target exactly, so the clone verifies
-          // (the common record read goes load -> box_addr -> designate, where
-          // the component designate is a user of box_addr, handled below; a
-          // direct designate on the loaded box is left alone rather than
-          // risk a mistyped op).
+          // Never index-merge a record target (it drops the component).  Clone only onto a matching memref type, the
+          // usual box_addr read is handled below.
           if (recordTarget) {
             if (userDg.getMemref().getType() == recordTarget.getType()) {
               auto* cloned = b.clone(*userDg.getOperation());
@@ -1263,10 +772,6 @@ struct RewritePointerAssignsPass
             }
             continue;
           }
-          // Whole-member target: re-root the read on the loaded member box
-          // with the SAME indices -- ``p(i, j, k)`` becomes
-          // ``designate(s % m, i, j, k)``.  No index composition (a whole
-          // rebind preserves rank and bounds).
           if (wholeMemberBox) {
             auto wDg = b.create<hlfir::DesignateOp>(loc,
                                                     /*result_type=*/userDg.getResult().getType(),
@@ -1276,15 +781,9 @@ struct RewritePointerAssignsPass
             deadReaders.push_back(userDg);
             continue;
           }
-          // Array-section member target: compose ONLY the outermost section
-          // with the access indices and re-root on the member box, so
-          // ``p(i, j)`` becomes ``designate(s % m, i, j, blk)`` -- a single
-          // designate on the already-flattenable member.
           if (sectionMemberBox) {
-            RebindChain sectionOnly;
-            sectionOnly.chain.push_back(chain.chain.front());
             llvm::SmallVector<mlir::Value, 6> secMerged;
-            if (!mergeIndices(sectionOnly, userDg.getIndices(), b, loc, secMerged)) continue;
+            if (!mergeIndices(chain.chain.front(), userDg.getIndices(), b, loc, secMerged)) continue;
             auto secDg = b.create<hlfir::DesignateOp>(loc,
                                                       /*result_type=*/userDg.getResult().getType(),
                                                       /*memref=*/sectionMemberBox,
@@ -1294,10 +793,7 @@ struct RewritePointerAssignsPass
             continue;
           }
           llvm::SmallVector<mlir::Value, 6> merged;
-          if (!mergeIndices(chain, userDg.getIndices(), b, loc, merged))
-            continue;  // leave userDg alive; bail-loud
-                       // path or downstream surfaces
-                       // the unsupported shape
+          if (!mergeIndices(chain.chain, userDg.getIndices(), b, loc, merged)) continue;  // fails downstream
           auto newDg = b.create<hlfir::DesignateOp>(loc,
                                                     /*result_type=*/userDg.getResult().getType(),
                                                     /*memref=*/chain.parent.getResult(0),
@@ -1307,76 +803,35 @@ struct RewritePointerAssignsPass
           continue;
         }
         if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(uu)) {
-          // A section-member target composes indices per element designate;
-          // a whole-array ``box_addr`` of it has no single flat rewrite, so
-          // leave it (the surviving pointer keeps the read resolvable).  The
-          // ``chain.parent`` path below is invalid for a struct-member chain
-          // (parent is the root struct), so it must not run here.
+          // A section target has no whole-array rewrite, and ``chain.parent`` is the root struct here.
           if (sectionMemberBox) continue;
           mlir::OpBuilder b(ba);
           auto loc = ba.getLoc();
           mlir::Value replacement;
-          // Whole-member target: ``box_addr`` of the member box gives the
-          // member's raw data address directly.
           if (wholeMemberBox) {
-            replacement =
-                retagTo(b, loc, b.create<fir::BoxAddrOp>(loc, wholeMemberBox).getResult(), ba.getResult().getType());
-            ba.getResult().replaceAllUsesWith(replacement);
-            deadReaders.push_back(ba);
-            continue;
-          }
-          // Record-member target: box_addr of the loaded descriptor yields
-          // the member's raw address = the target ref (retagged to the
-          // box_addr's result type).  Downstream component designates then
-          // read ``target%c`` directly.
-          if (recordTarget) {
-            replacement = retagTo(b, loc, recordTarget, ba.getResult().getType());
-            ba.getResult().replaceAllUsesWith(replacement);
-            deadReaders.push_back(ba);
-            continue;
-          }
-          if (chain.chain.empty()) {
-            // Whole rebind  --  box_addr resolves directly
-            // to the parent's ref.
+            replacement = b.create<fir::BoxAddrOp>(loc, wholeMemberBox).getResult();
+          } else if (recordTarget) {
+            replacement = recordTarget;
+          } else if (chain.chain.empty()) {
             replacement = chain.parent.getResult(0);
           } else {
-            // Chained rebind  --  build a designate over
-            // the parent using the chain's own indices
-            // with no access-index contribution.  This
-            // is the element-rebind shape
-            // (``ptr => arr(i)``) and the rare
-            // scalar-view-of-section.
+            // Element rebind (``ptr => arr(i)``): designate the parent with the chain's own indices.
             llvm::SmallVector<mlir::Value, 6> merged;
-            if (!mergeIndices(chain, /*access_indices=*/{}, b, loc, merged)) continue;
-            // Result type follows the original box_addr's
-            // result; designate yields a ref into the
-            // parent's storage at the chain's position.
+            if (!mergeIndices(chain.chain, /*access_indices=*/{}, b, loc, merged)) continue;
             replacement = b.create<hlfir::DesignateOp>(loc, ba.getResult().getType(), chain.parent.getResult(0),
                                                        mlir::ValueRange{merged})
                               .getResult();
           }
-          if (replacement.getType() != ba.getResult().getType()) {
-            replacement = b.create<fir::ConvertOp>(loc, ba.getResult().getType(), replacement);
-          }
-          ba.getResult().replaceAllUsesWith(replacement);
+          ba.getResult().replaceAllUsesWith(convertTo(b, loc, replacement, ba.getResult().getType()));
           deadReaders.push_back(ba);
           continue;
         }
         if (auto cin = mlir::dyn_cast<hlfir::CopyInOp>(uu)) {
-          // A pointer rebound to a CONTIGUOUS whole target (empty chain)
-          // passed to a contiguous-dummy callee (e.g. a ``bind(c)`` external)
-          // is wrapped by Flang in ``copy_in`` / ``copy_out`` around a temp.
-          // The copy is unnecessary here: fold each ``box_addr`` of the copied
-          // box straight to the parent's ref and drop the ``copy_in`` /
-          // ``copy_out`` pair, so the callee reads / writes the target in
-          // place (the external then connects to the target array, not an
-          // unnameable copy buffer).  A chained / sectioned rebind keeps its
-          // copy  --  that may be a genuine non-contiguous materialisation.
+          // flang wraps a whole contiguous target passed to a contiguous dummy (e.g. ``bind(c)``) in copy_in /
+          // copy_out.  Drop the pair so the callee uses the target in place.  Sections keep their copy.
           llvm::SmallVector<mlir::Operation*, 2> const boxUsers(cin.getResult(0).getUsers().begin(),
                                                                 cin.getResult(0).getUsers().end());
-          // Only fold when the rebind is a whole contiguous target AND every
-          // use of the copied box is a box_addr (so eliding the copy is
-          // complete -- a non-box_addr use would dangle once copy_in/out go).
+          // Every use of the copied box must be a box_addr, or it would dangle.
           bool foldable = chain.chain.empty() && !boxUsers.empty();
           for (auto* cu : boxUsers)
             if (!mlir::isa<fir::BoxAddrOp>(cu)) {
@@ -1387,12 +842,9 @@ struct RewritePointerAssignsPass
             for (auto* cu : boxUsers) {
               auto ba = mlir::cast<fir::BoxAddrOp>(cu);
               mlir::OpBuilder b(ba);
-              // box_addr wants the target's raw data address; the declare's
-              // result #1 is that memref (result #0 may be a dynamic-extent
-              // box, which does not fir.convert to a ref/ptr).
-              mlir::Value replacement = chain.parent.getResult(1);
-              if (replacement.getType() != ba.getResult().getType())
-                replacement = b.create<fir::ConvertOp>(ba.getLoc(), ba.getResult().getType(), replacement);
+              // Result #1 is the raw memref (#0 may be a box, which does not convert to a ref).
+              mlir::Value const replacement =
+                  convertTo(b, ba.getLoc(), chain.parent.getResult(1), ba.getResult().getType());
               ba.getResult().replaceAllUsesWith(replacement);
               deadReaders.push_back(ba);
             }
@@ -1405,66 +857,36 @@ struct RewritePointerAssignsPass
           }
           continue;
         }
-        // Other user shapes (rare)  --  leave alone.  The
-        // surviving load + ptr declare keep them
-        // resolvable downstream as a scalar passthrough.
+        // Other users stay, and keep the load and declare alive.
       }
-      // Always queue the load  --  use_empty is checked at
-      // sweep time.  Without this, the load is checked here
-      // while user ops still reference it and is never
-      // pushed for erase, leaving the pointer declare with a
-      // live user.
+      // Queued unconditionally: use_empty is checked at sweep time, after the users are gone.
       deadReaders.push_back(ld);
     };
 
-    // Snapshot loads of the primary pointer declare.
-    llvm::SmallVector<fir::LoadOp, 4> snapshotLoads;
-    for (auto* u : ptrDecl.getResult(0).getUsers())
-      if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) snapshotLoads.push_back(ld);
-    for (auto ld : snapshotLoads) rewriteLoadUsers(ld);
-
-    // Same walk for each aliased pointer declare  --  every load
-    // returns the same box value we just rewrote, so rewriting
-    // its users via the same chain lands them on the rebound
-    // parent too.
-    llvm::SmallVector<hlfir::DeclareOp, 4> aliasesToErase;
+    for (auto ld : loads) rewriteLoadUsers(ld);
     for (auto alias : aliasDecls) {
       llvm::SmallVector<fir::LoadOp, 4> aliasLoads;
       for (auto* u : alias.getResult(0).getUsers())
         if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) aliasLoads.push_back(ld);
       for (auto ld : aliasLoads) rewriteLoadUsers(ld);
-      aliasesToErase.push_back(alias);
     }
 
-    // Erase user ops first (they hold the only uses on each
-    // load), then the loads themselves, in iteration order.
-    // ``op->use_empty()`` at the moment of erase decides whether
-    // each is safe to drop.
+    // Queue order puts users before their load.
     for (auto* op : deadReaders)
       if (op->use_empty()) op->erase();
 
     // Erase use-empty alias declares.
-    for (auto alias : aliasesToErase) {
+    for (auto alias : aliasDecls) {
       if (alias.getResult(0).use_empty() && alias.getResult(1).use_empty()) {
         erasedDecls.insert(alias.getOperation());
         alias.erase();
       }
     }
 
-    // Erase the rebind store + the entire alloca/init chain feeding
-    // ptrDecl.  The alloca's only remaining users at this point are
-    // the ``hlfir.declare`` itself and the (now dead) initial
-    // nullify chain.
+    // Erase the rebind, the initial nullify and the alloca behind the declare.
     rebindStore.erase();
 
     mlir::Value const ptrAlloca = ptrDecl.getMemref();
-    // Sweep dead init ops in reverse so each erase's only users are
-    // already gone.  Pattern:
-    //   %a = fir.alloca
-    //   %z = fir.zero_bits
-    //   %e = fir.embox %z
-    //   fir.store %e to %a   -- initial nullify
-    //   hlfir.declare %a
     llvm::SmallVector<mlir::Operation*, 4> deadInit;
     for (auto* u : ptrAlloca.getUsers()) {
       if (auto st = mlir::dyn_cast<fir::StoreOp>(u)) deadInit.push_back(st);
@@ -1473,106 +895,41 @@ struct RewritePointerAssignsPass
 
     if (ptrDecl.getResult(0).use_empty() && ptrDecl.getResult(1).use_empty()) ptrDecl.erase();
 
-    // Sweep the dangling embox + zero_bits + alloca if no users
-    // remain.
     if (auto* def = ptrAlloca.getDefiningOp())
       if (def->use_empty()) def->erase();
   }
 
-  /// Re-root reads of a struct-member RECORD pointer rebind
-  /// (``this%member => target%...(...)``) onto the rebind target.
-  ///
-  /// flang lowers ``this%member`` (a POINTER derived-type slot) as
-  /// ``load(slot)`` -> ``box_addr`` -> component designates, all rooted at the
-  /// LOCAL struct.  The bridge's descriptor mint keys on the DUMMY-rooted
-  /// spelling (``patch_3d%p_patch_2d(1)%cells%max_connectivity``), so the
-  /// local-rooted read (``free_sfc_solver_lhs%patch_2d%cells%max_connectivity``)
-  /// never matches and its leaf scalar surfaces as a free symbol.  The rebind
-  /// target designate (``chain.front``) is the SAME storage as the dummy-rooted
-  /// reads and, being computed at the rebind site, dominates every read after
-  /// it.  Re-rooting each read on that target makes it byte-for-byte the
-  /// already-resolved spelling, so the existing mint fires unchanged and binds
-  /// the REAL value (bit-exact -- no new value is introduced).
-  ///
-  /// Conservative by construction: only the single-static-rebind, RECORD-target,
-  /// fully-dominated shape is re-rooted; every other shape (array-section /
-  /// whole-pointer-dummy / interleaved / non-dominated / unmodelled reader) is
-  /// left EXACTLY as-is.  This path never emits a new loud failure, so a
-  /// currently-building program cannot regress into a build error.
+  /// Re-root reads of ``this%member => target`` (record pointer slot of a local struct) onto the target designate.
+  /// The descriptor mint keys on the dummy-rooted spelling, so a local-rooted read would surface as a free symbol.
+  /// Only a single, dominating, record-target rebind is handled.  Anything else is left as-is, never an error.
   static void rewriteMemberSlotRebind(fir::StoreOp store) {
     auto slot0 = mlir::dyn_cast_or_null<hlfir::DesignateOp>(store.getMemref().getDefiningOp());
     if (!slot0) return;
-    auto const comp0 = slot0.getComponent();
-    if (!comp0) return;
-    llvm::StringRef const comp = comp0->getValue();
+    if (!slot0.getComponent()) return;
+    auto uses = collectSlotUses(slot0);
+    // A second rebind would need the interleaved-read analysis of the pointer-declare path.
+    if (!uses || uses->rebinds.size() != 1) return;
+    auto& [slotDesignates, slotStores, rebinds, loads] = *uses;
+    fir::StoreOp rebindStore = rebinds.front();
 
-    // Gather every designate of the same (base, component).  flang usually CSEs
-    // the store target and the read into one designate, but tolerate duplicates
-    // so no read is left dangling on an unbound slot after the store is erased.
-    mlir::Value const base = slot0.getMemref();
-    llvm::SmallVector<hlfir::DesignateOp, 2> slotDesignates;
-    for (auto* u : base.getUsers())
-      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(u)) {
-        auto c = dg.getComponent();
-        if (c.has_value() && c->getValue() == comp) slotDesignates.push_back(dg);
-      }
-
-    llvm::SmallVector<fir::StoreOp, 4> slotStores;
-    llvm::SmallVector<fir::StoreOp, 4> nonNullifyStores;
-    llvm::SmallVector<fir::LoadOp, 4> loads;
-    for (auto dg : slotDesignates)
-      for (auto* u : dg.getResult().getUsers()) {
-        if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) {
-          loads.push_back(ld);
-        } else if (auto st = mlir::dyn_cast<fir::StoreOp>(u)) {
-          slotStores.push_back(st);
-          auto* valDef = st.getValue().getDefiningOp();
-          if (auto embox = mlir::dyn_cast_or_null<fir::EmboxOp>(valDef))
-            if (mlir::isa_and_nonnull<fir::ZeroOp>(embox.getMemref().getDefiningOp())) continue;  // nullify
-          nonNullifyStores.push_back(st);
-        } else {
-          return;  // unmodelled slot user -- decline, leave the rebind untouched
-        }
-      }
-
-    // Only the single observable rebind is handled.  A second observable rebind
-    // would need the interleaved-read analysis the pointer-declare path runs;
-    // here we simply decline (leaving the IR as it currently builds).
-    if (nonNullifyStores.size() != 1) return;
-    fir::StoreOp rebindStore = nonNullifyStores.front();
-
-    // Every read must be dominated by the rebind store, so re-rooting each is
-    // sound and the store is safe to erase.  A read not dominated (an earlier
-    // block, or a read of the still-unbound slot) -> decline, no mutation.
     mlir::DominanceInfo const dom;
-    for (auto ld : loads)
-      if (!dom.dominates(rebindStore.getOperation(), ld.getOperation())) return;
+    if (firstUndominatedLoad(dom, rebindStore.getOperation(), loads)) return;
 
-    // Trace the stored box to (parent, chain).  Only a RECORD-target rebind --
-    // whose outermost chain designate yields a derived-type ref (e.g.
-    // ``patch_3d%p_patch_2d(1)``) -- re-roots here.  A whole-pointer-dummy
-    // rebind (empty chain) or an array-section target is declined: those reads
-    // are not plain component selects and need the array / view path.
+    // Empty chains and array sections need the array / view path.
     RebindChain chain = traceRebindChain(rebindStore.getValue());
     if (!chain.parent || chain.chain.empty()) return;
-    mlir::Value const recordTarget = chain.chain.front().dg.getResult();
+    mlir::Value const recordTarget = chain.chain.front().getResult();
     if (!recordRefOf(recordTarget.getType())) return;
 
-    // Validate BEFORE mutating: every read reaches the record either through a
-    // ``fir.box_addr`` of the loaded slot, or (rarely) a component designate
-    // directly on the loaded box whose memref type matches the target.
+    // Validate every read before mutating anything.
     for (auto ld : loads)
       for (auto* uu : ld.getResult().getUsers()) {
         if (mlir::isa<fir::BoxAddrOp>(uu)) continue;
         if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(uu))
           if (dg.getMemref().getType() == recordTarget.getType()) continue;
-        return;  // unmodelled read shape -- decline (nothing mutated yet)
+        return;
       }
 
-    // Commit.  Re-root each read on the target designate; this mirrors the
-    // record-member re-root the pointer-declare path applies in its load-user
-    // rewrite (box_addr -> target ref; direct component designate -> cloned
-    // onto the target).
     llvm::SmallVector<mlir::Operation*, 8> deadReaders;
     for (auto ld : loads) {
       llvm::SmallVector<mlir::Operation*, 4> const userOps(ld.getResult().getUsers().begin(),
@@ -1580,10 +937,7 @@ struct RewritePointerAssignsPass
       for (auto* uu : userOps) {
         if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(uu)) {
           mlir::OpBuilder b(ba);
-          mlir::Value repl = recordTarget;
-          if (repl.getType() != ba.getResult().getType())
-            repl = b.create<fir::ConvertOp>(ba.getLoc(), ba.getResult().getType(), repl).getResult();
-          ba.getResult().replaceAllUsesWith(repl);
+          ba.getResult().replaceAllUsesWith(convertTo(b, ba.getLoc(), recordTarget, ba.getResult().getType()));
           deadReaders.push_back(ba);
         } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(uu)) {
           mlir::OpBuilder b(dg);
@@ -1598,9 +952,7 @@ struct RewritePointerAssignsPass
     for (auto* op : deadReaders)
       if (op->use_empty()) op->erase();
 
-    // Erase the rebind + nullify store(s) and their now-dead value chain, then
-    // the dead slot designates.  The target designate (``recordTarget``) stays
-    // live -- the re-rooted reads reference it.
+    // ``recordTarget`` stays live: the re-rooted reads use it.
     for (auto st : slotStores) {
       mlir::Value const storedVal = st.getValue();
       st.erase();
@@ -1611,24 +963,10 @@ struct RewritePointerAssignsPass
       if (dg.getResult().use_empty()) dg.erase();
   }
 
-  /// Re-root reads of ARRAY-pointer member-slot rebinds
-  /// (``free_sfc_solver%b_loc_wp => ocean_state%p_aux%p_rhs_sfc_eq``) onto the
-  /// target's storage as a whole-array View.  The rebind happens INSIDE the
-  /// kernel and the pointee is an unassociated pointer member at DUT entry, so
-  /// without this the member leaks as a separate kernel-arg array: bindings
-  /// allocate a degenerate ``(1,1)`` copy-in buffer the kernel then indexes at
-  /// the target's real extent -> heap OOB at the call (and wrong data even if it
-  /// didn't crash).  Re-rooting every read of the member onto a fresh load of
-  /// the TARGET member box makes the data flow through the real source, so the
-  /// leaked member vanishes.
-  ///
-  /// Chains: ``comp%p => free%p`` where ``free%p => ...%p_rhs_sfc_eq`` are
-  /// resolved transitively (``resolveMemberSlotChain``) so both re-root on the
-  /// same real source; the intermediate ``free%p`` slot then drops too.
-  /// Conservative by construction: whole-array + identity-shift + owned-local
-  /// base + single dominating rebind + designate/box_addr reads only.  Any other
-  /// shape (section, bounds remap, non-dominated, unmodelled reader) is DECLINED
-  /// (left exactly as it builds today) -- this path never emits a loud failure.
+  /// Re-root reads of array pointer member rebinds (``solver%b => state%rhs``) onto the target's box.  The member is
+  /// unassociated at kernel entry, so otherwise it leaks as a kernel argument with a degenerate copy-in buffer
+  /// (out-of-bounds, wrong data).  Handles a single dominating whole-array identity-shift rebind on a local base,
+  /// ``comp%p => free%p`` chains included.  Anything else is left as-is, never an error.
   void rewriteMemberSlotArrayRebinds(llvm::ArrayRef<fir::StoreOp> stores) {
     if (stores.empty()) return;
 
@@ -1640,106 +978,38 @@ struct RewritePointerAssignsPass
     for (auto store : stores) {
       auto slot0 = mlir::dyn_cast_or_null<hlfir::DesignateOp>(store.getMemref().getDefiningOp());
       if (!slot0 || !slot0.getComponent().has_value()) continue;
-      llvm::StringRef const comp = slot0.getComponent()->getValue();
-      mlir::Value const base = slot0.getMemref();
+      auto uses = collectSlotUses(slot0);
+      if (!uses || uses->rebinds.size() != 1) continue;
+      auto& [slotDesignates, slotStores, rebinds, loads] = *uses;
+      fir::StoreOp rebindStore = rebinds.front();
 
-      // Gather every designate of (base, comp); split its users.
-      llvm::SmallVector<hlfir::DesignateOp, 2> slotDesignates;
-      for (auto* u : base.getUsers())
-        if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(u)) {
-          auto c = dg.getComponent();
-          if (c.has_value() && c->getValue() == comp) slotDesignates.push_back(dg);
-        }
-      llvm::SmallVector<fir::StoreOp, 4> slotStores;
-      llvm::SmallVector<fir::StoreOp, 4> nonNullifyStores;
-      llvm::SmallVector<fir::LoadOp, 4> loads;
-      bool unmodelled = false;
-      for (auto dg : slotDesignates)
-        for (auto* u : dg.getResult().getUsers()) {
-          if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) {
-            loads.push_back(ld);
-          } else if (auto st = mlir::dyn_cast<fir::StoreOp>(u)) {
-            slotStores.push_back(st);
-            if (!isNullifyStore(st)) nonNullifyStores.push_back(st);
-          } else {
-            unmodelled = true;
-          }
-        }
-      if (unmodelled || nonNullifyStores.size() != 1) continue;
-      fir::StoreOp rebindStore = nonNullifyStores.front();
-
-      // Bounds-remap / sliced array member rebind: decline (would silently shift
-      // reads).  Only identity-shift whole-array rebinds re-root here.
       if (!arrayMemberRebindShiftIsIdentity(rebindStore.getValue())) continue;
+      if (firstUndominatedLoad(dom, rebindStore.getOperation(), loads)) continue;
 
-      // Every read must be dominated by the rebind (re-root + erase is sound).
-      bool ok = true;
-      for (auto ld : loads)
-        if (!dom.dominates(rebindStore.getOperation(), ld.getOperation())) {
-          ok = false;
-          break;
-        }
-      if (!ok) continue;
-
-      // Resolve the ultimate target (through owned-local ``comp%p => free%p``).
       RebindChain chain = resolveMemberSlotChain(rebindStore.getValue());
       if (!chain.parent) continue;
-      // Pick the target box SLOT to re-root reads on:
-      //   * empty chain -> whole rebind onto a FLAT declare.  The struct-member
-      //     target (``ocean_state%p_aux%p_rhs_sfc_eq``) was already flattened by
-      //     hlfir-flatten-structs, so its ``declare`` result#0 IS the box slot
-      //     (``!fir.ref<!fir.box<!fir.ptr|heap<seq>>>``) for a pointer /
-      //     allocatable array -- ``load`` it to get the target box.
-      //   * non-empty, whole (no triplet) member -> the outermost designate's
-      //     own member box slot.
-      //   * section (>=1 triplet) or a plain (non-box) array target -> declined
-      //     (whole-array-onto-box only for now; a slab / non-pointer target
-      //     needs the section-view path).
+      // The target box slot: the flattened declare itself (empty chain) or the whole member's designate.  Sections and
+      // non-box targets would need the section-view path.
       mlir::Value wholeMemberSlot;
       if (chain.chain.empty()) {
         mlir::Value const cand = chain.parent.getResult(0);
         if (isArrayPointerMemberSlot(cand.getType())) wholeMemberSlot = cand;
       } else {
-        ChainStep& front = chain.chain.front();
-        bool frontHasTriplet = false;
-        for (bool const t : front.triplets)
-          if (t) {
-            frontHasTriplet = true;
-            break;
-          }
-        if (!frontHasTriplet && isArrayPointerMemberSlot(front.dg.getResult().getType()))
-          wholeMemberSlot = front.dg.getResult();
+        hlfir::DesignateOp front = chain.chain.front();
+        if (!hasTriplet(front) && isArrayPointerMemberSlot(front.getResult().getType()))
+          wholeMemberSlot = front.getResult();
       }
       if (!wholeMemberSlot) continue;
 
-      // The target box slot must dominate every read (loaded there fresh).
-      mlir::Operation* const slotDef = wholeMemberSlot.getDefiningOp();
-      for (auto ld : loads)
-        if (!slotDef || !dom.dominates(slotDef, ld.getOperation())) {
-          ok = false;
-          break;
-        }
-      if (!ok) continue;
+      // The target box is loaded at each read, so its slot must dominate them.
+      if (firstUndominatedLoad(dom, wholeMemberSlot.getDefiningOp(), loads)) continue;
 
-      // A whole identity-shift rebind makes the member box IDENTICAL to the
-      // target box, so every reader of ``load(member_slot)`` can read
-      // ``load(target_slot)`` instead -- element designate, box_addr,
-      // box_dims (shape query), whole-array assign, call operand, or a
-      // transitive ``comp%p => free%p`` rebox all transparently retarget.  This
-      // needs the box types to match exactly (same rank / element / pointer
-      // class); a differing class would need a rebox we don't model here ->
-      // decline.
+      // The member box equals the target box, so every reader can take the target's load.  A differing box type would
+      // need a rebox we do not model.
       mlir::Type const targetBoxTy =
           mlir::cast<fir::BaseBoxType>(mlir::cast<fir::ReferenceType>(wholeMemberSlot.getType()).getEleTy());
-      for (auto ld : loads)
-        if (ld.getResult().getType() != targetBoxTy) {
-          ok = false;
-          break;
-        }
-      if (!ok) continue;
+      if (llvm::any_of(loads, [&](fir::LoadOp ld) { return ld.getResult().getType() != targetBoxTy; })) continue;
 
-      // Commit: redirect each read of the member box to a fresh load of the
-      // TARGET box, replacing ALL its users at once.
       for (auto ld : loads) {
         mlir::OpBuilder b(ld);
         mlir::Value const targetBox = b.create<fir::LoadOp>(ld.getLoc(), wholeMemberSlot).getResult();
@@ -1750,11 +1020,7 @@ struct RewritePointerAssignsPass
       for (auto dg : slotDesignates) deadSlotDesignates.push_back(dg);
     }
 
-    // Global erase with a shared visited-set so a value-chain op that is also a
-    // queued reader is freed exactly once.  Stores go first; then a fixpoint
-    // sweeps the dead value chains, data readers, and slot designates -- an op
-    // becomes erasable only after every use is gone, and erasing one exposes its
-    // operands, so re-scan until stable.
+    // Stores first, then a fixpoint over value chains, loads and slot designates.  ``erased`` frees each op once.
     llvm::SmallVector<mlir::Value, 16> deadValues;
     for (auto st : deadStores) deadValues.push_back(st.getValue());
     llvm::SmallPtrSet<mlir::Operation*, 32> erased;

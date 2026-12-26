@@ -1,19 +1,9 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// EraseComponentNullInit.cpp  --  Drop LLVM 23's component-wise null initialisation of derived-type locals.
-// ============================================================================
-// For a scalar derived-type local (or INTENT(OUT) dummy) whose type has allocatable / pointer components and no
-// component default, LLVM 23 nullifies each such component in place:
-//
-//     %c = fir.coordinate_of %s#0, w : (...) -> !fir.ref<!fir.box<!fir.heap<...>>>
-//     fir.store %null_box to %c
-//
-// LLVM 22 instead copies the type's ``DerivedInit`` global (``fir.copy``), which FlattenStructs'
-// ``seedLeafDefaults`` erases without seeding box leaves: the SDFG never models a descriptor's null state.  The
-// ``fir.coordinate_of`` users keep FlattenStructs from flattening the struct at all, so erase the stores and their
-// now-dead address and value chains, which leaves the shape 22 reaches after that erase.  A no-op before LLVM 23.
-// ============================================================================
+// Erases LLVM 23's component-wise null initialisation (fir.coordinate_of + fir.store of a null box) of derived-type
+// locals.  Its coordinate_of users would keep FlattenStructs from flattening the struct.  LLVM 22 copies a
+// DerivedInit global instead, which FlattenStructs erases without seeding box leaves, so this reaches the same shape.
+// A no-op before LLVM 23.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"

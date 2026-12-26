@@ -28,9 +28,7 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// ``_FortranACharacter`` is the prefix flang uses for every
-/// character-domain runtime entry point.  No non-character symbol
-/// shares this prefix.
+/// Prefix of every character runtime entry point and of nothing else.
 constexpr llvm::StringLiteral kFortranCharPrefix = "_FortranACharacter";
 
 /// Constant length of the character type behind ``type``, or -1.
@@ -189,10 +187,7 @@ int foldCharCompare(mlir::Value lhs, mlir::Value rhs, mlir::ModuleOp module, mli
   return selection.selects(leftText ? right.root : left.root, leftText ? *leftText : *rightText, loc) ? 0 : 1;
 }
 
-/// Build a benign constant of ``ty`` immediately before ``call`` to
-/// replace one of its results.  Returns ``nullptr`` if the result
-/// type isn't one of the integer types the Fortran character
-/// runtime is known to produce (currently always ``i32``).
+/// An integer stand-in for a character runtime result, null for any other type.
 mlir::Value makeReplacement(mlir::OpBuilder& builder, mlir::Location loc, mlir::Type ty, int value) {
   if (auto intTy = mlir::dyn_cast<mlir::IntegerType>(ty)) {
     return builder.create<mlir::arith::ConstantOp>(loc, builder.getIntegerAttr(intTy, value));

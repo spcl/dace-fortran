@@ -24,31 +24,10 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// Maximum depth for the address-tracing chain walk.  Plenty of
-/// headroom for ``fir.address_of -> hlfir.declare -> fir.convert ->
-/// hlfir.designate`` cascades the inliner can splice together.
 constexpr unsigned kTraceDepth = 16;
 
-/// Walk ``v``'s defining chain looking for the ``fir.address_of @sym``
-/// it originated from.  Returns the symbol name on success, empty
-/// ``llvm::StringRef()`` otherwise.
-///
-/// Recognised passthroughs:
-///   * ``hlfir.declare``         -- the bridge's primary variable handle;
-///   * ``fir.convert``           -- type laundering inserted by the
-///     inliner;
-///   * ``hlfir.designate``       -- field / element access; an
-///     assignment to a sub-element of a global counts as a write to
-///     the global as a whole;
-///   * ``fir.box_addr``          -- box-wrapped declares;
-///   * ``fir.load``              -- the descriptor of an allocatable /
-///     pointer component: a store into its data writes the global, as
-///     ``globalIsWritten`` in the bridge counts it;
-///   * ``fir.embox`` / ``fir.rebox`` -- the global passed on as a
-///     ``CLASS`` / assumed-shape dummy of an inlined callee.
-///
-/// Anything else (a fresh ``fir.alloca``, a function argument, ...)
-/// breaks the chain -- the write doesn't reach a global.
+/// The global ``v`` addresses, empty when none.  A write through a designate, a component descriptor load or a box
+/// passed to an inlined callee writes the global, matching ``globalIsWritten`` in the bridge.
 llvm::StringRef traceToGlobalSym(mlir::Value v) {
   for (unsigned d = 0; d < kTraceDepth && v; ++d) {
     mlir::Operation* def = v.getDefiningOp();
@@ -104,10 +83,7 @@ struct PreserveMutableGlobalsPass
   void runOnOperation() override {
     auto module = getOperation();
 
-    // Pass 1: collect the set of global symbol names the IR writes.
-    // Both ``fir.store`` and ``hlfir.assign`` count as writes -- the
-    // inliner emits both depending on which lowering path it
-    // followed for the source-level assignment.
+    // The inliner emits both fir.store and hlfir.assign.
     llvm::StringSet<> writtenSyms;
     module.walk([&](mlir::Operation* op) {
       mlir::Value target;
@@ -122,8 +98,6 @@ struct PreserveMutableGlobalsPass
       if (!sym.empty()) writtenSyms.insert(sym);
     });
 
-    // Pass 2: classify each ``fir.global`` and clear bodies of the
-    // INPUT bucket.
     unsigned clearedInputs = 0;
     unsigned mutableKept = 0;
     unsigned constantKept = 0;
@@ -133,25 +107,8 @@ struct PreserveMutableGlobalsPass
         return;
       }
       llvm::StringRef const sym = g.getSymName();
-      // Function-scope globals are a flang lowering of routine-local
-      // ``SAVE``-semantic variables with source-level initialisers
-      // (``real :: bob = 1`` inside a subroutine).  They are NOT
-      // caller inputs -- the caller has no symbol to bind -- so the
-      // initialiser must bake.  Two name shapes appear:
-      //
-      //   _QF<func>E<var>                 -- subroutine outside any module
-      //   _QM<mod>F<func>E<var>           -- subroutine inside a module
-      //   _QM<mod>F<func>F<inner>E<var>   -- nested CONTAINS, etc.
-      //
-      // Module-level globals are ``_QM<mod>E<var>`` only -- there is
-      // never an ``F`` segment between the leading ``_QM`` and the
-      // final ``E``.  Flang lowercases every Fortran identifier
-      // (module names, function names, variable names), so an
-      // uppercase ``F`` after the leading ``_Q`` is always a scope-
-      // marker: no module / function / variable name carries one.
-      // Scanning for any uppercase ``F`` after position 2 is therefore
-      // an exact match for "this global lives inside a function
-      // scope".
+      // Routine-local SAVE variables (``_QM<mod>F<func>E<var>``) are no caller input, so their initialiser must bake.
+      // flang lowercases identifiers, so any uppercase ``F`` after ``_Q`` marks a function scope.
       if (sym.drop_front(2).contains('F')) {
         ++constantKept;
         return;
@@ -160,13 +117,7 @@ struct PreserveMutableGlobalsPass
         ++mutableKept;
         return;
       }
-      // INPUT: no writes anywhere.  Clear the init body so sccp has
-      // no reaching definition to propagate; demote to ``common``
-      // linkage so any downstream lowering still finds a defined
-      // symbol (the bridge codegen doesn't honour the body for
-      // runtime layout -- DaCe's allocator owns that -- but
-      // ``common`` keeps the global a definition rather than an
-      // external declaration).
+      // Input: drop the initializer so sccp has nothing to propagate.  ``common`` linkage keeps it a definition.
       mlir::Region& body = g.getRegion();
       if (!body.empty()) body.getBlocks().clear();
       g.setLinkName(llvm::StringRef("common"));

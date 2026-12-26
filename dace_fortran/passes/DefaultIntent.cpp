@@ -10,6 +10,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -103,26 +104,18 @@ struct DefaultIntentPass : public mlir::PassWrapper<DefaultIntentPass, mlir::Ope
   void runOnOperation() override {
     auto* ctx = &getContext();
     using Flags = fir::FortranVariableFlagsEnum;
-    auto hasIntent = [](Flags f) {
-      return bitEnumContainsAny(f, Flags::intent_in) || bitEnumContainsAny(f, Flags::intent_out) ||
-             bitEnumContainsAny(f, Flags::intent_inout);
-    };
+    auto const anyIntent = Flags::intent_in | Flags::intent_out | Flags::intent_inout;
 
     getOperation().walk([&](mlir::func::FuncOp func) {
       if (func.isExternal()) return;
       auto& block = func.front();
       for (auto arg : block.getArguments()) {
-        hlfir::DeclareOp decl;
-        for (auto* u : arg.getUsers())
-          if (auto d = mlir::dyn_cast<hlfir::DeclareOp>(u)) {
-            decl = d;
-            break;
-          }
+        auto decl = firstUser<hlfir::DeclareOp>(arg);
         if (!decl) continue;
 
         auto current = decl.getFortranAttrs();
         Flags flags = current ? *current : Flags::None;
-        if (!hasIntent(flags)) {
+        if (!bitEnumContainsAny(flags, anyIntent)) {
           flags = flags | Flags::intent_inout;
           decl->setAttr("fortran_attrs", fir::FortranVariableFlagsAttr::get(ctx, flags));
         }

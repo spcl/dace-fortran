@@ -1,11 +1,7 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// FlattenGlobalScalarReads.cpp  --  Rewrite read-only scalar-member reads of a
-//                                    module-global struct into reads of a
-//                                    synthetic per-member global, and record
-//                                    the provenance in the flatten plan.
-// ============================================================================
+// Turns reads of a never-written scalar member of a module-global struct into reads of a synthetic per-member global
+// and records its provenance in the flatten plan.
 
 #include <string>
 
@@ -55,8 +51,7 @@ llvm::StringRef traceToGlobalSym(mlir::Value v) {
   return {};
 }
 
-/// The global a store target writes, and the component of it the store reaches
-/// (``g%member...``), or an empty member for a write to the whole record.
+/// A store's global and the component it reaches (``g%member...``), empty member for the whole record.
 struct GlobalWrite {
   llvm::StringRef symbol;
   llvm::StringRef member;
@@ -74,7 +69,7 @@ GlobalWrite traceWriteToGlobal(mlir::Value v) {
       v = desig.getMemref();
       continue;
     }
-    // An inlined callee's dummy re-declares the member it was passed: the write still reaches that member.
+    // Inlined dummies re-declare the member, the write still reaches it.
     if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) {
       v = decl.getMemref();
       continue;
@@ -131,7 +126,7 @@ bool isPlainComponentDesignate(hlfir::DesignateOp d) {
 
 struct Candidate {
   hlfir::DesignateOp designate;
-  std::string symbol;
+  std::string newSym;
   std::string module;
   std::string entity;
   std::string member;
@@ -201,13 +196,11 @@ struct FlattenGlobalScalarReadsPass
 
       bool const written =
           wholeWritten.contains(sym) || membersWritten.contains((llvm::Twine(sym) + "%" + member).str());
-      bool ok = !dtype.empty() && !written && !takenNames.contains(newSym);
-      if (!onlyLoaded(d.getResult())) ok = false;
-      if (!ok) {
+      if (dtype.empty() || written || takenNames.contains(newSym) || !onlyLoaded(d.getResult())) {
         rejected.insert(newSym);
         return;
       }
-      candidates.push_back(Candidate{d, sym.str(), mod.str(), entity.str(), member.str(), dtype, refTy.getEleTy()});
+      candidates.push_back(Candidate{d, newSym, mod.str(), entity.str(), member.str(), dtype, refTy.getEleTy()});
     });
 
     mlir::Builder b(&getContext());
@@ -215,7 +208,7 @@ struct FlattenGlobalScalarReadsPass
     llvm::StringSet<> emitted;
     unsigned rewritten = 0;
     for (Candidate& c : candidates) {
-      std::string const newSym = c.symbol + "_" + c.member;
+      std::string const& newSym = c.newSym;
       if (rejected.contains(newSym)) continue;
       if (emitted.insert(newSym).second) {
         mlir::OpBuilder gb(&getContext());

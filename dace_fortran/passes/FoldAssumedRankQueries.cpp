@@ -4,6 +4,7 @@
 
 #include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
+#include "flang/Optimizer/Dialect/FIROpsSupport.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -12,17 +13,17 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
 
 namespace {
 
-/// Maximum convert-chain depth to walk while tracing.
+/// Walk bound.
 constexpr unsigned kMaxTraceDepth = 16;
 
-/// Strip ``fir.box`` / ``fir.ref`` / ``fir.heap`` / ``fir.ptr`` layers
-/// off a type until we hit a ``fir.array`` (``fir.SequenceType``).
+/// Strip box / ref / heap / ptr layers off a type.
 mlir::Type peelToArray(mlir::Type t) {
   for (int i = 0; i < 8; ++i) {
     if (auto bx = mlir::dyn_cast<fir::BoxType>(t)) {
@@ -46,24 +47,12 @@ mlir::Type peelToArray(mlir::Type t) {
   return t;
 }
 
-/// Trace ``v`` back through ``fir.convert`` / ``fir.rebox`` /
-/// ``hlfir.declare`` chains.  Returns the rank of the first
-/// statically-known-rank ``fir.array`` we encounter, or ``-1`` if the
-/// chain bottoms out at an assumed-rank box (rank ``*``) or an
-/// untraceable defining op.
-///
-/// A rank-``*`` array type is distinguished by its single dimension
-/// being marked unknown (``fir.SequenceType::getUnknownExtent()``)
-/// AND having shape size exactly one with no concrete entries; we
-/// match more directly via ``hasAssumedRank()`` since flang
-/// represents the rank-``*`` case with that bit.
+/// The rank of the first known-rank array type along converts, reboxes and declares, -1 for assumed rank or an
+/// untraceable value.
 int traceStaticRank(mlir::Value v) {
   for (unsigned i = 0; i < kMaxTraceDepth && v; ++i) {
     auto t = peelToArray(v.getType());
     if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) {
-      // Assumed-rank carries a single ``unknown`` extent and the
-      // shape's ``hasUnknownShape`` query reports rank-erased.  Use
-      // the dedicated helper rather than checking shape sizes.
       if (!seq.hasUnknownShape()) return seq.getDimension();
     }
     auto* d = v.getDefiningOp();
@@ -100,8 +89,6 @@ struct FoldAssumedRankQueriesPass
     auto module = getOperation();
     mlir::OpBuilder b(&getContext());
 
-    // ``fir.box_rank``: replace with the actual's static rank when
-    // the convert chain traces back to a concrete-rank ``fir.array``.
     llvm::SmallVector<fir::BoxRankOp, 8> rankQueries;
     module.walk([&](fir::BoxRankOp op) { rankQueries.push_back(op); });
     for (auto op : rankQueries) {
@@ -109,38 +96,13 @@ struct FoldAssumedRankQueriesPass
       if (rank < 0) continue;
       b.setInsertionPoint(op);
       auto resTy = op.getResult().getType();
-      // ``fir.box_rank`` returns ``i8`` per the op definition, but
-      // build the constant with the result type so the rewrite
-      // tolerates any width Flang chose at lowering time.
       auto cst =
           b.create<mlir::arith::ConstantOp>(op.getLoc(), resTy, b.getIntegerAttr(resTy, static_cast<int64_t>(rank)));
       op.getResult().replaceAllUsesWith(cst.getResult());
       op.erase();
     }
 
-    // ``fir.box_dims %X, %d`` returns ``(lower_bound, extent,
-    // byte_stride)`` at dim ``%d`` of the box ``%X``.  When ``%X``
-    // traces back to a concrete-shape ``fir.array<D0xD1x...xT>``,
-    // the extent at dim ``d`` is the static literal ``Dd`` and the
-    // lower bound defaults to 1.  Stride is byte-stride (element
-    // size * column-major product of preceding dims); leave it
-    // alone since the bridge doesn't lower it.  Folding extent +
-    // lower-bound lets the surrounding ``do j = 1, size(a, k)``
-    // loop bound become a literal so the dummy doesn't carry a
-    // free shape symbol into the SDFG signature.
-    auto dimAsIndex = [](mlir::Value v) -> std::optional<int64_t> {
-      auto* d = v.getDefiningOp();
-      if (!d) return std::nullopt;
-      auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(d);
-      if (!cst) return std::nullopt;
-      // ``arith.constant`` wraps either ``IntegerAttr`` (i8/i32/...)
-      // or ``IndexAttr`` (the ``index`` type used in shape ops).
-      // ``fir.box_dims``'s dim operand is ``index``-typed in the
-      // post-canonicalize shape; accept both attribute kinds.
-      auto attr = cst.getValue();
-      if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(attr)) return ia.getInt();
-      return std::nullopt;
-    };
+    // Folding box_dims keeps loop bounds such as ``size(a, k)`` from leaving free shape symbols on the SDFG.
     // An explicit-shape dummy redeclares its actual with its own ``fir.shape`` (sequence association):
     // that shape, not the actual's type, defines the extents below it.  ``nullopt`` for a declare/embox
     // that only shifts (no extents); otherwise the shape's extent, itself ``nullopt`` when not constant.
@@ -154,13 +116,9 @@ struct FoldAssumedRankQueriesPass
       if (mlir::isa_and_nonnull<fir::ShiftOp>(shape.getDefiningOp())) return std::nullopt;
       return std::optional<int64_t>();
     };
-    // One value, or two loads of one variable with nothing in between that writes memory (``a(:, i:i)``).
+    // One value, or two loads of one variable with no memory write in between (``a(:, i:i)``).
     auto sameValue = [](mlir::Value a, mlir::Value b) {
-      auto peel = [](mlir::Value v) {
-        while (auto cv = v.getDefiningOp<fir::ConvertOp>()) v = cv.getValue();
-        return v;
-      };
-      a = peel(a), b = peel(b);
+      a = peelFirConverts(a), b = peelFirConverts(b);
       if (a == b) return true;
       auto la = a.getDefiningOp<fir::LoadOp>(), lb = b.getDefiningOp<fir::LoadOp>();
       if (!la || !lb || la.getMemref() != lb.getMemref() || la->getBlock() != lb->getBlock()) return false;
@@ -170,13 +128,8 @@ struct FoldAssumedRankQueriesPass
       return true;
     };
     auto extentAt = [&](mlir::Value v, int64_t dim) -> std::optional<int64_t> {
-      // Walk back through the convert / rebox / declare / embox chain
-      // looking for the first ``fir.array`` whose ``dim``-th extent is
-      // a concrete literal.  A ``<?x?>`` or rank-erased ``<*>`` ancestor
-      // doesn't terminate the trace -- the rank-mismatched chain may
-      // re-promote a concrete-shape source back to ``<?x?>`` via the
-      // SELECT RANK redeclare, and the concrete extents live further
-      // back at the original ``fir.embox`` site.
+      // A ``<?x?>`` or ``<*>`` ancestor does not end the walk: SELECT RANK redeclares erase extents that the original
+      // embox still has.
       for (unsigned i = 0; i < kMaxTraceDepth && v; ++i) {
         auto t = peelToArray(v.getType());
         if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) {
@@ -187,9 +140,6 @@ struct FoldAssumedRankQueriesPass
               if (e != fir::SequenceType::getUnknownExtent()) return e;
             }
           }
-          // Either rank-erased ``<*>`` or ``<?...>`` at this dim --
-          // keep tracing back through the def chain in case an
-          // earlier ancestor carries the concrete extent.
         }
         auto* def = v.getDefiningOp();
         if (!def) break;
@@ -239,35 +189,22 @@ struct FoldAssumedRankQueriesPass
     llvm::SmallVector<fir::BoxDimsOp, 8> dimQueries;
     module.walk([&](fir::BoxDimsOp op) { dimQueries.push_back(op); });
     for (auto op : dimQueries) {
-      auto dim = dimAsIndex(op.getDim());
+      auto dim = fir::getIntIfConstant(op.getDim());
       if (!dim) continue;
       auto ext = extentAt(op.getVal(), *dim);
       if (!ext) continue;
       b.setInsertionPoint(op);
       auto idxTy = b.getIndexType();
-      // Lower bound defaults to 1 for Fortran arrays (the
-      // sequence-association reshape never carries a non-default
-      // lower bound; the rank-aware ``hlfir.declare`` re-stamps
-      // bounds when needed and that re-stamp is what reaches
-      // user code, not this raw query).
+      // A raw query: user-visible bounds come from the re-stamping ``hlfir.declare``.
       auto lb = b.create<mlir::arith::ConstantOp>(op.getLoc(), idxTy, b.getIndexAttr(1));
       auto exC = b.create<mlir::arith::ConstantOp>(op.getLoc(), idxTy, b.getIndexAttr(*ext));
       op.getLowerBound().replaceAllUsesWith(lb.getResult());
       op.getExtent().replaceAllUsesWith(exC.getResult());
-      // Leave byte-stride to canonicalize -- replace only the two
-      // results we can statically resolve.  If ``getByteStride()``
-      // has no users, the op DCEs on its own.
+      // The bridge does not lower the byte stride, left to die with the op.
       if (op.getByteStride().use_empty()) op.erase();
     }
 
-    // ``fir.is_assumed_size``: replace with ``false`` when the
-    // traced source has any static rank.  ``DIMENSION(*)`` actuals
-    // also reach the IR with a typed array, but their box carries
-    // an extra sentinel bit; in practice the assumed-size case
-    // appears only when the caller itself has an assumed-size
-    // declare in its arglist (which the bridge already rejects).
-    // Folding to ``false`` is sound for every actual the bridge
-    // accepts.
+    // ``false`` for a known rank: the only real assumed-size case is an entry dummy, which the bridge rejects.
     llvm::SmallVector<fir::IsAssumedSizeOp, 8> sizeQueries;
     module.walk([&](fir::IsAssumedSizeOp op) { sizeQueries.push_back(op); });
     for (auto op : sizeQueries) {

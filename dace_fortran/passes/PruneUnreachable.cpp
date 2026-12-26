@@ -32,9 +32,7 @@ struct PruneUnreachablePass : public mlir::PassWrapper<PruneUnreachablePass, mli
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
 
-    // Index functions by symbol name; gather the public functions as roots
-    // (``set_entry_symbol`` leaves only the entry public, but seeding from
-    // every public function is correct regardless of whether it ran).
+    // Every public function is a root (``set_entry_symbol`` leaves only the entry public).
     llvm::StringMap<mlir::func::FuncOp> bySym;
     llvm::SmallVector<mlir::func::FuncOp, 8> roots;
     module.walk([&](mlir::func::FuncOp f) {
@@ -49,14 +47,9 @@ struct PruneUnreachablePass : public mlir::PassWrapper<PruneUnreachablePass, mli
       return it == bySym.end() ? mlir::func::FuncOp() : it->second;
     };
 
-    // BFS the reachable functions and record the dispatch methods reachable
-    // code can invoke.  We do NOT follow a dispatch into its bindings: that
-    // would pull in whole OOP clusters (the receiver type's bound procedures
-    // and everything they transitively reference) that the entry's direct call
-    // graph never executes.  Recording the method only keeps that dispatch's
-    // own table entries below, so ``fir-polymorphic-op`` can still devirtualise
-    // a monomorphic dispatch (and ``hlfir-reject-polymorphism`` reject a truly
-    // runtime one with a clear error).
+    // Collect the methods reachable code dispatches.  A dispatch is not followed into its bindings, which would pull
+    // in whole OOP clusters the entry never runs.  Keeping the method's table entries lets ``fir-polymorphic-op``
+    // devirtualise it, or ``hlfir-reject-polymorphism`` reject it.
     llvm::SmallPtrSet<mlir::Operation*, 32> reachable;
     llvm::StringSet<> reachedMethods;
     llvm::SmallVector<mlir::func::FuncOp, 64> work(roots.begin(), roots.end());
@@ -67,18 +60,8 @@ struct PruneUnreachablePass : public mlir::PassWrapper<PruneUnreachablePass, mli
       mlir::func::FuncOp f = work.pop_back_val();
       if (!reachable.insert(f.getOperation()).second) continue;
       f.walk([&](mlir::Operation* op) {
-        // Walk direct-call edges only.  This set exists solely to collect the
-        // methods reachable ``fir.dispatch`` ops invoke, so it must stay tight:
-        // following ``fir.address_of`` would drag in whole OOP infrastructure
-        // clusters whose own ``fir.dispatch`` ops re-mark their methods
-        // reached, keeping the dispatch tables alive and defeating the prune.
-        // The trade-off is that a procedure reached only as a proc-pointer
-        // value
-        // (``fir.address_of`` + indirect call) is not scanned for the methods
-        // it dispatches; should it dispatch one whose binding is then pruned,
-        // ``fir-polymorphic-op`` / ``hlfir-reject-polymorphism`` surface it as
-        // a clear error rather than a miscompile.  No reachable dispatch
-        // observed so far depends on such a binding.
+        // Direct calls only: following ``fir.address_of`` would reach OOP infrastructure whose own dispatches keep
+        // the tables alive.  A binding a proc-pointer-only procedure needs then fails loudly downstream.
         if (auto c = mlir::dyn_cast<fir::CallOp>(op)) {
           if (auto callee = c.getCallee()) enqueue(funcForRef(*callee));
         } else if (auto fc = mlir::dyn_cast<mlir::func::CallOp>(op)) {
@@ -90,24 +73,15 @@ struct PruneUnreachablePass : public mlir::PassWrapper<PruneUnreachablePass, mli
       });
     }
 
-    // Erase dispatch-table bindings whose method no reachable dispatch invokes:
-    // that removes the hold on the unreachable bound procedures so the
-    // following symbol-dce can drop the dead clusters.  Keeping the data layout
-    // of every ``fir.type_info`` intact -- only its dispatch entries shrink.
+    // Unused bindings are what hold the unreachable procedures for symbol-dce.
     llvm::SmallVector<fir::DTEntryOp, 16> dead;
     module.walk([&](fir::DTEntryOp e) {
       if (!reachedMethods.contains(e.getMethod())) dead.push_back(e);
     });
     for (auto e : dead) e.erase();
 
-    // Privatise the compiler-generated ``linkonce_odr`` RTTI globals (per-type
-    // binding-table vtables ``E.v.<type>``, descriptors ``E.dt.``, components
-    // ``E.c.``, ...).  Their ``fir.address_of`` elements are the *other* hold
-    // on the unreachable bound procedures, and being non-private they are
-    // symbol-dce roots.  ``linkonce_odr`` is flang's "discard if unused"
-    // linkage, so privatising lets the following ``symbol-dce`` drop the ones
-    // no reachable code references (and only those -- a descriptor the entry's
-    // live data uses stays referenced and survives).
+    // The other hold: ``fir.address_of`` in the non-private ``linkonce_odr`` RTTI globals.  Private, symbol-dce drops
+    // the unreferenced ones.
     module.walk([&](fir::GlobalOp g) {
       std::optional<llvm::StringRef> link = g.getLinkName();
       if (link && *link == "linkonce_odr")

@@ -17,18 +17,10 @@ namespace hlfir_bridge {
 
 namespace {
 
-// Forward decl: mutual recursion between traceConstIndex and
-// traceStoredConstant.
-static std::optional<int64_t> traceConstIndex(mlir::Value v);
+std::optional<int64_t> traceConstIndex(mlir::Value v);
 
-/// Recover a constant value stored into an alloca.  Used to fold
-/// flang's ``__assoc_scalar`` adapter (literal-passed-by-reference at a
-/// call site): the literal lands in an alloca via a single
-/// ``fir.store`` and is read back through ``fir.load`` of the formal
-/// dummy's declare.  Walks through any number of ``hlfir.declare``
-/// re-declares aliasing the same underlying alloca.  Returns nullopt
-/// if the alloca has multiple stores (genuinely runtime-varying
-/// value) or the stored value isn't itself a foldable constant.
+/// The constant behind flang's ``__assoc_scalar`` adapter (a literal passed by reference): an alloca with exactly one
+/// ``fir.store`` of a foldable value, seen through ``hlfir.declare`` re-declares.
 std::optional<int64_t> traceStoredConstant(mlir::Value memref) {
   // Walk through hlfir.declare wrappers down to the underlying alloca.
   mlir::Value root = memref;
@@ -71,11 +63,7 @@ std::optional<int64_t> traceStoredConstant(mlir::Value memref) {
   return traceConstIndex(uniqueStore.getValue());
 }
 
-/// Walk a ``fir.global`` to its initialiser constant.  Used to fold
-/// ``integer, parameter :: NMAX = 50`` references  --  flang lowers
-/// these to a ``fir.address_of @<global>`` + ``fir.load`` chain.  The
-/// global's body is a tiny region whose terminating ``fir.has_value``
-/// op carries the initial value.
+/// The initial value (``fir.has_value``) of a ``parameter`` constant lowered to a ``fir.global``.
 std::optional<int64_t> traceGlobalInitialiser(mlir::SymbolRefAttr name, mlir::Operation* anchor) {
   auto module = anchor->getParentOfType<mlir::ModuleOp>();
   if (!module) return std::nullopt;
@@ -89,28 +77,8 @@ std::optional<int64_t> traceGlobalInitialiser(mlir::SymbolRefAttr name, mlir::Op
   return std::nullopt;
 }
 
-/// Trace an MLIR Value back to a constant ``index`` value if possible.
-/// Walks every fold-to-constant pattern flang emits for the formal's
-/// extent operand on a sequence-association adapter:
-///
-///   * ``arith.constant`` (terminal).
-///   * ``fir.convert`` (transparent  --  same value, different ABI type).
-///   * ``arith.addi`` / ``subi`` / ``muli`` / ``divsi`` of constants  --
-///     covers ``real :: arr(2*K+1)`` etc. when the operands fold.
-///   * ``arith.select sgt(x,0), x, 0``  --  flang's nonneg-extent clamp
-///     wrapping every dynamic-shape operand.
-///   * ``fir.load`` of an alloca with a single dominating ``fir.store``
-///     of a foldable value  --  the ``__assoc_scalar`` literal adapter
-///     and the ``parameter`` constant address-of pattern.
-///   * ``fir.address_of @global`` followed by ``fir.load``  --  module-
-///     level ``parameter`` constants whose initialiser is itself a
-///     constant.  The initialiser is read from the global's
-///     ``fir.has_value`` terminator.
-///
-/// Returns nullopt for every other op (most importantly ``fir.load`` of
-/// a multi-store variable, ``fir.box_dims``, or any reference that's
-/// genuinely runtime-varying).  The caller falls back to the symbolic
-/// rewrite in that case.
+/// Fold ``v`` to a constant: constants, converts, + - * /, selects (flang's nonneg-extent clamp) and loads of
+/// single-store allocas or ``parameter`` globals.  nullopt for anything runtime-varying.
 std::optional<int64_t> traceConstIndex(mlir::Value v) {
   for (int i = 0; i < 32 && v; ++i) {
     auto* def = v.getDefiningOp();
@@ -123,73 +91,32 @@ std::optional<int64_t> traceConstIndex(mlir::Value v) {
       v = cv.getValue();
       continue;
     }
-    if (auto add = mlir::dyn_cast<mlir::arith::AddIOp>(def)) {
-      auto a = traceConstIndex(add.getLhs());
-      auto b2 = traceConstIndex(add.getRhs());
-      if (a && b2) return *a + *b2;
-      return std::nullopt;
-    }
-    if (auto sub = mlir::dyn_cast<mlir::arith::SubIOp>(def)) {
-      auto a = traceConstIndex(sub.getLhs());
-      auto b2 = traceConstIndex(sub.getRhs());
-      if (a && b2) return *a - *b2;
-      return std::nullopt;
-    }
-    if (auto mul = mlir::dyn_cast<mlir::arith::MulIOp>(def)) {
-      auto a = traceConstIndex(mul.getLhs());
-      auto b2 = traceConstIndex(mul.getRhs());
-      if (a && b2) return *a * *b2;
-      return std::nullopt;
-    }
-    if (auto div = mlir::dyn_cast<mlir::arith::DivSIOp>(def)) {
-      auto a = traceConstIndex(div.getLhs());
-      auto b2 = traceConstIndex(div.getRhs());
-      if (a && b2 && *b2 != 0) return *a / *b2;
-      return std::nullopt;
+    if (mlir::isa<mlir::arith::AddIOp, mlir::arith::SubIOp, mlir::arith::MulIOp, mlir::arith::DivSIOp>(def)) {
+      auto a = traceConstIndex(def->getOperand(0));
+      auto b = traceConstIndex(def->getOperand(1));
+      if (!a || !b) return std::nullopt;
+      if (mlir::isa<mlir::arith::AddIOp>(def)) return *a + *b;
+      if (mlir::isa<mlir::arith::SubIOp>(def)) return *a - *b;
+      if (mlir::isa<mlir::arith::MulIOp>(def)) return *a * *b;
+      if (*b == 0) return std::nullopt;
+      return *a / *b;
     }
     if (auto sel = mlir::dyn_cast<mlir::arith::SelectOp>(def)) {
-      // Both branches agree -> done.
       auto t = traceConstIndex(sel.getTrueValue());
       auto f = traceConstIndex(sel.getFalseValue());
       if (t && f && *t == *f) return t;
-      // Otherwise resolve via the condition: ``select sgt(x,0), x, 0``
-      // (flang's nonneg-extent clamp) folds when x is a known constant.
       if (auto cmp = mlir::dyn_cast_or_null<mlir::arith::CmpIOp>(sel.getCondition().getDefiningOp())) {
         auto lhs = traceConstIndex(cmp.getLhs());
         auto rhs = traceConstIndex(cmp.getRhs());
         if (!lhs || !rhs) return std::nullopt;
-        using P = mlir::arith::CmpIPredicate;
-        bool taken = false;
-        switch (cmp.getPredicate()) {
-          case P::eq:
-            taken = (*lhs == *rhs);
-            break;
-          case P::ne:
-            taken = (*lhs != *rhs);
-            break;
-          case P::slt:
-            taken = (*lhs < *rhs);
-            break;
-          case P::sle:
-            taken = (*lhs <= *rhs);
-            break;
-          case P::sgt:
-            taken = (*lhs > *rhs);
-            break;
-          case P::sge:
-            taken = (*lhs >= *rhs);
-            break;
-          default:
-            return std::nullopt;
-        }
-        return taken ? t : f;
+        auto const taken = evalSignedCmp(cmp.getPredicate(), *lhs, *rhs);
+        if (!taken) return std::nullopt;
+        return *taken ? t : f;
       }
       return std::nullopt;
     }
     if (auto ld = mlir::dyn_cast<fir::LoadOp>(def)) {
-      // Try the ``__assoc_scalar`` (alloca + single store) path first.
       if (auto fromStore = traceStoredConstant(ld.getMemref())) return fromStore;
-      // Fall through to the address_of @global path.
       mlir::Value mem = ld.getMemref();
       for (int j = 0; j < 8 && mem; ++j) {
         auto* d = mem.getDefiningOp();
@@ -212,10 +139,8 @@ std::optional<int64_t> traceConstIndex(mlir::Value v) {
   return std::nullopt;
 }
 
-/// Recognise a SeqAssociation adapter: ``fir.convert`` from
-/// ``fir.ref<T>`` (rank 0) to ``fir.ref<fir.array<...xT>>`` (rank 1+),
-/// where the source is an element-form ``hlfir.designate``.  Returns
-/// the source designate on match, null otherwise.
+/// The element designate behind a sequence-association adapter (``fir.convert`` of ``ref<T>`` to
+/// ``ref<array<..xT>>``), null otherwise.
 hlfir::DesignateOp matchSeqAdapter(fir::ConvertOp conv) {
   auto srcTy = conv.getValue().getType();
   auto dstTy = conv.getResult().getType();
@@ -230,9 +155,7 @@ hlfir::DesignateOp matchSeqAdapter(fir::ConvertOp conv) {
   if (srcEle != dstSeq.getEleTy()) return {};
   auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(conv.getValue().getDefiningOp());
   if (!dg) return {};
-  // Must be element form (any-triplet -> already a section, skip).
-  for (bool const b : dg.getIsTriplet())
-    if (b) return {};
+  if (llvm::is_contained(dg.getIsTriplet(), true)) return {};  // already a section
   if (dg.getIndices().empty()) return {};
   return dg;
 }
@@ -371,22 +294,10 @@ struct RewriteSequenceAssociationPass
     auto eltDg = matchSeqAdapter(conv);
     if (!eltDg) return;
 
-    // Step 1: find the hlfir.declare that consumes the convert.
-    // There should be exactly one (the formal's declare).
-    hlfir::DeclareOp formalDecl;
-    for (auto* u : conv.getResult().getUsers()) {
-      if (auto d = mlir::dyn_cast<hlfir::DeclareOp>(u)) {
-        formalDecl = d;
-        break;
-      }
-    }
+    auto formalDecl = firstUser<hlfir::DeclareOp>(conv.getResult());
     if (!formalDecl) return;
 
-    // Step 2: pull the formal's declared length from the declare's
-    // shape.  Folds to a compile-time constant when possible (the
-    // common case  --  literal extent, ``parameter`` constant,
-    // constant arithmetic); otherwise we fall back to the runtime
-    // extent value and emit a ``box<array<?xT>>`` section.
+    // The formal's declared length, constant when it folds, else the runtime extent value.
     auto shapeVal = formalDecl.getShape();
     if (!shapeVal) return;
     auto shapeOp = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeVal.getDefiningOp());
@@ -395,26 +306,12 @@ struct RewriteSequenceAssociationPass
     auto Nopt = traceConstIndex(extentVal);
     if (Nopt && *Nopt <= 0) return;
 
-    // Step 3: pull the element start index from the source
-    // designate.  ``hlfir.designate`` for an element form has one
-    // scalar operand per parent dimension.  For a rank-K parent
-    // (the QE / BLAS pattern: ``f(d(1, j), ldd)`` with ``d``
-    // rank-2) we place the triplet on the FIRST dimension and
-    // pass the remaining indices through unchanged  --  Fortran's
-    // column-major contiguity makes that the dimension the formal
-    // strides over.
-    if (eltDg.getIndices().empty()) return;
-    if (!eltDg.getIsTriplet().empty())
-      for (bool const t : eltDg.getIsTriplet())
-        if (t) return;
     mlir::Value const lo = eltDg.getIndices()[0];
 
-    // Delinearised variant: a multi-dimensional parent whose associated elements may run past its first dimension
-    // (ICON's ``init_zero_contiguous_dp(z_rho_e(1, 1, jb), nproma * nlev * n)``), read and written element by
-    // element.  The section ``parent(e0:e0+n-1, e1, ...)`` would index the first dimension out of its bounds and
-    // hold only for the column-major layout, which a layout transformation of the parent changes.  Each element
-    // ``formal(i)`` becomes the parent element at the same position in array element order instead, every index
-    // inside its dimension.
+    // A multi-dimensional parent whose associated elements may run past its first dimension (ICON's
+    // ``init_zero_contiguous_dp(z_rho_e(1, 1, jb), nproma * nlev * n)``): a section would index out of bounds and tie
+    // the code to column-major layout, so each ``formal(i)`` becomes the parent element at the same array element
+    // order position instead.
     {
       auto dims = parentDims(eltDg);
       llvm::SmallVector<hlfir::DesignateOp, 8> uses;
@@ -430,80 +327,28 @@ struct RewriteSequenceAssociationPass
       }
     }
 
-    // Element-access variant: an inlined callee that reads the formal's
-    // individual elements (``cac (1)`` ... in ``acr3d (..., acco (1, k),
-    // ...)``) consumes the formal's ``hlfir.declare`` results through
-    // ``hlfir.designate`` element ops, not as a whole-array box (the
-    // sum / GEMM consumers below).  For those, KEEP the formal declare and
-    // repoint its memref to ``box_addr`` of the section, so extract_vars'
-    // ``section_alias`` / ``view_dim_map`` machinery composes
-    // ``cac (i) -> parent (i, scalars...)``.  Erasing the declare (the
-    // whole-array path below) would drop that mapping and emit a
-    // rank-collapsed memlet on the multi-dim parent.  Only the
-    // compile-time-constant extent case is handled here (the section is
-    // built BEFORE the declare, so every operand -- parent, lo, the
-    // pass-through scalar indices -- is already in scope; a runtime extent
-    // is only defined after the declare and stays on the path below).
+    // Otherwise a section of the parent's FIRST dimension (the column-major one the formal strides over), with the
+    // other indices passed through.  A callee reading single elements through the formal keeps its declare, repointed
+    // to ``box_addr`` of the section, so that extract_vars composes ``cac(i) -> parent(i, ...)``.  Erasing it would
+    // collapse the rank of the memlet.  That needs a constant extent: the section then precedes the declare.  A
+    // runtime extent is only defined inside the inlined callee, so the section goes after the declare.
     bool elementAccess = false;
     for (mlir::Value const r : {formalDecl.getResult(0), formalDecl.getResult(1)})
       for (auto* u : r.getUsers())
         if (mlir::isa<hlfir::DesignateOp>(u)) elementAccess = true;
-    if (auto Nconst =
-            traceConstIndex(mlir::dyn_cast<fir::ShapeOp>(formalDecl.getShape().getDefiningOp()).getExtents()[0]);
-        elementAccess && Nconst && *Nconst > 0) {
-      int64_t const N = *Nconst;
-      mlir::OpBuilder b(formalDecl);  // insertion point: before the declare
-      auto loc = conv.getLoc();
-      auto idxTy = b.getIndexType();
-      mlir::Value const loIdx = toIndexValue(b, loc, lo);
-      auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
-      auto cN = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(N));
-      auto cNm1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(N - 1));
-      mlir::Value const hi = b.create<mlir::arith::AddIOp>(loc, loIdx, cNm1).getResult();
-      auto refTy = mlir::cast<fir::ReferenceType>(conv.getResult().getType());
-      auto eleTy = mlir::cast<fir::SequenceType>(refTy.getEleTy()).getEleTy();
-      auto boxTy = fir::BoxType::get(fir::SequenceType::get({N}, eleTy));
-      mlir::Value const sectionShape = b.create<fir::ShapeOp>(loc, mlir::ValueRange{cN.getResult()}).getResult();
-      llvm::SmallVector<mlir::Value, 6> tripletOps{loIdx, hi, c1.getResult()};
-      llvm::SmallVector<bool, 6> isTriplet{true};
-      for (size_t i = 1; i < eltDg.getIndices().size(); ++i) {
-        tripletOps.push_back(toIndexValue(b, loc, eltDg.getIndices()[i]));
-        isTriplet.push_back(false);
-      }
-      auto sectionDg = b.create<hlfir::DesignateOp>(loc, boxTy, eltDg.getMemref(), mlir::StringAttr{}, mlir::Value{},
-                                                    mlir::ValueRange{tripletOps}, b.getDenseBoolArrayAttr(isTriplet),
-                                                    mlir::ValueRange{}, mlir::BoolAttr{}, sectionShape,
-                                                    mlir::ValueRange{}, fir::FortranVariableFlagsAttr{});
-      auto boxAddr = b.create<fir::BoxAddrOp>(loc, refTy, sectionDg.getResult());
-      formalDecl.getMemrefMutable().assign(boxAddr.getResult());
-      conv.erase();
-      if (eltDg.getResult().use_empty()) eltDg.erase();
-      return;
-    }
+    bool const keepDeclare = elementAccess && Nopt;
 
-    // Step 4: build the section designate over the parent array.
-    // Insert AFTER the formal declare  --  for the runtime-symbolic
-    // path the extent Value is only defined inside the inlined
-    // callee scope (typically as ``arith.select sgt(load(dz), 0),
-    // load(dz), 0``) which dominates the declare but not the
-    // ``fir.convert`` call site.  Inserting after the declare keeps
-    // both paths legal under SSA dominance.
-    mlir::OpBuilder b(formalDecl->getNextNode());
+    mlir::OpBuilder b(keepDeclare ? formalDecl.getOperation() : formalDecl->getNextNode());
     auto loc = conv.getLoc();
     auto idxTy = b.getIndexType();
-
     mlir::Value const loIdx = toIndexValue(b, loc, lo);
     auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
 
-    // Decide constant-N vs runtime-N variant.  The runtime variant
-    // emits a ``box<array<?xT>>`` and computes ``hi`` from the
-    // original extent value at runtime.
     mlir::Value hi;
     mlir::Value sectionShape;
     fir::SequenceType sectionSeqTy;
-    auto convDstSeq =
-        mlir::cast<fir::SequenceType>(mlir::cast<fir::ReferenceType>(conv.getResult().getType()).getEleTy());
-    auto eleTy = convDstSeq.getEleTy();
+    auto refTy = mlir::cast<fir::ReferenceType>(conv.getResult().getType());
+    auto eleTy = mlir::cast<fir::SequenceType>(refTy.getEleTy()).getEleTy();
     if (Nopt) {
       int64_t const N = *Nopt;
       auto cN = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(N));
@@ -512,8 +357,6 @@ struct RewriteSequenceAssociationPass
       sectionShape = b.create<fir::ShapeOp>(loc, mlir::ValueRange{cN.getResult()}).getResult();
       sectionSeqTy = fir::SequenceType::get({N}, eleTy);
     } else {
-      // Runtime-extent path.  ``hi = lo + extent - 1`` with the
-      // extent value carried straight from the formal declare.
       mlir::Value const extentIdx = toIndexValue(b, loc, extentVal);
       auto extentMinus1 = b.create<mlir::arith::SubIOp>(loc, extentIdx, c1.getResult()).getResult();
       hi = b.create<mlir::arith::AddIOp>(loc, loIdx, extentMinus1).getResult();
@@ -522,9 +365,6 @@ struct RewriteSequenceAssociationPass
     }
     auto boxTy = fir::BoxType::get(sectionSeqTy);
 
-    // Pass-through scalar indices for parent dims 2..K.  Empty for
-    // rank-1 parents (the textbook sequence-association case);
-    // populated for the QE pattern's rank-2+ parent.
     auto parent = eltDg.getMemref();
     llvm::SmallVector<mlir::Value, 6> tripletOps{loIdx, hi, c1.getResult()};
     llvm::SmallVector<bool, 6> isTriplet{true};
@@ -545,29 +385,22 @@ struct RewriteSequenceAssociationPass
                                                   /*typeparams=*/mlir::ValueRange{},
                                                   /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
 
-    // Step 5: redirect uses of the formal declare's results to the
-    // new section view.  The declare emits two results (box view
-    // + raw ref); both should resolve to the section.  When the
-    // result types differ, insert a fir.convert.
+    if (keepDeclare) {
+      auto boxAddr = b.create<fir::BoxAddrOp>(loc, refTy, sectionDg.getResult());
+      formalDecl.getMemrefMutable().assign(boxAddr.getResult());
+      conv.erase();
+      if (eltDg.getResult().use_empty()) eltDg.erase();
+      return;
+    }
+
+    // Both results of the declare (box view and raw ref) resolve to the section.
     mlir::Value sectionResult = sectionDg.getResult();
     auto rewireResult = [&](mlir::Value r) {
       if (r.use_empty()) return;
       mlir::Value replacement = sectionResult;
       if (r.getType() != sectionResult.getType()) {
-        // Builder ``b`` already sits after the formal declare,
-        // so its insertion point is right after the section.
-        //
-        // The section designate yields a ``box``.  When the consumer is
-        // an explicit-shape formal that an inlined callee accesses by
-        // element (``cac (1)`` ... in ``acr3d (..., acco (1, k), ...)``),
-        // its ``hlfir.declare`` result is a raw ``ref<array<N>>`` -- a
-        // plain ``fir.convert`` from ``box`` to ``ref`` is an illegal FIR
-        // type conversion.  Extract the data pointer with ``fir.box_addr``
-        // instead.  Sequence association guarantees the associated
-        // elements are contiguous (a full leading dimension of the
-        // parent), so the section box is contiguous and ``box_addr`` is
-        // valid.  A non-box target (e.g. a different box kind) keeps the
-        // plain convert.
+        // box to ref is an illegal fir.convert.  The section is contiguous (sequence association), so box_addr is
+        // valid.
         if (mlir::isa<fir::ReferenceType>(r.getType()) && mlir::isa<fir::BaseBoxType>(sectionResult.getType())) {
           replacement = b.create<fir::BoxAddrOp>(loc, r.getType(), sectionResult).getResult();
         } else {
@@ -579,8 +412,6 @@ struct RewriteSequenceAssociationPass
     rewireResult(formalDecl.getResult(0));
     rewireResult(formalDecl.getResult(1));
 
-    // Erase the declare, the convert, and the element designate
-    // (if no other users remain).
     formalDecl.erase();
     conv.erase();
     if (eltDg.getResult().use_empty()) eltDg.erase();

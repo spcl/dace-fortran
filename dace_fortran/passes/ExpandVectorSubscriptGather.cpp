@@ -13,6 +13,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -41,12 +42,7 @@ struct ExpandVectorSubscriptGatherPass
         elemTargets.push_back(op);
         return;
       }
-      // Scalar value-by-reference associate.  Common shape:
-      // ``call f(s, 0.5d0)``  --  flang emits
-      // ``%a:3 = hlfir.associate %cst {adapt.valuebyref}`` so
-      // the inlined callee's by-ref dummy can take ``%a#0``.
-      // The result type is a plain ``fir.ref<T>`` (rank 0); the
-      // source is whatever scalar value (constant, fir.load, etc.).
+      // Scalar value-by-reference associate (``call f(s, 0.5d0)``).
       if (mlir::isa<fir::ReferenceType>(op.getResult(0).getType()) && !mlir::isa<hlfir::ExprType>(src.getType())) {
         scalarTargets.push_back(op);
       }
@@ -57,41 +53,17 @@ struct ExpandVectorSubscriptGatherPass
         signalPassFailure();
         return;
       }
-    for (auto assoc : scalarTargets)
-      if (mlir::failed(rewriteScalar(assoc, counter++))) {
-        signalPassFailure();
-        return;
-      }
+    for (auto assoc : scalarTargets) rewriteScalar(assoc, counter++);
   }
 
-  /// Materialise a scalar value-by-reference associate into a local
-  /// alloca + ``fir.store`` of the value, so the bridge sees a normal
-  /// local transient with a single store rather than a nameless
-  /// associate result.  After this pass, the inlined-callee dummy
-  /// declare aliasing ``%a#0`` resolves through the standard
-  /// ``asAssumedShapeAlias`` chain to the synthesised local.
-  static mlir::LogicalResult rewriteScalar(hlfir::AssociateOp assoc, unsigned id) {
+  /// Store a by-value scalar into a named local, so the inlined dummy that aliases ``%a#0`` resolves to it.
+  static void rewriteScalar(hlfir::AssociateOp assoc, unsigned id) {
     auto loc = assoc.getLoc();
     auto src = assoc.getSource();
     auto refTy = mlir::cast<fir::ReferenceType>(assoc.getResult(0).getType());
     auto eleTy = refTy.getEleTy();
 
-    std::string enclName = "anon";
-    if (auto fn = assoc->getParentOfType<mlir::func::FuncOp>()) {
-      auto sym = fn.getSymName().str();
-      if (sym.rfind("_QP", 0) == 0) {
-        enclName = sym.substr(3);
-      } else if (sym.rfind("_QM", 0) == 0) {
-        auto p = sym.find('P', 3);
-        if (p != std::string::npos)
-          enclName = sym.substr(3, p - 3) + "_" + sym.substr(p + 1);
-        else
-          enclName = sym.substr(3);
-      } else {
-        enclName = sym;
-      }
-    }
-    std::string const uniqName = "_QF" + enclName + "E__assoc_scalar_" + std::to_string(id);
+    std::string const uniqName = "_QF" + enclosingScopeName(assoc) + "E__assoc_scalar_" + std::to_string(id);
 
     mlir::OpBuilder b(assoc);
     auto alloca = b.create<fir::AllocaOp>(loc, eleTy);
@@ -99,13 +71,18 @@ struct ExpandVectorSubscriptGatherPass
                                              /*shape=*/mlir::Value{});
     b.create<fir::StoreOp>(loc, src, declOp.getResult(0));
 
+    replaceAssociate(assoc, declOp.getResult(0), declOp.getResult(0));
+  }
+
+  /// Point an associate's results at ``var`` and ``memref`` (its must-finalise flag at false) and erase it.
+  static void replaceAssociate(hlfir::AssociateOp assoc, mlir::Value var, mlir::Value memref) {
+    mlir::OpBuilder b(assoc);
     b.setInsertionPointAfter(assoc);
-    auto falseI1 = b.create<mlir::arith::ConstantOp>(loc, b.getBoolAttr(false));
-    assoc.getResult(0).replaceAllUsesWith(declOp.getResult(0));
-    assoc.getResult(1).replaceAllUsesWith(declOp.getResult(0));
+    auto falseI1 = b.create<mlir::arith::ConstantOp>(assoc.getLoc(), b.getBoolAttr(false));
+    assoc.getResult(0).replaceAllUsesWith(var);
+    assoc.getResult(1).replaceAllUsesWith(memref);
     assoc.getResult(2).replaceAllUsesWith(falseI1.getResult());
     assoc.erase();
-    return mlir::success();
   }
 
  private:
@@ -129,11 +106,7 @@ struct ExpandVectorSubscriptGatherPass
           "fir.shape op  --  unsupported elemental form");
     }
 
-    // Per-dim extent values + static-or-dynamic classification.
-    // Rank-N elementals (the common 2-D pattern is
-    // ``d(cols2, cols)`` materialising a 2-D gather temp) follow
-    // the same shape as the rank-1 case but build a nested
-    // ``fir.do_loop`` tree below.
+    // Static extents where constant, else dynamic.
     llvm::SmallVector<mlir::Value, 4> extents(shapeOp.getExtents().begin(), shapeOp.getExtents().end());
     auto const rank = static_cast<unsigned>(extents.size());
     llvm::SmallVector<int64_t, 4> staticExts(rank, fir::SequenceType::getUnknownExtent());
@@ -147,11 +120,7 @@ struct ExpandVectorSubscriptGatherPass
 
     mlir::OpBuilder b(assoc);
 
-    // 1) fir.alloca + hlfir.declare for the temp.  Static-shape
-    //    when every dim is a compile-time constant (preferred  --
-    //    easier on downstream passes and the bridge's seq-extent
-    //    fallback in ``extract_vars``); dynamic otherwise, with
-    //    extent operands threaded through ``shape``.
+    // The temp.  Static shapes are preferred (``extract_vars``' extent fallback).
     auto seqTy = fir::SequenceType::get(staticExts, eleTy);
     fir::AllocaOp alloca;
     if (allStatic) {
@@ -162,75 +131,17 @@ struct ExpandVectorSubscriptGatherPass
                                        /*typeparams=*/mlir::ValueRange{},
                                        /*shape=*/mlir::ValueRange{extents});
     }
-    // Derive a Flang-style mangled name so extractName + sdfg_name
-    // parse it like any other local: ``_QF<encl>E<src>_gather_<n>``.
-    // Including the source array name in the temp gives the SDFG a
-    // self-documenting transient ("d_gather_0" instead of
-    // "__assoc_0")  --  the inlined-callee tasklet body becomes
-    // readable.
-    std::string enclName = "anon";
-    if (auto fn = assoc->getParentOfType<mlir::func::FuncOp>()) {
-      auto sym = fn.getSymName().str();
-      // ``_QPmain`` -> ``main``; ``_QMmodPfn`` -> ``mod_fn`` (best effort).
-      if (sym.rfind("_QP", 0) == 0) {
-        enclName = sym.substr(3);
-      } else if (sym.rfind("_QM", 0) == 0) {
-        auto p = sym.find('P', 3);
-        if (p != std::string::npos)
-          enclName = sym.substr(3, p - 3) + "_" + sym.substr(p + 1);
-        else
-          enclName = sym.substr(3);
-      } else {
-        enclName = sym;
-      }
-    }
-    // Walk the elemental's body to find the source array name.
-    // Pattern: yield_element of fir.load of hlfir.designate of a
-    // declare; the declare's uniq_name is the source array.
+    // Named like a flang local after the gathered array (``d_gather_0``), found through the yielded element.
     std::string srcName = "expr";
-    if (auto& elemBlock = elem.getRegion().front(); !elemBlock.empty()) {
-      for (auto& op : elemBlock) {
-        auto y = mlir::dyn_cast<hlfir::YieldElementOp>(op);
-        if (!y) continue;
-        auto v = y.getElementValue();
-        for (int i = 0; i < 128 && v; ++i) {
-          auto* d = v.getDefiningOp();
-          if (!d) break;
-          if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-            v = cv.getValue();
-            continue;
-          }
-          if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
-            v = ld.getMemref();
-            continue;
-          }
-          if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
-            v = dg.getMemref();
-            continue;
-          }
-          if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-            auto un = dc.getUniqName().str();
-            auto p = un.rfind('E');
-            if (p != std::string::npos)
-              srcName = un.substr(p + 1);
-            else
-              srcName = un;
-            break;
-          }
-          break;
-        }
-        break;
+    for (auto y : elem.getRegion().front().getOps<hlfir::YieldElementOp>()) {
+      if (auto dc = traceToRootDeclare(y.getElementValue())) {
+        auto const un = dc.getUniqName().str();
+        srcName = un.substr(un.rfind('E') + 1);  // npos + 1 == 0
       }
+      break;
     }
-    std::string const uniqName = "_QF" + enclName + "E" + srcName + "_gather_" + std::to_string(id);
-    // Result-type convention (matches what flang itself emits for
-    // assumed-shape declares):
-    //   * all-static: result#0 = result#1 = ``fir.ref<array<...>>``
-    //   * any-dynamic: result#0 = ``fir.box<array<...>>`` (HLFIR
-    //                 variable form, carries shape), result#1 =
-    //                 ``fir.ref<array<...>>`` (raw memref).
-    // Use the explicit-result-types builder so we control the
-    // shape regardless of which short-form builder rule applies.
+    std::string const uniqName = "_QF" + enclosingScopeName(assoc) + "E" + srcName + "_gather_" + std::to_string(id);
+    // As flang declares assumed shapes: all-static gives ref results, any dynamic extent a box and the raw ref.
     hlfir::DeclareOp declOp;
     auto refTy = fir::ReferenceType::get(seqTy);
     if (allStatic) {
@@ -246,11 +157,7 @@ struct ExpandVectorSubscriptGatherPass
                                            /*uniqName=*/b.getStringAttr(uniqName));
     }
 
-    // 2) Build the nested gather DO loop tree  --  one ``fir.do_loop``
-    //    per dim from outermost (dim 0) to innermost (dim N-1).
-    //    Collect the per-dim induction variables; the inner body
-    //    applies the elemental and stores into the temp at the
-    //    composite index.
+    // One nested ``fir.do_loop`` per dim, the body storing the applied element.
     auto c1 = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1));
     llvm::SmallVector<mlir::Value, 4> ivs;
     for (unsigned i = 0; i < rank; ++i) {
@@ -260,42 +167,21 @@ struct ExpandVectorSubscriptGatherPass
       ivs.push_back(loop.getInductionVar());
       b.setInsertionPointToStart(loop.getBody());
     }
-    // Inner body: apply + designate + assign.  ``hlfir.apply`` on
-    // an N-D elemental takes N index args matching the elemental's
-    // block-arg list.
     auto applied = b.create<hlfir::ApplyOp>(loc, eleTy, src, mlir::ValueRange{ivs},
                                             /*typeparams=*/mlir::ValueRange{});
     auto dest =
         b.create<hlfir::DesignateOp>(loc, fir::ReferenceType::get(eleTy), declOp.getResult(0), mlir::ValueRange{ivs});
     b.create<hlfir::AssignOp>(loc, applied.getResult(), dest.getResult());
 
-    // 3) Replace associate uses.  Match the result-type convention
-    //    flang itself uses for ``hlfir.associate``:
-    //      result#0 (HLFIR variable, box for dynamic)  -> decl#0
-    //      result#1 (raw memref ref) -> decl#1 for dynamic, decl#0
-    //                                  for static (where both are ref)
-    //      result#2 (must-finalise i1) -> false (no heap allocation)
-    b.setInsertionPointAfter(assoc);
-    auto falseI1 = b.create<mlir::arith::ConstantOp>(loc, b.getBoolAttr(false));
-    assoc.getResult(0).replaceAllUsesWith(declOp.getResult(0));
-    assoc.getResult(1).replaceAllUsesWith(allStatic ? declOp.getResult(0) : declOp.getResult(1));
-    assoc.getResult(2).replaceAllUsesWith(falseI1.getResult());
+    replaceAssociate(assoc, declOp.getResult(0), allStatic ? declOp.getResult(0) : declOp.getResult(1));
 
-    // 4) Erase the associate, plus any matching end_associate / destroy
-    //    that referenced its results.  After replaceAllUsesWith those
-    //    cleanup ops have orphan operands; sweep them in the same
-    //    rewrite step so the IR re-verifies cleanly.
-    assoc.erase();
+    // The temp's lifetime is the SDFG transient's, so end_associate goes.  DCE drops the ``hlfir.destroy``.
     // Clean up cleanup ops that became no-ops.
     getOperation().walk([&](mlir::Operation* op) {
       if (auto endA = mlir::dyn_cast<hlfir::EndAssociateOp>(op)) {
-        // After RAUW, end_associate's operand is decl#0  --  not a temp
-        // it owns.  Erase it; finalisation is handled by SDFG
-        // transient lifetime.
         if (endA.getVar().getDefiningOp() == declOp.getOperation()) endA.erase();
       }
     });
-    // ``hlfir.destroy`` of the elemental can stay  --  DCE drops it later.
     return mlir::success();
   }
 };

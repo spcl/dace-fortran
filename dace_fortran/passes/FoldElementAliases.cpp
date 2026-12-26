@@ -96,36 +96,14 @@ struct FoldElementAliasesPass : public mlir::PassWrapper<FoldElementAliasesPass,
     getOperation().walk([&](hlfir::DeclareOp decl) {
       if (decl.getShape()) return;  // has shape  --  not an alias
       auto memref = decl.getMemref();
-      auto* mrd = memref.getDefiningOp();
-      if (!mrd) return;
-      auto designate = mlir::dyn_cast<hlfir::DesignateOp>(mrd);
+      auto designate = memref.getDefiningOp<hlfir::DesignateOp>();
       if (!designate) return;
       // A section starting past its parent's first element, or striding, needs the alias: its elements are not the
       // parent's at the same index.
       if (shiftsParent(designate)) return;
 
-      // Confirm the designate's base ultimately resolves to a
-      // declare  --  without that anchor we don't have a "real"
-      // outer storage to point uses at.  (Designates nested
-      // inside designates would be handled transitively as each
-      // outer round erases another layer.)
-      //
-      // ELEMENTAL / scalar-arg inlining over a section slice
-      // adds wrapper layers: Flang section-designates the
-      // caller's slice (and may embox / rebox / convert it on
-      // top) before passing to the inlined dummy.  Walk through
-      // hlfir.designate (section slices) and fir.embox /
-      // fir.rebox / fir.convert (box wrappers) between the
-      // element designate and the underlying declare so the
-      // fold also applies to:
-      //
-      //     %slice = hlfir.designate %parent#0 (%lo:%hi:%step)
-      //     %elem  = hlfir.designate %slice (%loop_iv) -> ref<scalar>
-      //     %alias = hlfir.declare %elem ...
-      //
-      // We only need to confirm a declare exists at the chain
-      // root  --  the replacement target stays the element
-      // designate ``memref``, regardless of intermediate hops.
+      // The designate chain must end at a declare.  Elemental and scalar-argument inlining over a slice stacks
+      // section designates and box wrappers in between.
       auto* base = designate.getMemref().getDefiningOp();
       for (int hop = 0; hop < 8 && base; ++hop) {
         if (mlir::isa<hlfir::DeclareOp>(base)) break;
@@ -145,9 +123,7 @@ struct FoldElementAliasesPass : public mlir::PassWrapper<FoldElementAliasesPass,
           base = cv.getValue().getDefiningOp();
           continue;
         }
-        if (auto ld = mlir::dyn_cast<fir::LoadOp>(base)) {
-          // ALLOCATABLE / POINTER parent: walk through the loaded box so the
-          // chain reaches the declare root (otherwise it stops at the load).
+        if (auto ld = mlir::dyn_cast<fir::LoadOp>(base)) {  // ALLOCATABLE / POINTER parent
           base = ld.getMemref().getDefiningOp();
           continue;
         }

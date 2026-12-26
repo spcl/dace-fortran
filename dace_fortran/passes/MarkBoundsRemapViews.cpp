@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Tags bounds-remapping pointer assignments (p(1:n*k) => a(:, lo:hi)) so they become SDFG Views.
 
-#include <cstdlib>
-
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
@@ -25,37 +23,27 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// The unit attribute name attached to a pointer's ``hlfir.declare``
-/// when its rebind is a bounds-remapping (rank-reshaping) view of a
-/// parent array.  Downstream consumers read this attribute to know to
-/// (a) skip index-rewriting and (b) emit an SDFG ``View`` node.
+/// Marks the declare of a bounds-remapped pointer: no index rewriting, emit an SDFG ``View``.
 constexpr llvm::StringLiteral kBoundsRemapViewAttr = "hlfir_bridge.bounds_remap_view";
 
-/// Return the rank of the array element type inside a
-/// ``!fir.box<...>`` / ``!fir.box<!fir.ptr<...>>`` type, or
-/// ``-1`` when ``ty`` isn't a box-of-array.
+/// The array rank inside a ``box<...>`` / ``box<ptr<...>>``, -1 for anything else.
 int boxedArrayRank(mlir::Type ty) {
   auto box = mlir::dyn_cast<fir::BoxType>(ty);
   if (!box) return -1;
   mlir::Type elt = box.getEleTy();
-  // Peel one ``!fir.ptr`` layer  --  pointer boxes wrap the array
-  // type in ``!fir.ptr<...>``.
   if (auto p = mlir::dyn_cast<fir::PointerType>(elt)) elt = p.getElementType();
   if (auto h = mlir::dyn_cast<fir::HeapType>(elt)) elt = h.getElementType();
   if (auto seq = mlir::dyn_cast<fir::SequenceType>(elt)) return static_cast<int>(seq.getDimension());
   return -1;
 }
 
-/// Return ``true`` if ``ty`` is ``!fir.box<!fir.ptr<...>>`` (pointer
-/// box, the LHS shape of a Fortran POINTER variable's box value).
 bool isPointerBox(mlir::Type ty) {
   auto box = mlir::dyn_cast<fir::BoxType>(ty);
   if (!box) return false;
   return mlir::isa<fir::PointerType>(box.getEleTy());
 }
 
-/// Walk ``v`` through ``fir.convert`` and ``fir.rebox`` ops to find
-/// the originating ``hlfir.declare``.  Stops on anything else.
+/// The ``hlfir.declare`` behind ``v``, through converts, boxes, designates and loads.
 hlfir::DeclareOp findDeclareThroughChain(mlir::Value v) {
   for (int hops = 0; v && hops < 16; ++hops) {
     auto* def = v.getDefiningOp();
@@ -76,9 +64,7 @@ hlfir::DeclareOp findDeclareThroughChain(mlir::Value v) {
       v = dg.getMemref();
       continue;
     }
-    if (auto ld = mlir::dyn_cast<fir::LoadOp>(def)) {
-      // ALLOCATABLE / POINTER parent: walk through the loaded box to reach
-      // the declare (otherwise the chain stops at the load).
+    if (auto ld = mlir::dyn_cast<fir::LoadOp>(def)) {  // ALLOCATABLE / POINTER parent
       v = ld.getMemref();
       continue;
     }
@@ -88,9 +74,7 @@ hlfir::DeclareOp findDeclareThroughChain(mlir::Value v) {
   return {};
 }
 
-/// Walk ``rebox``'s users (through ``fir.convert``) to find a
-/// ``fir.store`` and return its memref operand.  Returns null if no
-/// such store exists in this lexical scope.
+/// The memref of the ``fir.store`` that takes ``rebox``, through converts, null when there is none.
 mlir::Value findStoreTargetForRebox(fir::ReboxOp rebox) {
   llvm::SmallVector<mlir::Value, 4> work{rebox.getResult()};
   for (int hops = 0; !work.empty() && hops < 16; ++hops) {
@@ -102,10 +86,6 @@ mlir::Value findStoreTargetForRebox(fir::ReboxOp rebox) {
   }
   return {};
 }
-
-// ---------------------------------------------------------------------------
-// The pass.
-// ---------------------------------------------------------------------------
 
 struct MarkBoundsRemapViewsPass
     : public mlir::PassWrapper<MarkBoundsRemapViewsPass, mlir::OperationPass<mlir::ModuleOp>> {
@@ -123,67 +103,36 @@ struct MarkBoundsRemapViewsPass
            "View node instead.";
   }
 
+  /// Tag the pointer declare behind a rebind's store target.  False when there is none.
+  bool tagPointerDecl(mlir::Value storeTarget) {
+    auto ptrDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(storeTarget.getDefiningOp());
+    if (!ptrDecl) ptrDecl = findDeclareThroughChain(storeTarget);
+    if (!ptrDecl) return false;
+    ptrDecl->setAttr(kBoundsRemapViewAttr, mlir::UnitAttr::get(&getContext()));
+    return true;
+  }
+
   void runOnOperation() override {
     unsigned tagged = 0;
     auto module = getOperation();
 
-    // ``fir.embox`` form: ``p(1:M, 1:K) => arr1d`` (1D target -> 2D
-    // pointer view) lowers to ``embox %arr1d(%shape_shift_2D)`` with
-    // a rank-laundering ``fir.convert`` from ``<NxT>`` to ``<?x?xT>``
-    // sitting between the parent's declare and the embox.  Same
-    // bounds-remap-view semantics as the rebox form -- just produced
-    // through a different IR shape because the parent is a plain
-    // ref-array (not yet wrapped in a box).
+    // ``fir.embox`` form (``p(1:M, 1:K) => arr1d``): a plain ref-array parent is emboxed behind a rank-laundering
+    // ``fir.convert``.
     module.walk([&](fir::EmboxOp embox) {
       if (!isPointerBox(embox.getType())) return;
       int const outRank = boxedArrayRank(embox.getType());
       if (outRank <= 0) return;
 
-      // The embox's memref carries the (possibly rank-laundered)
-      // target's ref type.  Walk through any ``fir.convert`` to
-      // find the source rank.
-      mlir::Value mem = embox.getMemref();
-      mlir::Type sourceTy = mem.getType();
-      for (int hop = 0; hop < 8; ++hop) {
-        if (auto* def = mem.getDefiningOp()) {
-          if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def)) {
-            mem = cv.getValue();
-            sourceTy = mem.getType();
-            continue;
-          }
-        }
-        break;
-      }
-      // Strip ref/heap/ptr off sourceTy to read the underlying
-      // sequence type's static rank.
-      int inRank = -1;
-      for (int p = 0; p < 8; ++p) {
-        if (auto r = mlir::dyn_cast<fir::ReferenceType>(sourceTy)) {
-          sourceTy = r.getEleTy();
-          continue;
-        }
-        if (auto h = mlir::dyn_cast<fir::HeapType>(sourceTy)) {
-          sourceTy = h.getEleTy();
-          continue;
-        }
-        if (auto pt = mlir::dyn_cast<fir::PointerType>(sourceTy)) {
-          sourceTy = pt.getEleTy();
-          continue;
-        }
-        break;
-      }
-      if (auto seq = mlir::dyn_cast<fir::SequenceType>(sourceTy)) inRank = static_cast<int>(seq.getDimension());
+      mlir::Type const sourceTy = unwrapFIRWrappers(peelFirConverts(embox.getMemref()).getType());
+      auto seq = mlir::dyn_cast<fir::SequenceType>(sourceTy);
+      int const inRank = seq ? static_cast<int>(seq.getDimension()) : -1;
       if (inRank <= 0 || inRank == outRank) return;
 
-      // Shape operand must be a ``shape_shift`` (explicit LB).  A non-1
-      // LB is fine: extract_vars surfaces it as the pointer's per-dim
-      // ``offset_<ptr>_d<i>`` (the memlets subtract it uniformly).
+      // Explicit lower bounds only.  A non-1 lb becomes ``offset_<ptr>_d<i>``.
       mlir::Value const shape = embox.getShape();
       if (!shape) return;
-      auto shiftOp = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shape.getDefiningOp());
-      if (!shiftOp) return;
+      if (!mlir::isa_and_nonnull<fir::ShapeShiftOp>(shape.getDefiningOp())) return;
 
-      // Locate the store target and trace to the pointer declare.
       mlir::Value storeTarget;
       for (auto* u : embox.getResult().getUsers()) {
         if (auto st = mlir::dyn_cast<fir::StoreOp>(u)) {
@@ -191,55 +140,27 @@ struct MarkBoundsRemapViewsPass
           break;
         }
       }
-      if (!storeTarget) return;
-      auto ptrDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(storeTarget.getDefiningOp());
-      if (!ptrDecl) ptrDecl = findDeclareThroughChain(storeTarget);
-      if (!ptrDecl) return;
-
-      ptrDecl->setAttr(kBoundsRemapViewAttr, mlir::UnitAttr::get(&getContext()));
-      ++tagged;
+      if (storeTarget && tagPointerDecl(storeTarget)) ++tagged;
     });
 
     module.walk([&](fir::ReboxOp rebox) {
-      // (1) Output type must be a pointer-typed box.
       if (!isPointerBox(rebox.getType())) return;
       int const outRank = boxedArrayRank(rebox.getType());
       if (outRank <= 0) return;
 
-      // (2) A rank-1 pointer onto a rank-1 target is a plain section alias.  Any other pair is a remap: with equal
-      //     ranks ``p(1:n * m, 1:1) => a(n, m)`` still reads the target's storage in the pointer's own shape, and
-      //     its target is contiguous by the standard.  (3) tells it from ``p => a``, whose rebox has no shape.
+      // Rank-1 onto rank-1 is a plain section alias.  Any other pair is a remap: with equal ranks
+      // ``p(1:n * m, 1:1) => a(n, m)`` still reads the target in the pointer's own shape (contiguous by the standard).
+      // The shape_shift test below tells it from ``p => a``, whose rebox has no shape.
       int const inRank = boxedArrayRank(rebox.getBox().getType());
       if (inRank <= 0 || (inRank == 1 && outRank == 1)) return;
 
-      // (3) Shape operand must be a ``fir.shape_shift`` (explicit LB)
-      //     not a plain ``fir.shape`` (no LB).  A non-1 LB is fine:
-      //     extract_vars surfaces it as the pointer's per-dim
-      //     ``offset_<ptr>_d<i>`` (the memlets subtract it uniformly).
       mlir::Value const shape = rebox.getShape();
       if (!shape) return;
-      auto shiftOp = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shape.getDefiningOp());
-      if (!shiftOp) return;
+      if (!mlir::isa_and_nonnull<fir::ShapeShiftOp>(shape.getDefiningOp())) return;
 
-      // (5) Locate the store target -- the pointer's box-ref.
+      // extract_vars re-traces the rebox chain itself for the parent and offsets.
       mlir::Value const storeTarget = findStoreTargetForRebox(rebox);
-      if (!storeTarget) return;
-
-      // (6) Walk back from the store target to the pointer's declare.
-      auto ptrDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(storeTarget.getDefiningOp());
-      if (!ptrDecl) {
-        // Sometimes there's a ``fir.convert`` between -- walk through.
-        ptrDecl = findDeclareThroughChain(storeTarget);
-      }
-      if (!ptrDecl) return;
-
-      // Tag the LHS pointer's declare.  ``UnitAttr`` is enough: the
-      // downstream SDFG-build path re-traces the rebox chain itself
-      // to discover the parent array and the per-rebind offset
-      // arithmetic.  Idempotent  --  re-running the pass is a no-op
-      // because ``setAttr`` overwrites with the same unit.
-      ptrDecl->setAttr(kBoundsRemapViewAttr, mlir::UnitAttr::get(&getContext()));
-      ++tagged;
+      if (storeTarget && tagPointerDecl(storeTarget)) ++tagged;
     });
 
     LLVM_DEBUG(llvm::dbgs() << "MarkBoundsRemapViews: tagged " << tagged << " bounds-remap-view pointer declare(s)\n");

@@ -1,14 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// Passes.h  --  Public API for the hlfir_bridge pass library.
-// ============================================================================
-// Each pass gets a constructor function here and a registration line in
-// Passes.cpp's registerAllBridgePasses().  That single registration call
-// wires every pass into MLIR's global registry so they become available
-// both through the Python run_passes() entry point and through the
-// standalone hlfir-bridge-opt tool.
-// ============================================================================
+// Constructors and registry of the hlfir_bridge passes.
 
 #pragma once
 
