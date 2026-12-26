@@ -5,7 +5,7 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
-## 1.7.0 (unreleased)
+## 1.7.0 (2026-12-26)
 
 ### Breaking
 - DaCe is no longer a direct dependency: install `pip install "dace-fortran[dace]<2"`. Without DaCe, importing
