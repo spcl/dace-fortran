@@ -5,6 +5,57 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
+## Unreleased
+
+- Relative `out_dir`, output, source and include paths work in the three flang drivers, and relative
+  `compile_commands.json` entries are no longer skipped.
+- `preprocess_cli --inplace` keeps the file mode.
+- `#if` expressions with `!=` select the right arm in the OpenACC residency scan.
+- `build_sdfg_from_files` refuses inputs that share a base name instead of overwriting one.
+
+Wrong results without an error, now fixed:
+
+- An array member or section passed to a dummy with another lower bound (`v(0:n)` to `a(n+1)`) keeps its elements.
+- A module variable keeps its initial value when a file that uses it is parsed before its module.
+- A pointer read between two rebinds, or rebound in a branch, is refused instead of read through the later target.
+- A copy keeps the value it read when a library call or reduction right after it writes the same array
+  (`y = w` then `w = transpose(a)`).
+- `dcopy` from an array section starts at the section, and `merge` of sections and scalars stays inside its arrays.
+- `ddot` and `sdot` read `n` elements from where each operand starts, with the increments of the call.
+- `norm2`, `merge`, `spread` and `cshift` of an array section read the section, and sections of an array with another
+  lower bound than 1 are not shifted in `dot_product`, `matmul`, `transpose`, `count`, `minloc`, `maxloc` and `cshift`.
+- An array element used as an index is read again after a called procedure changed it.
+- An actual whose constant shape differs from the dummy's in more than the last dimension is refused. Shapes known only
+  at run time are not compared.
+
+Now supported, refused or failed before:
+
+- BLAS and LAPACK operands that start at an element or a section, partial windows and increments.
+- `SUM`, `PRODUCT`, `MINVAL` and `MAXVAL` with `DIM=` of an array section or into one, array constructors of array elements, `%re` and
+  `%im` through a copied dummy, and assignments after a second `ALLOCATE`.
+- Entry names longer than about 50 characters, records nested in the C shim, and `bind(c)` in the output of the inliner.
+- `use, non_intrinsic ::`, `module x ! comment`, declarations after `#ifdef` in a stubbed procedure, and `IF (i)` resolved
+  per scope.
+
+Changed interface:
+
+- A caller of the SDFG passes the lower bounds of a POINTER or ALLOCATABLE member that holds records
+  (`offset_<name>_d<i>`), as for members of intrinsic type. The generated bindings do it.
+
+Now a clear error:
+
+- BLAS functions without a lowering (`dnrm2`, `dasum`, `idamax`), allocatable or pointer members below an array of derived
+  type, rank-2 allocatable members of a struct array, and sources with the same stem in `emit_hlfir`.
+- At run time: a module record's member that the kernel allocates and the caller left unallocated, and an array of
+  records with another lower bound than 1 that goes through the generated bindings.
+- `ddot` and `sdot` with an increment that is not a positive literal.
+
+Known limits:
+
+- Shapes of actual and dummy that are known only at run time are not compared.
+- A pointer member that holds records which cannot be split into arrays is read with the lower bounds of the dummy.
+- A module record's member that only an assignment allocates (`g%k = expr`) has to be allocated by the caller.
+
 ## 1.7.0 (2026-12-26)
 
 ### Breaking
