@@ -48,19 +48,6 @@ def syrk(a, b):
     w[:] = np.triu(window(a) @ window(a).T) + np.tril(w, -1)
 
 
-def lu(a):
-    """Doolittle without pivoting, which the diagonally dominant matrix below never needs."""
-    w = window(a)
-    for k in range(2):
-        w[k + 1 :, k] /= w[k, k]
-        w[k + 1 :, k + 1 :] -= np.outer(w[k + 1 :, k], w[k, k + 1 :])
-
-
-def cholesky(a):
-    w = window(a)
-    w[:] = np.linalg.cholesky(w) + np.triu(w, 1)
-
-
 # routine: (call, shape of b, what Fortran does to (a, b))
 CALLS = {
     "dcopy": ("call dcopy(3, a(2, 2), 1, b, 1)", (4,), copy),
@@ -95,12 +82,13 @@ end subroutine
 
 
 @pytest.mark.parametrize(
-    "call, factor",
-    [("call dgetrf(3, 3, a(2, 2), 4, ipiv, info)", lu), ("call dpotrf('L', 3, a(2, 2), 4, info)", cholesky)],
+    "call",
+    ["call dgetrf(3, 3, a(2, 2), 4, ipiv, info)", "call dpotrf('L', 3, a(2, 2), 4, info)"],
     ids=["dgetrf", "dpotrf"],
 )
-def test_lapack_factorises_the_block_at_its_element(tmp_path: Path, call, factor):
-    """Reproducer (never remove): getrf/potrf on the block at ``a(2, 2)`` did not build."""
+def test_lapack_node_gets_the_block_at_its_element(tmp_path: Path, call):
+    """Reproducer (never remove): getrf/potrf on the block at ``a(2, 2)`` did not build. The wiring is checked, not the
+    numbers: the CI runner has no OpenBLAS, which DaCe's LAPACK nodes need."""
     src = f"""
 subroutine probe_factor(a, ipiv, info)
   double precision, intent(inout) :: a(4, 4)
@@ -110,12 +98,13 @@ subroutine probe_factor(a, ipiv, info)
 end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="probe_factor").build()
-    rng = np.random.default_rng(1)
-    half = rng.random((4, 4))
-    a = np.asfortranarray(half + half.T + 8 * np.eye(4))
-    expected = a.copy(order="F")
-    factor(expected)
-    info = np.full(1, -1, np.int32)
-    sdfg(a=a, ipiv=np.zeros(3, np.int32), info=info)
-    assert info[0] == 0
-    np.testing.assert_allclose(a, expected)
+    [(node, state)] = [(n, s) for n, s in sdfg.all_nodes_recursive() if type(n).__name__ in ("Getrf", "Potrf")]
+    [read] = state.in_edges_by_connector(node, "_xin")
+    [written] = state.out_edges_by_connector(node, "_xout")
+    for edge, view in ((read, read.src), (written, written.dst)):
+        assert str(edge.data.subset) == "0:3, 0:3"
+        desc = sdfg.arrays[view.data]
+        assert ([int(e) for e in desc.shape], [int(e) for e in desc.strides]) == ([4, 3], [1, 4])
+        [link] = [e for e in state.all_edges(view) if e is not edge]
+        assert link.data.data == "a"
+        assert [int(e) for e in link.data.subset.min_element()] == [1, 1]

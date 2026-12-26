@@ -20,6 +20,8 @@ Wrong results without an error, now fixed:
 - An array member or section passed to a dummy with another lower bound (`v(0:n)` to `a(n+1)`) keeps its elements.
 - A module variable keeps its initial value when a file that uses it is parsed before its module.
 - A pointer read between two rebinds, or rebound in a branch, is refused instead of read through the later target.
+- A copy keeps the value it read when a library call or reduction right after it writes the same array
+  (`y = w` then `w = transpose(a)`).
 - `ddot` and `sdot` read `n` elements from where each operand starts, with the increments of the call.
 - `norm2`, `merge`, `spread` and `cshift` of an array section read the section, and sections of an array with another
   lower bound than 1 are not shifted in `dot_product`, `matmul`, `transpose`, `count`, `minloc`, `maxloc` and `cshift`.
@@ -35,6 +37,11 @@ Now supported, refused or failed before:
 - Entry names longer than about 50 characters, records nested in the C shim, and `bind(c)` in the output of the inliner.
 - `use, non_intrinsic ::`, `module x ! comment`, declarations after `#ifdef` in a stubbed procedure, and `IF (i)` resolved
   per scope.
+
+Changed interface:
+
+- A caller of the SDFG passes the lower bounds of a POINTER or ALLOCATABLE member that holds records
+  (`offset_<name>_d<i>`), as for members of intrinsic type. The generated bindings do it.
 
 Now a clear error:
 

@@ -199,6 +199,23 @@ def _slab_operand(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str) -> tup
     return source, str(Range(ranges))
 
 
+def _read_without_fixed_dims(
+    builder: SDFGBuilder, ctx: Ctx, state: SDFGState, alias: str, source: str, subset: str, node: LibraryNode, conn: str
+) -> None:
+    """Read ``source[subset]``, an operand in the section dummy ``alias``, through a view of the dummy's rank: a node
+    that takes every dimension of its memlet would otherwise count the fixed ones."""
+    desc = ctx.sdfg.arrays[source]
+    ranges = Range.from_string(subset)
+    kept = [d.src_dim for d in iter_view_dim_map(builder.arrays[alias].view_dim_map) if d.dummy_dim is not None]
+    sizes = ranges.size()
+    view = f"{alias}_slab_{builder.nid()}"
+    strides = [cast(Any, desc.strides[d]) * ranges.ranges[d][2] for d in kept]
+    ctx.sdfg.add_view(view, [sizes[d] for d in kept], desc.dtype, strides=strides)
+    view_node = state.add_access(view)
+    state.add_edge(acc(builder, state, source), None, view_node, "views", Memlet(data=source, subset=ranges))
+    state.add_edge(view_node, None, node, conn, Memlet.from_array(view, ctx.sdfg.arrays[view]))
+
+
 def _vector_window(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str, count: str, inc: str) -> str:
     """The ``count`` elements, ``inc`` apart, that a BLAS routine reads of the vector starting at ``name[subset]``.
 
@@ -445,6 +462,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             _vector_window(builder, ctx, name, sub, count, inc)
             for name, sub, inc in zip(n.call_args, arg_subsets, (blas["blas_incx"], blas["blas_incy"]), strict=True)
         ]
+    state = _state_for_whole_write(builder, ctx, region, n.target)
 
     spec = libnode_spec(n.callee)
     if spec is None:
@@ -611,8 +629,12 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         target_subset = window
 
     for conn, src, sub in zip(effective_in_conns, effective_args, arg_subsets, strict=False):
+        alias = src
         src, sub = _slab_operand(builder, ctx, src, sub)
         src_desc = ctx.sdfg.arrays[src]
+        if alias != src and type(node).operand_subsets == "exact":
+            _read_without_fixed_dims(builder, ctx, state, alias, src, sub, node, conn)
+            continue
         in_memlet = Memlet(f"{src}[{sub}]") if sub else Memlet.from_array(src, src_desc)
         state.add_edge(acc(builder, state, src), None, node, conn, in_memlet)
 
@@ -3173,7 +3195,7 @@ def emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
 def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     from dace_fortran.builder.access import build_memlet_index
 
-    state = ctx.flush_and_ensure(builder, region)
+    state = _state_for_whole_write(builder, ctx, region, n.target)
 
     slab = section_alias_slab(builder, ctx, n.reduce_src)
     src_name = slab[0] if slab else n.reduce_src
