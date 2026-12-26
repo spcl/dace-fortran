@@ -5,7 +5,7 @@
 ``optimize`` is the end-to-end parallelization pipeline (see the body of
 :func:`optimize` for the exact order):
 
-    specialize -> len1-to-scalar -> short-loop-unroll -> unique-loop-iterators -> scalar-fission
+    specialize -> len1-to-scalar -> short-loop-unroll -> constant-tables -> unique-loop-iterators -> scalar-fission
       -> simplify -> state-fusion-extended -> demote-non-structural-symbols -> scalar-fission
       -> order-free-reductions -> loop2map -> parallelize-under-constraint -> state-fusion-extended
       -> move-if-into-map -> inline-sdfg -> propagate-memlets -> mapfusion -> prune-connectors
@@ -45,6 +45,7 @@ from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import refusal_reason
+from dace.transformation.passes.constant_tables import read_constant_tables
 from dace.transformation.passes.full_map_fusion import FullMapFusion
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
@@ -374,6 +375,32 @@ def order_free_reductions(sdfg: SDFG) -> int:
     return rewritten
 
 
+def loops_to_maps(sdfg: SDFG) -> int:
+    """Apply ``LoopToMap`` until no loop accepts it, asking each loop once per round, outer loops first.
+
+    ``apply_transformations_repeated`` asks every refused loop again after each application. With dace-extended 1.2.0 one
+    refusal of CloudSC's block loop takes over a minute, and the pipeline test did not finish in 74 minutes.
+
+    shortcut: drop for ``apply_transformations_repeated`` once dace-extended 1.2.1 makes a refusal cheap.
+
+    :return: the number of loops that became maps.
+    """
+    lifted, changed = 0, True
+    while changed:
+        changed = False
+        loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+        present = set(loops)
+        for loop in loops:
+            # Lifting an outer loop can replace the loops inside it: the next round asks the new ones
+            if loop not in present or not LoopToMap.can_be_applied_to(loop.sdfg, loop=cast(Any, loop)):
+                continue
+            with symbolic.serialization_symbol_dtypes(dict(loop.sdfg.symbols), inherit=True):
+                LoopToMap.apply_to(loop.sdfg, loop=cast(Any, loop), verify=False, annotate=False, save=False)
+            present = {r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
+            lifted, changed = lifted + 1, True
+    return lifted
+
+
 def verify_numerics(reference: SDFG, optimized: SDFG, inputs: dict[str, Any]) -> None:
     """Run both SDFGs on the same inputs and require BIT-IDENTICAL results.
 
@@ -462,6 +489,9 @@ def optimize(
     convert_length_one_arrays_preserving_abi(sdfg)
 
     ShortLoopUnroll(unroll_limit).apply_pass(sdfg, {})
+    # An unrolled copy reads its element of a PARAMETER table (graupel: iqx = qx_ind(ix)). As a number, simplify writes
+    # it into the subsets, and LoopToMap matches the reads of sink(iqx) with its stores instead of trying proofs.
+    read_constant_tables(sdfg)
     # Keeps Fortran counted-DO exit values where read after the loop;
     # shared iterator names otherwise make LoopToMap refuse merged siblings.
     UniqueLoopIterators().apply_pass(sdfg, {})
@@ -477,7 +507,9 @@ def optimize(
     # was private to each iteration, or LoopToMap sees one container shared by all those loops.
     fission_scalars(sdfg)
     order_free_reductions(sdfg)
-    sdfg.apply_transformations_repeated(LoopToMap, validate=validate)
+    loops_to_maps(sdfg)
+    if validate:
+        sdfg.validate()
     # A loop LoopToMap refused only for a branch on a loop-invariant condition (CloudSC: IF (LAERICESED .AND.
     # JM == NCLDQI) around the jl loop) becomes two versions: a map when the condition is false, the loop otherwise.
     VersionUnderConstraintPremises().apply_pass(sdfg, {})
