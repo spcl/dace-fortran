@@ -45,13 +45,13 @@ dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 # The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
 # users stay on dace-fortran<2.
 [project.optional-dependencies]
-dace-extended = ["dace-extended>=1.1.2"]
+dace-extended = ["dace-extended>=1.2.0"]
 
 [dependency-groups]
 testing = [
     # CI and a checkout test against DaCe extended, which carries the DaCe-core pieces the frontend needs
     # (specialize_symbols, SDFG.set_symbol_scale). Groups are never published.
-    "dace-extended>=1.1.2",
+    "dace-extended>=1.2.0",
     "pytest",
     # tests/cshift imports sympy directly.
     "sympy",
@@ -88,12 +88,6 @@ default-groups = ["dev"]
 # Editable installs as a plain path entry: mypy and pyright cannot follow setuptools' import-hook finders, so an
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
 config-settings = { editable_mode = "compat" }
-
-# Temporary CI/checkout pin to the extended branch (the dace-extended v1.2.0 release line) until v1.2.0 hits PyPI;
-# drop it then. The extended line stamps its 1.x version at release-tag time, so uv records 2.0.0b2 here for now.
-# Sources are never published.
-[tool.uv.sources]
-dace-extended = { git = "https://github.com/spcl/dace.git", branch = "extended" }
 
 [project.urls]
 Homepage = "https://github.com/spcl/dace-fortran"

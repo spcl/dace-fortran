@@ -1040,10 +1040,12 @@ def emit_mpi_op(
         # itself returns an error. Round-tripping their post-call values therefore preserves both cases.
         done = ctx.new_state(builder, region)
         assert done is not None
+        c_handles: dict[str, dtypes.typeclass] = {"_r": dace.pointer(dace.dtypes.opaque("MPI_Request"))}
+        fortran_handles: dict[str, dtypes.typeclass] = {"_f": dace.pointer(dtype)}
         c2f = done.add_tasklet(
             f"_mpi_req_c2f_{builder.nid()}",
-            {"_r": dace.pointer(dace.dtypes.opaque("MPI_Request"))},
-            {"_f": dace.pointer(dtype)},
+            c_handles,
+            fortran_handles,
             f"for (int __i = 0; __i < int({count}); ++__i) _f[__i] = MPI_Request_c2f(_r[__i]);",
             language=dace.dtypes.Language.CPP,
         )
