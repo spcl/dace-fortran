@@ -32,7 +32,7 @@ Wrong results without an error, now fixed:
 Now supported, refused or failed before:
 
 - BLAS and LAPACK operands that start at an element or a section, partial windows and increments.
-- `SUM`, `PRODUCT`, `MINVAL` and `MAXVAL` of an array section with `DIM=`, array constructors of array elements, `%re` and
+- `SUM`, `PRODUCT`, `MINVAL` and `MAXVAL` with `DIM=` of an array section or into one, array constructors of array elements, `%re` and
   `%im` through a copied dummy, and assignments after a second `ALLOCATE`.
 - Entry names longer than about 50 characters, records nested in the C shim, and `bind(c)` in the output of the inliner.
 - `use, non_intrinsic ::`, `module x ! comment`, declarations after `#ifdef` in a stubbed procedure, and `IF (i)` resolved
@@ -50,6 +50,11 @@ Now a clear error:
 - At run time: a module record's member that the kernel allocates and the caller left unallocated, and an array of
   records with another lower bound than 1 that goes through the generated bindings.
 - `ddot` and `sdot` with an increment that is not a positive literal.
+
+Known limits:
+
+- Shapes of actual and dummy that are known only at run time are not compared.
+- A module record's member that only an assignment allocates (`g%k = expr`) has to be allocated by the caller.
 
 ## 2.0.0a8 (2026-12-26)
 

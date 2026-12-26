@@ -40,6 +40,10 @@ std::string zeroBasedIndex(const std::string& expr, const std::string& lower);
 std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value operand, llvm::StringRef calleeName,
                                                                 unsigned argIdx);
 
+/// Record a section destination as ``n.target_subset``.  Its designate indices hold (lb, ub, stride) triples, which
+/// the element write access captured before would read as one dimension each.
+void captureSectionTarget(mlir::Value dest, llvm::StringRef callee, ASTNode& n);
+
 ASTNode buildMemsetNode(hlfir::AssignOp assign);
 
 ASTNode buildReduceNode(hlfir::AssignOp assign, mlir::Operation* redOp, std::string_view wcr,

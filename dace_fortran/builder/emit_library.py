@@ -3195,6 +3195,7 @@ def emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
 def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     from dace_fortran.builder.access import build_memlet_index
 
+    [target_subset] = symbolize_subset_indices(builder, ctx, region, [n.target_subset or ""])
     state = _state_for_whole_write(builder, ctx, region, n.target)
 
     slab = section_alias_slab(builder, ctx, n.reduce_src)
@@ -3225,7 +3226,9 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
     tgt_access = acc(builder, state, n.target)
 
     write_acc = next((ac for ac in n.accesses if ac.is_write), None) if n.accesses else None
-    if n.target_is_array and write_acc is not None and write_acc.index_exprs:
+    if target_subset:
+        out_memlet = Memlet(f"{n.target}[{target_subset}]")
+    elif n.target_is_array and write_acc is not None and write_acc.index_exprs:
         subset = build_memlet_index(builder, n.target, write_acc, iter_map={})
         out_memlet = Memlet(f"{n.target}[{subset}]")
     else:

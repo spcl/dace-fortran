@@ -101,6 +101,7 @@ ASTNode buildReduceNode(hlfir::AssignOp assign, mlir::Operation* redOp, std::str
   n.kind = "reduce";
 
   captureElementDesignateWrite(assign.getOperand(1), n);
+  captureSectionTarget(assign.getOperand(1), "a reduction", n);
 
   // Source array  --  operand 0 of the reduction op.
   if (redOp->getNumOperands() > 0) n.reduce_src = traceToDecl(redOp->getOperand(0));

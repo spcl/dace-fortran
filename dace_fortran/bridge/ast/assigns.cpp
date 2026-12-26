@@ -1244,6 +1244,17 @@ static std::string renderSectionDimsSubset(hlfir::DesignateOp dg, llvm::ArrayRef
   return sub;
 }
 
+void captureSectionTarget(mlir::Value dest, llvm::StringRef callee, ASTNode& n) {
+  auto dg = dest.getDefiningOp<hlfir::DesignateOp>();
+  if (!dg || !llvm::is_contained(dg.getIsTriplet(), true) || dg.getComponentAttr()) return;
+  // Fall back to the plain rendering when the chain adds no dims.
+  auto const chainDims = composeSectionChainDims(dg);
+  bool const rankReduced = !chainDims.empty() && chainDims.size() > dg.getIsTriplet().size();
+  n.target_subset = rankReduced ? renderSectionDimsSubset(dg, chainDims, callee, 0)
+                                : resolveDesignateSliceSubset(dest, callee, 0).second;
+  if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
+}
+
 ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::string_view callee) {
   ASTNode n;
   n.kind = "libcall";
@@ -1252,19 +1263,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
   auto dest = assign.getOperand(1);
   captureElementDesignateWrite(dest, n);
   if (!n.target_is_array) n.target_is_array = isArrayRef(dest.getType());
-  // A section destination is a slice, not an element: its designate indices hold (lb, ub, stride) triples, which the
-  // element write access would read as one dimension each.
-  if (auto dg = dest.getDefiningOp<hlfir::DesignateOp>()) {
-    bool const isSection = llvm::any_of(dg.getIsTriplet(), [](bool t) { return t; });
-    if (isSection && !dg.getComponentAttr()) {
-      // Fall back to the plain rendering when the chain adds no dims.
-      auto const chainDims = composeSectionChainDims(dg);
-      bool const rankReduced = !chainDims.empty() && chainDims.size() > dg.getIsTriplet().size();
-      n.target_subset = rankReduced ? renderSectionDimsSubset(dg, chainDims, callee, 0)
-                                    : resolveDesignateSliceSubset(dest, callee, 0).second;
-      if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
-    }
-  }
+  captureSectionTarget(dest, callee, n);
 
   auto opName = srcOp->getName().getStringRef();
   bool const is_count = (opName == "hlfir.count");
