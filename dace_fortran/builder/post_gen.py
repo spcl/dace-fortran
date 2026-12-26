@@ -7,6 +7,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
+from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
+
+from dace_fortran.builder.access import deref_len1_array_scalars
+from dace_fortran.builder.scalar_shape_symbol_cleanup import RemoveScalarFortranShapeSymbols
+from dace_fortran.builder.view_interstate_reads import stage_view_reads_off_interstate_edges
+from dace_fortran.integer_power_exponents import IntegerizePowerExponents
+from dace_fortran.pipelines import convert_length_one_arrays_preserving_abi
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -15,40 +24,10 @@ if TYPE_CHECKING:
 
 
 def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
-    """Run the post-generation cleanup passes that take a freshly-
-    emitted bridge SDFG to its canonical shape.
-
-    Currently:
-        * ``UniqueLoopIterators`` -- rewrites every ``LoopRegion``'s
-          loop variable that shares its name to a unique suffixed one
-          (``i_1``) and propagates the rename through the body.  Where a block
-          after the loop reads the iterator, the pass assigns it the
-          Fortran exit value (one stride past the last attained value).
-        * ``ConvertLengthOneArraysToScalars`` -- leaves no length-1
-          ``Array`` behind.  Local 1-element transients fold in
-          place; signature length-1 arrays are STAGED into transient
-          scalars under ``preserve_abi`` so the body computes on
-          plain scalars while the caller contract is untouched.
+    """Run the post-generation cleanup passes on a freshly emitted bridge SDFG: ``UniqueLoopIterators``, then
+    ``ConvertLengthOneArraysToScalars``, then the fix-ups they make necessary.
     """
-    from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
-    from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-
-    from dace_fortran.builder.scalar_shape_symbol_cleanup import RemoveScalarFortranShapeSymbols
-    from dace_fortran.builder.view_interstate_reads import stage_view_reads_off_interstate_edges
-    from dace_fortran.integer_power_exponents import IntegerizePowerExponents
-
-    # Empty-region cleanup: any ControlFlowRegion (LoopRegion,
-    # ConditionalBlock branch, the top-level SDFG, etc.) that
-    # ended up with zero internal blocks gets a single empty
-    # state added.  Validation requires every CFG region to
-    # have a defined start block; an empty region triggers
-    # "Ambiguous starting block".  Such empties arise legitimately
-    # from Fortran source  --  a ``do i = 1, N; <only-stripped-by-
-    # flatten>; end do`` whose body became a no-op after
-    # AoS+allocatable flattening, an empty IF branch, etc.
-    # The empty state is semantically equivalent to the source
-    # construct (a loop iterating over a no-op body is still
-    # a no-op overall).
+    # Validation needs a start block in every region, and a Fortran body that flattening emptied leaves none.
     for region in list(sdfg.all_control_flow_regions()):
         if len(list(region.nodes())) == 0:
             region.add_state("empty_body", is_start_block=True)
@@ -57,60 +36,22 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
 
     UniqueLoopIterators().apply_pass(sdfg, {})
 
-    # ``UniqueLoopIterators`` renames each ``LoopRegion``'s loop variable to
-    # a unique name (``i_1``).  When the ORIGINAL name (an inlined
-    # helper's ``blockno`` iterating ``subset%start_block..end_block``) was
-    # shared by SIBLING loops in DISJOINT ``ConditionalBlock`` branches
-    # (``nonlinear_coriolis_3d_fast_scalar``'s two ``IF (.NOT.
-    # l_anticipated_vorticity) / ELSE IF`` block loops,
-    # ``smooth_oncells_2d``'s ``IF (has_missvalue)`` loop), the post-value
-    # assignment is SKIPPED for every one of them -- each sibling reads the
-    # name but sits in a non-own, non-downstream branch, so
-    # ``_post_value_needed`` classifies it as an external param.  After both
-    # rename to a suffixed name the old name is left DECLARED in
-    # ``sdfg.symbols`` yet referenced NOWHERE -- a phantom free symbol the
-    # bindings layer can't source (``block_builders`` emits an unresolved
-    # ``<helper>_blockno`` TODO).  Prune every now-unused symbol.
-    # ``RemoveUnusedSymbols`` keeps any name still referenced by a
-    # descriptor shape / offset, memlet, tasklet, loop condition, or
-    # interstate edge (all genuine binding parameters, incl. a real Mode-1
-    # per-block index that IS read in an inlined body), so only true
-    # orphans are dropped.  ``recursive`` defaults to True on the pass.
+    # ``UniqueLoopIterators`` can leave an old iterator name declared but unreferenced (sibling loops in disjoint
+    # branches), a phantom free symbol the bindings cannot source. ``RemoveUnusedSymbols`` drops only true orphans.
     RemoveUnusedSymbols().apply_pass(sdfg, {})
-    # ``preserve_abi``: a signature length-1 array is STAGED into a transient scalar
-    # (copy-in start state, copy-out sink state) rather than rewritten, so the body
-    # computes on plain scalars while ``intent(out)`` / ``inout`` callers keep binding
-    # a 1-element buffer.  Local transients still fold in place, same name.
-    from dace_fortran.pipelines import convert_length_one_arrays_preserving_abi
-
+    # ``preserve_abi`` stages a signature length-1 array through a transient scalar, so ``intent(out)`` / ``inout``
+    # callers still bind a 1-element buffer.
     convert_length_one_arrays_preserving_abi(sdfg)
 
-    # A ``Scalar`` has no shape / offset, so the bridge's synthesised
-    # ``<s>_d<i>`` / ``offset_<s>_d<i>`` symbols for it are dead; under
-    # the current DaCe core a stray free symbol becomes a required
-    # call argument, so drop them.
+    # A ``Scalar`` has no shape or offset, and a stray ``<s>_d<i>`` / ``offset_<s>_d<i>`` symbol would become a required
+    # argument.
     RemoveScalarFortranShapeSymbols(recursive=True).apply_pass(sdfg, {})
 
-    # Retype integer-valued float ``**`` exponents to ``int`` so
-    # codegen uses repeated-multiply ``ipow`` (bit-matching the
-    # Fortran reference) rather than libm ``pow``.
+    # Integer-valued float ``**`` exponents become ``int``, so codegen uses ``ipow`` and matches Fortran bit for bit.
     IntegerizePowerExponents().apply_pass(sdfg, {})
 
-    # Code-block length-1 Array deref.  A logical scalar the bridge keeps
-    # as a length-1 ``Array`` (intent(inout)/out -- e.g. the module
-    # globals ``kunit`` / ``npool`` the kernel updates -- or a complex
-    # intent(in)) is a POINTER in C, so a CODE-BLOCK reference must read
-    # ``name[0]``.  ``emit_assign`` / ``array_read_to_dace_expr`` already
-    # deref the assignment RHS strings they build, but interstate-edge
-    # CONDITIONS (``if_cond_NNN = ...``) and any other bridge-built
-    # code-block expression are repaired uniformly here -- per-SDFG so the
-    # descriptor lookup is scoped correctly.  Idempotent (skips
-    # already-subscripted refs / non-SDFG names), so re-running over
-    # already-deref'd edges is a no-op.
-    from dace.sdfg.state import ConditionalBlock, LoopRegion
-
-    from dace_fortran.builder.access import deref_len1_array_scalars
-
+    # A scalar kept as a length-1 ``Array`` is a pointer in C, so code blocks (interstate conditions) must read
+    # ``name[0]``. Done per SDFG for the right descriptor scope, and idempotent.
     def _deref_cb(scope_sdfg: SDFG, cb: CodeBlock | None) -> CodeBlock | None:
         """Deref a CodeBlock in place; return the (possibly new) block."""
         if cb is None or not cb.as_string:

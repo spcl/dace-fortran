@@ -52,6 +52,11 @@ def fortran_c_type(dtype: str) -> str:
     return FORTRAN_C_TYPE[dtype]
 
 
+def deferred_dims(rank: int) -> str:
+    """The deferred-shape spec of a rank-``rank`` declaration, ``(:, :)`` for rank 2, empty for a scalar."""
+    return "(" + ", ".join([":"] * rank) + ")" if rank else ""
+
+
 @dataclass(frozen=True, slots=True)
 class Member:
     """One field of a Fortran derived type."""

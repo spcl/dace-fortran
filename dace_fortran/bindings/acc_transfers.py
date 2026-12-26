@@ -136,8 +136,9 @@ class AccResidency:
         """Build from the sidecar mapping, rejecting unknown residencies."""
         args = {}
         refs = {}
-        for name, entry in (raw.get("args") or {}).items():
-            raw_residency = (entry or {}).get("residency")
+        for name, raw_entry in (raw.get("args") or {}).items():
+            entry = raw_entry or {}
+            raw_residency = entry.get("residency")
             try:
                 residency = Residency(raw_residency)
             except ValueError:
@@ -146,7 +147,7 @@ class AccResidency:
                     f"{raw_residency!r}; expected {DEVICE.value!r} or {HOST.value!r}"
                 ) from None
             args[str(name)] = residency
-            entry_refs = (entry or {}).get("refs") or ([(entry or {}).get("ref")] if (entry or {}).get("ref") else [])
+            entry_refs = entry.get("refs") or ([entry["ref"]] if entry.get("ref") else [])
             if entry_refs:
                 refs[str(name)] = tuple(str(r) for r in entry_refs)
         return cls(
@@ -265,16 +266,9 @@ def _ref_to_flat_name(ref: str) -> str:
 
 
 def validate_acc_mappability(sdfg: dace.SDFG, residency: AccResidency, arg_order: Iterable[str]) -> None:
-    """Pre-plan invariant: every device-resident sidecar entity the routine's
-    interface exposes must resolve, through the flatten plan frozen into the
-    SDFG's data descriptors, to exactly one flat binding argument.
-
-    Data ICON keeps on the GPU is staged per flat binding buffer; an entity
-    with no flat counterpart (a pruned member, a pointer the flattener could
-    not unpack) has no buffer to stage through, so it must fail loudly here --
-    a pointer on the GPU must be mappable.  A whole-struct entity resolving to
-    several flats is one uniquely-resolved leaf per flat, which is fine.
-    Host-resident and unmentioned arguments keep their existing behaviour.
+    """Every device-resident sidecar entity of the interface must resolve to flat binding arguments: staging works
+    per flat buffer, so a pruned member or a pointer the flattener could not unpack fails loudly here.  A whole
+    struct resolving to several flats is fine.
     """
     problems = []
     for arg in arg_order:
@@ -291,11 +285,7 @@ def validate_acc_mappability(sdfg: dace.SDFG, residency: AccResidency, arg_order
             continue
         for ref in residency.refs.get(arg) or (arg,):
             flat = _ref_to_flat_name(ref)
-            exact = [n for n in containers if n == flat]
-            prefixed = [n for n in containers if n.startswith(flat + "_")]
-            if exact:
-                continue
-            if len(prefixed) == 0:
+            if not any(n == flat or n.startswith(flat + "_") for n in containers):
                 problems.append(
                     f"device-resident entity {ref!r} of argument {arg!r} does not resolve "
                     f"to any flat binding argument (candidates: "
@@ -384,13 +374,14 @@ def plan_frozen_transfers(frozen: FrozenSignature) -> AccTransferPlan:
     ``c_loc`` return.  Argument order follows the snapshot, so the emission is stable.
     """
     by_clause: dict[str, list] = {"copyin": [], "copyout": [], "copy": []}
+    moved = []
     for arg in frozen.args:
         clause = arg.acc_data_clause
         if clause:
             by_clause[clause].append(arg.sdfg_name)
-    moved = tuple(a.sdfg_name for a in frozen.args if a.acc_data_clause)
+            moved.append(arg.sdfg_name)
     return AccTransferPlan(
-        use_device=moved,
+        use_device=tuple(moved),
         copyin=tuple(by_clause["copyin"]),
         copyout=tuple(by_clause["copyout"]),
         copy=tuple(by_clause["copy"]),
@@ -433,18 +424,13 @@ def render_data_close(plan: AccTransferPlan, indent: str = "  ", directive: Dire
     return [f"{indent}!$ACC END DATA"]
 
 
-def _directive(keyword: str, names: Sequence[str], indent: str) -> list:
-    """One async directive per name, so no line needs a continuation marker."""
-    return [f"{indent}!$ACC {keyword}({name}) ASYNC({ACC_QUEUE})" for name in names]
-
-
 def render_update_call(
     names: Sequence[str], *, omp_direction: str, acc_directive: str, indent: str, directive: Directive
 ) -> list:
-    """One update direction's directive lines (OpenMP spelled out, OpenACC via :func:`_directive`)."""
+    """One update direction's directive lines, one per name so no line needs a continuation marker."""
     if directive is Directive.OPENMP:
         return [f"{indent}!$omp target update {omp_direction}({name})" for name in names]
-    return _directive(acc_directive, names, indent)
+    return [f"{indent}!$ACC {acc_directive}({name}) ASYNC({ACC_QUEUE})" for name in names]
 
 
 def render_pre_call(plan: AccTransferPlan, indent: str = "  ", directive: Directive = Directive.OPENACC) -> list:
@@ -486,15 +472,8 @@ def render_host_data_close(plan: AccTransferPlan, indent: str = "  ", directive:
 
 
 def render_sync(plan: AccTransferPlan, indent: str = "  ", directive: Directive = Directive.OPENACC) -> list:
-    """The sync line that must precede each ``SYSTEM_CLOCK`` read.
-
-    ICON launches its kernels on ``ASYNC(1)`` and our copies join the
-    same queue (``ACC_QUEUE``), so ``WAIT(1)`` alone drains everything
-    that matters: without it the entry read charges us ICON's
-    outstanding work and the exit read returns before the copy-back has
-    landed.  Other queues never carry our traffic, so they are not
-    drained.
-    """
+    """The sync line that must precede each ``SYSTEM_CLOCK`` read: ICON's kernels and our copies share
+    ``ACC_QUEUE``, so ``WAIT(1)`` drains everything that matters for the timing and the copy-back."""
     if directive is Directive.OPENMP:
         return []  # OpenMP's target update is synchronous: nothing is left in flight
     return [f"{indent}!$ACC WAIT({ACC_QUEUE})"] if plan.active else []

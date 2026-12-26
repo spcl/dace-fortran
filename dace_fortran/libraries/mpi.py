@@ -41,23 +41,26 @@ from dace.sdfg.state import SDFGState
 from dace.transformation.transformation import ExpandTransformation
 
 
-def _capture_return_code(tasklet: Tasklet, operation: str) -> Tasklet:
-    """Assign one generated C MPI call's return code to the ``_ierr`` output."""
-    code = tasklet.code.as_string
+def _call_start(code: str, operation: str) -> int:
+    """Where the one call of ``operation`` starts in the generated ``code``."""
     call = operation + "("
     if code.count(call) != 1:
         raise RuntimeError(f"Fortran {operation}: expected exactly one generated C call")
-    tasklet.code = CodeBlock(code.replace(call, f"_ierr = {call}", 1), tasklet.language)
+    return code.index(call)
+
+
+def _capture_return_code(tasklet: Tasklet, operation: str) -> Tasklet:
+    """Assign one generated C MPI call's return code to the ``_ierr`` output."""
+    code = tasklet.code.as_string
+    start = _call_start(code, operation)
+    tasklet.code = CodeBlock(f"{code[:start]}_ierr = {code[start:]}", tasklet.language)
     return tasklet
 
 
 def _replace_count_argument(tasklet: Tasklet, operation: str, position: int) -> Tasklet:
     """Replace a stock expansion's descriptor-derived count with the explicit ``_count`` connector value."""
     code = tasklet.code.as_string
-    call = operation + "("
-    if code.count(call) != 1:
-        raise RuntimeError(f"Fortran {operation}: expected exactly one generated C call")
-    begin = code.index(call) + len(call)
+    begin = _call_start(code, operation) + len(operation) + 1
     while position:
         begin = code.index(",", begin) + 1
         position -= 1

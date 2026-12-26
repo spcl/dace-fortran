@@ -21,10 +21,8 @@ class IoItem(NamedTuple):
     is_value: bool
 
 
-#: DaCe base type -> (``dace_fio_*`` entry suffix, C scalar type) for the
-#: shipped wrappers.  The suffix selects the typed ``read``/``write`` entry; the
-#: C type is the pointer cast at the call site (so int64 vs ``long long`` and
-#: similar width spellings never trip ``-Werror``).
+#: DaCe base type to (``dace_fio_*`` suffix, C type). The call site casts to the C type, so ``int64`` versus
+#: ``long long`` never trips ``-Werror``.
 _FIO_TYPES = {
     dtypes.float64: FioType("f64", "double"),
     dtypes.float32: FioType("f32", "float"),
@@ -42,20 +40,14 @@ def fio_type(dtype: dtypes.typeclass) -> FioType:
 
 
 class FortranIONode(nodes.LibraryNode):
-    """Abstract base for a Fortran external-file I/O library node.
-
-    Fortran I/O has observable side effects (it touches the file system), so
-    these nodes report :py:meth:`has_side_effects` and must never be removed as
-    dead code even when, like ``WRITE``, they have no output connectors.
-    """
+    """Base of the Fortran I/O nodes. They touch the file system, so they are never dead code."""
 
     def has_side_effects(self, sdfg: SDFG) -> bool:
         return True
 
     def ordered_items(self, sdfg: SDFG, state: SDFGState, prefix: str, edges_in: bool, num_items: int) -> list[IoItem]:
-        """Resolve the ``num_items`` connected I/O items in connector order, as ``(connector,
-        descriptor, count, is_value)``.  ``is_value`` marks a scalar/single-element
-        connector (emitted by value, so the call site takes its address)."""
+        """The ``num_items`` connected items ``<prefix><i>`` in connector order. ``is_value`` marks a single element,
+        passed by address."""
         if edges_in:
             edges = {e.dst_conn: e for e in state.in_edges(self) if e.dst_conn}
         else:
@@ -82,13 +74,13 @@ def c_string(text: str) -> str:
 
 
 def transfer_line(verb: str, handle: str, item: IoItem, const: str = "", extra: str = "") -> str:
-    """Render one ``dace_fio_*``/``dace_nml_*`` transfer call for ``item``.
+    """One ``dace_fio_*`` / ``dace_nml_*`` call for ``item``.
 
-    Scalar/single-element items pass ``&conn``; arrays pass ``conn, count``.
-    ``verb`` is the wrapper prefix (e.g. ``"dace_fio_read"``), ``handle`` the open
-    handle (``_u``/``_h``), ``const`` the pointer const qualifier (``""`` or
-    ``"const "``), and ``extra`` any handle-suffixed args (the namelist member
-    name and length, else ``""``).
+    :param verb: wrapper prefix, e.g. ``dace_fio_read``.
+    :param handle: open handle variable.
+    :param item: the connected item.
+    :param const: pointer qualifier, ``""`` or ``"const "``.
+    :param extra: arguments after the handle (namelist member name and length).
     """
     suffix, ctype = fio_type(item.descriptor.dtype)
     if item.is_value:

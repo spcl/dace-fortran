@@ -1,7 +1,7 @@
 // Copyright 2026 ETH Zurich and the dace-fortran authors.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // bridge.cpp -- nanobind Python boundary for the HLFIR bridge. Thin layer: delegates extraction to
-// extract_vars.cpp/extract_ast.cpp, passes to the MLIR pass pipeline parser; walks no IR itself.
+// extract_vars.cpp and bridge/ast, passes to the MLIR pass pipeline parser; walks no IR itself.
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>
@@ -59,8 +59,6 @@ using namespace hlfir_bridge;
 /// Stack size for the pass-pipeline worker thread: 2 GB reserved (lazily-committed) covers whole-program-inlined
 /// nesting depths that overflow the default 8 MB stack in MLIR's recursive region cloning/verifying.
 static constexpr unsigned kPassPipelineStackBytes = 2U * 1024U * 1024U * 1024U;
-
-// HLFIRModule -- Python-facing container for one parsed HLFIR module.
 
 class HLFIRModule {
  public:
@@ -145,13 +143,10 @@ class HLFIRModule {
     // DACE_HLFIR_TRACE_PASSES: prints each pass name+op to stderr before it runs, so the last line before a crash IDs
     // the culprit pass. Off unless the env var is set.
     if (std::getenv("DACE_HLFIR_TRACE_PASSES")) hlfir_bridge::installPassTracer(pm);
-    // Multithreading disabled so nested passes run serially on the big-stack worker below -- MLIR's own thread pool
-    // uses default ~8 MB stacks that deep inline recursion (e.g. hlfir-inline-all) overflows, crashing with a
-    // corrupt-stack SIGSEGV.
+    // Single-threaded on one big-stack worker: deep inlined IR overflows the ~8 MB stacks of MLIR's thread pool in
+    // recursive cloning/verification (SIGSEGV).
     bool const prev_mt = ctx_.isMultithreadingEnabled();
     ctx_.disableMultithreading();
-    // Runs on a large-stack worker thread: deep inlined IR overflows the default stack during MLIR's recursive region
-    // cloning/verification. Context touched by one thread at a time (joined before return).
     bool ok = false;
     llvm::thread worker(std::optional<unsigned>(kPassPipelineStackBytes),
                         [&] { ok = mlir::succeeded(pm.run(*module_)); });
@@ -308,9 +303,7 @@ class HLFIRModule {
       d["intent"] = a.intent;
       d["optional"] = a.optional;
       d["rank"] = a.rank;
-      nb::list sh;
-      for (auto& s : a.shape_symbols) sh.append(s);
-      d["shape"] = sh;
+      d["shape"] = a.shape_symbols;
       d["is_struct"] = a.is_struct;
       d["struct_name"] = a.struct_name;
       d["struct_module"] = a.struct_module;
@@ -332,9 +325,7 @@ class HLFIRModule {
         md["name"] = m.name;
         md["dtype"] = m.dtype;
         md["rank"] = m.rank;
-        nb::list sh;
-        for (auto& s : m.shape_symbols) sh.append(s);
-        md["shape"] = sh;
+        md["shape"] = m.shape_symbols;
         md["struct_name"] = m.struct_name;
         md["struct_module"] = m.struct_module;
         md["alloc"] = m.alloc;
@@ -360,13 +351,10 @@ class HLFIRModule {
   /// isn't in the module.
   void set_entry_symbol(const std::string& name) {
     if (!module_) throw std::runtime_error("set_entry_symbol: no module parsed");
-    // Accepts a plain Fortran name or a flang-mangled symbol; a non-``_Q``-prefixed name is resolved by demangling
-    // module symbols to their procedure name (text after the last ``P`` -- flang lower-cases identifiers so M/P/F
-    // markers are the only upper-case letters).
+    // A name that is no symbol matches the procedure part after the last ``P`` of ``_Q`` symbols (flang lower-cases
+    // identifiers, so the scope markers are the only capitals).
     std::string target = name;
-    // Exact symbol match first: a ``bind(C)`` procedure carries the C name
-    // verbatim (no ``_Q`` mangling), so its func symbol equals ``name`` and the
-    // demangle walk below (which skips every non-``_Q`` symbol) would miss it.
+    // Exact match first: a ``bind(C)`` symbol is not mangled.
     bool exact = false;
     module_->walk([&](mlir::func::FuncOp f) {
       if (f.getSymName().str() == name) exact = true;
@@ -426,7 +414,7 @@ class HLFIRModule {
       if (f.isDeclaration()) return;
       llvm::StringRef const sym = f.getSymName();
       for (const std::string& n : names) {
-        if (sym == n || sym.ends_with("P" + n) || sym.ends_with("_QP" + n)) {
+        if (sym == n || sym.ends_with("P" + n)) {
           // Must drop all references (operands + terminator block successors) BEFORE erasing blocks -- else a
           // multi-block body (e.g. fir.select_type) can free one block while another's terminator still references it
           // -> heap corruption.
@@ -443,20 +431,14 @@ class HLFIRModule {
   /// Records keep_external symbol names as a module attribute so hlfir-marshal-external-structs knows which calls need
   /// struct args expanded to per-member arguments (deep-copy marshalling).
   void set_external_symbols(const std::vector<std::string>& names) {
-    if (!module_) throw std::runtime_error("set_external_symbols: no module parsed");
-    llvm::SmallVector<mlir::Attribute, 4> attrs;
-    for (const std::string& n : names) attrs.push_back(mlir::StringAttr::get(&ctx_, n));
-    module_->getOperation()->setAttr("hlfir.external_symbols", mlir::ArrayAttr::get(&ctx_, attrs));
+    set_name_list("set_external_symbols", "hlfir.external_symbols", names);
   }
 
   /// Records do_not_emit (stub) symbol names as a module attribute so hlfir-drop-stub-calls can erase their calls up
   /// front.  Their calls are dropped at SDFG emission regardless; erasing early stops a known-dead call acting as an
   /// opaque use that blocks later rewrites (a dropped dbg_print holding a copy-in temp defeats hlfir-fold-copy-in-out).
   void set_stub_symbols(const std::vector<std::string>& names) {
-    if (!module_) throw std::runtime_error("set_stub_symbols: no module parsed");
-    llvm::SmallVector<mlir::Attribute, 4> attrs;
-    for (const std::string& n : names) attrs.push_back(mlir::StringAttr::get(&ctx_, n));
-    module_->getOperation()->setAttr("hlfir.stub_symbols", mlir::ArrayAttr::get(&ctx_, attrs));
+    set_name_list("set_stub_symbols", "hlfir.stub_symbols", names);
   }
 
   /// Records the values of the entry's CHARACTER dummies as a module attribute so hlfir-strip-character-runtime folds
@@ -479,13 +461,18 @@ class HLFIRModule {
   }
 
  private:
+  void set_name_list(const std::string& caller, llvm::StringRef attr, const std::vector<std::string>& names) {
+    if (!module_) throw std::runtime_error(caller + ": no module parsed");
+    llvm::SmallVector<mlir::Attribute, 4> attrs;
+    for (const std::string& n : names) attrs.push_back(mlir::StringAttr::get(&ctx_, n));
+    module_->getOperation()->setAttr(attr, mlir::ArrayAttr::get(&ctx_, attrs));
+  }
+
   mlir::DialectRegistry registry_;
   mlir::MLIRContext ctx_;
   mlir::OwningOpRef<mlir::ModuleOp> module_;
   std::vector<ValueSymbol> value_symbols_;
 };
-
-// nanobind bindings
 
 // NOLINTNEXTLINE(performance-unnecessary-value-param): 'm' signature fixed by the NB_MODULE macro.
 NB_MODULE(hlfir_bridge, m) {
@@ -493,8 +480,6 @@ NB_MODULE(hlfir_bridge, m) {
       "HLFIR -> Python bridge: parses Flang HLFIR, runs passes, "
       "exposes VarInfo list and recursive ASTNode tree.";
 
-  // Registers the bridge pass library once per process; registerAllBridgePasses() is idempotent so safe to call
-  // repeatedly.
   registerAllBridgePasses();
 
   nb::exception<UnsupportedConstruct>(m, "UnsupportedConstruct", PyExc_NotImplementedError);

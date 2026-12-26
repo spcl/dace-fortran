@@ -6,10 +6,10 @@
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
@@ -28,10 +28,8 @@ bool isAllocatableOrPointer(hlfir::DesignateOp dg) {
          bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer);
 }
 
-/// Trace the descriptor ref forward.  Returns true if the slot could be
-/// written (``fir.store`` into it) or could escape (its address reaches a
-/// call / dispatch), or is consumed by any op we do not recognise as a pure
-/// read.  A plain ``fir.load`` is a read snapshot and terminates the walk.
+/// True unless every use of the descriptor ref, through converts and declares, is a plain ``fir.load``. A store, a
+/// call (which could allocate the slot) and any unrecognised consumer all count as written or escaped.
 bool slotWrittenOrEscaped(mlir::Value ref) {
   llvm::SmallVector<mlir::Value, 8> work{ref};
   llvm::SmallPtrSet<mlir::Value, 8> seen{ref};
@@ -39,23 +37,14 @@ bool slotWrittenOrEscaped(mlir::Value ref) {
     mlir::Value const v = work.pop_back_val();
     for (mlir::OpOperand const& use : v.getUses()) {
       mlir::Operation* op = use.getOwner();
-      // Read snapshot of the descriptor -- safe, and the loaded box carries no
-      // capability to re-allocate the caller's slot.
+      // A loaded box cannot re-allocate the slot.
       if (mlir::isa<fir::LoadOp>(op)) continue;
-      // Any write anywhere near the descriptor ref: allocate / rebind / the
-      // address itself leaking into storage.
-      if (mlir::isa<fir::StoreOp>(op)) return true;
-      // The descriptor ref (possibly converted to ``!fir.ref<!fir.box<none>>``)
-      // reaching an opaque callee: the callee -- or an allocatable runtime
-      // intrinsic -- could allocate it.
-      if (mlir::isa<fir::CallOp, mlir::func::CallOp, fir::DispatchOp>(op)) return true;
       // Address-preserving forwards: keep tracing the aliased ref.
       if (mlir::isa<fir::ConvertOp, hlfir::DeclareOp>(op)) {
         for (mlir::Value const r : op->getResults())
           if (seen.insert(r).second) work.push_back(r);
         continue;
       }
-      // Unrecognised consumer of the descriptor ref -- refuse conservatively.
       return true;
     }
   }
@@ -70,8 +59,7 @@ fir::IfOp enclosingUnconditionalGuard(hlfir::DesignateOp dg) {
   if (guard.getNumResults() != 0) return {};
   if (!guard.getElseRegion().empty()) return {};
   if (guard.getThenRegion().empty()) return {};
-  // Unconditional on entry: the designate must live in the block that runs
-  // whenever the branch is taken (the then-region entry block).
+  // Only the then-entry block runs whenever the branch is taken.
   if (dg->getBlock() != &guard.getThenRegion().front()) return {};
   return guard;
 }
@@ -92,13 +80,9 @@ struct PruneNeverAllocatedMemberDerefPass
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
 
-    // Group every record-member designate by (parent RecordType, member name)
-    // so allocation / escape is judged over the whole slot type, module-wide.
-    // A member is a prune CANDIDATE only when it is an allocatable / pointer
-    // record-typed slot; a member is only prunable when NO designate of that
-    // slot type is written or escapes.
+    // Judge each (record type, member) slot module-wide. Candidates are allocatable / pointer members of record type.
     llvm::StringMap<llvm::SmallVector<hlfir::DesignateOp, 2>> designatesBySlot;
-    llvm::StringMap<bool> candidate;
+    llvm::StringSet<> candidate;
 
     module.walk([&](hlfir::DesignateOp dg) {
       auto compAttr = dg.getComponentAttr();
@@ -108,38 +92,23 @@ struct PruneNeverAllocatedMemberDerefPass
       if (!rec) return;
       std::string const key = (rec.getName() + "::" + compAttr.getValue()).str();
       designatesBySlot[key].push_back(dg);
-      // Candidate = allocatable/pointer member whose pointee is itself a record
-      // (the "opaque object" shape); plain numeric allocatables are out of
-      // scope for this prune.
       if (isAllocatableOrPointer(dg) && mlir::isa<fir::RecordType>(unwrapFIRWrappers(dg.getResult().getType())))
-        candidate[key] = true;
+        candidate.insert(key);
     });
 
-    // Guards to erase, deduplicated (act and trans of the same object both
-    // resolve to the same enclosing fir.if).
+    // Several designates can share one guard.
     llvm::SmallPtrSet<mlir::Operation*, 4> guardSet;
     llvm::SmallVector<fir::IfOp, 4> guards;
 
     for (auto& kv : designatesBySlot) {
-      if (!candidate.lookup(kv.getKey())) continue;
-      bool unsafe = false;
-      for (hlfir::DesignateOp dg : kv.second)
-        if (slotWrittenOrEscaped(dg.getResult())) {
-          unsafe = true;
-          break;
-        }
-      if (unsafe) continue;
+      if (!candidate.contains(kv.getKey())) continue;
+      if (llvm::any_of(kv.second, [](hlfir::DesignateOp dg) { return slotWrittenOrEscaped(dg.getResult()); })) continue;
       for (hlfir::DesignateOp const dg : kv.second)
         if (fir::IfOp guard = enclosingUnconditionalGuard(dg))
           if (guardSet.insert(guard.getOperation()).second) guards.push_back(guard);
     }
 
-    if (guards.empty()) return;
-
-    // Erase outermost-first is unnecessary: skip any guard nested inside
-    // another queued guard (the outer erase takes it), then erase the rest.
-    // Each erase is atomic on a result-less op, so a refused shape never leaves
-    // a half-mutated region.
+    // A guard nested in another queued one goes with the outer erase.
     for (fir::IfOp guard : guards) {
       bool nestedInOther = false;
       for (mlir::Operation* p = guard->getParentOp(); p; p = p->getParentOp())

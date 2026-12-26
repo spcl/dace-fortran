@@ -1,6 +1,6 @@
 // Copyright 2026 ETH Zurich and the dace-fortran authors.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ast_helpers.h carries cross-TU API + thread-local state shared by ast/*.cpp.
+// Block walker: ops to ASTNodes (calls, loops, branches, assigns) and the extractAST entry point.
 #include <cctype>
 #include <functional>
 #include <iomanip>
@@ -27,16 +27,10 @@
 
 namespace hlfir_bridge {
 
-// Per-op dispatcher: buildScfIfAsConditional / walkSCFBeforeRegion / buildWhileNode / traceLoopIter / buildAST(Block&)
-// / extractAST(ModuleOp). Included verbatim from extract_ast.cpp via #include; NOT in the build's compile list
-// (CMakeLists.txt omits it).
-
-// Lowers an scf.index_switch (per-exit side-effect dispatch from a loop EXIT/RETURN/GOTO) into chained conditional
-// ASTNodes; forward-declared here, defined after buildAST.
+// An scf.index_switch (per-exit side effects of a loop EXIT / RETURN / GOTO) as chained conditionals.
 static std::vector<ASTNode> buildIndexSwitchNodes(mlir::scf::IndexSwitchOp sw);
 
-// True for flang's OPTIONAL-arg present-select (``if %assoc -> T {present} else {fir.absent}``) -- pure address
-// marshalling, no side effect, safe to skip; keyed on IR shape only. Templated for fir::IfOp and scf::IfOp.
+// flang's OPTIONAL present-select (``if %assoc {present} else {fir.absent}``): address marshalling only.
 template <typename IfOpT>
 static bool isOptionalPresentSelect(IfOpT op) {
   if (op.getNumResults() == 0) return false;
@@ -84,6 +78,24 @@ static bool isScfIfResultIn(mlir::Value v, mlir::Block& block) {
     v = d->getOperand(0);
   }
   return false;
+}
+
+/// The source location as text, for diagnostics.
+static std::string locationText(mlir::Location loc) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  loc.print(os);
+  return text;
+}
+
+/// The callee symbol of ``call`` as printed (``@name``), empty for an indirect call.
+static std::string printedCallee(fir::CallOp call) {
+  std::string text;
+  if (auto ref = call.getCallee()) {
+    llvm::raw_string_ostream os(text);
+    ref->print(os);
+  }
+  return text;
 }
 
 /// Trace a ``fir.freemem`` operand to the raw Fortran name of its owning declare (or component designate).
@@ -141,24 +153,17 @@ static void rejectElementPointerComponentRebind(fir::StoreOp st) {
   if (!comp || !comp.getComponentAttr()) return;
   auto elem = mlir::dyn_cast_or_null<hlfir::DesignateOp>(comp.getMemref().getDefiningOp());
   if (!elem || elem.getComponentAttr() || elem.getIndices().empty()) return;
-  std::string loc;
-  llvm::raw_string_ostream os(loc);
-  st.getLoc().print(os);
   throw UnsupportedConstruct("pointer assignment to the component '" + comp.getComponentAttr().getValue().str() +
                              "' of an array element (``" + traceToDecl(elem.getMemref()) + "(i) % " +
-                             comp.getComponentAttr().getValue().str() + " => ...``) at " + loc +
+                             comp.getComponentAttr().getValue().str() + " => ...``) at " + locationText(st.getLoc()) +
                              " is not supported: keep the enclosing procedure external with "
                              "dace_fortran.external.keep_external(<name>, c_name=<bind(c) shim>, libraries=(...,))");
 }
 
-// Materialises SUM/MINVAL/MAXVAL/PRODUCT reduction sub-terms of a condition into Reduce lib-nodes before the branch;
-// forward-declared for use above its definition.
 static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>& nodes);
 
-/// Appends the assign storing ``yielded`` into the synthetic scalar of ``result``, after the Reduce nodes for any
-/// reduction it reads. Renders through buildBoolExpr first: a multi-element AND convergence check must keep its
-/// subscripts, else `rsdnm < tolrsd` compares two double* POINTERS (see tests/lu_two_call_convergence_repro_test.py).
-/// The read accesses route an array element (h_psi's ``SUM(g(:, ng) ** 2) > q2x``) through tasklet connectors.
+/// Appends ``<synth of result> = yielded``, after the Reduce nodes it needs.  Rendered by buildBoolExpr first so a
+/// multi-element AND keeps its subscripts (a bare ``rsdnm < tolrsd`` compares pointers).
 static void appendSynthAssign(std::vector<ASTNode>& out, mlir::Value result, mlir::Value yielded) {
   materialiseCondReductions(yielded, out);
   ASTNode a;
@@ -170,17 +175,10 @@ static void appendSynthAssign(std::vector<ASTNode>& out, mlir::Value result, mli
   collectReadAccesses(yielded, a.accesses, 0);
   out.push_back(std::move(a));
 }
-// 0-based per-dim DaCe subset strings for a section designate (defined in extract_vars.cpp); feeds a
-// section-reduction's VIEW source.  ``sourceOffsets`` (optional) is one offset term per source dim: when
-// given, the subset is rendered relative to the source's 0-based buffer (``(lo)-off:(hi)-off+1``).
+// Defined in extract_vars.cpp: 0-based per-dim subset strings of a section, relative to ``sourceOffsets`` when given.
 std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
                                                       llvm::ArrayRef<std::string> sourceOffsets = {});
-std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim);
-std::string subscriptedElement(hlfir::DesignateOp dg, const std::string& arr);
-// Lowers a fir.call parked in an scf.while BEFORE region; without this the pure-value guard would silently drop it
-// (fir.call carries no MemoryEffectOpInterface). Defined after the call builders + IoState/FftPlanInfo.
 static void dispatchScfWhileCall(fir::CallOp call, std::vector<ASTNode>& out);
-// Forward decl: walkSCFBeforeRegion dispatches a NESTED scf.while through the same builder as a top-level one.
 static ASTNode buildWhileNode(mlir::scf::WhileOp whileOp);
 
 // Whether ``v`` loads an array element: traceToDecl would stop at the array's declare and drop the subscript.
@@ -202,8 +200,7 @@ static bool isArrayElementLoad(mlir::Value v) {
   return false;
 }
 
-// Upper and lower bound of ``doLoop`` on ``n``: traceToDecl is a shortcut for the scalar case (DO i = 1, n), an
-// array-element bound (DO j = row_ptr(i), ...) goes through buildIndexExpr for its subscripted form.
+// Loop bounds of ``doLoop`` on ``n``: the traced name for a scalar, a subscripted form for an array-element bound.
 static void setDoLoopBounds(ASTNode& n, fir::DoLoopOp doLoop) {
   // ``int(x)`` is a computed bound: only an integer chain may read as the name it traces to.
   auto peelsFloat = [](mlir::Value v) {
@@ -222,14 +219,10 @@ static void setDoLoopBounds(ASTNode& n, fir::DoLoopOp doLoop) {
     n.loop_bound = traceToDecl(doLoop.getUpperBound());
   }
   if (n.loop_bound.empty()) n.loop_bound = buildIndexExpr(doLoop.getUpperBound(), 0);
-  // buildIndexExpr suppresses fir.box_dims on a local allocatable (keeps the whole-array-section copy fallback for
-  // arr(:) reads); a loop bound is a scalar, not a subset, so fall back to buildExpr like a scalar sz = size(a)
-  // assignment would.
+  // buildIndexExpr gives up on box_dims of a local allocatable; a scalar bound can use buildExpr.
   if (n.loop_bound == "?") n.loop_bound = buildExpr(doLoop.getUpperBound(), 0);
   n.loop_lower = traceLB(doLoop.getLowerBound());
   if (n.loop_lower < 0) {
-    // Non-constant lower bound: capture the symbolic form so emit_loop can thread it through instead of silently
-    // defaulting to 1.
     if (!isArrayElementLoad(doLoop.getLowerBound())) {
       auto sym = traceToDecl(doLoop.getLowerBound());
       if (!sym.empty()) n.loop_lower_expr = sym;
@@ -240,12 +233,10 @@ static void setDoLoopBounds(ASTNode& n, fir::DoLoopOp doLoop) {
 
 std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshots& snapshots) {
   std::vector<ASTNode> out;
-  // Snapshot scf.condition's break value at body START, before an in-body scf.if mutates it, into __brk_<N>; without it
-  // the break re-evaluates post-mutation values and fires one iteration early (NPB LU ssor convergence check).
+  // The break value is snapshotted at body START: re-evaluated after an in-body scf.if it fires one iteration early.
   static thread_local int kBrkCounter = 0;
   std::string brkSynthName;
-  ASTNode deferredSnap;  // break-condition snapshot deferred past the block's switch chain (see below)
-  bool haveDeferredSnap = false;
+  std::optional<ASTNode> deferredSnap;  // break snapshot waiting for the block's switch chain (see below)
   mlir::scf::ConditionOp pendingCondOp;
   for (auto& op : block) {
     if (auto condOp = mlir::dyn_cast<mlir::scf::ConditionOp>(op)) {
@@ -255,76 +246,48 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
   }
   if (pendingCondOp) {
     auto condVal = pendingCondOp.getCondition();
-    // Materialises SUM/MINVAL/MAXVAL/PRODUCT in the loop condition into a Reduce lib-node scalar before the
-    // break-check; without it a runtime-extent DO WHILE (MAXVAL(a) > 0) falls to inline-unroll which bails to "?".
+    // Without the Reduce node a runtime-extent ``DO WHILE (MAXVAL(a) > 0)`` renders as "?".
     materialiseCondReductions(condVal, out);
     size_t const scMapBefore = kScfValueMap.size();
     // A condition an scf.if in this block yields is snapshotted inside that arm: the guard reads its synth scalar.
     bool const armSnapshots = isScfIfResultIn(condVal, block);
     auto b = armSnapshots ? std::string{} : buildBoolExpr(condVal, 0);
     if (!b.empty() && b != "?") {
-      // An array-element break condition (e.g. rsdnm(i) < tolrsd(i)) can't ride an interstate-edge assignment -- DaCe
-      // strips the subscript to a bare pointer compare (see tests/lu_two_call_convergence_repro_test.py).
       std::vector<AccessInfo> condAccesses;
       collectReadAccesses(condVal, condAccesses, 0);
       int const brkId = kBrkCounter++;
-      // Rendering the condition LAZILY registered a side-effecting index_switch result (kScfValueMap grew): the
-      // switch's materialising chain is emitted by the block walk BELOW, so the snapshot must be deferred to just
-      // before the guard -- pushed here it would read the synth BEFORE the switch assigned it (hpsort GOTO loops).
+      // Rendering may have registered an index_switch result whose chain the walk below emits: the snapshot then has to
+      // wait, else it reads the synth before the switch assigns it.
       bool const deferSnap = kScfValueMap.size() != scMapBefore;
-      if (condAccesses.empty()) {
-        // Pure scalar/counter condition -- symbol snapshot is exact (no array reads to keep off the interstate edge).
-        brkSynthName = "__brk_" + std::to_string(brkId);
-        ASTNode snap;
-        snap.kind = "assign";
-        snap.target = brkSynthName;
-        snap.expr = b;
-        snap.target_is_array = false;
-        if (deferSnap) {
-          deferredSnap = std::move(snap);
-          haveDeferredSnap = true;
-        } else {
-          out.push_back(std::move(snap));
-        }
-      } else {
-        // Array-dependent break: compute into scalar transient __brkc_<N> via tasklet (array reads keep per-occurrence
-        // connectors/memlets); guard reads the bare scalar name. Scalars-over-len1 rule -- no length-1 array promotion.
-        brkSynthName = "__brkc_" + std::to_string(brkId);
-        ASTNode comp;
-        comp.kind = "assign";
-        comp.target = brkSynthName;
-        comp.expr = b;  // bare names; emit_tasklet wires the subscripts
-        comp.accesses = std::move(condAccesses);
-        comp.target_is_array = false;
-        if (deferSnap) {
-          deferredSnap = std::move(comp);
-          haveDeferredSnap = true;
-        } else {
-          out.push_back(std::move(comp));
-        }
-      }
+      ASTNode snap;
+      snap.kind = "assign";
+      snap.expr = b;  // bare names; emit_tasklet wires the subscripts
+      snap.target_is_array = false;
+      // Array-dependent breaks go into a ``__brkc_`` scalar through a tasklet, keeping reads off the interstate edge.
+      brkSynthName = (condAccesses.empty() ? "__brk_" : "__brkc_") + std::to_string(brkId);
+      snap.target = brkSynthName;
+      snap.accesses = std::move(condAccesses);
+      if (deferSnap)
+        deferredSnap = std::move(snap);
+      else
+        out.push_back(std::move(snap));
     }
   }
   for (auto& op : block) {
     if (auto it = snapshots.find(&op); it != snapshots.end())
-      for (auto const& [result, yielded] : it->second) {
-        appendSynthAssign(out, result, yielded);
-      }
+      for (auto const& [result, yielded] : it->second) appendSynthAssign(out, result, yielded);
     if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(op)) {
       if (isOptionalPresentSelect(ifOp)) continue;  // dead optional-present marshalling select
       out.push_back(buildScfIfAsConditional(ifOp));
       continue;
     }
-    // fir.if parked inside an scf.while BEFORE region (lift-cf-to-scf leaves fir.if as-is). Without this dispatch the
-    // op falls through as pure-value and the IF body is silently dropped (see
-    // tests/if_then_return_in_loop_elision_test.py). Mirrors the toplevel fir.if handler.
+    // lift-cf-to-scf leaves fir.if as-is; unhandled, its body would be silently dropped.
     if (auto firIfOp = mlir::dyn_cast<fir::IfOp>(op)) {
       if (isOptionalPresentSelect(firIfOp)) continue;  // dead optional-present marshalling select
       ASTNode n;
       n.kind = "conditional";
       n.condition = buildBoolExpr(firIfOp.getCondition(), 0);
-      // Collects array-element reads in the condition so emit_cond can lift it into a tasklet; otherwise DaCe treats
-      // array names as bare interstate symbols and codegen emits a pointer where a scalar is expected.
+      // Without the reads DaCe takes array names for bare symbols and emits a pointer compare.
       collectReadAccesses(firIfOp.getCondition(), n.accesses, 0);
       walkConditionalAllocAliases(
           [&] {
@@ -337,30 +300,21 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       continue;
     }
     if (auto condOp = mlir::dyn_cast<mlir::scf::ConditionOp>(op)) {
-      // A deferred break-condition snapshot lands HERE -- after the block's ops (incl. the materialising switch
-      // chain for any lazily-registered index_switch result the snapshot reads), before the guard that reads it.
-      if (haveDeferredSnap) {
-        out.push_back(std::move(deferredSnap));
-        haveDeferredSnap = false;
+      // After the block's switch chains, before the guard that reads it.
+      if (deferredSnap) {
+        out.push_back(std::move(*deferredSnap));
+        deferredSnap.reset();
       }
-      // Captures the scf.while's carried results into synth scalars each iteration; a post-loop scf.index_switch reads
-      // these to run the fired EXIT's side effect -- without this the exit reason is lost.
+      // The post-loop index_switch reads the carried results (the exit reason).
       if (auto whileOp = condOp->getParentOfType<mlir::scf::WhileOp>()) {
         auto args = condOp.getArgs();
         for (unsigned i = 0; i < args.size() && i < whileOp.getNumResults(); ++i) {
           appendSynthAssign(out, whileOp.getResult(i), args[i]);
         }
       }
-      // scf.condition(%c): break when %c is false. Uses the pre-body snapshot __brk_<N> (if created) so the check sees
-      // start-of-iteration values, not post-mutation ones.
       ASTNode guard;
       guard.kind = "conditional";
-      if (!brkSynthName.empty()) {
-        guard.condition = "not (" + brkSynthName + ")";
-      } else {
-        auto b = buildBoolExpr(condOp.getCondition(), 0);
-        guard.condition = "not (" + b + ")";
-      }
+      guard.condition = "not (" + (brkSynthName.empty() ? buildBoolExpr(condOp.getCondition(), 0) : brkSynthName) + ")";
       ASTNode brk;
       brk.kind = "break";
       guard.children.push_back(std::move(brk));
@@ -373,15 +327,11 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       continue;
     }
     if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op)) {
-      // Routes through the normal assign dispatcher so copy/memset/reduction/elemental shapes stay recognised inside
-      // the loop.
+      // Mirrors the structured assign dispatch so copy / memset / reduction / elemental shapes survive inside a loop.
       auto src = assign.getOperand(0);
       auto dst = assign.getOperand(1);
       bool const dst_is_array = isArrayRef(dst.getType());
       bool const src_is_array = isArrayRef(src.getType());
-      // Whole-array elementwise assign (``a = a*2``) in a do-while: RHS is an hlfir.elemental (array-typed, not a copy)
-      // -- buildCopyNode would traceToDecl it to an empty name and crash. Mirror the structured dispatch: MERGE-libcall
-      // check first, else buildElementalAssign.
       if (auto* sop = src.getDefiningOp()) {
         if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(sop)) {
           auto merge_built = buildMergeLibcall(assign, elem);
@@ -392,9 +342,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
           }
           continue;
         }
-        // Scalar-reducing intrinsic RHS (``tmp = MAXVAL(a)``): LiftReductionOperands hoists an inline reduction to this
-        // shape inside a do-while body. Route through the same reduce lowering the structured dispatch uses, else it
-        // renders as "?" and emit_scalar_assign aborts.
+        // LiftReductionOperands hoists an inline reduction to ``tmp = MAXVAL(a)`` inside a do-while body.
         {
           bool redMatched = false;
           auto redNodes = buildReductionAssignNodes(assign, sop, redMatched);
@@ -407,9 +355,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       if (dst_is_array && src_is_array) {
         out.push_back(buildCopyNode(assign));
       } else if (dst_is_array && !src_is_array && isConstantZero(src)) {
-        // A section zero-fill (``a(:, :, blockno) = 0``) must write only the section via loop-based broadcast -- a
-        // whole-array memset would clobber out-of-section elements (ICON rot_vec_v case). Only a whole-array dest
-        // becomes a memset.
+        // A section zero-fill must write only the section: a memset would clobber the rest of the array.
         std::vector<ASTNode> secNodes;
         if (auto sec = asSectionDesignate(dst)) secNodes = buildSectionScalarAssign(assign, sec);
         if (!secNodes.empty())
@@ -422,8 +368,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       continue;
     }
     if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
-      // IV/counter bump stores Flang emits inside the lifted scf.while body; handled uniformly for declared vars and
-      // bare-alloca scratch counters.
+      // Counter bumps of the lifted loop, for declared variables and bare-alloca scratch.
       rejectElementPointerComponentRebind(st);
       auto memref = st.getMemref();
       auto target = traceToDecl(memref);
@@ -432,8 +377,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
           if (mlir::isa<fir::AllocaOp>(md)) target = allocaSynthName(memref);
       if (target.empty()) continue;
       auto expr = buildExpr(st.getValue(), 0);
-      // Drops stores with unresolvable RHS -- almost always Flang's implicit IV writeback at a fir.do_loop end, already
-      // handled by the do-loop emitter's initialize_expr/update_expr.
+      // An unrenderable RHS is almost always the implicit IV writeback, which the do-loop emitter handles.
       if (expr == "?") continue;
       ASTNode a;
       a.kind = "assign";
@@ -443,16 +387,11 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       out.push_back(std::move(a));
       continue;
     }
-    // Nested scf.while parked inside this scf.while's BEFORE region (a Fortran DO WHILE / labelled loop nested in
-    // another; lift-cf-to-scf leaves the inner while as-is). Without this the inner op carries regions but no
-    // MemoryEffectOpInterface, so the guard below would throw. Recurse through the same builder as a top-level while.
     if (auto innerWhile = mlir::dyn_cast<mlir::scf::WhileOp>(op)) {
       out.push_back(buildWhileNode(innerWhile));
       continue;
     }
-    // fir.do_loop parked inside an scf.while BEFORE region (lift-cf-to-scf shape from a Fortran do whose containing
-    // loop has an early return). Without this every assign in the loop body is silently dropped; emit_loop fallbacks
-    // recover bounds/iter from the SSA chain when absent.
+    // A do loop inside a loop with an early return.
     if (auto doLoop = mlir::dyn_cast<fir::DoLoopOp>(op)) {
       ASTNode n;
       n.kind = "loop";
@@ -460,27 +399,21 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       setDoLoopBounds(n, doLoop);
       if (auto stepC = traceConstInt(doLoop.getStep())) n.loop_step = *stepC;
       static thread_local int kSCFDoLoopIterCounter = 0;
-      bool pushedBlockArg = false;
       auto& loopBlock = doLoop.getRegion().front();
+      IndexBindings bindings;
       if (n.loop_iter.empty() && loopBlock.getNumArguments() > 0) {
         n.loop_iter = "_scfdoit_" + std::to_string(kSCFDoLoopIterCounter++);
-        indexStack().emplace_back(loopBlock.getArgument(0), n.loop_iter);
-        pushedBlockArg = true;
+        bindings.bind(loopBlock.getArgument(0), n.loop_iter);
       }
       n.children = buildAST(loopBlock);
-      if (pushedBlockArg) indexStack().pop_back();
       out.push_back(std::move(n));
       continue;
     }
-    // fir.call parked in the scf.while BEFORE region; carries no MemoryEffectOpInterface so the pure-value guard below
-    // would silently drop it. Routed through the same dispatch structured buildAST uses.
     if (auto call = mlir::dyn_cast<fir::CallOp>(op)) {
       dispatchScfWhileCall(call, out);
       continue;
     }
-    // Pure-value ops need no AST node (values flow inline via SSA). Guard: any op reaching here with an observable
-    // write effect throws immediately (missing dispatch handler) rather than silently dropping the effect; kKnownBenign
-    // below allowlists ops with regions but no real effect.
+    // Pure-value ops need no node.  A write effect (or unexplained regions) must not be dropped silently.
     auto opName = op.getName().getStringRef();
     static const llvm::StringSet<> kKnownBenign = {
         // Scope marker for dummy arguments -- pure metadata, no runtime effect.
@@ -499,9 +432,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
           break;
         }
     } else if (op.getNumRegions() > 0) {
-      // No MemoryEffectOpInterface but has nested regions -- treat as side-effecting (regions may carry effects);
-      // allowlist via kKnownBenign for legitimate markers.
-      hasWriteEffect = true;
+      hasWriteEffect = true;  // regions without the effect interface may carry effects
     }
     if (hasWriteEffect) {
       throw std::runtime_error("walkSCFBeforeRegion: unhandled side-effecting op '" + opName.str() +
@@ -512,7 +443,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
                                "allowlist via ``kKnownBenign`` if the op is a pure marker.");
     }
   }
-  if (haveDeferredSnap) out.push_back(std::move(deferredSnap));  // safety net; normally pushed at the condition op
+  if (deferredSnap) out.push_back(std::move(*deferredSnap));  // safety net; normally pushed at the condition op
   return out;
 }
 
@@ -525,8 +456,7 @@ static ASTNode buildWhileNode(mlir::scf::WhileOp whileOp) {
     auto before = walkSCFBeforeRegion(whileOp.getBefore().front());
     n.children.insert(n.children.end(), before.begin(), before.end());
   }
-  // scf.while's AFTER region is the loop body (the BEFORE region is only the
-  // condition).  Without walking it, the body statements are silently dropped.
+  // The AFTER region holds body statements too.
   if (!whileOp.getAfter().empty()) {
     auto after = walkSCFBeforeRegion(whileOp.getAfter().front());
     n.children.insert(n.children.end(), after.begin(), after.end());
@@ -534,31 +464,8 @@ static ASTNode buildWhileNode(mlir::scf::WhileOp whileOp) {
   return n;
 }
 
-// MPI point-to-point recognition: flang lowers "call MPI_Send(...)" to fir.call @_QPmpi_send(...) (case-insensitive,
-// lowercased); pattern-matched by callee name -> dace.libraries.comm. ABI:
-// mpi_send(buf,count,datatype,dest,tag,comm,ierr), mpi_recv(buf,count,datatype,src,tag,comm,status,ierr).
-
-/// Returns the normalised MPI op tag (mpi_send/mpi_recv/mpi_isend/mpi_irecv/mpi_wait) for a recognised callee, else
-/// empty.
-static std::string mpiCalleeTag(const std::string& callee) {
-  std::string s = callee;
-  if (!s.empty() && s[0] == '@') s.erase(0, 1);
-  if (s.rfind("_QP", 0) == 0) s.erase(0, 3);  // external/global mangling
-  std::string low = llvm::StringRef(s).lower();
-  if (low == "mpi_send" || low == "mpi_recv" || low == "mpi_isend" || low == "mpi_irecv" || low == "mpi_wait" ||
-      low == "mpi_waitall" || low == "mpi_alltoall" || low == "mpi_barrier" || low == "mpi_allreduce" ||
-      low == "mpi_bcast" || low == "mpi_comm_rank" || low == "mpi_comm_size" || low == "mpi_comm_split" ||
-      low == "mpi_abort" || low == "mpi_gatherv" || low == "mpi_gather" || low == "mpi_reduce")
-    return low;
-  return std::string{};
-}
-
-// BLAS/LAPACK recognition: matches fir.call @dgemm_/@_QPdgemm-style callees by canonical name ->
-// dace.libraries.blas/lapack nodes. First wave: BLAS L1 DAXPY/DSCAL/DDOT, L2 DGEMV, L3 DGEMM, LAPACK DGETRF/DPOTRF;
-// S-prefix (real32) accepted, complex (C/Z) out of scope.
-
 /// Strip Fortran mangling decorations and lowercase.
-static std::string normaliseBlasName(const std::string& callee) {
+static std::string normaliseCalleeName(const std::string& callee) {
   std::string s = callee;
   if (!s.empty() && s[0] == '@') s.erase(0, 1);
   if (s.rfind("_QP", 0) == 0) s.erase(0, 3);
@@ -566,10 +473,30 @@ static std::string normaliseBlasName(const std::string& callee) {
   return llvm::StringRef(s).lower();
 }
 
+/// The supported mpif.h routines and their argument counts, ierr included.
+static const std::map<std::string, size_t> kMpifArgCounts = {
+    {"mpi_send", 7},      {"mpi_recv", 8},      {"mpi_isend", 8},      {"mpi_irecv", 8},     {"mpi_wait", 3},
+    {"mpi_waitall", 4},   {"mpi_alltoall", 8},  {"mpi_barrier", 2},    {"mpi_allreduce", 7}, {"mpi_bcast", 6},
+    {"mpi_comm_rank", 3}, {"mpi_comm_size", 3}, {"mpi_comm_split", 5}, {"mpi_abort", 3},     {"mpi_gatherv", 10},
+    {"mpi_gather", 9},    {"mpi_reduce", 8},
+};
+
+/// The MPI routine name of a supported callee, else empty.
+static std::string mpiCalleeTag(const std::string& callee) {
+  std::string s = callee;
+  if (!s.empty() && s[0] == '@') s.erase(0, 1);
+  if (s.rfind("_QP", 0) == 0) s.erase(0, 3);  // external/global mangling
+  std::string low = llvm::StringRef(s).lower();
+  if (kMpifArgCounts.count(low)) return low;
+  return std::string{};
+}
+
+// BLAS / LAPACK recognition by canonical name, onto dace.libraries.blas / lapack nodes.
+
 /// Returns the canonical BLAS routine name (e.g. "dgemm") for a recognised callee, else empty. The D, S, Z and C
 /// prefixes map onto the same dtype-dispatched lib node.
 static std::string blasCalleeTag(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
+  std::string low = normaliseCalleeName(callee);
   static const std::set<std::string> recognised = {
       // L1
       "daxpy",
@@ -613,7 +540,7 @@ static std::string blasCalleeTag(const std::string& callee) {
 
 /// Returns the canonical LAPACK routine name (e.g. "dgetrf") for a recognised callee, else empty.
 static std::string lapackCalleeTag(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
+  std::string low = normaliseCalleeName(callee);
   static const std::set<std::string> recognised = {
       "dgetrf",
       "sgetrf",
@@ -624,97 +551,34 @@ static std::string lapackCalleeTag(const std::string& callee) {
   return std::string{};
 }
 
-// Library-prefix "near-miss" detection: a call matching a recognised library's prefix (MPI/FFTW3/BLAS/LAPACK) but
-// outside the supported subset emits "unsupported_libcall" (-> NotImplementedError) instead of a broken generic call
-// ("_out = ?").
-
+// Library routines without a handler become "unsupported_libcall" (NotImplementedError), not a broken generic call.
 static const std::set<std::string>& knownBlasNames() {
   static const std::set<std::string> names = {
-      // Real BLAS routines we *would* recognise once their handlers ship.
-      "drotg",
-      "srotg",
-      "drot",
-      "srot",
-      "drotmg",
-      "srotmg",
-      "drotm",
-      "srotm",
-      "dnrm2",
-      "snrm2",
-      "scnrm2",
-      "dznrm2",
-      "dasum",
-      "sasum",
-      "scasum",
-      "dzasum",
-      "idamax",
-      "isamax",
-      "icamax",
-      "izamax",
-      "dswap",
-      "sswap",
-      "dcopy",
-      "scopy",
-      "dsdot",
-      // Already recognised in blasCalleeTag -- listed so the detector routes them as BLAS too.
-      "daxpy",
-      "saxpy",
-      "dscal",
-      "sscal",
-      "ddot",
-      "sdot",
-      "dgemv",
-      "sgemv",
-      "dgemm",
-      "sgemm",
-      // BLAS L2 / L3 routines whose handlers are pending:
-      "dger",
-      "sger",
-      "dsymv",
-      "ssymv",
-      "dsbmv",
-      "ssbmv",
-      "dtrmv",
-      "strmv",
-      "dtrsv",
-      "strsv",
-      "dgbmv",
-      "sgbmv",
-      "dsymm",
-      "ssymm",
-      "dsyrk",
-      "ssyrk",
-      "dsyr2k",
-      "ssyr2k",
-      "dtrmm",
-      "strmm",
-      "dtrsm",
-      "strsm",
+      "drotg",  "srotg",  "drot",   "srot",   "drotmg", "srotmg", "drotm", "srotm", "scnrm2", "dznrm2",
+      "scasum", "dzasum", "icamax", "izamax", "dsdot",  "dsbmv",  "ssbmv", "dtrmv", "strmv",  "dtrsv",
+      "strsv",  "dgbmv",  "sgbmv",  "dsyr2k", "ssyr2k", "dtrmm",  "strmm", "dtrsm", "strsm",
   };
   return names;
 }
 
 static const std::set<std::string>& knownLapackNames() {
   static const std::set<std::string> names = {
-      "dgetrf", "sgetrf", "dgetri", "sgetri", "dgetrs", "sgetrs", "dgesv",  "sgesv",  "dpotrf", "spotrf",
-      "dpotrs", "spotrs", "dpotri", "spotri", "dposv",  "sposv",  "dsyev",  "ssyev",  "dsyevd", "ssyevd",
-      "dgeev",  "sgeev",  "dgesvd", "sgesvd", "dgeqrf", "sgeqrf", "dorgqr", "sorgqr", "dormqr", "sormqr",
+      "dgetri", "sgetri", "dgetrs", "sgetrs", "dgesv",  "sgesv",  "dpotrs", "spotrs", "dpotri",
+      "spotri", "dposv",  "sposv",  "dsyev",  "ssyev",  "dsyevd", "ssyevd", "dgeev",  "sgeev",
+      "dgesvd", "sgesvd", "dgeqrf", "sgeqrf", "dorgqr", "sorgqr", "dormqr", "sormqr",
   };
   return names;
 }
 
 /// Lower-cased procedure name of a QE callee, without the ``_QM<mod>P`` / ``_QP`` mangling.
 static std::string qeProcName(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
+  std::string low = normaliseCalleeName(callee);
   auto p = low.find('p');
   if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
   return low;
 }
 
-// QE FFT-interfaces recognition: QE's generic ``CALL fwfft(fft_kind, f, dfft [, howmany])`` / ``invfft``
-// (FFTXlib/src/fft_interfaces.f90) resolves to fwfft_y/invfft_y (standard grid) or invfft_b (box grid). First cut
-// ignores dfft (3-D dims) and howmany; emits a single fftcall ASTNode on the buffer with direction from the routine
-// name -- multi-D FFT semantics is a follow-up gap.
+// QE's ``fwfft`` / ``invfft`` become one fftcall on the buffer; dfft dims and howmany are not modelled.
 
 /// Returns "forward" for fwfft-family callees, "backward" for invfft-family, else empty. Accepts both generic and
 /// specific (fwfft_y/invfft_y/fwfft_b/invfft_b) names.
@@ -733,11 +597,9 @@ static std::string qeFftInterpolateCalleeTag(const std::string& callee) {
   return std::string{};
 }
 
-// QE parallel pencil-pipeline recognition: QE's 3-D FFT (FFTXlib/src/fft_parallel.f90) pipelines cft_1z ->
-// fft_scatter_yz -> cft_1y -> fft_scatter_xy -> cft_1x. Bridge recognises the per-axis FFTs (-> tagged FFT lib node)
-// and scatter routines (-> Alltoall lib node); buffer-to-3-D-grid reinterpretation is a follow-up gap.
+// QE's parallel 3-D FFT (cft_1z, scatter_yz, cft_1y, scatter_xy, cft_1x): per-axis FFT and Alltoall nodes.
 
-/// Returns "axis=X,dir=Y" (X=0/1/2, Y=forward/backward) for a recognised cft_1z/cft_1y/cft_1x callee, else empty.
+/// Returns "axis=X" (X=0/1/2, Y=forward/backward) for a recognised cft_1z/cft_1y/cft_1x callee, else empty.
 /// cft_1x->0, cft_1y->1, cft_1z->2 (row-major order).
 static std::string qePencilCalleeTag(const std::string& callee) {
   std::string const low = qeProcName(callee);
@@ -826,7 +688,7 @@ static ASTNode buildQeFftCallNode(fir::CallOp call, const std::string& direction
 /// Returns "mpi"/"blas"/"lapack"/"fftw3" if the callee matches that library's call convention, else empty. Used by the
 /// dispatch loop's near-miss detector.
 static std::string libraryFamilyTag(const std::string& callee) {
-  std::string const low = normaliseBlasName(callee);
+  std::string const low = normaliseCalleeName(callee);
   if (low.rfind("mpi_", 0) == 0) return "mpi";
   if (low.rfind("fftw_", 0) == 0 || low.rfind("fftwf_", 0) == 0) return "fftw3";
   if (knownBlasNames().count(low)) return "blas";
@@ -981,10 +843,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
 
   if (routine == "daxpy" || routine == "saxpy") {
     // axpy(n, alpha, x, incx, y, incy) -- in-place y := alpha*x + y
-    if (args.size() < 6) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 6) return {};
     push(args[1]);                                            // alpha
     n.call_args.push_back(blasOperandArg(args[2]));           // x
     n.call_args.push_back(blasOperandArg(args[4]));           // y (inout)
@@ -993,30 +852,15 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dscal" || routine == "sscal") {
     // scal(n, alpha, x, incx) -- in-place x := alpha*x
-    if (args.size() < 4) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 4) return {};
     push(args[1]);                                        // alpha
     n.call_args.push_back(blasOperandArg(args[2]));       // x
     for (unsigned const i : {0U, 3U}) pushSize(args[i]);  // n, incx
     return n;
   }
-  if (routine == "ddot" || routine == "sdot") {
-    // ddot(n, x, incx, y, incy) -- returns scalar; assigned by the user as
-    // ``r = ddot(...)``.  The dot result is handled at the hlfir.assign
-    // for the result variable; here we only emit nothing for the call
-    // itself.  The result-name path is handled in the assign recogniser
-    // (parallel to the FFTW3 plan-create case).
-    n.kind.clear();
-    return n;
-  }
   if (routine == "dgemv" || routine == "sgemv" || routine == "zgemv" || routine == "cgemv") {
     // gemv(trans, m, n, alpha, A, lda, x, incx, beta, y, incy)
-    if (args.size() < 11) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 11) return {};
     n.expr = blasFlagArg(args[0]);                   // trans char (literal)
     n.call_args.push_back(blasScalarArg(args[3]));   // alpha
     n.call_args.push_back(blasOperandArg(args[4]));  // A
@@ -1029,10 +873,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dgemm" || routine == "sgemm" || routine == "zgemm" || routine == "cgemm") {
     // gemm(transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc)
-    if (args.size() < 13) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 13) return {};
     n.expr = blasFlagArg(args[0]) + "," + blasFlagArg(args[1]);            // transA,transB
     n.call_args.push_back(blasScalarArg(args[5]));                         // alpha
     n.call_args.push_back(blasOperandArg(args[6]));                        // A
@@ -1042,19 +883,9 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
     for (unsigned const i : {2U, 3U, 4U, 7U, 9U, 12U}) pushSize(args[i]);  // m, n, k, lda, ldb, ldc
     return n;
   }
-  if (routine == "dnrm2" || routine == "snrm2" || routine == "dasum" || routine == "sasum" || routine == "idamax" ||
-      routine == "isamax") {
-    // ?nrm2(n, x, incx) / ?asum(n, x, incx) / i?amax(n, x, incx) -- scalar
-    // result; the assign-side handler picks up the result variable.
-    n.kind.clear();
-    return n;
-  }
   if (routine == "dcopy" || routine == "scopy") {
     // copy(n, x, incx, y, incy) -- y := x
-    if (args.size() < 5) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 5) return {};
     push(args[1]);                                            // x
     push(args[3]);                                            // y (out)
     for (unsigned const i : {0U, 2U, 4U}) pushSize(args[i]);  // n, incx, incy
@@ -1062,10 +893,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dswap" || routine == "sswap") {
     // swap(n, x, incx, y, incy) -- x, y := y, x
-    if (args.size() < 5) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 5) return {};
     push(args[1]);                                            // x (inout)
     push(args[3]);                                            // y (inout)
     for (unsigned const i : {0U, 2U, 4U}) pushSize(args[i]);  // n, incx, incy
@@ -1073,10 +901,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dger" || routine == "sger") {
     // ger(m, n, alpha, x, incx, y, incy, A, lda) -- A := alpha*x*y' + A
-    if (args.size() < 9) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 9) return {};
     n.call_args.push_back(blasScalarArg(args[2]));                // alpha
     n.call_args.push_back(blasOperandArg(args[3]));               // x
     n.call_args.push_back(blasOperandArg(args[5]));               // y
@@ -1086,10 +911,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dsymv" || routine == "ssymv") {
     // symv(uplo, n, alpha, A, lda, x, incx, beta, y, incy)
-    if (args.size() < 10) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 10) return {};
     n.expr = blasFlagArg(args[0]);                                // uplo
     push(args[2]);                                                // alpha
     push(args[3]);                                                // A
@@ -1101,10 +923,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dsymm" || routine == "ssymm") {
     // symm(side, uplo, m, n, alpha, A, lda, B, ldb, beta, C, ldc)
-    if (args.size() < 12) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 12) return {};
     n.expr = blasFlagArg(args[0]) + "," + blasFlagArg(args[1]);
     push(args[4]);                                                     // alpha
     push(args[5]);                                                     // A
@@ -1116,10 +935,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   }
   if (routine == "dsyrk" || routine == "ssyrk") {
     // syrk(uplo, trans, n, k, alpha, A, lda, beta, C, ldc)
-    if (args.size() < 10) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 10) return {};
     n.expr = blasFlagArg(args[0]) + "," + blasFlagArg(args[1]);
     push(args[4]);                                                // alpha
     push(args[5]);                                                // A
@@ -1128,8 +944,8 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
     for (unsigned const i : {2U, 3U, 6U, 9U}) pushSize(args[i]);  // n, k, lda, ldc
     return n;
   }
-  n.kind.clear();
-  return n;
+  // Scalar-returning routines (dot, nrm2, asum, amax) emit nothing here: the assignment reading them lowers them.
+  return {};
 }
 
 /// Build the ``ASTNode`` for a recognised LAPACK call.
@@ -1141,10 +957,7 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
 
   if (routine == "dgetrf" || routine == "sgetrf") {
     // getrf(m, n, A, lda, ipiv, info) -- LU factorisation
-    if (args.size() < 6) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 6) return {};
     n.call_args.push_back(resolveCallArg(args[2]));                                       // A (inout: factor in place)
     n.call_args.push_back(resolveCallArg(args[4]));                                       // ipiv (out)
     n.call_args.push_back(resolveCallArg(args[5]));                                       // info (out)
@@ -1153,18 +966,14 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
   }
   if (routine == "dpotrf" || routine == "spotrf") {
     // potrf(uplo, n, A, lda, info) -- Cholesky factorisation
-    if (args.size() < 5) {
-      n.kind.clear();
-      return n;
-    }
+    if (args.size() < 5) return {};
     n.expr = blasFlagArg(args[0]);                                                    // 'U' or 'L'
     n.call_args.push_back(resolveCallArg(args[2]));                                   // A (inout)
     n.call_args.push_back(resolveCallArg(args[4]));                                   // info (out)
     for (unsigned const i : {1U, 3U}) n.call_args.push_back(blasScalarArg(args[i]));  // n, lda
     return n;
   }
-  n.kind.clear();
-  return n;
+  return {};
 }
 
 static std::string mpiScalarElementSubset(mlir::Value v);
@@ -1199,8 +1008,6 @@ static std::string mpiRequestSlot(mlir::Value reqVal) {
 /// request before ierr, wait(request,status,ierr). datatype/status/ierr not modelled (derived from the buffer /
 /// MPI_STATUS_IGNORE); count is the buffer memlet, or options mpi_buf_start + mpi_count for an element actual.
 
-// The value stored into alloca ``ref`` (definition further down); recovers the value written into a materialised
-// by-value scalar.
 static mlir::Value ioStoredValue(mlir::Value ref);
 
 /// Traces a collective-buffer operand back to its Fortran array SECTION designate (``buf(k:)``) through
@@ -1303,17 +1110,12 @@ static std::vector<std::string> mpiSourceOffsets(hlfir::DesignateOp sec, const s
 
 /// DaCe-0-based subset string for a collective-buffer operand. A section preserves the starting address and actual
 /// source lower bounds; the emitter reconciles its extent with the separately preserved explicit count.
-static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value) {
+static std::string collectiveBufferSubset(mlir::Value bufOp) {
   if (hlfir::DesignateOp sec = traceSectionDesignate(bufOp)) {
     std::string const name = traceToDecl(bufOp);
     if (name.empty()) throw std::runtime_error("MPI: cannot resolve the source array of a buffer section");
     auto parts = renderDesignateSubsetStrings(sec, mpiSourceOffsets(sec, name));
-    std::string joined;
-    for (auto& p : parts) {
-      if (!joined.empty()) joined += ", ";
-      joined += p;
-    }
-    if (!joined.empty()) return joined;
+    if (std::string const joined = llvm::join(parts, ", "); !joined.empty()) return joined;
   }
   // A scalar-element actual is the beginning of a sequence-associated buffer, not an alias of the array's first
   // element. Preserve its coordinates; the emitter knows the descriptor shape and expands them with the explicit count.
@@ -1404,12 +1206,6 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   n.kind = "mpicall";
   n.callee = mpiOp;
   auto args = call.getArgOperands();
-  static const std::map<std::string, size_t> kMpifArgCounts = {
-      {"mpi_send", 7},      {"mpi_recv", 8},      {"mpi_isend", 8},      {"mpi_irecv", 8},     {"mpi_wait", 3},
-      {"mpi_waitall", 4},   {"mpi_alltoall", 8},  {"mpi_barrier", 2},    {"mpi_allreduce", 7}, {"mpi_bcast", 6},
-      {"mpi_comm_rank", 3}, {"mpi_comm_size", 3}, {"mpi_comm_split", 5}, {"mpi_abort", 3},     {"mpi_gatherv", 10},
-      {"mpi_gather", 9},    {"mpi_reduce", 8},
-  };
   auto const expected = kMpifArgCounts.find(mpiOp);
   if (expected == kMpifArgCounts.end() || args.size() != expected->second)
     throw std::runtime_error("MPI " + mpiOp + ": only the standard mpif.h call with all arguments, including ierr, " +
@@ -1454,7 +1250,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.options["mpi_status"] = name;
     if (std::string const element = mpiScalarElementSubset(v); !element.empty()) {
       n.options["mpi_status_element"] = element;
-    } else if (std::string const subset = collectiveBufferSubset(v, mlir::Value{}); !subset.empty()) {
+    } else if (std::string const subset = collectiveBufferSubset(v); !subset.empty()) {
       n.options["mpi_status_subset"] = subset;
     }
   };
@@ -1494,8 +1290,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const sendbuf = ordinarySendBuffer(args[0]);
     std::string const recvbuf = resolve(args[3], "recvbuf");
     n.call_args = {sendbuf, recvbuf};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}),
-                          collectiveBufferSubset(args[3], mlir::Value{})};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0]), collectiveBufferSubset(args[3])};
     preserveCount(args[1], "mpi_sendcount");
     preserveCount(args[4], "mpi_recvcount");
     preserveDatatype(args[2], "mpi_sendtype");
@@ -1505,16 +1300,16 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     return n;
   }
 
-  // Decodes a (possibly default-WORLD) communicator operand: returns the name to append to call_args (empty -> default
-  // MPI_COMM_WORLD, append nothing).
-  auto commArg = [&](mlir::Value v) -> std::string { return mpiCommArg(v, n); };
+  // Appends a non-default communicator to call_args.
+  auto appendComm = [&](mlir::Value v) {
+    if (std::string const c = mpiCommArg(v, n); !c.empty()) n.call_args.push_back(c);
+  };
 
   if (mpiOp == "mpi_barrier") {
     // MPI_Barrier(comm, ierr) -- pure synchronisation, no data.
     if (args.empty()) throw std::runtime_error("MPI mpi_barrier: no communicator argument");
     n.call_args = {};
-    std::string const c = commArg(args[0]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[0]);
     return n;
   }
 
@@ -1528,11 +1323,10 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.call_args = {sendbuf, recvbuf, op};
     // Section offset + Fortran count -> 0-based buffer subsets (op arg carries no subset); empty => whole-array
     // fallback.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2]), collectiveBufferSubset(args[1], args[2]), ""};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0]), collectiveBufferSubset(args[1]), ""};
     preserveCount(args[2], "mpi_count");
     preserveDatatype(args[3], "mpi_datatype");
-    std::string const c = commArg(args[5]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[5]);
     return n;
   }
 
@@ -1545,11 +1339,10 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.call_args = {buffer, root};
     // Section offset + Fortran count -> 0-based buffer subset (root arg carries no subset); empty => whole-array
     // fallback.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), mpiScalarElementSubset(args[3])};
+    n.call_arg_subsets = {collectiveBufferSubset(args[0]), mpiScalarElementSubset(args[3])};
     preserveCount(args[1], "mpi_count");
     preserveDatatype(args[2], "mpi_datatype");
-    std::string const c = commArg(args[4]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[4]);
     return n;
   }
 
@@ -1558,8 +1351,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     if (args.size() < 2) throw std::runtime_error("MPI mpi_comm_rank: expected (comm, rank, ...)");
     n.call_args = {resolve(args[1], "rank")};
     n.call_arg_subsets = {mpiScalarElementSubset(args[1])};
-    std::string const c = commArg(args[0]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[0]);
     return n;
   }
 
@@ -1568,8 +1360,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     if (args.size() < 2) throw std::runtime_error("MPI mpi_comm_size: expected (comm, size, ...)");
     n.call_args = {resolve(args[1], "size")};
     n.call_arg_subsets = {mpiScalarElementSubset(args[1])};
-    std::string const c = commArg(args[0]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[0]);
     return n;
   }
 
@@ -1579,8 +1370,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     n.call_args = {resolve(args[1], "color"), resolve(args[2], "key"), resolve(args[3], "newcomm")};
     n.call_arg_subsets = {mpiScalarElementSubset(args[1]), mpiScalarElementSubset(args[2]),
                           mpiScalarElementSubset(args[3])};
-    std::string const c = commArg(args[0]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[0]);
     return n;
   }
 
@@ -1589,8 +1379,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     // value for the _errorcode connector; a variable errorcode rides call_args.
     if (args.size() < 2) throw std::runtime_error("MPI mpi_abort: expected (comm, errorcode, ...)");
     n.call_args = {mpiIntOperand(args[1], "errorcode", n, "mpi_errorcode")};
-    std::string const c = commArg(args[0]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[0]);
     return n;
   }
 
@@ -1602,10 +1391,9 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
                    resolve(args[5], "displs"), mpiIntOperand(args[7], "root", n, "mpi_root_lit")};
     // Send/recv buffers keep any section offset; per-rank counts live in recvcounts/displs so no whole-buffer count
     // folding. Root may be an array element (rare) -> element subset.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}),
-                          collectiveBufferSubset(args[3], mlir::Value{}), "", "", mpiScalarElementSubset(args[7])};
-    std::string const c = commArg(args[8]);
-    if (!c.empty()) n.call_args.push_back(c);
+    n.call_arg_subsets = {collectiveBufferSubset(args[0]), collectiveBufferSubset(args[3]), "", "",
+                          mpiScalarElementSubset(args[7])};
+    appendComm(args[8]);
     return n;
   }
 
@@ -1615,14 +1403,13 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
       throw std::runtime_error("MPI mpi_gather: unexpected argument count " + std::to_string(args.size()));
     n.call_args = {ordinarySendBuffer(args[0]), resolve(args[3], "recvbuf"),
                    mpiIntOperand(args[6], "root", n, "mpi_root_lit")};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), collectiveBufferSubset(args[3], mlir::Value{}),
+    n.call_arg_subsets = {collectiveBufferSubset(args[0]), collectiveBufferSubset(args[3]),
                           mpiScalarElementSubset(args[6])};
     preserveCount(args[1], "mpi_sendcount");
     preserveCount(args[4], "mpi_recvcount");
     preserveDatatype(args[2], "mpi_sendtype");
     preserveDatatype(args[5], "mpi_recvtype");
-    std::string const c = commArg(args[7]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[7]);
     return n;
   }
 
@@ -1633,12 +1420,11 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const op = traceToDecl(args[4]);  // MPI_SUM / MPI_MAX / ... handle name
     n.call_args = {ordinarySendBuffer(args[0]), resolve(args[1], "recvbuf"), op,
                    mpiIntOperand(args[5], "root", n, "mpi_root_lit")};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2]), collectiveBufferSubset(args[1], args[2]), "",
+    n.call_arg_subsets = {collectiveBufferSubset(args[0]), collectiveBufferSubset(args[1]), "",
                           mpiScalarElementSubset(args[5])};
     preserveCount(args[2], "mpi_count");
     preserveDatatype(args[3], "mpi_datatype");
-    std::string const c = commArg(args[6]);
-    if (!c.empty()) n.call_args.push_back(c);
+    appendComm(args[6]);
     return n;
   }
 
@@ -1657,7 +1443,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   n.call_args = {buf, partner, tag};
   // Renders an indexed scalar dest/src/tag (``neighbors(i)``) as an element subset so the memlet reads element [i-1],
   // not the whole array. Parallel to the first three call_args; the request/comm tail carries no subset.
-  n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), mpiScalarElementSubset(args[3]),
+  n.call_arg_subsets = {collectiveBufferSubset(args[0]), mpiScalarElementSubset(args[3]),
                         mpiScalarElementSubset(args[4])};
   // An element actual (ICON ``p_irecv(recv_buf(1, irs), ..., p_count=icount)``) starts the message at that element
   // and spans ``count`` elements by sequence association: hand the emitter the 0-based start and the count, which
@@ -1697,7 +1483,7 @@ static std::string decodeCharLiteralSymbol(llvm::StringRef sym) {
     return -1;
   };
   std::string out;
-  for (size_t i = 0; i + 1 < sym.size() + 1 && i + 1 <= sym.size(); i += 2) {
+  for (size_t i = 0; i < sym.size(); i += 2) {
     int const hi = hexVal(sym[i]);
     int const lo = hexVal(sym[i + 1]);
     if (hi < 0 || lo < 0) return {};
@@ -1810,11 +1596,8 @@ struct IoState {
   std::vector<std::string> items;
 };
 
-// FFTW3 plan recognition: standard FFTW3 C ABI via iso_c_binding (also FFTW-compat cuFFT/MKL) --
-// plan=fftw_plan_dft_2d(...); fftw_execute_dft(plan,in,out); fftw_destroy_plan(plan). The opaque TYPE(C_PTR) plan can't
-// be modelled in DaCe: recognise the three calls by name, stash (rank,dims,direction) at plan-create under the dest var
-// name, and on execute_dft emit one fftcall ASTNode; plan-create/destroy are dropped (FFT lib node owns the plan
-// lifecycle).
+// FFTW3: the opaque plan cannot be modelled, so plan-create records (rank, dims, direction) under the variable it is
+// stored into, execute_dft emits one fftcall, and create / destroy are dropped.
 struct FftPlanInfo {
   int rank;                       // 2 or 3
   std::vector<std::string> dims;  // dimension expressions / literals
@@ -1824,17 +1607,27 @@ struct FftPlanInfo {
 /// Returns the normalised tag for a recognised FFTW3 callee, else empty. Accepts both fftw_* (double) and fftwf_*
 /// (single).
 static std::string fftw3CalleeTag(const std::string& callee) {
-  std::string s = callee;
-  if (!s.empty() && s[0] == '@') s.erase(0, 1);
-  if (s.rfind("_QP", 0) == 0) s.erase(0, 3);  // external/global mangling
-  // Strip optional trailing underscore (older Fortran external mangling).
-  while (!s.empty() && s.back() == '_') s.pop_back();
-  std::string const low = llvm::StringRef(s).lower();
+  std::string const low = normaliseCalleeName(callee);
   if (low == "fftw_plan_dft_2d" || low == "fftwf_plan_dft_2d") return "fft_plan_2d";
   if (low == "fftw_plan_dft_3d" || low == "fftwf_plan_dft_3d") return "fft_plan_3d";
   if (low == "fftw_execute_dft" || low == "fftwf_execute_dft") return "fft_execute";
   if (low == "fftw_destroy_plan" || low == "fftwf_destroy_plan") return "fft_destroy";
   return std::string{};
+}
+
+/// The plan of a ``fftw_plan_dft_{2,3}d(n0, n1[, n2], in, out, sign, flags)`` call.
+static FftPlanInfo fftPlanInfo(fir::CallOp call, int rank) {
+  auto args = call.getArgOperands();
+  FftPlanInfo info;
+  info.rank = rank;
+  for (int i = 0; i < rank; ++i) {
+    auto c = traceConstInt(args[i]);
+    info.dims.push_back(c ? std::to_string(*c) : traceToDecl(args[i]));
+  }
+  // FFTW_FORWARD = -1, FFTW_BACKWARD = +1.
+  auto const sign = traceConstInt(args[rank + 2]);
+  info.direction = sign && static_cast<int>(*sign) == -1 ? "forward" : "backward";
+  return info;
 }
 
 /// Builds the ASTNode for a recognised FFTW3 call; empty kind="" means "consumed, emit nothing". ``plans`` threads
@@ -1845,23 +1638,9 @@ static ASTNode buildFftw3CallNode(fir::CallOp call, const std::string& fftOp,
   auto args = call.getArgOperands();
 
   if (fftOp == "fft_plan_2d" || fftOp == "fft_plan_3d") {
-    // Signature: fftw_plan_dft_{2,3}d(n0, n1[, n2], in, out, sign, flags)
     int const rank = (fftOp == "fft_plan_2d") ? 2 : 3;
     if (static_cast<int>(args.size()) < rank + 4) return n;  // safety -- malformed call
-    FftPlanInfo info;
-    info.rank = rank;
-    for (int i = 0; i < rank; ++i) {
-      std::string dim;
-      if (auto c = traceConstInt(args[i]))
-        dim = std::to_string(*c);
-      else
-        dim = traceToDecl(args[i]);
-      info.dims.push_back(dim);
-    }
-    // Sign: FFTW_FORWARD = -1, FFTW_BACKWARD = +1.
-    int sign = 0;
-    if (auto c = traceConstInt(args[rank + 2])) sign = static_cast<int>(*c);
-    info.direction = (sign == -1) ? "forward" : "backward";
+    FftPlanInfo const info = fftPlanInfo(call, rank);
     // The plan-create call returns the plan; track which user variable it's stored into so the matching execute can
     // look it up.
     std::string planVar;
@@ -1959,10 +1738,8 @@ static void recognizeIoCall(fir::CallOp call, llvm::StringRef c, IoState& s, std
 
 // Block walker.
 
-/// An ALL/ANY reduction used directly as an IF condition is materialised into a boolean-scalar transient via
-/// AllNode/AnyNode (a reduce ASTNode) so the branch reads a scalar instead of a malformed multi-dim memlet from
-/// inlining the section. Pushes declare_transient+reduce, returns the scalar's name; empty for non-bare ALL/ANY (e.g.
-/// .NOT. ALL(...)).
+/// A bare ALL / ANY condition as a boolean scalar filled by a reduce node (inlining it gives a malformed multi-dim
+/// memlet).  Returns the scalar's name, empty when the condition is not one.
 static std::string tryMaterialiseAllAnyCond(mlir::Value condVal, std::vector<ASTNode>& nodes) {
   mlir::Value v = condVal;
   for (int i = 0; i < 8 && v; ++i) {
@@ -1989,9 +1766,7 @@ static std::string tryMaterialiseAllAnyCond(mlir::Value condVal, std::vector<AST
   std::string maskSubset;
   if (auto dg = maskVal.getDefiningOp<hlfir::DesignateOp>())
     if (auto parts = renderDesignateSubsetStrings(dg); !parts.empty()) maskSubset = llvm::join(parts, ", ");
-  // An INLINE elemental mask (e.g. ``IF (ANY(sectionA /= sectionB))``) has no declared name, so traceToDecl
-  // returns "". Materialise it into a transient array via the same path materialiseCondReductions already uses
-  // for SUM/MINVAL/MAXVAL/PRODUCT elemental sources, then reduce that transient.
+  // An inline elemental mask (``ANY(a /= b)``) has no name: materialise it first.
   if (maskName.empty())
     if (auto* md = maskVal.getDefiningOp())
       if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(md)) {
@@ -2005,15 +1780,7 @@ static std::string tryMaterialiseAllAnyCond(mlir::Value condVal, std::vector<AST
 
   std::string tr = "__allany_cond_" + std::to_string(kSynthTransientCounter++);
 
-  ASTNode decl;
-  decl.kind = "declare_transient";
-  decl.target = tr;
-  decl.expr = "bool";
-  AccessInfo shp;
-  shp.array_name = tr;
-  shp.index_exprs.emplace_back("1");
-  decl.accesses.push_back(std::move(shp));
-  nodes.push_back(std::move(decl));
+  nodes.push_back(declareTransient(tr, "bool", {"1"}));
 
   ASTNode red;
   red.kind = "reduce";
@@ -2027,9 +1794,7 @@ static std::string tryMaterialiseAllAnyCond(mlir::Value condVal, std::vector<AST
   return tr;
 }
 
-/// Type-correct reduction identity for a base identity token + element type. SUM/PRODUCT/ALL/ANY pass through;
-/// MINVAL/MAXVAL on FLOAT keep inf/-inf, on INTEGER become width-correct INT_MAX/INT_MIN (inf cast to int is UB, breaks
-/// at -O0). Shared by identityForType and the condition-reduction materialiser.
+/// ``baseIdent`` for ``elemTy``: an integer MINVAL / MAXVAL needs INT_MAX / INT_MIN (inf cast to int is UB).
 static std::string reductionIdentityForType(llvm::StringRef baseIdent, mlir::Type elemTy) {
   if (baseIdent == "0" || baseIdent == "1" || baseIdent == "True" || baseIdent == "False") return baseIdent.str();
   bool const isInf = (baseIdent == "inf");
@@ -2048,21 +1813,9 @@ static std::string reductionIdentityForType(llvm::StringRef baseIdent, mlir::Typ
   return baseIdent.str();
 }
 
-/// Materialises reduction sub-terms (hlfir.sum/minval/maxval/product) of an IF/loop condition into scalar transients
-/// via Reduce lib-nodes emitted before the branch, replacing the old inline-unroll (dropped per-element subscripts,
-/// constant-extent only). Registers each in kCondReductionScalars so
-/// buildExpr/buildExprWithSubscripts/collectReadAccesses substitute the bare scalar. Walks the whole condition tree;
-/// sources materialiseElementalForLibcall can't handle fall back to inline-unroll.
+/// Materialises SUM / PRODUCT / MINVAL / MAXVAL sub-terms of a condition into scalars through reduce nodes, recorded in
+/// kCondReductionScalars so the renderers substitute the name.  Unhandled sources stay for inline unrolling.
 static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>& nodes) {
-  struct RedSpec {
-    llvm::StringRef op, wcr, identity;
-  };
-  static const RedSpec kTbl[] = {
-      {"hlfir.sum", "lambda a, b: a + b", "0"},
-      {"hlfir.product", "lambda a, b: a * b", "1"},
-      {"hlfir.minval", "lambda a, b: min(a, b)", "inf"},
-      {"hlfir.maxval", "lambda a, b: max(a, b)", "-inf"},
-  };
   llvm::SmallVector<mlir::Operation*, 8> worklist;
   llvm::SmallPtrSet<mlir::Operation*, 16> seen;
   if (auto* d = condVal.getDefiningOp()) {
@@ -2072,17 +1825,9 @@ static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>&
   while (!worklist.empty()) {
     auto* op = worklist.pop_back_val();
     auto nm = op->getName().getStringRef();
-    const RedSpec* spec = nullptr;
-    for (auto& e : kTbl)
-      if (nm == e.op) {
-        spec = &e;
-        break;
-      }
-    if (spec && op->getNumOperands() >= 1 && kCondReductionScalars.find(op) == kCondReductionScalars.end()) {
-      // Resolves the reduction source: elemental -> materialise via for-loops; whole array -> use directly. A section
-      // source (MINVAL(kmin(iv,:))) must reduce the section, not the whole array -- traceToDecl would get that wrong,
-      // so hlfir.designate sources fall to the const-extent inline-unroll (a proper section materialiser is a
-      // follow-up).
+    const ReductionSpec* spec = reductionSpec(nm);
+    if (spec && !spec->logical && op->getNumOperands() >= 1 &&
+        kCondReductionScalars.find(op) == kCondReductionScalars.end()) {
       mlir::Value const src = op->getOperand(0);
       auto* srcDef = src.getDefiningOp();
       std::string srcName;
@@ -2095,16 +1840,14 @@ static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>&
             srcName = tr;
           }
         }
-      // A section source (row or column) reduces the section, not the whole array: render its 0-based per-dim subset
-      // and reduce a VIEW of it -- emit_reduce synthesises the View from the parent + subset (traceToDecl on the
-      // designate names the parent).
+      // A section source reduces a VIEW of its parent (traceToDecl would name the whole array).
       if (srcName.empty())
         if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(srcDef)) {
           auto parts = renderDesignateSubsetStrings(dg);
           std::string const parent = traceToDecl(dg.getMemref());
           if (!parts.empty() && !parent.empty()) {
             srcName = parent;
-            for (size_t i = 0; i < parts.size(); ++i) srcSubset += (i ? ", " : "") + parts[i];
+            srcSubset = llvm::join(parts, ", ");
           }
         }
       // Whole named array (declare / load, not a designate).
@@ -2114,15 +1857,7 @@ static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>&
         std::string const dtype = exprDtypeString(elemTy);
         std::string const ident = reductionIdentityForType(spec->identity, elemTy);
         std::string const sc = "__reduce_cond_" + std::to_string(kSynthTransientCounter++);
-        ASTNode decl;
-        decl.kind = "declare_transient";
-        decl.target = sc;
-        decl.expr = dtype;
-        AccessInfo shp;
-        shp.array_name = sc;
-        shp.index_exprs.emplace_back("1");
-        decl.accesses.push_back(std::move(shp));
-        nodes.push_back(std::move(decl));
+        nodes.push_back(declareTransient(sc, dtype, {"1"}));
 
         ASTNode red;
         red.kind = "reduce";
@@ -2131,13 +1866,11 @@ static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>&
         red.reduce_src = srcName;
         red.reduce_wcr = spec->wcr.str();
         red.reduce_identity = ident;
-        // A section source -> emit_reduce builds a VIEW of reduce_src over this 0-based subset and reduces it.
         if (!srcSubset.empty()) red.options["src_subset"] = srcSubset;
         nodes.push_back(std::move(red));
 
         kCondReductionScalars[op] = sc;
-        // The reduce node now owns the reduction -- do NOT recurse into its operands (elemental already materialised).
-        continue;
+        continue;  // the reduce node owns the operands
       }
     }
     for (auto operand : op->getOperands())
@@ -2151,134 +1884,74 @@ std::vector<ASTNode> buildReductionAssignNodes(hlfir::AssignOp assign, mlir::Ope
   matched = false;
   if (!sd) return nodes;
 
-  // Scalar reductions land as their own dedicated op; pattern-match each and hand the shared reduce-lowering helper the
-  // right wcr+identity.
-  auto opName = sd->getName().getStringRef();
-  struct RedEntry {
-    llvm::StringRef op;
-    llvm::StringRef wcr;       // DaCe wcr lambda string
-    llvm::StringRef identity;  // initial accumulator value (float-typed)
-    llvm::StringRef py_op;     // Python binary op for
-                               // section-reduce loop body; empty -> fall back to buildReduceNode (whole-array).
-  };
-  // Identity strings here are FLOAT-TYPED defaults; identityForType specialises per element type since inf/-inf cast to
-  // integer is UB (breaks integer MINVAL at -O0, e.g. NPB LU class-S). Uses the bare ``inf`` token (not math.inf) so
-  // DaCe's cppunparse (_py2c_reserved) emits a valid C++ literal; the whole-array Reduce path's eval() namespace is
-  // patched with inf=math.inf for the same string.
-  static const RedEntry kRedTable[] = {
-      {"hlfir.sum", "lambda a, b: a + b", "0", "+"},
-      {"hlfir.product", "lambda a, b: a * b", "1", "*"},
-      {"hlfir.minval", "lambda a, b: min(a, b)", "inf", "min"},
-      {"hlfir.maxval", "lambda a, b: max(a, b)", "-inf", "max"},
-      // Logical reductions -- ANY/ALL on fir.logical arrays (ICON's levelmask/maskflag patterns).
-      {"hlfir.any", "lambda a, b: a or b", "False", "or"},
-      {"hlfir.all", "lambda a, b: a and b", "True", "and"},
-      // hlfir.count is intentionally absent -- handled in kLibTable above as a CountLibraryNode libcall (covers COUNT's
-      // int-cast semantics and the optional dim argument).
-  };
-  // Picks the type-correct identity literal: MINVAL/MAXVAL on integer arrays must initialise with INT_MAX/INT_MIN
-  // (inf/-inf to int is UB, breaks at -O0; see tests/integer_reduction_identity_test.py).
-  auto identityForType = [&](const RedEntry& entry, mlir::Type elemTy) -> std::string {
-    // Shared with the condition-reduction materialiser: SUM/PRODUCT/ALL/ANY pass through; MINVAL/MAXVAL pick the
-    // type-correct sentinel (float inf -> INFINITY, integer -> INT_MAX/INT_MIN since inf cast to int is UB at -O0).
-    return reductionIdentityForType(entry.identity, elemTy);
-  };
-  // Computes the reduction's element type once; sd's result type is the per-element scalar type for these "reduce to
-  // scalar" ops.
+  const ReductionSpec* const spec = reductionSpec(sd->getName().getStringRef());
+  // hlfir.count is not in the table: it lowers to a library node.
+  if (!spec) return nodes;
+  const ReductionSpec& e = *spec;
   mlir::Type redElemTy;
   if (sd->getNumResults() > 0) redElemTy = sd->getResult(0).getType();
-  for (auto& e : kRedTable) {
-    if (opName == e.op) {
-      // A section-designate reduction source (mask(lo:hi, jk)) can't use DaCe's Reduce node directly (whole-arrays
-      // only) -- fall back to a loop-accumulator lowering when a Python op is available.
-      bool emitted = false;
-      if (!e.py_op.empty() && sd->getNumOperands() > 0) {
-        auto srcVal = sd->getOperand(0);
-        // Peels fir.convert chains so a section designate hidden behind a box rebox (post
-        // hlfir-rewrite-sequence-association shape canonicalisation) still matches; safe since these converts are
-        // shape-bookkeeping only, never value-altering (which only appear at scalar sites).
-        while (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(srcVal.getDefiningOp())) {
-          srcVal = cv.getValue();
-        }
-        if (auto* srcOp = srcVal.getDefiningOp()) {
-          if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(srcOp)) {
-            bool hasTrip = false;
-            for (bool const t : dg.getIsTriplet())
-              if (t) {
-                hasTrip = true;
-                break;
-              }
-            if (hasTrip) {
-              auto built = buildSectionReduceAssign(assign, dg, e.py_op.str(), identityForType(e, redElemTy));
-              if (!built.empty()) {
-                for (auto& bn : built) nodes.push_back(std::move(bn));
-                emitted = true;
-              }
-            }
+  // The Reduce node takes whole arrays only: a section source becomes an accumulating loop.
+  bool emitted = false;
+  if (sd->getNumOperands() > 0) {
+    auto srcVal = sd->getOperand(0);
+    // Converts on an array are shape bookkeeping only.
+    while (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(srcVal.getDefiningOp())) {
+      srcVal = cv.getValue();
+    }
+    if (auto* srcOp = srcVal.getDefiningOp()) {
+      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(srcOp)) {
+        if (llvm::is_contained(dg.getIsTriplet(), true)) {
+          auto built = buildSectionReduceAssign(assign, dg, e.pyOp, reductionIdentityForType(e.identity, redElemTy));
+          if (!built.empty()) {
+            for (auto& bn : built) nodes.push_back(std::move(bn));
+            emitted = true;
           }
         }
       }
-      // Any reduction op whose source is an hlfir.elemental (e.g. SUM(q**2)): traceToDecl returns "" for an elemental
-      // result, so the plain Reduce path would explode. Materialise the elemental into a transient via a per-element
-      // loop and route Reduce over it; buildElementalAnyAllReduce is op-agnostic despite its name, so this covers
-      // SUM/PRODUCT/MINVAL/MAXVAL too.
-      if (!emitted && sd->getNumOperands() > 0) {
-        auto srcVal = sd->getOperand(0);
-        if (auto* srcOp = srcVal.getDefiningOp())
-          if (auto elem_src = mlir::dyn_cast<hlfir::ElementalOp>(srcOp)) {
-            auto built =
-                buildElementalAnyAllReduce(assign, elem_src, e.wcr.str(), identityForType(e, redElemTy), e.py_op.str());
-            if (!built.empty()) {
-              if (sd->getNumOperands() > 1) {
-                auto dim = traceConstInt(sd->getOperand(1));
-                if (!dim || built.back().kind != "reduce")
-                  throw std::runtime_error("DIM= on this reduction of an array expression is not lowered");
-                built.back().reduce_axes.push_back(*dim - 1);
-              }
-              for (auto& bn : built) nodes.push_back(std::move(bn));
-              emitted = true;
-            }
-          }
-      }
-      if (!emitted) {
-        nodes.push_back(buildReduceNode(assign, sd, e.wcr.str(), identityForType(e, redElemTy)));
-      }
-      matched = true;
-      break;
     }
   }
+  // An elemental source (``SUM(q**2)``) is materialised first; buildElementalAnyAllReduce is op-agnostic.
+  if (!emitted && sd->getNumOperands() > 0) {
+    auto srcVal = sd->getOperand(0);
+    if (auto* srcOp = srcVal.getDefiningOp())
+      if (auto elem_src = mlir::dyn_cast<hlfir::ElementalOp>(srcOp)) {
+        auto built = buildElementalAnyAllReduce(assign, elem_src, e.wcr,
+                                                reductionIdentityForType(e.identity, redElemTy), e.pyOp);
+        if (!built.empty()) {
+          if (sd->getNumOperands() > 1) {
+            auto dim = traceConstInt(sd->getOperand(1));
+            if (!dim || built.back().kind != "reduce")
+              throw std::runtime_error("DIM= on this reduction of an array expression is not lowered");
+            built.back().reduce_axes.push_back(*dim - 1);
+          }
+          for (auto& bn : built) nodes.push_back(std::move(bn));
+          emitted = true;
+        }
+      }
+  }
+  if (!emitted) nodes.push_back(buildReduceNode(assign, sd, e.wcr, reductionIdentityForType(e.identity, redElemTy)));
+  matched = true;
   return nodes;
 }
 
-// Lowers a fir.call into its ASTNode(s). Shared by structured buildAST and the scf.while BEFORE-region walker (via
-// dispatchScfWhileCall) so every call shape (MPI/FFTW3/QE FFT/BLAS/LAPACK/unsupported-libcall/Fortran I/O/generic) is
-// recognised identically in both. io_state/fft_plans thread the I/O and FFTW3 plan state machines across calls in one
-// block.
+// A fir.call as ASTNodes, shared by buildAST and the scf.while walker.  io_state / fft_plans carry the multi-call I/O
+// and FFTW3 state of one block.
 static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoState& io_state,
                            std::map<std::string, FftPlanInfo>& fft_plans) {
   ASTNode n;
   n.kind = "call";
-  if (auto ref = call.getCallee()) {
-    std::string s;
-    llvm::raw_string_ostream os(s);
-    ref->print(os);
-    n.callee = s;
-  }
+  n.callee = printedCallee(call);
   std::string const mpiOp = mpiCalleeTag(n.callee);
   if (!mpiOp.empty()) {
     nodes.push_back(buildMpiCallNode(call, mpiOp));
     return;
   }
-  // FFTW3 plan-create/execute/destroy triple: only execute emits an fftcall ASTNode (create/destroy absorbed -- the FFT
-  // lib node's expansion owns the plan lifecycle).
   std::string const fftOp = fftw3CalleeTag(n.callee);
   if (!fftOp.empty()) {
     auto fn = buildFftw3CallNode(call, fftOp, fft_plans);
     if (!fn.kind.empty()) nodes.push_back(std::move(fn));
     return;
   }
-  // QE generic FFT (fwfft/invfft) and its specific subroutines map to the same fftcall ASTNode the FFTW3 execute emits
-  // so emit_fft handles both uniformly.
   std::string const qeDir = qeFftCalleeTag(n.callee);
   if (!qeDir.empty()) {
     auto qn = buildQeFftCallNode(call, qeDir);
@@ -2318,8 +1991,6 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
     if (!sn.kind.empty()) nodes.push_back(std::move(sn));
     return;
   }
-  // BLAS routine call site: emits a blascall ASTNode -> dace.libraries.blas. ddot is special-cased -- the
-  // result-carrying assign handler picks it up at the matching hlfir.assign site instead.
   std::string const blasOp = blasCalleeTag(n.callee);
   if (!blasOp.empty()) {
     auto bn = buildBlasCallNode(call, blasOp);
@@ -2333,53 +2004,35 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
     if (!ln.kind.empty()) nodes.push_back(std::move(ln));
     return;
   }
-  // Library-prefix near-miss: callee matches a recognised library's convention but isn't in the supported subset --
-  // emit unsupported_libcall (-> clear NotImplementedError) instead of silently degrading to a generic call node with
-  // "_out = ?" placeholders.
+  // Every supported routine returned above.
   std::string const libFam = libraryFamilyTag(n.callee);
   if (!libFam.empty()) {
-    // Recognised + supported routines are caught above; reaching here means the callee is in the library-prefix
-    // universe but not the supported set.
-    bool const isSupported = !mpiCalleeTag(n.callee).empty() || !fftw3CalleeTag(n.callee).empty() ||
-                             !blasCalleeTag(n.callee).empty() || !lapackCalleeTag(n.callee).empty();
-    if (!isSupported) {
-      ASTNode un;
-      un.kind = "unsupported_libcall";
-      un.callee = normaliseBlasName(n.callee);
-      un.expr = libFam;  // "mpi" / "fftw3" / "blas" / "lapack"
-      nodes.push_back(std::move(un));
-      return;
-    }
+    ASTNode un;
+    un.kind = "unsupported_libcall";
+    un.callee = normaliseCalleeName(n.callee);
+    un.expr = libFam;  // "mpi" / "fftw3" / "blas" / "lapack"
+    nodes.push_back(std::move(un));
+    return;
   }
-  // An ALLOCATE(..., SOURCE=...) hlfir-lower-allocate-source left as a runtime call: its copy has no model here, and
-  // dropping it would lose the source's values.  That covers every ``*AllocateSource*`` entry point the runtime
-  // carries -- allocatable (polymorphic, or a lower bound no literal names), POINTER (never lowered: allocate(p,
-  // source=s) would otherwise build and silently drop the copy), and the CUDA ``Sync`` pair -- because the pass
-  // rewrites and erases exactly the allocatable non-polymorphic calls it can model, so anything still here is
-  // un-modelled.  n.callee is the printed symbol reference (``@_FortranA...``); name it in the message.
+  // hlfir-lower-allocate-source erases every call it can model: dropping a remaining one would lose the source values.
   if (n.callee.compare(0, 10, "@_FortranA") == 0 && n.callee.find("AllocateSource") != std::string::npos)
     throw std::runtime_error("ALLOCATE(..., SOURCE=...) left as the runtime call " + n.callee.substr(1) +
                              ": not supported (a polymorphic allocatable, a pointer, or a lower bound no literal "
                              "names -- its source copy has no model here and dropping it would lose the values)");
-  // Fortran I/O runtime call: advances the open/read/write/close state machine (see recognizeIoCall); consumed here
-  // either way.
   if (n.callee.find("_FortranAio") != std::string::npos) {
     recognizeIoCall(call, n.callee, io_state, nodes);
     return;
   }
   // These return an array through the descriptor in their first operand, and the assignment that reads it lowers them.
   if (n.callee == "@_FortranASpread" || n.callee.rfind("@_FortranAEoshift", 0) == 0) return;
-  // Resolves each operand to a decl name so the builder can lower a registered external (bind(c)) call to a tasklet
-  // (harmless for unregistered callees). A by-value integer-constant operand has no decl -- emit its literal value
-  // instead of an empty term.
+  // Operand names (or integer literals) for a registered external call.
   for (auto v : call.getArgOperands()) {
     std::string nm = traceToDecl(v);
     if (nm.empty())
       if (auto c = traceConstInt(v)) nm = std::to_string(*c);
     n.call_args.push_back(nm);
   }
-  // Carries the AoS-marshalling grouping the marshal pass tagged on the callee so emit_call can re-pack the SoA-flat
-  // member args into a local AoS buffer.
+  // The marshal pass's AoS grouping, for emit_call to re-pack the flat member args.
   if (auto ref = call.getCallee())
     if (auto mod = call->getParentOfType<mlir::ModuleOp>())
       if (auto fn = mod.lookupSymbol<mlir::func::FuncOp>(ref->getLeafReference()))
@@ -2390,22 +2043,15 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
   nodes.push_back(std::move(n));
 }
 
-// scf.while BEFORE-region fir.call handler (DO-WHILE body call or a call hoisted into the loop condition); fresh
-// per-call I/O/FFT state is exact since a loop body never folds a multi-call Fortran-I/O region.
+// Fresh I/O / FFT state per call: a loop body never folds a multi-call I/O region.
 static void dispatchScfWhileCall(fir::CallOp call, std::vector<ASTNode>& out) {
   IoState io_state;
   std::map<std::string, FftPlanInfo> fft_plans;
   dispatchCallOp(call, out, io_state, fft_plans);
 }
 
-// ddot/sdot over a slice whose bounds are DATA-DEPENDENT (e.g. QE calbec_rs_gamma's
-// ``ddot(mbia, betasave(box_s(ia):box_e(ia), ih), 1, wr, 1)``).  A blas.Dot libcall needs static or symbolic memlet
-// subsets; a bound that reads an array element renders with a subscript (``box_s[ia]``), which DaCe's memlet parser
-// cannot express.  Lower the dot as the equivalent explicit reduction loop --
-//   tgt = 0.0 ; do K = 1, n ; tgt = tgt + x(lo+K-1, ...) * y(K) ; end do
-// -- riding the standard loop/assign emit machinery (bound hoisting, indirect-access wiring) instead of inventing a
-// dynamic-extent libcall ABI.  Returns {} when an operand's shape is outside the handled set (multi-triplet slice,
-// component designate, unrenderable n); the caller then emits the libcall node as before (loud emit failure).
+// ddot over a slice with data-dependent bounds (``a(box_s(ia):box_e(ia), ih)``), which a Dot memlet cannot express, as
+// ``tgt = 0 ; do k = 1, n ; tgt = tgt + x(lo+k-1) * y(k)``.  Empty for other operand shapes (the libcall then fails).
 static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, mlir::Value nVal, mlir::Value xVal,
                                                        const std::string& xName, mlir::Value yVal,
                                                        const std::string& yName) {
@@ -2426,10 +2072,7 @@ static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, m
       if (dg.getComponentAttr()) return false;  // AoS-companion shape: leave it to the libcall path
       auto triplets = dg.getIsTriplet();
       if (!triplets.empty()) {
-        unsigned nTrips = 0;
-        for (bool const t : triplets)
-          if (t) ++nTrips;
-        if (nTrips != 1) return false;  // not a vector slice
+        if (llvm::count(triplets, true) != 1) return false;  // not a vector slice
         auto idxs = dg.getIndices();
         unsigned flat = 0;
         for (unsigned di = 0; di < triplets.size(); ++di) {
@@ -2488,12 +2131,33 @@ static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, m
   return {z, lp, wb};
 }
 
+/// A fir.if / scf.if as a conditional node, preceded by the reduce nodes its condition reads.
+template <typename IfOpT>
+static void appendConditional(IfOpT ifOp, std::vector<ASTNode>& nodes) {
+  ASTNode n;
+  n.kind = "conditional";
+  materialiseCondReductions(ifOp.getCondition(), nodes);
+  n.condition = tryMaterialiseAllAnyCond(ifOp.getCondition(), nodes);
+  if (n.condition.empty()) {
+    n.condition = buildBoolExpr(ifOp.getCondition(), 0);
+    // Array-element reads are lifted into a tasklet by the emitter.
+    collectReadAccesses(ifOp.getCondition(), n.accesses, 0);
+  }
+  walkConditionalAllocAliases(
+      [&] {
+        if (!ifOp.getThenRegion().empty()) n.children = buildAST(ifOp.getThenRegion().front());
+      },
+      [&] {
+        if (!ifOp.getElseRegion().empty()) n.else_children = buildAST(ifOp.getElseRegion().front());
+      });
+  nodes.push_back(std::move(n));
+}
+
 std::vector<ASTNode> buildAST(mlir::Block& block) {
   std::vector<ASTNode> nodes;
 
-  // Binds/advances the alloc-alias for an ALLOCATE-bound store into an allocatable's box descriptor; targets the site's
-  // CLASS buffer (see groupAllocSites), not a per-store counter, so branches and re-allocation route correctly. Returns
-  // the allocatable's raw name on match (caller emits <name>_allocated = 1), else empty.
+  // An ALLOCATE's descriptor store: binds the alloc alias to the site's buffer class and its extent symbols.  Returns
+  // the allocatable's raw name, empty when ``op`` is not one.
   auto bindAllocSite = [&](mlir::Operation* op) -> std::string {
     auto store = mlir::dyn_cast<fir::StoreOp>(op);
     if (!store) return {};
@@ -2503,9 +2167,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
     if (!embox) return {};
     auto allocmem = mlir::dyn_cast_or_null<fir::AllocMemOp>(embox.getMemref().getDefiningOp());
     if (!allocmem) return {};
-    // Only user-visible allocs are modelled -- skip embox-of-zero_bits (the empty-init store already filtered out
-    // elsewhere).
-    auto un = allocmem.getUniqName();
+    auto un = allocmem.getUniqName();  // only user-visible allocations
     if (!un || !un->ends_with(".alloc")) return {};
     auto memDef = store.getMemref().getDefiningOp();
     if (!memDef) return {};
@@ -2518,9 +2180,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       if (raw.empty()) return {};
       callerUniq = decl.getUniqName().str();
       callerOwned = isCallerOwnedAllocatable(callerUniq);
-      // Routes this ALLOCATE to its buffer CLASS (one DaCe transient per class): sequential re-allocation -> singleton
-      // class per epoch (a, a_alloc1, ...); conditional ALLOCATE -> multi-site class sharing one buffer, each branch
-      // assigning its extent symbol, merging at the IF join.
+      // One DaCe transient per class: a sequential re-ALLOCATE gets its own, conditional sites share one.
       auto mod = decl->getParentOfType<mlir::ModuleOp>();
       auto classes = mod ? groupAllocSites(decl.getUniqName().str(), mod, &kAllocSitesIndex)
                          : std::vector<std::vector<fir::AllocMemOp>>{};
@@ -2528,29 +2188,17 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       for (unsigned ci = 0; ci < classes.size(); ++ci)
         for (auto site : classes[ci])
           if (site.getOperation() == allocmem.getOperation()) cls = ci;
-      // A caller-owned buffer never moves to a per-class alias: the alias would be unallocated on the path that
-      // skips the ALLOCATE while post-join accesses resolve to it statically (path-insensitive alias map).  It keeps
-      // the caller's name and a re-ALLOCATE is guarded against the caller extent below.
+      // A caller-owned buffer keeps its name: an alias would be unallocated on the path that skips the ALLOCATE.
       bufName = callerOwned ? raw : allocAliasName(raw, cls);
     } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(memDef); dg && dg.getComponentAttr()) {
-      // Derived-type-component ALLOCATE (``ALLOCATE(dfft%nl(...))``): the allocatable's box lives in a
-      // designate{"field"}, not a declare, so the declare path above misses it and the statement was being silently
-      // dropped. The component uniq_name (``_QMfft_typesEnl.alloc``) is SHARED across every instance of the type
-      // (dfftp/dffts/...), so grouping by it module-wide would merge distinct instances' arrays -- a silent miscompile.
-      // Resolve the INSTANCE-qualified name via traceToDecl (``dfftp_nl``, matching what reads resolve to) and use one
-      // buffer per instance (cls 0): a component array is allocated once per instance; a conditional/sequential
-      // re-alloc of the same instance-field rebinds the same symbolic-shape buffer, which is correct. Per-instance
-      // versioning (the declare path's groupAllocSites) is deferred -- no current frontend needs it.
-      // ``ALLOCATE(a(i) % w(n_i))`` sizes ONE element's member: the flattened companion ``a_w`` has one extent per
-      // member dimension for all elements, so binding it here would resize every element to this one's extents.
+      // ``ALLOCATE(dfft%nl(...))``: the component uniq_name is shared by every instance of the type, so use the
+      // instance-qualified name and one buffer per instance.  ``ALLOCATE(a(i) % w(n))`` cannot be modelled: the
+      // flattened ``a_w`` has one extent per member dimension for all elements.
       if (auto elem = mlir::dyn_cast_or_null<hlfir::DesignateOp>(dg.getMemref().getDefiningOp());
           elem && !elem.getComponentAttr() && !elem.getIndices().empty()) {
-        std::string loc;
-        llvm::raw_string_ostream os(loc);
-        store.getLoc().print(os);
         throw UnsupportedConstruct("ALLOCATE of the component '" + dg.getComponentAttr().getValue().str() +
                                    "' of an array element (``" + traceToDecl(elem.getMemref()) + "(i) % " +
-                                   dg.getComponentAttr().getValue().str() + "``) at " + loc +
+                                   dg.getComponentAttr().getValue().str() + "``) at " + locationText(store.getLoc()) +
                                    " is not supported: allocate it before the kernel, or keep the enclosing procedure "
                                    "external with dace_fortran.external.keep_external(<name>, c_name=<bind(c) shim>, "
                                    "libraries=(...,))");
@@ -2562,12 +2210,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       return {};
     }
     setAllocAlias(raw, bufName);
-    // Binds the buffer's per-dim extent symbol <buf>_d<i> here from the ALLOCATE's own shape operand (always known),
-    // keeping it off the program signature as a free symbol and letting size(a)/LBOUND/UBOUND (-> fir.box_dims ->
-    // <buf>_d<i>) resolve for base buffers, branches, and re-allocations alike.
+    // Binding <buf>_d<i> from the ALLOCATE's operand keeps it off the program signature.
     {
-      // The shape operands give the RUNTIME extents only: dimension ``d`` of each is the next unknown extent of the
-      // allocated type (``fir.allocmem !fir.array<4x?xf64>, %n`` sizes dimension 1).
+      // The shape operands are the RUNTIME extents only, in order of the type's unknown ones (``fir.allocmem
+      // !fir.array<4x?xf64>, %n`` sizes dimension 1).
       llvm::SmallVector<unsigned, 4> dynamicDims;
       if (auto seq = mlir::dyn_cast<fir::SequenceType>(allocmem.getInType())) {
         for (auto [dim, extent] : llvm::enumerate(seq.getShape()))
@@ -2590,11 +2236,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         std::string const ext = traceExtentExpr(sz);
         // A constant-indexed element (``ngk(1)``) traces to its entry-seeded position symbol: read it here instead.
         if (!ext.empty() && !llvm::StringRef(ext).starts_with("__sym_")) {
-          // A caller-owned buffer's extent is ABI at EVERY allocate site, not
-          // only after an in-path DEALLOCATE: rebinding it at the first site
-          // (e.g. the entry driver's ALLOCATE of a module pool) would make
-          // ``<buf>_d<i>`` an assigned local instead of the caller's extent.
-          // Guard the requested size against the caller extent instead.
+          // A caller-owned extent is ABI at EVERY allocate site: guard against it instead of rebinding.
           if (callerOwned) {
             pushCallerGuard(d, bufName + "_d" + std::to_string(d) + " < " + ext,
                             "needs more storage than the caller provided");
@@ -2607,13 +2249,9 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           an.expr = ext;
           nodes.push_back(std::move(an));
         } else {
-          // Runtime array-element extent (ALLOCATE(tmp(sz(i)))): traceExtentExpr resolves only const-indexed / scalar /
-          // arith extents, so <buf>_d<i> would otherwise stay a FREE program argument and DaCe hoists the allocation
-          // above the loop with one fixed size (heap overflow when sz(i) varies). Peel Flang's max(ext,0) clamp + kind
-          // converts to the element load, then emit a BARE-name expr + read accesses so the assign path's
-          // array_read_to_dace_expr applies the Fortran->0-based offset (a pre-subscripted string would be left
-          // un-offset -> off-by-one). Binding <buf>_d<i> per-iteration keeps it non-free -> DaCe Scope-allocates in the
-          // loop, sized per iteration.
+          // Runtime array-element extent (``ALLOCATE(tmp(sz(i)))``): unbound, DaCe hoists the allocation out of the
+          // loop with one size.  Peel flang's max(ext, 0) clamp to the load and keep the name bare so the assign path
+          // applies the 0-based offset.
           mlir::Value ev = sz;
           for (int k = 0; k < limits::kConvertChainDepth && ev; ++k) {
             auto* od = ev.getDefiningOp();
@@ -2634,9 +2272,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             }
             break;
           }
-          // As above, retain the caller extent as the ABI extent. An element
-          // extent cannot be rendered in a no-input guard tasklet, so reject it
-          // conservatively at every caller-owned ALLOCATE, including the first.
+          // An element extent cannot be checked in a no-input guard tasklet: always reject for a caller-owned buffer.
           if (callerOwned) {
             pushCallerGuard(d, "1", "has a runtime extent that cannot be checked against the caller extent");
             continue;
@@ -2647,15 +2283,12 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           an.target_is_array = false;
           an.expr = buildExpr(ev, 0);
           collectReadAccesses(ev, an.accesses, 0);
-          // Only when it really is an element read (accesses populated) and rendered cleanly; else leave the shape
-          // symbol to the per-dim synthetic fallback rather than emit a bare array name.
+          // Else leave the symbol to the synthetic per-dim fallback.
           if (!an.expr.empty() && an.expr != "?" && !an.accesses.empty()) nodes.push_back(std::move(an));
         }
       }
     }
-    // Mints a position symbol for every constant-indexed element in the allocation's shape so each gets a symbol_init
-    // -- otherwise an element used only in the extent (no loop bound/index) leaves the shape symbol an unbound program
-    // argument.
+    // An element used only in an extent still needs its symbol_init.
     for (auto sz : allocmem.getShape())
       forEachConstIndexedElement(
           sz, [](const std::string& arr, const std::vector<int64_t>& idxs) { internPosSymbol(arr, idxs); });
@@ -2673,36 +2306,14 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
   // FFT plan info keyed by plan variable name (see ``fftw3CalleeTag``).
   std::map<std::string, FftPlanInfo> fft_plans;
   for (auto& op : block) {
-    // Binds/advances the alloc-alias for this allocatable, then emits <name>_allocated = 1 so downstream ALLOCATED(arr)
-    // reads see the right value; allocatables are otherwise treated as live for the whole scope.
     if (auto allocName = bindAllocSite(&op); !allocName.empty()) {
       emitAllocStateChange(allocName, 1);
       continue;
     }
 
-    // Standalone fir.freemem -- Flang's top-level DEALLOCATE expansion (the trailing fir.if(alloc_status != 0){...} is
-    // the implicit end-of-scope cleanup, handled separately as isAllocCleanup). Traces to the underlying hlfir.declare
-    // and emits <rawname>_allocated = 0 against the declare's RAW name (not the current alloc-alias) so multi-site
-    // allocatables funnel through the original symbol.
+    // A top-level DEALLOCATE clears <name>_allocated under the declare's raw name, not the current alias.
     if (auto fm = mlir::dyn_cast<fir::FreeMemOp>(&op)) {
-      mlir::Value cur = fm.getHeapref();
-      for (int i = 0; i < limits::kConvertChainDepth && cur; ++i) {
-        auto* cd = cur.getDefiningOp();
-        if (!cd) break;
-        if (auto cv = mlir::dyn_cast<fir::ConvertOp>(cd)) {
-          cur = cv.getValue();
-          continue;
-        }
-        if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(cd)) {
-          cur = ba.getVal();
-          continue;
-        }
-        if (auto ld = mlir::dyn_cast<fir::LoadOp>(cd)) {
-          cur = ld.getMemref();
-          continue;
-        }
-        break;
-      }
+      mlir::Value const cur = peelToDescriptorRef(fm.getHeapref());
       std::string name;
       std::string freedUniq;
       if (cur)
@@ -2711,30 +2322,24 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             freedUniq = decl.getUniqName().str();
             name = extractName(freedUniq);
           }
-      // Component DEALLOCATE (``DEALLOCATE(dfft%nl)``) bottoms at a designate, not a declare -- resolve the
-      // instance-qualified name so its ``<name>_allocated`` flag stays symmetric with the component-ALLOCATE above.
+      // A component DEALLOCATE ends at a designate: use the instance-qualified name, as on ALLOCATE.
       if (name.empty() && cur) name = traceToDecl(cur);
       if (!name.empty()) {
         clearAllocAlias(name);
         emitAllocStateChange(name, 0);
       }
-      // A caller-owned buffer is now unallocated: its next ALLOCATE on this path is a re-allocation, guarded against
-      // the caller extent (bindAllocSite) instead of rebinding it.
+      // The next ALLOCATE of a freed caller-owned buffer is guarded (bindAllocSite).
       if (!freedUniq.empty() && isCallerOwnedAllocatable(freedUniq)) kFreedCallerAllocatables.insert(freedUniq);
       continue;
     }
 
-    // fir.iterate_while = a DO index loop (induction = block arg 0) fused with a WHILE flag (block arg 1, i1) and
-    // loop-carried iter_args (block args 2..). Lowered as a "loop" over the index range with a carried-flag break-guard
-    // at body top (while semantics) and carried-value synth scalars updated from the fir.result terminator; the op's
-    // results (final flag, final iter_args) register into kScfValueMap so downstream buildExpr reads resolve. Sole
-    // frontend shape is LEN_TRIM's trailing-blank scan (DO i = len, 0, -1 while char(i)==' ').
+    // fir.iterate_while (flang: LEN_TRIM's scan): a loop with a break on the carried flag, carried values as synth
+    // scalars, and the results registered in kScfValueMap.
     if (auto iw = mlir::dyn_cast<fir::IterWhileOp>(op)) {
       auto& body = *iw.getBody();
       auto iterOps = iw.getIterOperands();  // [flag-init, iter-arg-inits...]
       unsigned const nCarried = std::min<unsigned>(static_cast<unsigned>(iterOps.size()), iw.getNumResults());
-      // Carried synths (one per result: 0 = flag, 1.. = iter_args). Init them BEFORE the loop and map each block arg to
-      // its synth so body reads resolve.
+      // One synth per result (0 = flag, 1.. = iter_args), initialised before the loop.
       std::vector<std::string> synth(nCarried);
       for (unsigned i = 0; i < nCarried; ++i) {
         synth[i] = scfSynthName(iw.getResult(i));
@@ -2750,8 +2355,6 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       ASTNode n;
       n.kind = "loop";
       n.loop_iter = "_iwit_" + std::to_string(kIterWhileCounter++);
-      // Bounds: const shortcut, else scalar decl, else index expr (LEN_TRIM bounds are counters, not array-element
-      // loads).
       if (auto c = traceConstInt(iw.getUpperBound())) {
         n.loop_bound = std::to_string(*c);
       } else {
@@ -2770,35 +2373,34 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         n.loop_step_expr = traceToDecl(iw.getStep());
         if (n.loop_step_expr.empty()) n.loop_step_expr = buildIndexExpr(iw.getStep(), 0);
         if (n.loop_step_expr.empty() || n.loop_step_expr == "?") {
-          std::string locStr;
-          llvm::raw_string_ostream locOS(locStr);
-          iw.getLoc().print(locOS);
-          throw std::runtime_error("fir.iterate_while with unrenderable symbolic step at " + locStr);
+          throw std::runtime_error("fir.iterate_while with unrenderable symbolic step at " + locationText(iw.getLoc()));
         }
       }
-      indexStack().emplace_back(iw.getInductionVar(), n.loop_iter);
-      // Break-guard on the carried flag (result 0) FIRST -- while-condition checked at start of each iteration.
       {
-        ASTNode g;
-        g.kind = "conditional";
-        g.condition = "not (" + synth[0] + ")";
-        ASTNode br;
-        br.kind = "break";
-        g.children.push_back(std::move(br));
-        n.children.push_back(std::move(g));
+        IndexBindings bindings;
+        bindings.bind(iw.getInductionVar(), n.loop_iter);
+        // While semantics: the flag is checked first.
+        {
+          ASTNode g;
+          g.kind = "conditional";
+          g.condition = "not (" + synth[0] + ")";
+          ASTNode br;
+          br.kind = "break";
+          g.children.push_back(std::move(br));
+          n.children.push_back(std::move(g));
+        }
+        for (auto& c : buildAST(body)) n.children.push_back(std::move(c));
+        // Carried updates from the fir.result terminator (operand 0 = next flag, 1.. = next iter_args).
+        auto* term = body.getTerminator();
+        for (unsigned i = 0; i < nCarried && i < term->getNumOperands(); ++i) {
+          ASTNode a;
+          a.kind = "assign";
+          a.target = synth[i];
+          a.target_is_array = false;
+          a.expr = (i == 0) ? buildBoolExpr(term->getOperand(0), 0) : buildExpr(term->getOperand(i), 0);
+          n.children.push_back(std::move(a));
+        }
       }
-      for (auto& c : buildAST(body)) n.children.push_back(std::move(c));
-      // Carried updates from the fir.result terminator (operand 0 = next flag, 1.. = next iter_args).
-      auto* term = body.getTerminator();
-      for (unsigned i = 0; i < nCarried && i < term->getNumOperands(); ++i) {
-        ASTNode a;
-        a.kind = "assign";
-        a.target = synth[i];
-        a.target_is_array = false;
-        a.expr = (i == 0) ? buildBoolExpr(term->getOperand(0), 0) : buildExpr(term->getOperand(i), 0);
-        n.children.push_back(std::move(a));
-      }
-      indexStack().pop_back();
       for (unsigned i = 0; i < nCarried; ++i) kScfValueMap.erase(body.getArgument(i + 1));
       nodes.push_back(std::move(n));
       continue;
@@ -2809,44 +2411,32 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       n.kind = "loop";
       n.loop_iter = traceLoopIter(doLoop);
       setDoLoopBounds(n, doLoop);
-      // Step: reverse-direction DO i = N, 1, -1 carries step -1 (needed to flip init/cond/update in emit_loop).
-      // Constant steps only -- a symbolic step would silently default to 1 and iterate the wrong direction if actually
-      // negative, so throw when non-constant and non-trivial (not the default %c1).
       if (auto stepC = traceConstInt(doLoop.getStep())) {
         n.loop_step = *stepC;
       } else {
-        // Symbolic step (e.g. a runtime config integer): capture the symbolic form so emit_loop threads it through;
-        // defaults forward, a runtime-negative symbol falls out as zero-or-one iterations under "uid <= bound" (matches
-        // Fortran trip-count semantics). traceToDecl lifts the scalar name; empty (inline arithmetic like 2*chunk)
-        // falls back to buildIndexExpr. loop_step stays 1; the emitter consults loop_step_expr first.
+        // Symbolic step: threaded through to emit_loop, never defaulted to 1 (wrong direction if negative).
         if (!isArrayElementLoad(doLoop.getStep())) {
           auto sym = traceToDecl(doLoop.getStep());
           if (!sym.empty()) n.loop_step_expr = sym;
         }
         if (n.loop_step_expr.empty()) n.loop_step_expr = buildIndexExpr(doLoop.getStep(), 0);
         if (n.loop_step_expr.empty() || n.loop_step_expr == "?") {
-          // Fallback failed -- emit a location-rich diagnostic so the user can find the offending DO.
-          std::string locStr;
-          llvm::raw_string_ostream locOS(locStr);
-          doLoop.getLoc().print(locOS);
-          throw std::runtime_error("fir.do_loop with unrenderable symbolic step at " + locStr +
+          throw std::runtime_error("fir.do_loop with unrenderable symbolic step at " + locationText(doLoop.getLoc()) +
                                    "  --  step expression couldn't be lifted to a "
                                    "Fortran-style scalar.  Open an issue if you need this "
                                    "shape (typically a step computed from a function call "
                                    "or struct member).");
         }
       }
-      // Elemental-inlined bodies and pass-generated guards use the fir.do_loop block arg directly (no
-      // store->alloca->load). Always map it to the loop iterator, including when traceLoopIter found the alloca name.
+      // Inlined bodies may use the block arg directly, so bind it even when the loop has a named iterator.
       static thread_local int kDoLoopIterCounter = 0;
       auto& loopBlock = doLoop.getRegion().front();
-      bool const pushedBlockArg = loopBlock.getNumArguments() > 0;
-      if (pushedBlockArg) {
+      IndexBindings bindings;
+      if (loopBlock.getNumArguments() > 0) {
         if (n.loop_iter.empty()) n.loop_iter = "_doit_" + std::to_string(kDoLoopIterCounter++);
-        indexStack().emplace_back(loopBlock.getArgument(0), n.loop_iter);
+        bindings.bind(loopBlock.getArgument(0), n.loop_iter);
       }
       n.children = buildAST(loopBlock);
-      if (pushedBlockArg) indexStack().pop_back();
       nodes.push_back(std::move(n));
       continue;
     }
@@ -2854,16 +2444,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       auto src = assign.getOperand(0);
       auto dst = assign.getOperand(1);
 
-      // Fortran-runtime transformational intrinsics return a scalar (_FortranANorm2_*, detected directly) or a heap
-      // array whose descriptor lives in an alloca passed as arg0 (_FortranASpread/_FortranAEoshiftVector/etc, reached
-      // via as_expr -> declare -> box_addr -> load %alloca, then scanning %alloca's users for the runtime call).
+      // Runtime intrinsics return a scalar (Norm2) or a heap array through a descriptor passed as arg 0 (Spread,
+      // Eoshift).
       auto canonicalCallee = [](fir::CallOp call) -> std::string {
-        auto cref = call.getCallee();
-        if (!cref) return "";
-        std::string cs;
-        llvm::raw_string_ostream os(cs);
-        cref->print(os);
-        std::string callee = cs;
+        std::string callee = printedCallee(call);
         if (!callee.empty() && callee.front() == '@') callee.erase(0, 1);
         if (callee.size() >= 2 && callee.front() == '"' && callee.back() == '"')
           callee = callee.substr(1, callee.size() - 2);
@@ -2878,10 +2462,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             ASTNode n;
             n.kind = "libcall";
             n.callee = "norm2";
-            if (auto* dd = dst.getDefiningOp())
-              if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(dd))
-                n.target = allocAliasFor(extractName(decl.getUniqName().str()));
-            if (n.target.empty()) n.target = traceToDecl(dst);
+            n.target = targetName(dst);
             n.target_is_array = false;
             auto args = call.getArgOperands();
             if (!args.empty()) {
@@ -2898,9 +2479,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             nodes.push_back(std::move(n));
             continue;
           }
-          // Scalar-returning BLAS function in expression position: ``r = ddot(n,x,incx,y,incy)``. Reuses the wired
-          // dot_product -> blas.Dot libcall pipeline (same scalar-target / two-1-D-vector shape) rather than a bespoke
-          // blascall path, and gets slice-subset handling for free. args (0-based): (n, x, incx, y, incy).
+          // ``r = ddot(...)`` reuses the dot_product libcall, which also handles slice subsets.
           std::string const scalarBlasOp = blasCalleeTag(callee);
           if ((scalarBlasOp == "ddot" || scalarBlasOp == "sdot") && call.getArgOperands().size() >= 5) {
             auto args = call.getArgOperands();
@@ -2910,16 +2489,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             };
             auto [xName, xSub] = resolveDesignateSliceSubset(peelBoxAddr(args[1]), "ddot", 0);
             auto [yName, ySub] = resolveDesignateSliceSubset(peelBoxAddr(args[3]), "ddot", 1);
-            std::string tgt;
-            if (auto* dd = dst.getDefiningOp())
-              if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(dd))
-                tgt = allocAliasFor(extractName(decl.getUniqName().str()));
-            if (tgt.empty()) tgt = traceToDecl(dst);
+            std::string const tgt = targetName(dst);
             if (!tgt.empty() && !xName.empty() && !yName.empty()) {
-              // A subset containing ``[`` reads an array element in a bound (``s(ia):e(ia)``) -- not expressible as a
-              // libcall memlet.  When the element is promoted to a value symbol (``__sym_s_2``) the subset parses, but
-              // the slice extent is still data-dependent: the libcall would size-check it against the other operand,
-              // which ``ddot`` only reads ``n`` elements of.  Lower both forms as an explicit reduction loop.
+              // An array element or position symbol in a bound makes the extent data-dependent, which the libcall
+              // cannot size-check: lower as a loop.
               auto const dataDependent = [](const std::string& sub) {
                 return sub.find('[') != std::string::npos || sub.find("__sym_") != std::string::npos;
               };
@@ -2941,10 +2514,9 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             }
           }
         }
-        // Heap-result form: traces through as_expr/declare to the alloca whose store-from-runtime-call seeded it.
+        // Heap result: the runtime call that filled the descriptor alloca.
         if (auto as_expr = mlir::dyn_cast<hlfir::AsExprOp>(sop)) {
           mlir::Value v = as_expr.getVar();
-          // declare -> box_addr -> load -> alloca chain.
           mlir::Operation* allocaOp = nullptr;
           for (int hop = 0; hop < 8 && v; ++hop) {
             auto* d = v.getDefiningOp();
@@ -2968,8 +2540,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             break;
           }
           if (allocaOp) {
-            // Looks for _FortranASpread/_FortranAEoshiftVector among the alloca's users, peeling through fir.convert
-            // (the runtime call takes !fir.ref<!fir.box<none>>, so the typed alloca result is first reboxed).
+            // The runtime takes ``!fir.ref<!fir.box<none>>``, so look through converts.
             std::vector<mlir::Operation*> queue;
             for (auto* u : allocaOp->getResult(0).getUsers()) queue.push_back(u);
             for (size_t qi = 0; qi < queue.size(); ++qi) {
@@ -2982,15 +2553,8 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               if (!rtcall) continue;
               std::string const callee = canonicalCallee(rtcall);
               auto rtargs = rtcall.getArgOperands();
-              // SPREAD/EOSHIFT lower directly to the lib node writing into the user's destination (src -> lib node ->
-              // dst, no intermediate transient) -- Fortran's assignment semantics guarantees the heap-result shape
-              // matches dst's, so the runtime allocation is just ceremony around a copy from a shape-transformed
-              // source.
-              std::string dstName;
-              if (auto* dd = dst.getDefiningOp())
-                if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(dd))
-                  dstName = allocAliasFor(extractName(decl.getUniqName().str()));
-              if (dstName.empty()) dstName = traceToDecl(dst);
+              // The lib node writes straight into dst, whose shape matches the heap result.
+              std::string const dstName = targetName(dst);
               if (callee == "_FortranASpread" && rtargs.size() >= 4) {
                 auto srcName = traceToDecl(rtargs[1]);
                 if (srcName.empty()) throw std::runtime_error("_FortranASpread: cannot resolve source array name");
@@ -3037,10 +2601,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       continue;
     runtime_call_not_handled:;
 
-      // Recognises + suppresses the "plan = fftw_plan_dft_*(...)" statement, lowered by Flang via a .result temp (call
-      // -> save_result -> declare -> as_expr -> assign). Walks back through that chain to confirm a recognised FFTW3
-      // plan-create call, records (rank,dims,direction) under fft_plans for the matching execute_dft, and skips the
-      // assign (the opaque TYPE(C_PTR) has no SDFG representation).
+      // ``plan = fftw_plan_dft_*(...)`` (via a .result temp): record the plan and drop the assign.
       {
         bool is_fft_plan_assign = false;
         if (auto* sop = src.getDefiningOp()) {
@@ -3056,33 +2617,12 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                   auto* srdef = sr.getValue().getDefiningOp();
                   auto call = srdef ? mlir::dyn_cast<fir::CallOp>(srdef) : fir::CallOp{};
                   if (!call) continue;
-                  auto ref = call.getCallee();
-                  if (!ref) continue;
-                  std::string cs;
-                  llvm::raw_string_ostream os(cs);
-                  ref->print(os);
-                  std::string const tag = fftw3CalleeTag(cs);
+                  if (!call.getCallee()) continue;
+                  std::string const tag = fftw3CalleeTag(printedCallee(call));
                   if (tag != "fft_plan_2d" && tag != "fft_plan_3d") continue;
-                  // Confirmed: this assign is the user's "plan = fftw_plan_dft_*".
                   is_fft_plan_assign = true;
                   std::string const planVar = traceToDecl(dst);
-                  if (!planVar.empty()) {
-                    FftPlanInfo info;
-                    info.rank = (tag == "fft_plan_2d") ? 2 : 3;
-                    auto args = call.getArgOperands();
-                    for (int i = 0; i < info.rank; ++i) {
-                      std::string dim;
-                      if (auto c = traceConstInt(args[i]))
-                        dim = std::to_string(*c);
-                      else
-                        dim = traceToDecl(args[i]);
-                      info.dims.push_back(dim);
-                    }
-                    int sign = 0;
-                    if (auto c = traceConstInt(args[info.rank + 2])) sign = static_cast<int>(*c);
-                    info.direction = (sign == -1) ? "forward" : "backward";
-                    fft_plans[planVar] = info;
-                  }
+                  if (!planVar.empty()) fft_plans[planVar] = fftPlanInfo(call, tag == "fft_plan_2d" ? 2 : 3);
                   break;
                 }
               }
@@ -3092,9 +2632,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         if (is_fft_plan_assign) continue;
       }
 
-      // Suppresses per-element stores into a Flang-synthesised .tmp.arrayctor heap buffer; the final assign site below
-      // walks the parent block and emits per-element assigns retargeted to %dst -- letting these through would surface
-      // orphan assigns into .tmp.arrayctor and break memlet parsing.
+      // Stores into a .tmp.arrayctor buffer are dropped: the final assign retargets them to dst.
       if (auto* dd = dst.getDefiningOp()) {
         if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(dd)) {
           if (auto* md = dg.getMemref().getDefiningOp()) {
@@ -3109,24 +2647,17 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       bool const dst_is_array = isArrayRef(dst.getType());
       bool const src_is_array = isArrayRef(src.getType());
 
-      // hlfir.expr-valued sources (elemental/matmul/transpose/dot_product/count/sum/...) are array-typed but NOT array
-      // refs -- no memory backing. buildCopyNode would traceToDecl them to an empty name; route to the
-      // elemental/libcall handlers instead (makes res(:)=a(:)-b(:) and res=COUNT(mask,dim=1) work without a degenerate
-      // copy).
+      // hlfir.expr sources are array-typed without storage: they go to the elemental / libcall handlers.
       bool src_is_hlfir_expr = false;
       if (auto srcOp = src.getDefiningOp()) {
         if (mlir::isa<hlfir::ExprType>(peelWrappers(srcOp->getResult(0).getType()))) src_is_hlfir_expr = true;
       }
 
-      // Section-to-section assign (both sides non-trivial hlfir.designates with >=1 triplet dim): walk the structure
-      // explicitly, since buildCopyNode would treat it as a whole-array copy and silently ignore scalar dims/slice
-      // offsets.
+      // A whole-array copy would ignore a section's scalar dims and offsets.
       if (dst_is_array && src_is_array && !src_is_hlfir_expr) {
         bool const dstIsSection = (bool)asSectionDesignate(dst);
         bool const srcIsSection = (bool)asSectionDesignate(src);
-        // Either side carrying section info is enough -- the helper handles bare-decl on whichever side is plain
-        // whole-array. Without this a dst-bare-decl form (Phase 2 nested-DT flattening of an AoS-element whole-struct
-        // copy) would fall through to buildCopyNode and copy the entire 3D companion.
+        // One section side is enough: the builder treats a bare declare as the whole array.
         if (dstIsSection || srcIsSection) {
           auto built = buildSectionToSectionAssign(assign, dst);
           if (!built.empty()) {
@@ -3135,21 +2666,16 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           }
         }
       }
-      // Whole-array copy: both sides are array boxes/refs (and not an hlfir.expr-producer to walk into).
       if (dst_is_array && src_is_array && !src_is_hlfir_expr) {
         nodes.push_back(buildCopyNode(assign));
         continue;
       }
-      // Scalar-zero -> array fill: MemsetLibraryNode, but only for a whole array; a section zero-fill falls through to
-      // the section-scalar loop below (a whole-array memset would clobber out-of-section elements, ICON rot_vec_v
-      // case).
+      // Zero-fill of a whole array only: a memset would clobber the rest of a section's array.
       if (dst_is_array && !src_is_array && isConstantZero(src) && !asSectionDesignate(dst)) {
         nodes.push_back(buildMemsetNode(assign));
         continue;
       }
 
-      // Array-section res(a:b) = <scalar>: detect the LHS triplet designate and synthesise a nested loop over the
-      // section bounds; handled before the elemental dispatch since Flang emits a plain scalar RHS here.
       if (!src_is_array) {
         if (auto sec = asSectionDesignate(dst)) {
           auto built = buildSectionScalarAssign(assign, sec);
@@ -3168,11 +2694,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         }
       }
 
-      // b = <elementwise-expression>: Flang wraps the RHS in composed hlfir.elemental ops; synthesise a nested loop
-      // over the shape rather than a scalar assign. Special-case b = MERGE(t,f,mask) -> MergeLibraryNode directly
-      // (keeps the select inside the lib node's expansion); anything else falls to buildElementalAssign's per-element
-      // tasklet path. Peels an implicit-conversion fir.convert (e.g. logical res from integer COUNT) so the dispatch
-      // below matches the real producer.
+      // Peel an implicit conversion so the dispatch sees the producer.
       mlir::Value srcPeeled = src;
       while (auto* pdef = srcPeeled.getDefiningOp()) {
         if (auto cv = mlir::dyn_cast<fir::ConvertOp>(pdef)) {
@@ -3181,13 +2703,8 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         }
         break;
       }
-      // Fortran out = SHAPE(arr) (and similar array-constructor shapes) lowers via a heap-allocated .tmp.arrayctor:
-      // allocmem+declare, per-element assigns into %tmpD[c_i], then as_expr+assign to %dst. The bridge can't model
-      // .tmp.arrayctor, but doesn't need to -- each per-element value is already known (SHAPE's extents are tracked
-      // VarInfo shape symbols); walk the parent block for each per-element assign into %tmpD and emit it directly into
-      // %dst.
-      // RESHAPE(<constructor>, <static shape>) unrolls the same way: element ``k`` lands at the column-major position
-      // ``k - 1`` of the reshaped whole-array destination.
+      // Array constructors (``out = SHAPE(a)``) fill a .tmp.arrayctor element by element: emit those values straight
+      // into dst.  RESHAPE(<constructor>, <static shape>) places element k column-major.
       mlir::Value ctorSrc = srcPeeled;
       llvm::SmallVector<int64_t> reshape_extents;
       if (auto rs = mlir::dyn_cast_or_null<hlfir::ReshapeOp>(srcPeeled.getDefiningOp())) {
@@ -3206,7 +2723,6 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           is_arrayctor = (un.find(".tmp.arrayctor") != std::string::npos);
         }
         if (is_arrayctor) {
-          // Resolve the destination's Fortran name once.
           std::string dst_name;
           if (auto* dd = dst.getDefiningOp())
             if (auto declOp = mlir::dyn_cast<hlfir::DeclareOp>(dd)) dst_name = extractName(declOp.getUniqName().str());
@@ -3264,7 +2780,6 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 every_idx_const = false;
                 continue;
               }
-              // Build the per-element assign: dst(<cidx>) = buildExpr(<val>).
               std::string const val_expr = buildExpr(inner.getOperand(0), 0);
               if (val_expr.empty() || val_expr == "?") {
                 every_idx_const = false;
@@ -3294,19 +2809,14 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       }
 
       if (auto* sd = srcPeeled.getDefiningOp()) {
-        // hlfir.reshape %src %shape -> flat copy via CopyLibraryNode (1-D walker handles the rank/extent mismatch;
-        // Fortran RESHAPE guarantees equal total element count). Optional pad/order operands are not supported in this
-        // first cut -- throw a clear NotImplemented instead of a silent miscopy.
+        // RESHAPE is a flat copy (equal element counts).
         if (auto reshape = mlir::dyn_cast<hlfir::ReshapeOp>(sd)) {
           if (sd->getNumOperands() > 2) {
             throw std::runtime_error("hlfir.reshape: pad= / order= variants are not yet supported");
           }
           ASTNode n;
           n.kind = "copy";
-          if (auto* dd = dst.getDefiningOp())
-            if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(dd))
-              n.target = allocAliasFor(extractName(decl.getUniqName().str()));
-          if (n.target.empty()) n.target = traceToDecl(dst);
+          n.target = targetName(dst);
           n.target_is_array = true;
           n.reduce_src = traceToDecl(reshape.getOperand(0));
           if (n.reduce_src.empty()) throw std::runtime_error("hlfir.reshape: cannot resolve source array name");
@@ -3322,131 +2832,71 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           for (auto& n : buildElementalAssign(assign, elem)) nodes.push_back(std::move(n));
           continue;
         }
-        // Linear-algebra ops are first-class in HLFIR; each lowers to a dedicated DaCe library node. MatMul's
-        // SpecializeMatMul handles matrix-matrix/vector via operand rank, so no disambiguation needed here.
-        auto srcOpName = sd->getName().getStringRef();
-        struct LibEntry {
-          llvm::StringRef op;
-          llvm::StringRef callee;
-        };
-        static const LibEntry kLibTable[] = {
-            {"hlfir.matmul", "matmul"},
-            // MATMUL(TRANSPOSE(A), B) lowers (under hlfir-optimized-bufferization) as a single hlfir.matmul_transpose;
-            // the Python emitter expands it to a Transpose+MatMul libcall pair rather than a dedicated lib node --
-            // future cuBLAS/MKL acceleration can swap in a fused expansion.
-            {"hlfir.matmul_transpose", "matmul_transpose"},
-            {"hlfir.transpose", "transpose"},
-            {"hlfir.dot_product", "dot_product"},
-            // Fortran COUNT(mask [, dim]) routes through CountLibraryNode (cast -> Reduce expansion handles the
-            // int-cast + per-target reduction); buildLibCallNode threads the optional dim operand through for
-            // emit_libcall.
-            {"hlfir.count", "count"},
-            // Fortran MINLOC/MAXLOC route through ArgMin/ArgMax (pure WCR expansion mirroring numpy.argmin/argmax);
-            // buildLibCallNode threads the optional dim (1-based) and back flag through for emit_libcall.
-            {"hlfir.minloc", "argmin"},
-            {"hlfir.maxloc", "argmax"},
-            // Fortran CSHIFT(array, shift [, dim]) routes through CShift (pure expansion = Map of mod-indexed reads
-            // along the chosen axis, default dim 1).
-            {"hlfir.cshift", "cshift"},
-        };
-        bool libMatched = false;
-        for (auto& e : kLibTable) {
-          if (srcOpName == e.op) {
-            // hlfir.count whose first operand is an hlfir.elemental (comparison-as-mask): synthesise a transient int32
-            // mask via a per-element loop, then route through CountLibraryNode.
-            if (e.op == "hlfir.count" && sd->getNumOperands() > 0) {
-              auto mask_src = sd->getOperand(0);
-              if (auto* ms = mask_src.getDefiningOp()) {
-                if (auto elem_src = mlir::dyn_cast<hlfir::ElementalOp>(ms)) {
-                  auto built = buildElementalCountLibcall(assign, elem_src);
-                  if (!built.empty()) {
-                    for (auto& n : built) nodes.push_back(std::move(n));
-                    libMatched = true;
-                    break;
-                  }
+        // Ops with a dedicated DaCe library node.
+        if (const char* const callee = libcallNameForExprOp(sd)) {
+          std::string_view const libName = callee;
+          // COUNT of an elemental mask: materialise the mask, then count it.
+          if (libName == "count" && sd->getNumOperands() > 0) {
+            if (auto* ms = sd->getOperand(0).getDefiningOp()) {
+              if (auto elem_src = mlir::dyn_cast<hlfir::ElementalOp>(ms)) {
+                auto built = buildElementalCountLibcall(assign, elem_src);
+                if (!built.empty()) {
+                  for (auto& n : built) nodes.push_back(std::move(n));
+                  continue;
                 }
               }
             }
-            // Libcall-over-elemental fix-up: when a libcall operand is an inline hlfir.elemental (e.g. transpose(1.0 -
-            // d)), the source-name resolver returns empty and the Python emitter fails at ctx.sdfg.arrays[''].
-            // Pre-materialise each elemental operand into a synthetic _libsrc_<n> transient via a fill loop, then patch
-            // call_args to point at it. Excluded: hlfir.count, handled above with its own transient.
-            std::vector<std::string> elemSubst(sd->getNumOperands());
-            bool needSubst = false;
-            for (unsigned i = 0; i < sd->getNumOperands(); ++i) {
-              auto opnd = sd->getOperand(i);
-              auto* od = opnd.getDefiningOp();
-              if (!od) continue;
-              if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(od)) {
-                auto [trName, prelude] = materialiseElementalForLibcall(elem);
-                if (trName.empty()) continue;
-                for (auto& n : prelude) nodes.push_back(std::move(n));
-                elemSubst[i] = std::move(trName);
-                needSubst = true;
-                continue;
-              }
-              // Inline hlfir.transpose %A operand: materialise a transpose libcall into a fresh _libsrc_<n> transient,
-              // covering MATMUL(A,TRANSPOSE(B)) etc. in the default (unfused) HLFIR pipeline. SKIP when the outer
-              // libcall is matmul/matmul_transpose -- the BLAS transA/transB flag handles the transpose in-place
-              // (CblasTrans/CUBLAS_OP_T); buildLibCallNode (assigns.cpp) sets options[transA/transB] for the same
-              // shape. matmul: args 0 and 1 qualify; matmul_transpose: only arg 1 (LHS transpose is already in the op).
-              bool const isMatmulFamily = (e.callee == "matmul" || e.callee == "matmul_transpose");
-              bool const foldsViaBlas = (e.callee == "matmul" && i < 2) || (e.callee == "matmul_transpose" && i == 1);
-              if (auto tp = mlir::dyn_cast<hlfir::TransposeOp>(od); tp && isMatmulFamily && foldsViaBlas) {
-                // Defers to buildLibCallNode -- it will see the hlfir.transpose operand, set the BLAS flag, and re-bind
-                // to the un-transposed source.
-                continue;
-              }
-              if (auto tp = mlir::dyn_cast<hlfir::TransposeOp>(od)) {
-                auto srcVal = tp.getOperand();
-                auto srcName = traceToDecl(srcVal);
-                if (srcName.empty()) continue;
-                std::string trName = "_libsrc_t_" + std::to_string(kSynthTransientCounter++);
-                ASTNode decl;
-                decl.kind = "declare_transient";
-                decl.target = trName;
-                decl.expr = exprDtypeString(tp.getType());
-                AccessInfo shape_info;
-                shape_info.array_name = trName;
-                // hlfir.transpose result is rank-2 with dims reversed; derive each extent from the source's box_dims so
-                // the transient gets a symbolic shape instead of Flang's "?" placeholder for assumed-shape sources.
-                shape_info.index_exprs.push_back(srcName + "_d1");
-                shape_info.index_exprs.push_back(srcName + "_d0");
-                decl.accesses.push_back(std::move(shape_info));
-                nodes.push_back(std::move(decl));
-                ASTNode tcall;
-                tcall.kind = "libcall";
-                tcall.callee = "transpose";
-                tcall.target = trName;
-                tcall.target_is_array = true;
-                tcall.call_args.push_back(srcName);
-                tcall.call_arg_subsets.emplace_back("");
-                nodes.push_back(std::move(tcall));
-                elemSubst[i] = std::move(trName);
-                needSubst = true;
-                continue;
-              }
-            }
-            auto lib = buildLibCallNode(assign, sd, e.callee.str());
-            if (needSubst) {
-              // call_args carries the array operands only: DIM and BACK take no slot.
-              unsigned slot = 0;
-              for (unsigned i = 0; i < elemSubst.size() && slot < lib.call_args.size(); ++i) {
-                if (!isArrayRef(sd->getOperand(i).getType())) continue;
-                if (!elemSubst[i].empty()) lib.call_args[slot] = elemSubst[i];
-                ++slot;
-              }
-            }
-            nodes.push_back(std::move(lib));
-            libMatched = true;
-            break;
           }
+          // An inline elemental or transpose operand has no array name: materialise it into a transient first.
+          std::vector<std::string> elemSubst(sd->getNumOperands());
+          bool needSubst = false;
+          for (unsigned i = 0; i < sd->getNumOperands(); ++i) {
+            auto opnd = sd->getOperand(i);
+            auto* od = opnd.getDefiningOp();
+            if (!od) continue;
+            if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(od)) {
+              auto [trName, prelude] = materialiseElementalForLibcall(elem);
+              if (trName.empty()) continue;
+              for (auto& n : prelude) nodes.push_back(std::move(n));
+              elemSubst[i] = std::move(trName);
+              needSubst = true;
+              continue;
+            }
+            auto tp = mlir::dyn_cast<hlfir::TransposeOp>(od);
+            if (!tp) continue;
+            // matmul folds these into BLAS transA / transB (see buildLibCallNode).
+            if ((libName == "matmul" && i < 2) || (libName == "matmul_transpose" && i == 1)) continue;
+            auto srcName = traceToDecl(tp.getOperand());
+            if (srcName.empty()) continue;
+            std::string trName = "_libsrc_t_" + std::to_string(kSynthTransientCounter++);
+            // Dims reversed, from the source's own extents (flang's type says "?" for assumed shape).
+            nodes.push_back(
+                declareTransient(trName, exprDtypeString(tp.getType()), {srcName + "_d1", srcName + "_d0"}));
+            ASTNode tcall;
+            tcall.kind = "libcall";
+            tcall.callee = "transpose";
+            tcall.target = trName;
+            tcall.target_is_array = true;
+            tcall.call_args.push_back(srcName);
+            tcall.call_arg_subsets.emplace_back("");
+            nodes.push_back(std::move(tcall));
+            elemSubst[i] = std::move(trName);
+            needSubst = true;
+          }
+          auto lib = buildLibCallNode(assign, sd, libName);
+          if (needSubst) {
+            // call_args carries the array operands only: DIM and BACK take no slot.
+            unsigned slot = 0;
+            for (unsigned i = 0; i < elemSubst.size() && slot < lib.call_args.size(); ++i) {
+              if (!isArrayRef(sd->getOperand(i).getType())) continue;
+              if (!elemSubst[i].empty()) lib.call_args[slot] = elemSubst[i];
+              ++slot;
+            }
+          }
+          nodes.push_back(std::move(lib));
+          continue;
         }
-        if (libMatched) continue;
 
-        // Scalar reductions land as their own dedicated op; routing (section/elemental/whole-array source) lives in the
-        // shared buildReductionAssignNodes helper so the scf.while body walker reaches it identically inside a do-while
-        // body.
         {
           bool redMatched = false;
           auto redNodes = buildReductionAssignNodes(assign, sd, redMatched);
@@ -3460,8 +2910,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
     if (auto ifOp = mlir::dyn_cast<fir::IfOp>(op)) {
       if (isOptionalPresentSelect(ifOp)) continue;  // dead optional-present marshalling select
       if (spliceConstantBranch(ifOp, nodes)) continue;
-      // Allocatable deallocate-guard (fir.if(alloc_status != 0){freemem; reset box}): no observable side effect in the
-      // SDFG model (allocatables are single-allocation transients) -- skip the whole construct.
+      // Allocatable deallocate-guard (``if (allocated) {freemem; reset box}``): no effect in the SDFG.
       auto isAllocCleanup = [](mlir::Region& region) {
         if (region.empty()) return false;
         bool hasFreemem = false;
@@ -3485,60 +2934,13 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         });
         continue;
       }
-      ASTNode n;
-      n.kind = "conditional";
-      // IF (ALL(mask))/IF (ANY(mask)) materialise into a boolean scalar (AllNode/AnyNode) instead of inlining the
-      // section into the condition tasklet. SUM/MINVAL/MAXVAL/PRODUCT sub-terms materialise into scalar transients via
-      // Reduce lib-nodes before the branch; the condition then reads the scalars instead of inline-unrolling.
-      materialiseCondReductions(ifOp.getCondition(), nodes);
-      std::string const allanyScalar = tryMaterialiseAllAnyCond(ifOp.getCondition(), nodes);
-      if (!allanyScalar.empty()) {
-        // __allany_cond_N is a boolean scalar; referenced in a code block (if/loop/interstate condition) it's the bare
-        // name -- only a memlet subset needs the [0]/(0,0,1) index (handled by the reduce node's output memlet via
-        // Memlet.from_array).
-        n.condition = allanyScalar;
-      } else {
-        n.condition = buildBoolExpr(ifOp.getCondition(), 0);
-        // Walks the condition's IR for array-element reads -- same as the fir.if handler above and the scf.if handler
-        // below; without this the emitter has no per-occurrence access info to lift array-read conditions through the
-        // tasklet path.
-        collectReadAccesses(ifOp.getCondition(), n.accesses, 0);
-      }
-      walkConditionalAllocAliases(
-          [&] {
-            if (!ifOp.getThenRegion().empty()) n.children = buildAST(ifOp.getThenRegion().front());
-          },
-          [&] {
-            if (!ifOp.getElseRegion().empty()) n.else_children = buildAST(ifOp.getElseRegion().front());
-          });
-      nodes.push_back(std::move(n));
+      appendConditional(ifOp, nodes);
       continue;
     }
     if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(op)) {
       if (isOptionalPresentSelect(ifOp)) continue;  // dead optional-present marshalling select
       if (spliceConstantBranch(ifOp, nodes)) continue;
-      ASTNode n;
-      n.kind = "conditional";
-      // Materialises SUM/MINVAL/MAXVAL/PRODUCT sub-terms of the condition into scalar transients via Reduce lib-nodes
-      // before the branch; the condition then reads the scalars instead of inline-unrolling.
-      materialiseCondReductions(ifOp.getCondition(), nodes);
-      std::string const allanyScalar = tryMaterialiseAllAnyCond(ifOp.getCondition(), nodes);
-      if (!allanyScalar.empty()) {
-        // Bare boolean scalar -- see the ``fir.if`` branch above.
-        n.condition = allanyScalar;
-      } else {
-        n.condition = buildBoolExpr(ifOp.getCondition(), 0);
-        // Same array-read collection as the ``fir.if`` branch above.
-        collectReadAccesses(ifOp.getCondition(), n.accesses, 0);
-      }
-      walkConditionalAllocAliases(
-          [&] {
-            if (!ifOp.getThenRegion().empty()) n.children = buildAST(ifOp.getThenRegion().front());
-          },
-          [&] {
-            if (!ifOp.getElseRegion().empty()) n.else_children = buildAST(ifOp.getElseRegion().front());
-          });
-      nodes.push_back(std::move(n));
+      appendConditional(ifOp, nodes);
       continue;
     }
     if (auto call = mlir::dyn_cast<fir::CallOp>(op)) {
@@ -3559,9 +2961,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       continue;
     }
     if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
-      // Top-level fir.store is Flang's lowering for lifted DO/DO-WHILE init and internal scratch counters; emitted as a
-      // plain scalar assign. Regular fir.do_loop IV stores never reach here (handled by the do-loop handler via
-      // init_expr/update_expr).
+      // Lifted loop init and scratch counters.
       rejectElementPointerComponentRebind(st);
       auto memref = st.getMemref();
       auto target = traceToDecl(memref);
@@ -3569,39 +2969,24 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         if (auto* md = memref.getDefiningOp())
           if (mlir::isa<fir::AllocaOp>(md)) target = allocaSynthName(memref);
       if (target.empty()) continue;
-      // Drops stores whose RHS is a recognised FFTW3 fftw_plan_dft_* call -- the opaque TYPE(C_PTR) plan is consumed by
-      // the matching execute_dft recognition, so the statement has no observable side effect in the SDFG.
+      // A stored FFTW3 plan is consumed by the execute_dft recognition.
       if (auto* def = st.getValue().getDefiningOp())
         if (auto src_call = mlir::dyn_cast<fir::CallOp>(def))
-          if (auto ref = src_call.getCallee()) {
-            std::string s;
-            llvm::raw_string_ostream os(s);
-            ref->print(os);
-            if (!fftw3CalleeTag(s).empty()) continue;
-          }
+          if (src_call.getCallee() && !fftw3CalleeTag(printedCallee(src_call)).empty()) continue;
       auto expr = buildExpr(st.getValue(), 0);
-      // Drops stores with unresolvable RHS -- see note in walkSCFBeforeRegion's fir.store handler.
-      if (expr == "?") continue;
+      if (expr == "?") continue;  // as in walkSCFBeforeRegion
       ASTNode a;
       a.kind = "assign";
       a.target = target;
       a.expr = expr;
       a.target_is_array = false;
-      // Collects the stored value's array-element reads for a value-by-reference associate store
-      // (RewriteSequenceAssociation/ExpandVectorSubscriptGather synthesise a __assoc_scalar alloca + fir.store reaching
-      // here). buildExpr renders an array-ELEMENT read as the bare parent name by design; without these reads the
-      // element leaks as a bare pointer (QE paw_newdxx Gate H). Scoped to __assoc_scalar targets so it doesn't perturb
-      // other stores (e.g. prhoc_d's pointer-rebind).
+      // buildExpr renders an element read as the bare array name: the pass-made ``__assoc_scalar`` stores need the
+      // reads (others, e.g. pointer rebinds, must not get them).
       if (target.find("assoc_scalar") != std::string::npos) collectReadAccesses(st.getValue(), a.accesses, 0);
       nodes.push_back(std::move(a));
       continue;
     }
-    // hlfir.where/hlfir.forall carry assignments in nested regions this walker never recurses into; a bare
-    // hlfir.region_assign is the masked/forall element assign itself (the vector-subscript SCATTER form is rewritten to
-    // an explicit DO loop before AST extraction, so reaching here is genuinely unhandled). Falling through would
-    // silently drop the assignment and miscompile with no error (verified: WHERE builds a zero-tasklet SDFG) -- throw
-    // instead. Deliberately narrow: other unhandled ops (pure-value, declares, destroy, terminators, already-consumed)
-    // keep falling through silently.
+    // hlfir.where / forall / region_assign hold assignments this walker never visits: throw instead of dropping them.
     auto reductionMask = [](mlir::Operation* red) -> mlir::Value {
       if (auto r = mlir::dyn_cast<hlfir::SumOp>(red)) return r.getMask();
       if (auto r = mlir::dyn_cast<hlfir::ProductOp>(red)) return r.getMask();
@@ -3612,9 +2997,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
     // hlfir-lift-reduction-operands folds MASK= away; a pipeline without it reaches here.
     if (reductionMask(&op)) throw std::runtime_error("MASK= needs hlfir-lift-reduction-operands in the pipeline");
     if (mlir::isa<hlfir::WhereOp, hlfir::ForallOp, hlfir::RegionAssignOp>(&op)) {
-      std::string locStr;
-      llvm::raw_string_ostream locOS(locStr);
-      op.getLoc().print(locOS);
+      std::string const locStr = locationText(op.getLoc());
       throw std::runtime_error("buildAST: unhandled compute statement '" + op.getName().getStringRef().str() +
                                "' (hlfir.where / hlfir.forall / masked region_assign not lowered) at " +
                                (locStr.empty() ? "<unknown loc>" : locStr) +
@@ -3627,8 +3010,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
 // Entry point.
 
 std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_symbol) {
-  // Fresh synthetic-name counters/maps per module so two consecutive extractAST calls don't interleave __sc_5/__al_2
-  // across unrelated SDFGs.
+  // Per-module state; a previous extraction that threw mid-walk may have left any of it behind.
   kScfValueCounter = 0;
   kScfValueMap.clear();
   kUnrenderableOps.clear();
@@ -3641,31 +3023,23 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
   kPosSymbolRegistry.clear();
   kSynthTransientCounter = 0;
   kFreedCallerAllocatables.clear();
-  // Defensive: kBoolExprNoSubscripts / kForceSubscripts / indexStack() should be clean at module-walk start; a
-  // previous extractAST aborted mid-walk (exception) could leave stale entries across tests in the same worker.
   kBoolExprNoSubscripts = false;
   kForceSubscripts = false;
   indexStack().clear();
 
-  // Reseeds per-thread extraction state; without this, calling extractAST standalone or on a different module than the
-  // prior extractVariables would leak stale kEntryScope/kShortNameCollisions. Shares the same helper extractVariables
-  // uses so the two paths can't drift.
+  // Without this a standalone call sees the entry scope of the last extractVariables.
   prepareExtractionState(module, entry_symbol);
   kAllocSitesIndex = buildAllocSitesIndex(module);
 
   std::vector<ASTNode> result;
   module.walk([&](mlir::func::FuncOp func) {
     if (!result.empty()) return;  // first PUBLIC func only
-    // Skips private siblings: set-entry mangles every other function private, and after fir-polymorphic-op resolves a
-    // dispatch the callee survives as private -- walking its body would shadow the real entry's AST if it appears
-    // earlier in module order.
+    // set-entry makes every other function private.
     if (func.isPrivate()) return;
     if (!func.getBody().empty()) result = buildAST(func.getBody().front());
   });
 
-  // Prepends one symbol_init node per registered position symbol (interstate-edge load <symbol>=<array>[idx-1] ahead of
-  // the body; sorted by name for determinism), and one <arr>_allocated=0 init per allocatable so ALLOCATED(arr) reads
-  // before the first ALLOCATE return 0 instead of DaCe's uninitialised value.
+  // Prepended below: <arr>_allocated = 0 per allocatable, then one symbol_init per position symbol.
   {
     std::vector<std::string> allocNames;
     // Per-declare lookups below go through these, not a module walk each (quadratic in a fully inlined entry).
@@ -3677,13 +3051,8 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
       if (!bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable)) return;
       std::string raw = extractName(op.getUniqName().str());
       if (raw.empty()) return;
-      // Skips allocatables with neither ALLOCATE writes nor ALLOCATED(...) reads -- the tracker would be dead weight
-      // (Phase H); needsAllocatedTracker keys on the declare's full uniq_name.
       if (!needsAllocatedTracker(op.getUniqName().str(), module, &allocIdx, &readerNames)) return;
-      // A module-global allocatable read via ALLOCATED(...) but never allocated in-kernel gets its state from the
-      // caller -- forcing 0 here would fold the kernel's branch regardless of host state, so leave it a free input
-      // symbol (see _build_symbol_assigns). A global the kernel DOES allocate itself has an ALLOCATE site and keeps the
-      // 0 init below.
+      // A module global never allocated in-kernel takes its state from the caller: leave it a free symbol.
       {
         llvm::StringRef u = op.getUniqName();
         bool moduleScope = u.consume_front("_QM");
@@ -3736,27 +3105,20 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
     initNodes.insert(initNodes.end(), result.begin(), result.end());
     result = std::move(initNodes);
   }
-  // Every lazily-registered side-effecting index_switch result read must have been materialised by the statement
-  // walk. A leftover means a read synth with NO defining assignment -- fail loudly instead of emitting a read of an
-  // uninitialised synthetic scalar.
+  // A pending entry is a synth that is read but never assigned.
   if (!kPendingSwitchResults.empty()) {
     std::string msg = "extractAST: " + std::to_string(kPendingSwitchResults.size()) +
                       " side-effecting scf.index_switch op(s) had results read in expressions but were never "
                       "statement-walked -- the __sc_<id> synth they read would be unassigned:";
     for (auto* op : kPendingSwitchResults) {
-      std::string loc;
-      llvm::raw_string_ostream os(loc);
-      op->getLoc().print(os);
-      msg += "\n  " + loc;
+      msg += "\n  " + locationText(op->getLoc());
     }
     throw std::runtime_error(msg);
   }
   return result;
 }
 
-// Name of the synth scalar carrying an scf.index_switch's selector value; traces (through index_cast/convert) back to
-// the scf.while result scf.condition carried out (the loop's exit reason), whose synth scalar the scf.condition handler
-// assigns each iteration.
+// The expression for an scf.index_switch selector, traced through casts.
 std::string scfSwitchValueName(mlir::Value v) {
   for (int i = 0; i < limits::kTraceToDeclMax && v; ++i) {
     auto* d = v.getDefiningOp();
@@ -3775,9 +3137,8 @@ std::string scfSwitchValueName(mlir::Value v) {
     }
     break;
   }
-  // A while-carried exit reason is already stored into its synth by the scf.condition capture (lives in kScfValueMap)
-  // -- keep rendering it as that synth scalar. A plain SELECT CASE selector (not captured) renders its real host-bound
-  // expression instead, so case conditions don't read an unbacked __sc_N that nothing ever assigns.
+  // A while-carried exit reason lives in its synth; a SELECT CASE selector renders its host expression, since nothing
+  // would assign a __sc_N for it.
   if (kScfValueMap.contains(v)) return scfSynthName(v);
   std::string e = buildExpr(v, 0);
   if (!e.empty() && e != "?") return e;
@@ -3789,10 +3150,7 @@ static std::vector<ASTNode> buildIndexSwitchNodes(mlir::scf::IndexSwitchOp sw) {
   std::string const val = scfSwitchValueName(sw.getArg());
   auto cases = sw.getCases();  // ArrayRef<int64_t>: one selector value per case
 
-  // A value-producing index_switch (the CFG structurizer's representation of a merge with >1 diverging live-out) yields
-  // per case/default. Mirror buildScfIfAsConditional: append one scalar_assign per result from the region's scf.yield
-  // into the __sc_<id> synth space, so downstream reads of a switch result resolve via buildExpr's kScfValueMap lookup
-  // instead of falling to the unhandled-op "?".
+  // A value-producing switch also assigns its results' synths, like buildScfIfAsConditional.
   auto appendResultAssigns = [&](mlir::Region& region, std::vector<ASTNode>& body) {
     if (region.empty() || sw.getNumResults() == 0) return;
     mlir::scf::YieldOp yieldOp;
@@ -3805,14 +3163,12 @@ static std::vector<ASTNode> buildIndexSwitchNodes(mlir::scf::IndexSwitchOp sw) {
     for (unsigned i = 0; i < sw.getNumResults(); ++i) appendSynthAssign(body, sw.getResult(i), yieldOp.getOperand(i));
   };
 
-  // Innermost else == the default region's body.
   std::vector<ASTNode> chain;
   if (!sw.getDefaultRegion().empty()) {
     chain = buildAST(sw.getDefaultRegion().front());
     appendResultAssigns(sw.getDefaultRegion(), chain);
   }
-  // Wraps each case (last first) as if (selector == case_i) {body} else {chain-so-far} so the per-exit side-effects
-  // run.
+  // Last case first, each wrapping the chain so far as its else.
   auto caseRegions = sw.getCaseRegions();
   for (int i = static_cast<int>(cases.size()) - 1; i >= 0; --i) {
     ASTNode c;

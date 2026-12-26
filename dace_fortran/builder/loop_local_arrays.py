@@ -1,12 +1,8 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Place the arrays a loop owns on the stack.
+"""Place the arrays one outermost loop owns on the stack, so they do not cost a heap allocation per iteration.
 
-A Fortran ``ALLOCATE`` / automatic array inside a ``DO`` body becomes a transient whose
-size is often a runtime value; on the heap it costs an allocation per iteration.  An array that is
-only ever touched inside one outermost loop is private to that loop, so it is marked
-``StorageType.Register(force=True)``, which places it on the stack whatever its size; a symbolic size
-becomes a variable-length array.
+``StorageType.Register(force=True)`` does so whatever the size; a symbolic size becomes a variable-length array.
 """
 
 from __future__ import annotations

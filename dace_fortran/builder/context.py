@@ -11,9 +11,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from dace import SDFG, InterstateEdge
+from dace.sdfg.state import SDFGState
 
 if TYPE_CHECKING:
-    from dace.sdfg.state import ControlFlowRegion, SDFGState
+    from dace.sdfg.state import ControlFlowRegion
 
     from dace_fortran.builder import SDFGBuilder
 
@@ -40,10 +41,7 @@ class Ctx:
         # by ``emit_loop`` so downstream emitters can substitute iterators in
         # conditions/RHS expressions.
         self.iter_map = {}
-        # Branch conditions already hoisted in THIS region (condition text ->
-        # symbol), for reuse by a later identical one.  Per-region on purpose:
-        # a region's statements run in sequence, so an earlier hoist dominates
-        # every later one.  A nested region gets a fresh, empty cache -- its
+        # Branch conditions hoisted in THIS region (condition text to symbol). Not inherited by nested regions: the
         # parent's symbol may have been assigned on a path that did not run.
         self.cond_cache = {}
 
@@ -53,8 +51,6 @@ class Ctx:
         control-flow block.  ``region`` defaults to the SDFG."""
         # Explicit None check: SDFGState/LoopRegion define __len__ returning 0
         # when empty, so ``not self.cur`` would misfire on a fresh state.
-        from dace.sdfg.state import SDFGState
-
         if self.cur is None:
             r = self.sdfg if region is None else region
             # First state in an empty region must set start_block, or DaCe's validator errors.

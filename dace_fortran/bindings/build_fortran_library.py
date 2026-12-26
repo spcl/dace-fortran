@@ -64,8 +64,7 @@ _SOURCE_FLAGS = {
     CompilerFamily.LLVM: ("-fPIC",),
 }
 
-#: True when a source line is a module-level variable declaration carrying
-#: ALLOCATABLE (i.e. a deferred-shape array) without a TARGET attribute.
+# Recognisers of a module-level ALLOCATABLE declaration that lacks TARGET.
 _TARGET_RE = re.compile(r"\bTARGET\b", re.IGNORECASE)
 _DECL_TYPE_RE = re.compile(r"^\s*(?:REAL|INTEGER|LOGICAL|COMPLEX|DOUBLE\s+PRECISION|CHARACTER)\b", re.IGNORECASE)
 _ALLOCATABLE_RE = re.compile(r"\bALLOCATABLE\b", re.IGNORECASE)
@@ -81,18 +80,8 @@ _END_TYPE_RE = re.compile(r"^\s*END\s*TYPE\b", re.IGNORECASE)
 
 
 def _ensure_target_on_module_deferred_arrays(text: str) -> str:
-    """Add ``TARGET`` to module-level allocatable array declarations that lack it.
-
-    The generated binding aliases contiguous module arrays with a wrapper-local
-    ``pointer, contiguous`` and ``X => X__mod``; this requires the host variable
-    to carry the ``TARGET`` attribute.  Inserting it in the prelude sources is
-    safe: it only enables pointer association, it does not change the variable's
-    type, layout, or lifetime.
-
-    ``POINTER`` variables are left untouched: Fortran prohibits both ``POINTER``
-    and ``TARGET`` on the same entity, and a pointer can already be the target of
-    another pointer association.  Derived-type components are also untouched.
-    """
+    """Add ``TARGET`` to module-level allocatable array declarations that lack it: the binding aliases them with
+    ``X => X__mod``.  ``POINTER`` variables (``TARGET`` is prohibited on them) and type components stay untouched."""
     lines = text.splitlines(keepends=True)
     in_module = False
     in_spec = True

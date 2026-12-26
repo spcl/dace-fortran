@@ -2,30 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Registry for external **ISO_C_BINDING ``bind(c)``** function calls.
 
-A registered external function's ``CALL`` in Fortran lowers (via
-``builder.emit_library.emit_call``) to an :class:`ExternalCall`
-``LibraryNode`` whose single expansion produces a side-effecting CPP
-tasklet invoking the function's ``extern "C"`` symbol.  The library
-node carries the call body and its connector layout; the linker
-flags for the registered ``.so`` libraries are injected into
-``compiler.linker.args`` (``-Wl,--no-as-needed <abs .so>
--Wl,-rpath,<dir>``) so the SDFG ``.so`` links the library directly
-and resolves at load time with no ``LD_PRELOAD``.
+A ``CALL`` of a registered function lowers (``builder.emit_library.emit_call``) to an :class:`ExternalCall` library
+node, expanded to a side-effecting CPP tasklet.  The registered ``.so`` libraries are merged into
+``compiler.linker.args``, so the SDFG library resolves them at load time with no ``LD_PRELOAD``.
 
-**Contract: the target MUST present a ``bind(c, name=...)`` symbol**,
-either natively or via a hand-written shim.  Fortran name mangling is
-compiler-specific (``__<mod>_MOD_<name>`` / ``<mod>_mp_<name>`` / ...)
-and a ``.mod`` is compiler-version binary metadata that is not
-C-consumable, so a stable ``bind(c)`` symbol is the only portable way
-to call a Fortran routine from the generated C++.  When only a
-``.mod`` exists for a non-``bind(c)`` routine, write a thin
-``bind(c)`` shim that ``USE``s the module and forwards, compile it
-against that ``.mod``, and register the shim's name.
-
-This module also exports :func:`keep_external`, a thin convenience
-wrapper that surfaces the intent ("leave this procedure external;
-do not inline its body").  It registers the same way -- the bridge
-treats every entry uniformly.
+**The target MUST present a ``bind(c, name=...)`` symbol**: Fortran name mangling and ``.mod`` files are
+compiler-specific, so for a non-``bind(c)`` routine write a thin ``bind(c)`` shim and register its name.
 """
 
 from __future__ import annotations
@@ -35,7 +17,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import dace
 import dace.library
@@ -47,9 +29,7 @@ from dace.transformation.transformation import ExpandTransformation
 
 from dace_fortran.bindings.flatten_plan import FlattenPlan
 from dace_fortran.dace_types import connectors, library_node
-
-if TYPE_CHECKING:
-    from dace_fortran.external_functions import ExternalFunction
+from dace_fortran.external_functions import ExternalFunction, validate_registry
 
 #: SDFG dtype -> the C scalar type of an ``extern "C"`` declaration (array args take the pointer form
 #: ``<ctype> *``).  The unsigned dtypes are LOGICAL(KIND=1/2/4/8) storage.
@@ -124,66 +104,30 @@ class ModuleSymbolForward(NamedTuple):
 class Arg:
     """One argument of a registered external function.
 
-    Two orthogonal axes describe the arg, deliberately decoupled per
-    the external-call design (the user can have a Fortran derived
-    type cross the C ABI either as a packed AoS struct pointer *or*
-    as the per-member SoA slot list the bridge already produces, and
-    both are valid -- they just route to different callees):
+    The Fortran shape (``kind``) and the C ABI (``c_abi``) are separate axes: a derived type can cross as a packed
+    struct pointer or as the per-member SoA slots the bridge already produces.
 
     :ivar kind: Fortran-side shape of the arg.
 
-        * ``ARRAY`` -- a flat array dummy.  C ABI defaults to a
-          pointer (``<ctype> *``).
-        * ``SCALAR`` -- a scalar dummy.  C ABI defaults to by-value.
-        * ``AOS`` -- a whole derived-type dummy that
-          ``hlfir-marshal-external-structs`` expanded into per-member
-          slots.  The :ivar:`c_abi` choice picks how those slots
-          reach the external (see below).
-        * ``COMM`` -- a C ``MPI_Comm`` handle.  ``c_abi`` is forced
-          opaque-by-value; ``intent`` is forced ``IN``.  The
-          SDFG-side container is retyped to
-          ``dace.dtypes.opaque("MPI_Comm")`` so DaCe codegen emits
-          the parameter as ``MPI_Comm`` directly -- the ``bind(c)``
-          shim (or DaCe's MPI integration) is responsible for
-          ``MPI_Comm_f2c`` so the external sees a C ``MPI_Comm``.
+        * ``ARRAY`` -- a flat array dummy, by default a ``<ctype> *``.
+        * ``SCALAR`` -- a scalar dummy, by default by-value.
+        * ``AOS`` -- a whole derived-type dummy that ``hlfir-marshal-external-structs`` expanded into per-member
+          slots.
+        * ``COMM`` -- a C ``MPI_Comm`` handle, by value and read-only.  The SDFG container is retyped to
+          ``dace.dtypes.opaque("MPI_Comm")``, and the ``bind(c)`` shim (or DaCe's MPI integration) does the
+          ``MPI_Comm_f2c``.
 
-    :ivar c_abi: how the arg crosses the C ABI to the external.
-        ``None`` (the default) picks the natural mapping for the
-        arg's :ivar:`kind`:
+    :ivar c_abi: how the arg crosses to the external; ``None`` takes the natural mapping of ``kind``.
 
-        * ``VALUE`` -- pass-by-value (the natural default for
-          ``kind=SCALAR``).
-        * ``POINTER`` -- pass-by-pointer (the natural default for
-          ``kind=ARRAY``).
-        * ``AOS_STRUCT_PTR`` -- the natural default for
-          ``kind=AOS``: emit_call locally re-packs the SoA flats
-          into a stack AoS struct, passes ``&buf``, then unpacks out
-          (the inline pack/unpack body that has shipped in this
-          tree since v1).  ``intent`` drives the pack-in / unpack-out
-          directions.  The C parameter is ``void *`` (the callee
-          casts to its concrete struct).
-        * ``PER_MEMBER_SOA`` -- for ``kind=AOS`` only.  The
-          per-member SoA slots the marshal-expansion produced are
-          forwarded *verbatim* to the external (no AoS buffer, no
-          pack / unpack copy).  This is the shape a *sibling SDFG*
-          built from the same Fortran source expects -- both sides
-          already speak per-member SoA, so the AoS round-trip is dead
-          work.  The C parameters expand to one pointer per leaf
-          member, in marshal-expansion order.
+        * ``VALUE``, ``POINTER`` -- the defaults of ``SCALAR`` and ``ARRAY``.
+        * ``AOS_STRUCT_PTR`` -- default of ``AOS``: ``emit_call`` re-packs the flats into a stack struct, passes
+          ``&buf`` as ``void *`` and unpacks, in the directions ``intent`` gives.
+        * ``PER_MEMBER_SOA`` -- ``AOS`` only: the per-member slots are forwarded verbatim, one pointer per leaf
+          member in marshal-expansion order, which is what a sibling SDFG built from the same source expects.
 
-    :ivar dtype: element dtype string -- a key of :data:`C_TYPES`
-        (``'float64'`` / ``'int32'`` / ...).  Ignored when ``kind``
-        is ``AOS`` or ``COMM``.
-    :ivar intent: ``IN`` | ``OUT`` | ``INOUT``.  Defaults to
-        ``INOUT`` -- an external function is opaque, so the safe
-        conservative assumption is that it both reads and writes an
-        array arg: a missed write is a correctness bug (the mutation
-        is invisible to dataflow -> wrong results / illegal
-        reordering / DCE), an over-declared read/write only costs
-        optimisation.  Narrow to ``IN`` / ``OUT`` only when the
-        true behaviour is known.  A by-value scalar is read-only
-        regardless of this field (the callee gets a copy -- an ABI
-        fact, not a choice); ``COMM`` is always read-only.
+    :ivar dtype: element dtype, a key of :data:`C_TYPES`; ignored for ``AOS`` and ``COMM``.
+    :ivar intent: defaults to ``INOUT``: the callee is opaque, a missed write is a wrong result and an over-declared
+        access only costs optimisation.  A by-value scalar is read-only regardless.
     """
 
     kind: ArgKind
@@ -199,14 +143,8 @@ class Arg:
         return _DEFAULT_C_ABI[self.kind]
 
     def c_decl_type(self) -> str:
-        """C parameter type for this arg's ``extern "C"`` declaration.
-
-        For ``kind=AOS`` with ``c_abi=PER_MEMBER_SOA`` the decl
-        expands to multiple parameters (one per leaf member); that
-        expansion is per-call-site and lives in
-        :func:`builder.emit_library.emit_call`.  This method returns
-        only the *single-parameter* C-decl shape; ``per_member_soa``
-        signals that to the caller with a sentinel.
+        """C parameter type for this arg's ``extern "C"`` declaration.  Empty for ``PER_MEMBER_SOA``, whose
+        per-leaf parameters ``emit_call`` renders per call site.
 
         :raises ValueError: unsupported ``kind`` or ``dtype``.
         """
@@ -217,9 +155,6 @@ class Arg:
             if abi is CAbi.AOS_STRUCT_PTR:
                 return "void *"  # address of the re-packed AoS buffer
             if abi is CAbi.PER_MEMBER_SOA:
-                # The leaf-expanded decl is rendered by the caller
-                # from the marshal-expansion groups; nothing
-                # single-parameter to surface here.
                 return ""
             raise ValueError(
                 f"external Arg(kind=AOS): unsupported c_abi {abi}; expected AOS_STRUCT_PTR or PER_MEMBER_SOA"
@@ -262,55 +197,17 @@ class ExternalSignature:
     args: tuple[Arg, ...] = field(default_factory=tuple)
     libraries: tuple[str, ...] = field(default_factory=tuple)
     stub: bool = False
-    # Fortran module globals to forward into the callee's library
-    # before each call.  Each entry is a :class:`ModuleSymbolForward`:
-    #
-    #   * ``module``  -- defining module (``"mo_parallel_config"``).
-    #   * ``member``  -- member name within that module (``"nproma"``).
-    #   * ``dtype``   -- SDFG dtype string (``"int32"`` / ``"bool"`` /
-    #                    ``"float64"`` etc.).
-    #   * ``rank``    -- 0 for a scalar, N for a rank-N fixed-shape
-    #                    array (the array's declared extents are
-    #                    spelled in the inner shim via a literal
-    #                    shape list captured at shim-emit time).
-    #
-    # When non-empty, ``emit_call`` reads ``__<module>_MOD_<member>``
-    # directly from the OUTER library's BSS (the bridge has the
-    # outer's wrapper populate that copy from the caller's args via
-    # the existing ``use <module>, only: ...`` import path) and
-    # appends the values to the C ABI call AFTER every other arg.
-    # The matching :func:`dace_fortran.bindings.emit_bind_c_shim`
-    # accepts those same args in the same order and writes them to
-    # the INNER library's ``use <module>`` import alias, so the
-    # callee's ``velocity_tendencies_dace`` reads the same value the
-    # outer's caller wrote.  See the velocity e2e ASan ODR-violation
-    # diagnostic for the per-library Fortran-module-globals issue
-    # this contract addresses.
+    # Fortran module globals to forward into the callee's library before each call (``rank`` 0 or a fixed-shape
+    # array).  Each library has its own copy of a module's variables, so ``emit_call`` reads the outer
+    # ``__<module>_MOD_<member>`` and appends it after every other C argument, and
+    # :func:`dace_fortran.bindings.emit_bind_c_shim` writes it to the inner copy.
     module_symbol_forward: tuple[ModuleSymbolForward, ...] = field(default_factory=tuple)
-    # When true, ``emit_call`` prepends one ``int`` extent per
-    # dynamic-shape dim ahead of every dynamic-shape leaf -- the C
-    # ABI :func:`dace_fortran.bindings.emit_bind_c_shim` exports
-    # ("dynamic-shape" = ``per_member_soa`` AoS member with ``nel ==
-    # 0``, or ``kind=ARRAY`` whose connected SDFG array has any
-    # symbolic shape entry).  Set this on every registration whose
-    # callee was produced by ``build_fortran_library(...,
-    # bind_c_shim=True)``: the shim needs the runtime extents to
-    # build ``c_f_pointer`` aliases.  Default ``False`` matches the
-    # pre-shim convention (the caller hand-authors a C external that
-    # accepts raw pointers).
+    # ``emit_call`` prepends one ``int`` extent per dynamic-shape dim ahead of every dynamic-shape leaf.  Set for a
+    # callee built by ``build_fortran_library(..., bind_c_shim=True)``, whose ``c_f_pointer`` aliases need them.
     dynamic_extents_abi: bool = False
-    # Flat names of rank-0 struct members the CALLEE's ``bind_c_shim`` forwards
-    # as a ``type(c_ptr), value`` POINTER (it dereferences them via
-    # ``c_f_pointer``) rather than by value -- every rank-0 member that is NOT a
-    # read-only flat-array-dummy extent (see
-    # :func:`dace_fortran.bindings.bind_c_shim.scalar_pointer_members`, which
-    # derives this from the callee interface).  ``emit_call`` passes the ADDRESS
-    # of a scratch cell for each such member even when the CALLER holds it only
-    # as an SDFG symbol (a promoted grid extent) -- otherwise the raw integer
-    # value would be reinterpreted as a pointer.  The caller thus conforms to
-    # the callee shim's per-member ABI (an SDFG-to-SDFG sibling-callee fact the
-    # marshal cannot infer from the caller's own symbol view).  Empty for
-    # hand-authored C externals.
+    # Flat names of rank-0 struct members the callee's ``bind_c_shim`` takes as ``type(c_ptr), value``
+    # (:func:`dace_fortran.bindings.bind_c_shim.scalar_pointer_members`): ``emit_call`` passes a scratch cell's address
+    # even when the caller holds the member as a symbol.
     callee_ptr_scalar_members: frozenset = field(default_factory=frozenset)
 
 
@@ -335,19 +232,10 @@ _STATE = _RegistryState()
 
 
 def _link_flags(libraries: tuple[str, ...]) -> list[str]:
-    """Build the shared-linker flags for ``libraries``.
-
-    For each registered ``.so`` the absolute path is passed verbatim
-    (robust vs ``-l`` name guessing); the parent directories are
-    collected (deduped) into ``-Wl,-rpath,<dir>`` entries so the SDFG
-    ``.so`` resolves the symbols at load time with no
-    ``LD_PRELOAD``.  ``-Wl,--no-as-needed`` precedes the libraries
-    because shared-linker flags land *before* the SDFG objects on
-    the link line and the default ``--as-needed`` would drop a
-    library that no yet-seen object references.
+    """Shared-linker tokens for ``libraries``: absolute ``.so`` paths and one rpath per directory.  They land before
+    the SDFG objects on the link line, so ``--no-as-needed`` keeps the default from dropping them.
 
     :param libraries: paths to the registered ``.so`` libraries.
-    :returns: a flat list of linker tokens.
     """
     so_paths = [Path(lib).resolve() for lib in libraries]
     rpath_dirs = list(dict.fromkeys(p.parent for p in so_paths))
@@ -355,10 +243,7 @@ def _link_flags(libraries: tuple[str, ...]) -> list[str]:
 
 
 def _apply_linker_config() -> None:
-    """Recompute ``compiler.linker.args`` = original + the dedup'd link
-    flags of every registration's libraries.  This is the global,
-    register/clear-scoped config mutation the chosen design accepts
-    (verbatim shared-linker flags -- not the CMake-list ``DACE_LIBS``)."""
+    """Set ``compiler.linker.args`` to its original value plus the link flags of every registration."""
     orig_args = _STATE.orig_linker_args
     if orig_args is None:
         orig_args = str(dace.Config.get("compiler", "linker", "args") or "")
@@ -400,53 +285,19 @@ def keep_external(
     module_symbol_forward: tuple[ModuleSymbolForward, ...] = (),
     callee_ptr_scalar_members: frozenset = frozenset(),
 ) -> None:
-    """Mark ``name`` to be left external -- the bridge emits an
-    :class:`ExternalCall` library node for every ``CALL name(...)``
-    instead of inlining ``name`` 's body.
+    """Leave ``name`` external: every ``CALL name(...)`` becomes an :class:`ExternalCall` node instead of being
+    inlined.  :func:`register_external` without the :class:`ExternalSignature` boilerplate.  Where the Fortran body is
+    in the bridge's sources, also strip it so flang does not inline it first.
 
-    Functionally a convenience wrapper around :func:`register_external`:
-    same registry, same lookup, same library-link injection.  The
-    distinct name surfaces the intent ("don't lower this callee into a
-    kernel; emit it as an opaque call") and lets callers omit
-    ``ExternalSignature`` boilerplate at the call site.
-
-    :param name: name as it appears at the Fortran ``CALL`` site.
-    :param c_name: ``bind(c, name=...)`` symbol the C call invokes;
-        defaults to ``name`` when omitted (the common case where the
-        Fortran name is also the ``extern "C"`` symbol).
-    :param args: the ``bind(c)`` parameter list -- same shape as
-        :class:`ExternalSignature.args`.
-    :param libraries: shared libraries that export ``c_name`` -- merged
-        into ``compiler.linker.args`` so the SDFG ``.so`` resolves the
-        symbol at load time with no ``LD_PRELOAD``.
-
-    For procedures whose Fortran body still lives in the bridge's
-    source bundle, also strip the body (or USE-import only the
-    interface) so flang does not inline ``name`` ahead of dispatch.
-
-    :param stub: drop the call entirely (no library node) while still leaving
-        the procedure external -- excise infrastructure a kernel pulls in only
-        structurally (helpers whose unlowerable bodies would otherwise block
-        the build).  A real run needs a proper shim instead.
-    :param dynamic_extents_abi: when ``True``, every dynamic-shape leaf
-        crosses the C ABI with one ``int`` extent per dim prepended to
-        the pointer.  Set this when the callee was produced by
-        ``build_fortran_library(..., bind_c_shim=True)`` -- the shim's
-        ``c_f_pointer`` aliases need the runtime extents (see
-        :attr:`ExternalSignature.dynamic_extents_abi`).
-    :param module_symbol_forward: Fortran module globals to forward
-        across the library boundary.  Each entry is a
-        :class:`ModuleSymbolForward` ``(module, member, dtype, rank)`` -- see
-        :attr:`ExternalSignature.module_symbol_forward` for the
-        rationale (per-library Fortran-module-globals issue exposed
-        by the velocity dycore + external e2e ASan diagnostic).
-    :param callee_ptr_scalar_members: flat names of rank-0 struct members
-        the callee's ``bind_c_shim`` takes as a ``type(c_ptr), value``
-        pointer -- pass
-        ``bind_c_shim.scalar_pointer_members(callee_iface)`` when wiring an
-        SDFG-to-SDFG sibling callee so ``emit_call`` passes each such member's
-        ADDRESS (not its value) even when the caller holds it as a symbol (see
-        :attr:`ExternalSignature.callee_ptr_scalar_members`).
+    :param name: name at the Fortran ``CALL`` site.
+    :param c_name: ``bind(c)`` symbol, defaults to ``name``.
+    :param args: the ``bind(c)`` parameter list.
+    :param libraries: shared libraries that export the symbol.
+    :param stub: drop the call entirely (see :class:`ExternalSignature`).
+    :param dynamic_extents_abi: see :attr:`ExternalSignature.dynamic_extents_abi`.
+    :param module_symbol_forward: ``(module, member, dtype, rank)`` tuples, see
+        :attr:`ExternalSignature.module_symbol_forward`.
+    :param callee_ptr_scalar_members: see :attr:`ExternalSignature.callee_ptr_scalar_members`.
     """
     register_external(
         name,
@@ -465,36 +316,17 @@ def keep_external(
 def apply_external_functions(
     external_functions: Iterable[ExternalFunction] = (), do_not_emit: Iterable[str] = ()
 ) -> None:
-    """Register the bridge half of the unified external-function policy.
+    """Register the bridge half of the external-function policy the inliner
+    (:func:`dace_fortran.fparser_inliner.inline_to_ast`) gets the same two lists for: it stubs each named body, this
+    registers how the surviving calls lower.
 
-    This is the bridge-side mirror of the inliner's
-    :func:`dace_fortran.fparser_inliner.inline_to_ast` /
-    :func:`dace_fortran.preprocess.merge_used_modules` ``external_functions`` /
-    ``do_not_emit`` parameters -- ONE policy, declared once per target, drives
-    both halves: the inliner stubs each named procedure's body (so its
-    unlowerable internals never enter the TU) and this populates the registry
-    that ``builder.emit_library.emit_call`` reads to lower the surviving call:
-
-    * each :class:`~dace_fortran.external_functions.ExternalFunction` becomes an
-      **emitted** external -- a ``CALL`` lowers to an :class:`ExternalCall`
-      library node bound to ``f.symbol`` (its ``c_function`` or ``name``), with
-      ``f.library`` linked in.  The argument order/identity comes from the HLFIR
-      call site (``args=()`` -> ``emit_call`` derives a conservative plan), so a
-      minimal ``ExternalFunction(name, c_function, library)`` is enough.  Rich
-      ABIs (AoS structs, ``MPI_Comm``, dynamic extents, intent narrowing) still
-      register an authored :class:`ExternalSignature` via :func:`keep_external`.
-    * each ``do_not_emit`` name becomes an **ignored** external -- ``stub=True``,
-      so the call is dropped (no node).  ``ignore`` is a subset of don't-inline.
-
-    Validation (no duplicate names, no name in both lists) runs first via
-    :func:`dace_fortran.external_functions.validate_registry`, so an inconsistent policy
-    is rejected before any registration mutates the registry.
+    Each :class:`~dace_fortran.external_functions.ExternalFunction` is emitted as a call to ``f.symbol`` linked against
+    ``f.library``, with arguments taken from the HLFIR call site (richer ABIs use :func:`keep_external`).  Each
+    ``do_not_emit`` call is dropped.  The policy is validated before anything is registered.
 
     :param external_functions: procedures to emit as external calls.
-    :param do_not_emit: procedure names whose calls are dropped entirely.
+    :param do_not_emit: procedure names whose calls are dropped.
     """
-    from dace_fortran.external_functions import validate_registry
-
     external_functions = list(external_functions)
     do_not_emit = list(do_not_emit)
     validate_registry(external_functions, do_not_emit)
@@ -547,21 +379,9 @@ def positional_arguments(callee_sdfg: dace.SDFG) -> list[str]:
 
 
 def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
-    """Swap every ``ExternalCall`` library node for ``name`` in ``sdfg``
-    with a :class:`dace.sdfg.nodes.NestedSDFG` wrapping ``callee_sdfg``.
-
-    Both kernels (caller + callee) must have gone through the SAME
-    ``hlfir-flatten-structs`` pipeline on the SAME merged source, so the
-    flat-leaf signatures agree by position: the ExternalCall's connector
-    layout (``_a0``, ``_a1``, ...) matches :func:`positional_arguments` of
-    the callee in order.  The lookup is by ``c_name`` (the Fortran procedure name
-    appearing in the ``CALL`` site, normalised by ``emit_call``).
-
-    No bind(c) shim is generated and no ``.mod`` files are needed --
-    the callee is embedded directly into the caller's SDFG.  This is
-    the recommended path for the in-tree ICON
-    ``solve_nh -> velocity_tendencies`` case.  Standalone-``.so``
-    deployment uses the shim-generation path instead.
+    """Swap every ``ExternalCall`` node for ``name`` in ``sdfg`` with a NestedSDFG of ``callee_sdfg``, no shim or
+    ``.mod`` needed.  Both must come from the same ``hlfir-flatten-structs`` pipeline on the same merged source, so
+    connector ``_aI`` is the callee's I-th argument of :func:`positional_arguments`.
 
     :param sdfg: The caller SDFG that holds the ExternalCall(s).
     :param name: The Fortran procedure name (matches ``ExternalCall.c_name``
@@ -569,39 +389,38 @@ def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
     :param callee_sdfg: The callee's pre-built SDFG.
     :returns: The number of ExternalCall sites replaced.
     """
-
     sig = lookup_external(name)
     if sig is None:
         raise ValueError(f"inline_external: {name!r} is not registered as an external")
-    target_c_name = sig.c_name
-    replaced = 0
-    # Walk every state for ExternalCall nodes; we mutate as we go but
-    # collect first so the walk isn't disturbed.
-    targets = []
-    for state in sdfg.states():
-        for node in list(state.nodes()):
-            if isinstance(node, ExternalCall) and node.c_name == target_c_name:
-                targets.append((state, node))
+    # Collected first: the replacement mutates the states.
+    targets = [
+        (state, node)
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, ExternalCall) and node.c_name == sig.c_name
+    ]
     if not targets:
         return 0
     callee_args = positional_arguments(callee_sdfg)
+    replaced = 0
     for state, node in targets:
         in_edges = list(state.in_edges(node))
         out_edges = list(state.out_edges(node))
-        # ExternalCall connectors are ``_aI`` (in) and ``_aI_o`` (out);
-        # map them to the callee's I-th positional data argument.
-        in_map: dict = {}
-        out_map: dict = {}
-        indices = [int(e.dst_conn[2:]) for e in in_edges] + [int(e.src_conn[2:].removesuffix("_o")) for e in out_edges]
+        # ExternalCall connectors are ``_aI`` (in) and ``_aI_o`` (out).
+        in_indices = [int(e.dst_conn[2:]) for e in in_edges]
+        out_indices = [int(e.src_conn[2:].removesuffix("_o")) for e in out_edges]
+        indices = in_indices + out_indices
         if indices and max(indices) >= len(callee_args):
             raise ValueError(
                 f"inline_external: the call to {name!r} in {state.label!r} passes argument {max(indices)}, "
                 f"but {callee_sdfg.name!r} takes {len(callee_args)} data arguments {callee_args}"
             )
-        for e in in_edges:
-            in_map.setdefault(callee_args[int(e.dst_conn[2:])], e)
-        for e in out_edges:
-            out_map.setdefault(callee_args[int(e.src_conn[2:].removesuffix("_o"))], e)
+        in_map: dict = {}
+        out_map: dict = {}
+        for index, e in zip(in_indices, in_edges, strict=True):
+            in_map.setdefault(callee_args[index], e)
+        for index, e in zip(out_indices, out_edges, strict=True):
+            out_map.setdefault(callee_args[index], e)
         # Symbol mapping: every callee free symbol that's also live in
         # the caller passes through identity-named.
         symbol_mapping = {s: s for s in callee_sdfg.free_symbols if s in sdfg.symbols or s in sdfg.arrays}
@@ -636,11 +455,8 @@ def clear_external_registry() -> None:
 class ExpandExternalCallPure(ExpandTransformation):
     """Lower :class:`ExternalCall` to a side-effecting CPP tasklet.
 
-    The expansion appends the ``extern "C"`` declaration to the
-    parent SDFG's global code (duplicate identical declarations are
-    legal C++) and returns a tasklet that wraps the C call -- the
-    library node's connectors are inherited verbatim, so the
-    surrounding dataflow is unchanged.
+    The ``extern "C"`` declaration goes to the parent SDFG's global code (identical duplicates are legal C++) and the
+    tasklet inherits the node's connectors.
     """
 
     environments: ClassVar[list[type]] = []
@@ -664,18 +480,10 @@ class ExpandExternalCallPure(ExpandTransformation):
 
 @library_node
 class ExternalCall(dace.sdfg.nodes.LibraryNode):
-    """SDFG library node calling a separately-compiled external
-    ``bind(c)`` function.
+    """SDFG library node calling a separately-compiled external ``bind(c)`` function.
 
-    The node carries the ``extern "C"`` declaration and the call
-    statement as properties; its :class:`ExpandExternalCallPure`
-    expansion lowers it to a side-effecting CPP tasklet at code-gen
-    time.  Array-arg connectors are pointers (read / written per
-    ``intent``) and the corresponding edges are whole-array memlets
-    against the same data container -- the C call writes through the
-    out-connector pointer (which aliases the same storage as the in
-    pointer) so the dataflow sees both the read dependency and the
-    write-back.
+    Array connectors are pointers, wired with whole-array memlets on the same container: the C call writes through the
+    out connector, which aliases the in pointer, so dataflow sees the read and the write-back.
     """
 
     implementations = {"pure": ExpandExternalCallPure}
@@ -720,15 +528,7 @@ class ExternalCall(dace.sdfg.nodes.LibraryNode):
         return fsyms
 
     def validate(self, sdfg: dace.SDFG, state: SDFGState) -> None:
-        """Reject the node if the C body does not actually call ``c_name``
-        or leaves a connector unreferenced.
-
-        The body is verbatim C: at minimum a call ``<c_name>(<args>);``, or
-        (for an array-of-structs argument) that call wrapped by a local
-        ``struct`` buffer pack / unpack.  The corruption to guard against is a
-        renamed / stale call identifier binding the wrong external, so require
-        a call to ``c_name`` to be present.  (Connector use is not required per
-        connector: an ``inout`` array's read connector intentionally aliases
-        its write connector, and only the writable one appears in the body.)"""
+        """Reject a body without a call to ``c_name``: a stale identifier would bind the wrong external.  Connector
+        use is not checked, an ``inout`` array's read connector aliases its write connector."""
         if not re.search(r"\b" + re.escape(self.c_name) + r"\s*\(", self.body):
             raise ValueError(f"ExternalCall {self.label!r}: body {self.body!r} does not call {self.c_name!r}")

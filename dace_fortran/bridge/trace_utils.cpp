@@ -17,9 +17,7 @@
 
 namespace hlfir_bridge {
 
-// Disambiguation overrides for Fortran short-name collisions across inlined scopes (hlfir-inline-all can leave a caller
-// declare and callee dummy declare with the same short name); extract_vars populates mangled -> unique_short_name for
-// colliding entries.
+// mangled -> unique short name, for short-name collisions across inlined scopes.
 static thread_local std::unordered_map<std::string, std::string> kManglingOverride;
 
 void setManglingOverride(const std::string& mangled, const std::string& shortName) {
@@ -44,9 +42,7 @@ static thread_local std::set<std::string> kShortNameCollisions;
 static thread_local llvm::StringSet<> kModuleDeclUniqs;
 static thread_local bool kModuleDeclUniqsBuilt = false;
 
-// Per-func cache of hlfir.declare uniq_name E-scope tails (text after the last 'E' = the local var name). The
-// POINTER/ALLOCATABLE component name-search below re-walked the whole func per component designate -- O(designates x
-// ops), quadratic on deeply-inlined bodies (h_psi get_ast was ~74% here). One walk per func, then O(1) contains().
+// Declare uniq_name tails per func, built once: a walk per component designate is quadratic on inlined bodies.
 static thread_local llvm::DenseMap<mlir::Operation*, llvm::StringSet<>> kFuncDeclTails;
 
 static bool funcHasDeclareTail(mlir::Operation* func, llvm::StringRef tail) {
@@ -90,14 +86,7 @@ std::string getFScope(const std::string& uniq) {
 }
 
 bool isAllocationRuntimeCall(llvm::StringRef name) {
-  // The ALLOCATE / DEALLOCATE entry points that RETURN a STAT= value (``int``), matched by family prefix so every
-  // variant flang emits for each one is covered:
-  //   _FortranAAllocatableAllocate{,Source}
-  //   _FortranAAllocatableDeallocate{,Polymorphic}
-  //   _FortranAPointerAllocate{,Source}
-  //   _FortranAPointerDeallocate{,Polymorphic}
-  // ``_FortranAAllocatableDeallocateNoFinal`` shares the Deallocate prefix but returns ``void`` (the runtime's
-  // finalization-free internal deallocate), so it carries no status to fold and is excluded explicitly.
+  // ``...DeallocateNoFinal`` shares the Deallocate prefix but returns void: no status to fold.
   if (name == "_FortranAAllocatableDeallocateNoFinal") return false;
   return name.starts_with("_FortranAAllocatableAllocate") || name.starts_with("_FortranAAllocatableDeallocate") ||
          name.starts_with("_FortranAPointerAllocate") || name.starts_with("_FortranAPointerDeallocate");
@@ -110,9 +99,7 @@ std::string extractName(const std::string& m) {
   auto p = m.rfind('E');
   std::string name = p != std::string::npos ? m.substr(p + 1) : m;
 
-  // Scope-qualify non-entry-scope declares on demand: <scope>_<short> for those, bare short name for entry-scope
-  // declares and module globals (no F segment) so the SDFG signature matches the Fortran interface. Skips re-prefixing
-  // names that already start with <scope>_.
+  // Qualify only names that collide across scopes, else unused inlined-callee dummies add SDFG signature variables.
   if (!kEntryScope.empty()) {
     std::string const scope = getFScope(m);
     if (!scope.empty() && scope != kEntryScope) {
@@ -130,16 +117,13 @@ std::string extractName(const std::string& m) {
   // NestedDict rejects as a nested-key separator. Collision-free since Fortran identifiers can't contain '.'.
   std::replace(name.begin(), name.end(), '.', '_');
 
-  // Double-underscore names (e.g. __assoc_scalar_N from ExpandVectorSubscriptGather) are invalid Fortran dummies and
-  // make the generated binding uncompilable; prefix a letter. Scoped to "__" not bare "_" -- single-underscore names
-  // are internal markers that must stay unrenamed (renaming desyncs shape-symbol construction).
+  // ``__`` names (``__assoc_scalar_N``) are invalid Fortran dummies in the generated binding. A single ``_`` marks
+  // internal names that must not be renamed (shape-symbol construction relies on it).
   if (name.rfind("__", 0) == 0) name = "f" + name;
   return name;
 }
 
-// Allocatable re-allocation alias map, keyed by the raw Fortran name; updated as the IR walker passes
-// fir.allocmem-bound fir.store ops (extract_ast.cpp), read by traceToDecl so downstream accesses land on the live SDFG
-// transient.
+// Re-ALLOCATE aliases by raw name, updated by the AST walk and read by traceToDecl.
 static thread_local std::unordered_map<std::string, std::string> kAllocAlias;
 
 std::string allocAliasFor(const std::string& raw) {
@@ -157,9 +141,7 @@ void restoreAllocAliases(std::unordered_map<std::string, std::string> aliases) {
 
 void clearAllocAliases() { kAllocAlias.clear(); }
 
-// Allocatables whose storage is the caller's (entry dummies, module-scope globals the kernel does not own).  Filled by
-// extractVariables, read by extractAST's ALLOCATE lowering: such a buffer keeps its caller extent and an in-kernel
-// re-ALLOCATE is guarded instead of rebound.
+// Caller-owned allocatables (mangled names), filled by extractVariables and read by extractAST.
 static thread_local std::set<std::string> kCallerOwnedAllocatables;
 
 void setCallerOwnedAllocatable(const std::string& uniqName) { kCallerOwnedAllocatables.insert(uniqName); }
@@ -168,48 +150,28 @@ bool isCallerOwnedAllocatable(const std::string& uniqName) { return kCallerOwned
 
 void clearCallerOwnedAllocatables() { kCallerOwnedAllocatables.clear(); }
 
-// True iff mr (a declare's memref) peels to an hlfir.designate selecting a struct COMPONENT -- identifies an
-// inlined-call dummy bound to a caller struct member (dummy scope but memref is a component designate, not a
-// block-arg/alloca). Single source of truth for the storage-transparent reinterpret peel
-// (fir.convert/load/embox/rebox/box_addr, hlfir.copy_in/coordinate_of/as_expr) shared by every access-path walker;
-// centralising it here is what keeps per-walker peel subsets from drifting apart.
+mlir::Value boxOperand(mlir::Operation* op) {
+  if (auto c = mlir::dyn_cast<fir::ConvertOp>(op)) return c.getValue();
+  if (auto l = mlir::dyn_cast<fir::LoadOp>(op)) return l.getMemref();
+  if (auto eb = mlir::dyn_cast<fir::EmboxOp>(op)) return eb.getMemref();
+  if (auto rb = mlir::dyn_cast<fir::ReboxOp>(op)) return rb.getBox();
+  if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(op)) return ba.getVal();
+  if (auto cp = mlir::dyn_cast<hlfir::CopyInOp>(op)) return cp.getVar();
+  return {};
+}
+
 mlir::Value peelBoxReinterpret(mlir::Value v, int maxDepth) {
   for (int i = 0; i < maxDepth && v; ++i) {
     auto* d = v.getDefiningOp();
     if (!d) break;
-    if (auto c = mlir::dyn_cast<fir::ConvertOp>(d)) {
-      v = c.getValue();
-      continue;
-    }
-    if (auto l = mlir::dyn_cast<fir::LoadOp>(d)) {
-      v = l.getMemref();
-      continue;
-    }
-    if (auto eb = mlir::dyn_cast<fir::EmboxOp>(d)) {
-      v = eb.getMemref();
-      continue;
-    }
-    if (auto rb = mlir::dyn_cast<fir::ReboxOp>(d)) {
-      v = rb.getBox();
-      continue;
-    }
-    if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
-      v = ba.getVal();
-      continue;
-    }
-    if (auto cp = mlir::dyn_cast<hlfir::CopyInOp>(d)) {
-      v = cp.getVar();
-      continue;
-    }
-    if (auto co = mlir::dyn_cast<fir::CoordinateOp>(d)) {
+    if (mlir::Value const next = boxOperand(d))
+      v = next;
+    else if (auto co = mlir::dyn_cast<fir::CoordinateOp>(d))
       v = co.getRef();
-      continue;
-    }
-    if (auto ae = mlir::dyn_cast<hlfir::AsExprOp>(d)) {
+    else if (auto ae = mlir::dyn_cast<hlfir::AsExprOp>(d))
       v = ae.getVar();
-      continue;
-    }
-    break;  // designate / declare / alloca / block-arg / arith -- caller handles
+    else
+      break;
   }
   return v;
 }
@@ -223,9 +185,8 @@ bool leadsToComponentDesignate(mlir::Value mr) {
   return dg && static_cast<bool>(dg.getComponentAttr());
 }
 
-// Peel a section's base through box reinterprets, inlined whole-array-dummy aliases, and nested non-component
-// designates; true iff it reaches a struct-COMPONENT designate. Stricter-peeling variant of leadsToComponentDesignate,
-// which stops at the intermediate inlined dummy declare.
+// True iff the chain reaches a component designate, looking through inlined dummy declares and nested designates
+// (leadsToComponentDesignate stops at the intermediate declare).
 static bool sectionBaseReachesComponent(mlir::Value mr) {
   for (int i = 0; i < limits::kAliasMemrefWalkDepth && mr; ++i) {
     if (mlir::Value const peeled = peelBoxReinterpret(mr); peeled != mr) {
@@ -285,11 +246,9 @@ mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl) {
   // Gate 1: a LOCAL Fortran POINTER (pointer attribute set, no dummy scope -- an entry/inlined-callee pointer dummy is
   // bound by its caller, not rebound here).
   auto attrs = decl.getFortranAttrs();
-  if (!attrs || !bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return {};
+  if (!hasFortranAttr(attrs, fir::FortranVariableFlagsEnum::pointer)) return {};
   if (decl.getDummyScope()) return {};
-  // Gate 2: the pointee is a whole DERIVED-TYPE OBJECT -- either a scalar record (box<ptr|heap<record>>) or an
-  // ARRAY of records (box<ptr|heap<array<?..xrecord>>>), the rank-N ``TYPE(t), POINTER :: p(:,:,:)`` shape. A
-  // scalar/array pointer to a NON-record VIEW is lowered by view_alias and must keep its own name.
+  // Gate 2: the pointee is a record or an array of records. Other views are view_alias and keep their name.
   mlir::Type pointee = decl.getResult(0).getType();
   if (auto ref = mlir::dyn_cast<fir::ReferenceType>(pointee)) pointee = ref.getEleTy();
   fir::RecordType const recElem = pointerToRecordMember(pointee);
@@ -311,16 +270,9 @@ mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl) {
   // RewritePointerAssigns::traceRebindChain peels.
   mlir::Value const src = peelBoxReinterpret(stored);
   if (!src) return {};
-  // Gate 4: the source must root at a struct DUMMY (component designate or struct-dummy declare, incl. multi-hop dummy
-  // chains). A rebind onto a whole named object (p => g) is left to the object_aliases mechanism instead -- following
-  // it here would rename the rebind's own store target and drop the alias edge.
-  //
-  // For a pointer to an ARRAY of records the target is a rank-REDUCED SECTION of a struct component
-  // (``p => s%c(:,:,:,3)``): the section designate carries no componentAttr itself, so the component-selector test
-  // below rejects it. Accept it when the section's BASE reaches a component designate -- same storage-rooting rule,
-  // one hop further out (``sectionBaseReachesComponent``). Downstream the section is preserved as the alias's
-  // view_subset, so the record element type stays reachable; a whole-array rebind onto a bare named object still
-  // returns {} here.
+  // Gate 4: the source roots at a struct DUMMY. A rebind onto a whole named object (``p => g``) is left to
+  // object_aliases, following it would drop the alias edge. A record-array pointer targets a rank-reduced section
+  // without a componentAttr (``p => s%c(:,:,:,3)``), so the section's base is checked instead.
   auto* sd = src.getDefiningOp();
   if (isRecordArray) {
     if (auto sec = asSectionOverComponent(src)) return sec.getResult();
@@ -374,9 +326,8 @@ static bool moduleHasDeclare(mlir::Operation* anyOp, llvm::StringRef uniq) {
   return kModuleDeclUniqs.contains(uniq);
 }
 
-// A component designate over a FLATTENED struct must resolve to the companion's OWN registered name, not a re-composed
-// extractName(base) + "_" + member -- base and companion can have different cross-scope collision status. Resolves by
-// construction when such a declare exists; "" otherwise (caller falls back to plain parent_member composition).
+// The companion's OWN registered name: re-composing extractName(base) + "_" + member differs when base and companion
+// have different collision status. "" when there is no such declare.
 static std::string flatCompanionName(hlfir::DesignateOp dg, llvm::StringRef member) {
   // Peel the memref to the base declare's uniq_name, mirroring traceToDecl's walk so we land on the same storage
   // declare (incl. assumed-shape aliases -> outer storage).
@@ -453,10 +404,7 @@ std::string traceToDecl(mlir::Value val, int max) {
         val = outer.getResult(0);
         continue;
       }
-      // Gate #11: an inlined-call dummy bound to a struct-MEMBER actual (memref leads to a component designate,
-      // asAssumedShapeAlias can't fold it) resolves through to that designate's caller-side flat name instead of the
-      // dummy's unsourced name. Gate #11a (twin): an inlined AoR-section dummy's box_addr/copy_in memref peels to a
-      // component-less section, so hop through the section to its base for the same reason.
+      // An inlined dummy bound to a struct member or an AoR section resolves to the caller-side flat name.
       if (dc.getDummyScope())
         if (auto sec = asInlinedSectionOverComponent(dc)) {
           val = sec.getMemref();
@@ -466,10 +414,8 @@ std::string traceToDecl(mlir::Value val, int max) {
         val = dc.getMemref();
         continue;
       }
-      // Runtime-present OPTIONAL forwarded a POINTER/ALLOCATABLE actual: the dummy's memref is a
-      // fir.if(pointer-associated){present}else{absent} select.  Follow the present branch so accesses AND
-      // extent queries (box_dims -> <name>_d<i>) resolve to the source's flat name -- else a section_alias'd
-      // dummy's box_dims name onto its own (descriptor-less) name and the extent symbol is undefined.
+      // OPTIONAL forwarded a POINTER/ALLOCATABLE actual (a present/absent select): follow the present branch, else
+      // extent symbols get the dummy's own name and stay undefined.
       if (dc.getDummyScope())
         if (auto ifOp = mlir::dyn_cast_or_null<fir::IfOp>(dc.getMemref().getDefiningOp()))
           if (mlir::Value const pres = presentBranchOfRuntimeOptional(ifOp, dc.getMemref())) {
@@ -491,10 +437,7 @@ std::string traceToDecl(mlir::Value val, int max) {
       val = peeled;
       continue;
     }
-    // Section/element designates (a(lo:hi), a(i)) walk through to the underlying memref (e.g. hlfir.any over %levmask
-    // resolves to levmask). Struct field designates (vcut % a) carry a componentAttr instead -- walking through would
-    // land on the bare struct base, not the flattened name (vcut_a) the SDFG arglist uses, so build
-    // <parent>_<component> from the component attribute and the recursively-traced parent name.
+    // Designates walk to their base. A component instead composes ``<parent>_<component>``, the name the SDFG uses.
     if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
       if (auto comp = dg.getComponentAttr()) {
         // Prefer the flattened companion declare's own registered name when it exists (see flatCompanionName); falls
@@ -502,17 +445,11 @@ std::string traceToDecl(mlir::Value val, int max) {
         if (std::string cn = flatCompanionName(dg, comp.getValue()); !cn.empty()) return cn;
         auto parent = traceToDecl(dg.getMemref(), max - i);
         if (!parent.empty()) {
-          // Flat-name is parent_member by default. Flang's POINTER/ALLOCATABLE companion alloca uses a
-          // double-underscore form (parent__member, e.g. dfftt__nl) that never collides since Fortran member names
-          // can't start with '_'; prefer that name when a matching declare exists, else fall back to the
-          // single-underscore form.
+          // Flang's POINTER/ALLOCATABLE component alloca is ``parent__member`` (no collision: members cannot start with
+          // '_'). Prefer it when declared.
           std::string singleU = parent + "_" + comp.getValue().str();
-          bool wantPtr = false;
-          if (auto attrs = dg.getFortranAttrs()) {
-            auto fa = *attrs;
-            wantPtr = bitEnumContainsAny(fa, fir::FortranVariableFlagsEnum::pointer) ||
-                      bitEnumContainsAny(fa, fir::FortranVariableFlagsEnum::allocatable);
-          }
+          bool const wantPtr = hasFortranAttr(dg.getFortranAttrs(), fir::FortranVariableFlagsEnum::pointer |
+                                                                        fir::FortranVariableFlagsEnum::allocatable);
           if (wantPtr) {
             // Enclosing func.func has a declare whose uniq_name E-scope short tail equals parent__member -> use its
             // name.
@@ -527,9 +464,7 @@ std::string traceToDecl(mlir::Value val, int max) {
       continue;
     }
     if (auto s = mlir::dyn_cast<mlir::arith::SelectOp>(d)) {
-      // Follow the select ONLY for the extent CLAMP idiom (select(cmp(x,0), x, 0), one branch a constant 0); a genuine
-      // MIN/MAX select is NOT an alias to one branch (following it would drop the other operand and any subscript) and
-      // is left for the min/max idiom in buildIndexExpr/buildExpr.
+      // Only the extent clamp: following a real MIN/MAX would drop an operand.
       if (mlir::Value const extent = clampedExtent(s)) {
         val = extent;
         continue;
@@ -735,10 +670,8 @@ static std::string traceExtentExprMemo(mlir::Value v, llvm::DenseMap<mlir::Opera
     // Transparent peels.
     if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def)) return traceExtentExprMemo(cv.getValue(), memo, element);
 
-    // fir.box_dims extent result renders as <name>_d<dim>; a transient sized from another array's runtime extent (e.g.
-    // LiftAosPointerRecords' gather temp) must reuse the source's extent symbol, or it falls through to "?", defaults
-    // to 1, and under-allocates (heap overflow). fir.box_dims yields (lowerBound, extent, byteStride); only result #1
-    // is an extent.
+    // A box_dims extent renders as ``<name>_d<dim>``, so a transient sized from another array reuses its symbol. "?"
+    // would default to 1 and overflow the heap. Result #1 is the extent.
     if (auto bd = mlir::dyn_cast<fir::BoxDimsOp>(def)) {
       if (v == bd.getResult(1)) {
         if (auto dim = traceConstInt(bd.getDim())) {
@@ -768,9 +701,8 @@ static std::string traceExtentExprMemo(mlir::Value v, llvm::DenseMap<mlir::Opera
       return "";
     }
 
-    // arith.select over arith.cmpi is both Flang's non-negativity clamp (false arm = constant 0 -> drop wrap, return
-    // the extent) and genuine Fortran MAX/MIN (both arms are operands -> render max(a,b)/min(a,b)); cmp operands must
-    // match the select arms or it's an unmodeled conditional.
+    // select(cmpi) is Flang's clamp (false arm 0) or a real MAX/MIN (cmp operands equal the arms), anything else is
+    // unmodelled.
     if (auto sel = mlir::dyn_cast<mlir::arith::SelectOp>(def)) {
       auto* cdef = sel.getCondition().getDefiningOp();
       auto cmp = cdef ? mlir::dyn_cast<mlir::arith::CmpIOp>(cdef) : nullptr;
@@ -867,38 +799,33 @@ void collectExtentExprScalars(mlir::Value v, std::set<std::string>& out) {
   collectExtentExprScalarsRec(v, out, visited);
 }
 
-// Strip the type wrappers a Fortran declare's type carries (``ref<``, ``box<``, ``heap<``, ``ptr<``) down to the
-// element type, so the declared and sectioned type of the same storage can be compared structurally.
-static mlir::Type stripStockTypeWrappers(mlir::Type t) {
+mlir::Type peelTypeLayers(mlir::Type t) {
   for (int i = 0; i < limits::kTypeWrapperPeelDepth; ++i) {
-    if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(t)) {
+    if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(t))
       t = refTy.getEleTy();
-      continue;
-    }
-    if (auto bx = mlir::dyn_cast<fir::BoxType>(t)) {
+    else if (auto bx = mlir::dyn_cast<fir::BoxType>(t))
       t = bx.getEleTy();
-      continue;
-    }
-    if (auto hp = mlir::dyn_cast<fir::HeapType>(t)) {
+    else if (auto hp = mlir::dyn_cast<fir::HeapType>(t))
       t = hp.getEleTy();
-      continue;
-    }
-    if (auto pt = mlir::dyn_cast<fir::PointerType>(t)) {
+    else if (auto pt = mlir::dyn_cast<fir::PointerType>(t))
       t = pt.getEleTy();
-      continue;
-    }
-    break;
+    else
+      break;
   }
   return t;
 }
 
-// True iff the value is a ``box`` (assumed-shape / allocatable / pointer) once ``fir.ref`` layers are peeled --
-// deliberately stopping AT the box, unlike ``stripStockTypeWrappers`` which looks through it.  This is the branch
-// selector for ``isWholeArraySection``: a boxed base has no compile-time extents to compare by type.
-//
-// Only ``fir::ReferenceType`` is peeled.  ``fir.ptr<box<...>>`` / ``fir.heap<box<...>>`` bases are NOT recognised as
-// boxed here: those take the static branch below and fail its type-identity test, which keeps the predicate
-// conservative (a whole-array section over such a base simply does not peel) rather than risk a wrong peel.
+int arrayRankOf(mlir::Value v) {
+  if (auto seq = mlir::dyn_cast<fir::SequenceType>(peelTypeLayers(v.getType()))) return seq.getDimension();
+  return 0;
+}
+
+bool hasFortranAttr(std::optional<fir::FortranVariableFlagsEnum> attrs, fir::FortranVariableFlagsEnum flags) {
+  return attrs && bitEnumContainsAny(*attrs, flags);
+}
+
+// Boxed once ``fir.ref`` is peeled. ``ptr``/``heap`` of box stay unrecognised on purpose: the static type test then
+// fails, which is the conservative side.
 static bool isBoxedValue(mlir::Value v) {
   mlir::Type t = v.getType();
   for (int i = 0; i < limits::kTypeWrapperPeelDepth; ++i) {
@@ -911,26 +838,9 @@ static bool isBoxedValue(mlir::Value v) {
   return mlir::isa<fir::BoxType>(t);
 }
 
-// Rank of a value's element sequence (0 for a scalar / non-array).
-static int64_t arrayRankOf(mlir::Value v) {
-  if (auto seq = mlir::dyn_cast<fir::SequenceType>(stripStockTypeWrappers(v.getType()))) return seq.getDimension();
-  return 0;
-}
-
-// True iff ``sec`` selects its base's storage UNCHANGED: every subscript is a full-range triplet covering the whole
-// dimension, stride 1, and there is no component selector -- i.e. the Fortran actual was spelled ``arr(:,:,:)`` rather
-// than ``arr``.  The two spellings are the same actual argument under the standard, so they must lower identically.
-// Leaving the section un-peeled makes a callee dummy alias ANOTHER DUMMY'S SECTION instead of the root array, and the
-// downstream view-source walk then names a descriptor that does not exist (a ``view_alias`` whose ``view_source`` is a
-// ``section_alias`` / inlined dummy name -- e.g. ``CALL hor_adv(..., rhodz_now = rhodz_ast(:,:,:), ...)``).
-//
-// Soundness, per base type:
-//  * Reference to a static ``fir.array<...>``: HLFIR types the designate by the SECTION's shape, so an element type
-//    identical to the memref's proves every dim kept its full extent (``arr(1:31,1:10,1:1)`` carries a different type).
-//  * ``fir.box`` (assumed-shape / allocatable base): the type is ``?x?x...`` for every section, so bounds are compared
-//    structurally instead -- lo folds to 1 (or is the box's own ``lbound``), stride folds to 1, and hi is the extent of
-//    the SAME boxed value.  A ``x(:, slev:elev, :)`` sub-range fails on the middle dim's non-extent hi and correctly
-//    stays a section/view alias.
+// True iff ``sec`` is ``arr(:,:,:)`` spelled out: same actual argument as ``arr``, so it must lower the same, else a
+// dummy aliases another dummy's section and view_source names no descriptor. A static array must keep the identical
+// type. A box has ``?`` types, so compare bounds: stride 1, lo 1 or own lbound, hi the same box's extent.
 static bool isWholeArraySection(hlfir::DesignateOp sec) {
   if (!sec || static_cast<bool>(sec.getComponentAttr())) return false;
   auto trips = sec.getIsTriplet();
@@ -949,10 +859,8 @@ static bool isWholeArraySection(hlfir::DesignateOp sec) {
   bool const boxedBase = isBoxedValue(memref);
 
   if (!boxedBase) {
-    // HLFIR types a designate by the SECTION's shape, so an element type identical to the base's proves every dim kept
-    // its full extent (``arr(1:31,1:10,1:1)`` would carry ``array<31x10x1x..>``, a different type).  Upper bounds are
-    // ubs being inclusive, so an out-of-range hi is a different type too and can never pass here.
-    if (stripStockTypeWrappers(memref.getType()) != stripStockTypeWrappers(sec.getResult().getType())) return false;
+    // A section's type has the section's shape, so an identical element type proves every dim is full.
+    if (peelTypeLayers(memref.getType()) != peelTypeLayers(sec.getResult().getType())) return false;
     for (size_t d = 0; d < trips.size(); ++d) {
       auto stC = traceConstInt(idx[d * 3 + 2]);
       if (!stC || *stC != 1) return false;
@@ -966,10 +874,7 @@ static bool isWholeArraySection(hlfir::DesignateOp sec) {
     if (v == memref) return true;
     return v && memref && v.getDefiningOp() && v.getDefiningOp() == memref.getDefiningOp();
   };
-  // A ``box_dims`` result for dim ``d``: the rank check above proved the section covers every dim, so a bound that
-  // reads ANOTHER dim's metadata is a section, not a whole-array selection.  ``getDim()`` is compared through
-  // ``traceConstInt`` (the dim operand is a commoned constant, not necessarily the same SSA value) rather than by
-  // op identity.
+  // The bound must read this box and this dim (dim compared by value, not SSA identity).
   auto boxDimsAt = [&](mlir::Value v, unsigned resultNo, size_t d) -> fir::BoxDimsOp {
     auto bd = mlir::dyn_cast_or_null<fir::BoxDimsOp>(v.getDefiningOp());
     if (!bd || v != bd.getResult(resultNo) || !sameStorage(bd.getVal())) return {};
@@ -984,14 +889,8 @@ static bool isWholeArraySection(hlfir::DesignateOp sec) {
     if (!stC || *stC != 1) return false;
     // hi must be THIS dim's EXTENT of this box.
     if (!boxDimsAt(hi, /*resultNo=*/1, d)) return false;
-    // lo must fold to the default 1, or be this same dim's LOWER BOUND (non-default-lb allocatable).
-    //
-    // Limitation: real flang output reaches the ``lbound`` form only through the closed form ``hi = lbound + extent
-    // - 1`` (an ``arith.addi``), which the extent test above rejects for a non-unit lower bound.  So a whole-array
-    // section over an allocatable with a non-default lower bound does NOT peel today -- it falls through to its
-    // section/view-alias treatment, which is correct, just not collapsed.  The ``lbound`` arm is kept because it
-    // needs no closed-form matcher and starts accepting those sections the day a fold hands flang the ``lbound``
-    // value directly.
+    // The lbound form only occurs with ``hi = lbound + extent - 1``, which fails the extent test above, so non-unit-lb
+    // allocatables are not peeled (correct, only not collapsed).
     if (auto loC = traceConstInt(lo)) {
       if (*loC != 1) return false;
       continue;
@@ -1002,43 +901,15 @@ static bool isWholeArraySection(hlfir::DesignateOp sec) {
 }
 
 hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
-  // Detects Flang's post-hlfir-inline-all callee dummy_scope declare aliasing the caller's outer declare (memref traces
-  // to another hlfir.declare, possibly through fir.convert/rebox); either assumed- or fixed-shape, storage is shared.
-  // Exception: rank-promotion/reduction (Fortran sequence association can pass a 1D array to a multi-D dummy) -- refuse
-  // the alias collapse when ranks differ, or a 3D designate would resolve to a 1D source name and emit an unresolved
-  // memlet subset. rankOfDeclResult below strips fir.ref/box/heap/ptr layers to read the declare's array rank (0 for
-  // scalars/non-arrays).
-  auto rankOfDeclResult = [](mlir::Value v) -> int {
-    mlir::Type t = v.getType();
-    for (int i = 0; i < 8; ++i) {
-      if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(t)) {
-        t = refTy.getEleTy();
-        continue;
-      }
-      if (auto bx = mlir::dyn_cast<fir::BoxType>(t)) {
-        t = bx.getEleTy();
-        continue;
-      }
-      if (auto hp = mlir::dyn_cast<fir::HeapType>(t)) {
-        t = hp.getEleTy();
-        continue;
-      }
-      if (auto pt = mlir::dyn_cast<fir::PointerType>(t)) {
-        t = pt.getEleTy();
-        continue;
-      }
-      break;
-    }
-    if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) return seq.getDimension();
-    return 0;
-  };
-  int const innerRank = rankOfDeclResult(decl.getResult(0));
+  // Alias collapse is refused when ranks differ (sequence association 1D -> N-D), else a 3D designate resolves to a 1D
+  // name.
+  int const innerRank = arrayRankOf(decl.getResult(0));
   auto mr = decl.getMemref();
   for (int i = 0; i < limits::kAliasMemrefWalkDepth && mr; ++i) {
     auto* d = mr.getDefiningOp();
     if (!d) break;
     if (auto outer = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-      int const outerRank = rankOfDeclResult(outer.getResult(0));
+      int const outerRank = arrayRankOf(outer.getResult(0));
       if (innerRank > 0 && outerRank > 0 && innerRank != outerRank) return {};
       return outer;
     }
@@ -1052,9 +923,7 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
       mr = eb.getMemref();
       continue;
     }
-    // Inlined-callee aliases on CLASS-allocatable/box-typed dummies: memref comes from a fir.load of the caller's
-    // box-slot declare, possibly preceded by fir.rebox (CLASS<heap<T>> -> CLASS<T>); walking through both catches
-    // monomorphic CLASS dummies as aliases of their caller-side allocatable.
+    // CLASS / box dummies: through fir.load and fir.rebox to the caller's declare.
     if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
       mr = ld.getMemref();
       continue;
@@ -1063,17 +932,7 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
       mr = rb.getBox();
       continue;
     }
-    // A WHOLE-ARRAY SECTION actual (``call sub(arr(:,:,:))``): the designate covers every element exactly, so peel it
-    // to its base and keep walking.  Without this the walk stops on the section and the dummy is classified against a
-    // sibling ALIAS (a ``section_alias`` / another inlined dummy) rather than the root array, so a later
-    // ``view_alias`` on it names a descriptor no SDFG has (``CALL hor_adv(..., rhodz_now = rhodz_ast(:,:,:), ...)``).
-    // A genuine sub-range / strided / component section fails ``isWholeArraySection`` and falls through to ``break``,
-    // keeping its own section/view-alias treatment.
-    //
-    // Gated on the INLINED DUMMY: the hop exists only for the argument-binding chain (a callee dummy whose actual is a
-    // spelled-out whole-array section).  A local declare never binds an actual, so its memref is storage (alloca /
-    // allocmem / block arg) and the walk ends on the FIRST declare anyway; the gate makes that structural argument
-    // explicit, so peeling a whole-array designate can never broaden the predicate beyond a bound dummy.
+    // A whole-array section actual is peeled, only for a bound dummy: a local declare never binds an actual.
     if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
       if (decl.getDummyScope() && isWholeArraySection(dg)) {
         mr = dg.getMemref();
@@ -1081,9 +940,7 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
       }
       break;
     }
-    // Explicit-shape array dummy bound to a POINTER/VIEW actual: FoldCopyInOut rewrites the inlined declare to
-    // hlfir.declare(convert(box_addr(load(p_box)))), dropping the no-op copy_in/copy_out; peel box_addr so the walk
-    // reaches the source declare as a same-rank alias.
+    // Explicit-shape dummy bound to a POINTER/VIEW after FoldCopyInOut.
     if (auto ba = mlir::dyn_cast<fir::BoxAddrOp>(d)) {
       mr = ba.getVal();
       continue;
@@ -1124,9 +981,7 @@ std::vector<std::optional<int64_t>> declareLowerBounds(hlfir::DeclareOp decl) {
     // Plain fir.shape: every dim defaults to lbound=1.
     lbs.assign(si.rank, std::optional<int64_t>(1));
   } else if (si.kind == ShapeOperandInfo::ShapeShift || si.kind == ShapeOperandInfo::Shift) {
-    // fir.shape_shift (lb+extent) and fir.shift (assumed-shape dummy with explicit lb, a(0:)) both carry per-dim lower
-    // bounds in si.lbs; trace each to its constant -- dropping the fir.shift bound defeats the assumed-shape alias
-    // offset rebase and causes an off-by-(lb-1) read.
+    // shape_shift and shift carry lbs. Dropping the shift bound gives an off-by-(lb-1) read.
     for (auto lb : si.lbs) lbs.push_back(traceConstInt(lb));
   }
   // no shape operand (pure box, runtime bounds): leave empty (caller default).
@@ -1138,32 +993,22 @@ llvm::SmallVector<mlir::Value, 4> extractExtents(mlir::Value shape) {
   return {ext.begin(), ext.end()};
 }
 
-fir::RecordType pointerToRecordMember(mlir::Type t) {
+// ``E`` of ``box<heap<E>>`` / ``box<ptr<E>>``, null otherwise.
+static mlir::Type deferredElement(mlir::Type t) {
   auto box = mlir::dyn_cast<fir::BoxType>(t);
   if (!box) return {};
-  mlir::Type inner;
-  if (auto h = mlir::dyn_cast<fir::HeapType>(box.getEleTy()))
-    inner = h.getEleTy();
-  else if (auto p = mlir::dyn_cast<fir::PointerType>(box.getEleTy()))
-    inner = p.getEleTy();
-  else
-    return {};
-  return mlir::dyn_cast<fir::RecordType>(inner);
+  if (auto h = mlir::dyn_cast<fir::HeapType>(box.getEleTy())) return h.getEleTy();
+  if (auto p = mlir::dyn_cast<fir::PointerType>(box.getEleTy())) return p.getEleTy();
+  return {};
+}
+
+fir::RecordType pointerToRecordMember(mlir::Type t) {
+  return mlir::dyn_cast_or_null<fir::RecordType>(deferredElement(t));
 }
 
 fir::RecordType allocOrPtrArrayOfRecordsMember(mlir::Type t) {
-  auto box = mlir::dyn_cast<fir::BoxType>(t);
-  if (!box) return {};
-  mlir::Type inner;
-  if (auto h = mlir::dyn_cast<fir::HeapType>(box.getEleTy()))
-    inner = h.getEleTy();
-  else if (auto p = mlir::dyn_cast<fir::PointerType>(box.getEleTy()))
-    inner = p.getEleTy();
-  else
-    return {};
-  auto seq = mlir::dyn_cast<fir::SequenceType>(inner);
-  if (!seq) return {};
-  return mlir::dyn_cast<fir::RecordType>(seq.getEleTy());
+  auto seq = mlir::dyn_cast_or_null<fir::SequenceType>(deferredElement(t));
+  return seq ? mlir::dyn_cast<fir::RecordType>(seq.getEleTy()) : fir::RecordType{};
 }
 
 std::string dtypeName(mlir::Type t) {

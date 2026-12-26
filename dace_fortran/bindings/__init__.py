@@ -1,14 +1,8 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Fortran binding emission for HLFIR-built SDFGs.
-
-Peer of ``builder/`` / ``intrinsics/`` under ``dace_fortran/``.  Runs
-AFTER the SDFG is built: takes ``FrozenSignature`` (SDFG arg list,
-drift-checked), ``OriginalInterface`` (caller-facing surface), and
-``FlattenPlan`` (AoS->SoA unpack record from ``hlfir-flatten-structs``),
-and emits one ``<entry>_bindings.f90`` module -- aliasing zero-copy
-where layouts agree, do-loop copy-in/copy-out where recipes demand it.
-"""
+"""Fortran binding emission for HLFIR-built SDFGs.  Runs AFTER the SDFG is built: from its ``FrozenSignature``,
+``OriginalInterface`` and ``FlattenPlan`` it emits one ``<entry>_bindings.f90`` module, aliasing zero-copy where
+layouts agree and copying in and out where the recipes demand it."""
 
 from dace_fortran.bindings.bind_c_shim import (
     UnsupportedShimInterfaceError,

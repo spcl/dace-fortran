@@ -24,19 +24,12 @@ class _ExponentIntegerizer(ast.NodeTransformer):
 
     @staticmethod
     def _as_int_constant(node: ast.expr) -> ast.expr | None:
-        """Int-valued replacement for a float ``**`` exponent (``2.0`` or
-        ``-2.0``), or ``None`` if not integer-valued. Sign folds into the int."""
-        if (
-            isinstance(node, ast.UnaryOp)
-            and isinstance(node.op, ast.USub)
-            and isinstance(node.operand, ast.Constant)
-            and isinstance(node.operand.value, float)
-            and node.operand.value.is_integer()
-        ):
-            return ast.copy_location(ast.Constant(value=-int(node.operand.value)), node)
-        if isinstance(node, ast.Constant) and isinstance(node.value, float) and node.value.is_integer():
-            return ast.copy_location(ast.Constant(value=int(node.value)), node)
-        return None
+        """Int literal for an integer-valued float exponent (``2.0``, ``-2.0``, sign folded in), else ``None``."""
+        literal = node.operand if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) else node
+        negated = literal is not node
+        if not (isinstance(literal, ast.Constant) and isinstance(literal.value, float) and literal.value.is_integer()):
+            return None
+        return ast.copy_location(ast.Constant(value=int(-literal.value if negated else literal.value)), node)
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         """Retype an integer-valued float ``**`` exponent to ``int``."""

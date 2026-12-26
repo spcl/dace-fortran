@@ -1,17 +1,14 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""FFT-based grid-to-grid interpolation library node.
-
-Mirrors Quantum ESPRESSO's ``fft_interpolate`` generic
-(:file:`FFTXlib/src/fft_interfaces.f90`): FFT to G-space, zero-pad /
-truncate to the new grid size with the symmetric-split convention (keep
-low + high frequency bins, drop the middle), then IFFT back.
+"""FFT grid-to-grid interpolation library node, after Quantum ESPRESSO's ``fft_interpolate``: FFT, pad or truncate
+the spectrum keeping the low and high frequency bins, inverse FFT.
 """
 
 from __future__ import annotations
 
 import copy
 import itertools
+import math
 from collections.abc import Sequence
 from enum import Enum
 from typing import Any, ClassVar, NamedTuple, cast
@@ -22,20 +19,19 @@ import dace.properties
 import numpy as np
 from dace import SDFG, Memlet, SDFGState, dtypes, nodes
 from dace import transformation as xf
+from dace.libraries.fft.environments import FFTW3
+from dace.libraries.fft.nodes import FFT, IFFT
 
 from dace_fortran.dace_types import MapRanges, library_node, register_expansion
 
 
 @library_node
 class FFTInterpolate(nodes.LibraryNode):
-    """Fourier interpolation between two FFT grids.
+    """Fourier interpolation of ``_inp`` onto the grid of ``_out``, rank 1 to 3.
 
-    Inputs: ``_inp`` (function values on the source grid).
-    Outputs: ``_out`` (function values on the target grid).
-
-    Supports rank 1 / 2 / 3 inputs; the symmetric-split pad / truncate
-    is applied independently on every axis, producing 2**N spectrum
-    regions (2 for rank 1, 4 quadrants for rank 2, 8 octants for rank 3).
+    :param name: node name.
+    :param dtype_kind: ``"real"`` or ``"complex"``.
+    :param schedule: node schedule.
     """
 
     implementations: ClassVar[dict[str, type]] = {}
@@ -93,12 +89,8 @@ class AxisCut(NamedTuple):
 
 
 def _low_high_per_axis(indesc: dace.data.Data, outdesc: dace.data.Data) -> list[AxisCut]:
-    """Return ``(low, high)`` cut-points per axis for the symmetric-split copy.
-
-    For each axis ``d``: ``low_d + high_d = min(nin_d, nout_d)``.  Defined
-    via ``ceil`` / ``floor`` of the smaller extent so the central bin
-    (Nyquist on the longer side) is dropped and the spectrum stays
-    Hermitian-correct.
+    """Cut points per axis with ``low + high = min(n_in, n_out)``, so the Nyquist bin of the longer side is dropped and
+    the spectrum stays Hermitian.
     """
     cuts: list[AxisCut] = []
     for nin_d, nout_d in zip(indesc.shape, outdesc.shape, strict=False):
@@ -121,7 +113,13 @@ def _region_index(part_per_axis: Sequence[Half], cuts: Sequence[AxisCut], side: 
     return ", ".join(parts)
 
 
-def _emit_fftw3_tasklet(
+def _full_map(shape: Sequence[Any]) -> tuple[MapRanges, str]:
+    """Map ranges over all of ``shape`` and the matching element index."""
+    ivars = [f"i{d}" for d in range(len(shape))]
+    return {iv: f"0:{size}" for iv, size in zip(ivars, shape, strict=True)}, ", ".join(ivars)
+
+
+def _add_transform(
     state: SDFGState,
     sdfg: SDFG,
     in_array: str,
@@ -129,73 +127,51 @@ def _emit_fftw3_tasklet(
     shape: Sequence[Any],
     complex_dtype: dtypes.typeclass,
     direction: FftwDirection,
-    envs: Sequence[Any],
 ) -> None:
-    """Drop a self-contained ``fftw_plan_dft_*d`` Tasklet into ``state``.
-
-    Connector names are prefixed with ``_fftw_`` so they do not collide
-    with the outer SDFG's ``_inp`` / ``_out`` arrays (the lib-node-
-    expansion connector name namespace overlaps with arrays).  The
-    Tasklet pulls in the FFTW3 environment for the link-time
-    dependency so the host expansion need not re-declare it.
-    """
-    from dace.codegen.targets import cpp  # avoid import loop
-
-    if complex_dtype == dtypes.complex128:
-        prefix, complex_t = "fftw_", "fftw_complex"
+    """Transform ``in_array`` into ``out_array``: DaCe's pure DFT node for rank 1, else an inline FFTW3 tasklet."""
+    node: nodes.Node
+    if len(shape) == 1:
+        node = FFT("fft_inner") if direction is FftwDirection.FORWARD else IFFT("ifft_inner")
+        node.implementation = "pure"
+        cast(Any, node).factor = 1  # property of dace's FFT node, invisible to type checkers
+        in_conn, out_conn = "_inp", "_out"
     else:
-        prefix, complex_t = "fftwf_", "fftwf_complex"
-    rank = len(shape)
-    cdims = ", ".join(str(cpp.sym2cpp(s)) for s in shape)
-    code = f"""
+        from dace.codegen.targets import cpp  # avoid import loop
+
+        if complex_dtype == dtypes.complex128:
+            prefix, complex_t = "fftw_", "fftw_complex"
+        else:
+            prefix, complex_t = "fftwf_", "fftwf_complex"
+        cdims = ", ".join(str(cpp.sym2cpp(s)) for s in shape)
+        code = f"""
     {{
-        {prefix}plan __plan = {prefix}plan_dft_{rank}d({cdims},
+        {prefix}plan __plan = {prefix}plan_dft_{len(shape)}d({cdims},
             ({complex_t}*)_fftw_inp, ({complex_t}*)_fftw_out, {direction.value}, FFTW_ESTIMATE);
         {prefix}execute(__plan);
         {prefix}destroy_plan(__plan);
     }}
     """
-    tasklet = nodes.Tasklet(
-        f"fftw3_{direction.value.lower()}",
-        inputs={"_fftw_inp": dtypes.pointer(complex_dtype)},
-        outputs={"_fftw_out": dtypes.pointer(complex_dtype)},
-        code=code,
-        language=dtypes.Language.CPP,
-    )
-    tasklet.environments = {e.full_class_path() for e in envs}
-    state.add_node(tasklet)
+        # The connectors must not be ``_inp`` / ``_out``, which name arrays of this SDFG.
+        in_conn, out_conn = "_fftw_inp", "_fftw_out"
+        node = nodes.Tasklet(
+            f"fftw3_{direction.value.lower()}",
+            inputs={in_conn: dtypes.pointer(complex_dtype)},
+            outputs={out_conn: dtypes.pointer(complex_dtype)},
+            code=code,
+            language=dtypes.Language.CPP,
+        )
+        node.environments = {cast(Any, FFTW3).full_class_path()}
+    state.add_node(node)
+    state.add_edge(state.add_read(in_array), None, node, in_conn, Memlet.from_array(in_array, sdfg.arrays[in_array]))
     state.add_edge(
-        state.add_read(in_array), None, tasklet, "_fftw_inp", Memlet.from_array(in_array, sdfg.arrays[in_array])
+        node, out_conn, state.add_write(out_array), None, Memlet.from_array(out_array, sdfg.arrays[out_array])
     )
-    state.add_edge(
-        tasklet, "_fftw_out", state.add_write(out_array), None, Memlet.from_array(out_array, sdfg.arrays[out_array])
-    )
-
-
-def _region_iter_ranges(part_per_axis: Sequence[Half], cuts: Sequence[AxisCut], ivars: Sequence[str]) -> MapRanges:
-    """Per-axis map iteration ranges for the copy tasklet.
-
-    Each ``low`` side iterates ``0:low_d``; each ``high`` side iterates
-    ``0:high_d``.  Returns ``{ivar: 'a:b'}`` ready for
-    :meth:`add_mapped_tasklet`.
-    """
-    ranges: MapRanges = {}
-    for part, (low_d, high_d, _, _), iv in zip(part_per_axis, cuts, ivars, strict=False):
-        size_d = low_d if part is Half.LOW else high_d
-        ranges[iv] = f"0:{size_d}"
-    return ranges
 
 
 @register_expansion(FFTInterpolate, "pure")
 class FFTInterpolatePure(xf.ExpandTransformation):
-    """Backend-agnostic FFTInterpolate as compose(FFT -> pad/truncate -> IFFT).
-
-    Forward FFT on the input grid, symmetric zero-pad in G-space (or
-    truncate the high-frequency tail) to the output grid size, inverse
-    FFT to produce the resampled signal.  Supports rank 1 / 2 / 3 --
-    rank N applies the per-axis symmetric-split independently, producing
-    2**N quadrants / octants.  Output magnitudes are normalised so the
-    resampled signal matches the un-aliased continuum interpolant.
+    """Expand into FFT, per-axis symmetric pad / truncate (2**rank regions) and IFFT, normalised to the continuum
+    interpolant.
     """
 
     environments: ClassVar[list[type]] = []
@@ -214,9 +190,6 @@ class FFTInterpolatePure(xf.ExpandTransformation):
         if rank not in (1, 2, 3):
             raise NotImplementedError(f"FFTInterpolate pure expansion supports rank 1/2/3 (got {rank})")
 
-        from dace.libraries.fft.environments import FFTW3 as FFTW3Env
-        from dace.libraries.fft.nodes import FFT, IFFT
-
         sdfg = SDFG(node.label + "_sdfg")
         in_inner = copy.deepcopy(indesc)
         in_inner.transient = False
@@ -232,9 +205,7 @@ class FFTInterpolatePure(xf.ExpandTransformation):
 
         in_shape = list(indesc.shape)
         out_shape = list(outdesc.shape)
-        in_size = 1
-        for d in in_shape:
-            in_size = in_size * d
+        in_size = math.prod(in_shape)
 
         sdfg.add_transient("__inp_c", in_shape, complex_dtype)
         sdfg.add_transient("__inp_spec", in_shape, complex_dtype)
@@ -245,9 +216,7 @@ class FFTInterpolatePure(xf.ExpandTransformation):
         st_fft = sdfg.add_state_after(st_init, "s_fft")
 
         # 1. Zero the padded spectrum.
-        zero_ivars = [f"i{d}" for d in range(rank)]
-        zero_ranges: MapRanges = {iv: f"0:{out_shape[d]}" for d, iv in enumerate(zero_ivars)}
-        zero_index = ", ".join(zero_ivars)
+        zero_ranges, zero_index = _full_map(out_shape)
         st_init.add_mapped_tasklet(
             "zero_spec",
             zero_ranges,
@@ -258,9 +227,7 @@ class FFTInterpolatePure(xf.ExpandTransformation):
         )
 
         # 2. Cast input to complex.
-        cast_ivars = [f"i{d}" for d in range(rank)]
-        cast_ranges: MapRanges = {iv: f"0:{in_shape[d]}" for d, iv in enumerate(cast_ivars)}
-        cast_index = ", ".join(cast_ivars)
+        cast_ranges, cast_index = _full_map(in_shape)
         st_fft.add_mapped_tasklet(
             "cast_inp",
             cast_ranges,
@@ -270,35 +237,8 @@ class FFTInterpolatePure(xf.ExpandTransformation):
             external_edges=True,
         )
 
-        # 3. FFT on the input grid: rank-1 via the pure DFT lib node, else an
-        # inline FFTW3 tasklet (its _inp/_out connectors would otherwise clash
-        # with the outer SDFG's same-named FFTInterpolate connectors).
-        if rank == 1:
-            fft_node = FFT("fft_inner")
-            fft_node.implementation = "pure"
-            cast(Any, fft_node).factor = 1  # property of dace's FFT node, invisible to type checkers
-            st_fft.add_node(fft_node)
-            st_fft.add_edge(
-                st_fft.add_read("__inp_c"), None, fft_node, "_inp", Memlet.from_array("__inp_c", sdfg.arrays["__inp_c"])
-            )
-            st_fft.add_edge(
-                fft_node,
-                "_out",
-                st_fft.add_write("__inp_spec"),
-                None,
-                Memlet.from_array("__inp_spec", sdfg.arrays["__inp_spec"]),
-            )
-        else:
-            _emit_fftw3_tasklet(
-                st_fft,
-                sdfg,
-                "__inp_c",
-                "__inp_spec",
-                in_shape,
-                complex_dtype,
-                direction=FftwDirection.FORWARD,
-                envs=[FFTW3Env],
-            )
+        # 3. FFT on the input grid.
+        _add_transform(st_fft, sdfg, "__inp_c", "__inp_spec", in_shape, complex_dtype, FftwDirection.FORWARD)
 
         # 4. Symmetric-split spectrum copy: one copy tasklet per 'low'/'high'
         # combination across the rank axes (2**rank regions total).
@@ -313,7 +253,10 @@ class FFTInterpolatePure(xf.ExpandTransformation):
                 continue
             st_copy = sdfg.add_state_after(prev_state, "s_copy_" + "".join(p.value[0] for p in combo))
             ivars = [f"j{d}" for d in range(rank)]
-            ranges = _region_iter_ranges(combo, cuts, ivars)
+            ranges: MapRanges = {
+                iv: f"0:{cut.low if part is Half.LOW else cut.high}"
+                for part, cut, iv in zip(combo, cuts, ivars, strict=True)
+            }
             in_idx = _region_index(combo, cuts, Side.IN, ivars)
             out_idx = _region_index(combo, cuts, Side.OUT, ivars)
             st_copy.add_mapped_tasklet(
@@ -326,45 +269,15 @@ class FFTInterpolatePure(xf.ExpandTransformation):
             )
             prev_state = st_copy
 
-        # 5. IFFT on the output grid (same rank dispatch as the forward FFT);
-        # un-normalised, the 1/Nin scaling is applied in the finalize state.
+        # 5. IFFT on the output grid, un-normalised: the 1/Nin scaling is applied in the finalize state.
         st_ifft_state = sdfg.add_state_after(prev_state, "s_ifft")
-        if rank == 1:
-            ifft_node = IFFT("ifft_inner")
-            ifft_node.implementation = "pure"
-            cast(Any, ifft_node).factor = 1  # property of dace's FFT node, invisible to type checkers
-            st_ifft_state.add_node(ifft_node)
-            st_ifft_state.add_edge(
-                st_ifft_state.add_read("__padded_spec"),
-                None,
-                ifft_node,
-                "_inp",
-                Memlet.from_array("__padded_spec", sdfg.arrays["__padded_spec"]),
-            )
-            st_ifft_state.add_edge(
-                ifft_node,
-                "_out",
-                st_ifft_state.add_write("__out_c"),
-                None,
-                Memlet.from_array("__out_c", sdfg.arrays["__out_c"]),
-            )
-        else:
-            _emit_fftw3_tasklet(
-                st_ifft_state,
-                sdfg,
-                "__padded_spec",
-                "__out_c",
-                out_shape,
-                complex_dtype,
-                direction=FftwDirection.BACKWARD,
-                envs=[FFTW3Env],
-            )
+        _add_transform(
+            st_ifft_state, sdfg, "__padded_spec", "__out_c", out_shape, complex_dtype, FftwDirection.BACKWARD
+        )
 
         # 6. Project to output dtype and apply 1/Nin scaling.
         st_finalize = sdfg.add_state_after(st_ifft_state, "s_finalize")
-        fin_ivars = [f"i{d}" for d in range(rank)]
-        fin_ranges: MapRanges = {iv: f"0:{out_shape[d]}" for d, iv in enumerate(fin_ivars)}
-        fin_index = ", ".join(fin_ivars)
+        fin_ranges, fin_index = _full_map(out_shape)
         is_real = node.dtype_kind == "real"
         inv_nin_expr = f"(1.0 / ({in_size}))"
         if is_real:

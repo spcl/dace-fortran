@@ -32,9 +32,8 @@ inline std::string floorDivision(const std::string& a, const std::string& b) {
   return "int_floor(" + a + ", " + b + ")";
 }
 
-/// Fortran integer ``a / b`` (``arith.divsi``) truncates toward zero. The dividend minus its truncated remainder
-/// ``FtnMod`` is an exact multiple of ``b``, where flooring and truncating agree. Symbolic expressions only: a
-/// tasklet numbers every textual array access as its own connector, so repeating an operand would add one.
+/// Fortran ``a / b`` truncates toward zero: ``(a - FtnMod(a, b))`` divides exactly. Symbolic expressions only, a
+/// tasklet would get a second connector for the repeated operand.
 inline std::string truncatedDivision(const std::string& a, const std::string& b) {
   return floorDivision("(" + a + " - FtnMod(" + a + ", " + b + "))", b);
 }
@@ -82,6 +81,15 @@ inline constexpr const char* kShapeHintAttr = "hlfir_bridge.shape_hint";
 /// flattened dim.
 inline constexpr const char* kLbHintAttr = "hlfir_bridge.lb_hint";
 
+/// ``t`` without any ``box`` / ``ref`` / ``heap`` / ``ptr`` wrappers.
+mlir::Type peelTypeLayers(mlir::Type t);
+
+/// Array rank of a value's type under those wrappers, 0 for a non-array.
+int arrayRankOf(mlir::Value v);
+
+/// True iff ``attrs`` contains any of ``flags``.
+bool hasFortranAttr(std::optional<fir::FortranVariableFlagsEnum> attrs, fir::FortranVariableFlagsEnum flags);
+
 /// Extract the short Fortran name from Flang's mangled name (e.g. "_QFcompute_z_v_grad_wEnproma" -> "nproma"); consults
 /// a thread-local override map (set by extract_vars) to avoid inlined-dummy vs caller-scope short-name collisions.
 std::string extractName(const std::string& mangled);
@@ -110,26 +118,12 @@ void setShortNameCollisions(const std::set<std::string>& collisions);
 /// type-info metadata).
 std::string getFScope(const std::string& uniq);
 
-/// True iff ``name`` is one of the Fortran runtime's ALLOCATE / DEALLOCATE entry points for an allocatable or a
-/// pointer that RETURNS a STAT= value (``_FortranAAllocatableAllocate``, ``...AllocateSource``,
-/// ``...DeallocatePolymorphic``, ``_FortranAPointerAllocateSource``, ...).
-///
-/// Matched by FAMILY PREFIX, not by exact symbol: flang's runtime carries several variants per family
-/// (``AllocateSource`` / ``DeallocatePolymorphic``) and a new one must not silently stop being recognised as an
-/// allocation call.  Shared by the passes that rewrite these calls and by the bridge's status-result folding, so a
-/// runtime rename is a one-line edit here instead of four synchronised lists.
-///
-/// Return kind is part of the premise: the point of the predicate is to fold a STATUS result, so a void-returning
-/// family member is excluded explicitly (``_FortranAAllocatableDeallocateNoFinal``, the finalization-free internal
-/// deallocate -- nothing to fold, and calling its "value" a status would be wrong).
-///
-/// A caller that deliberately wants a NARROWER set (``LowerAllocateSource`` only rewrites ``AllocateSource``) still
-/// matches its exact name and uses this predicate as the outer family test.
+/// True for the Fortran runtime ALLOCATE / DEALLOCATE entry points of allocatables and pointers that return a STAT=
+/// value. Matched by family prefix so new variants are recognised. A caller wanting a narrower set matches the exact
+/// name on top.
 bool isAllocationRuntimeCall(llvm::StringRef name);
 
-/// Trace an SSA value back to its hlfir.declare/fir.declare, peeling fir.convert/fir.load/arith.select; returns the
-/// Fortran name or "" if the chain breaks. Consults the thread-local alloc-alias map (allocAliasFor/setAllocAlias) so
-/// re-ALLOCATEd variables resolve to their current per-allocation transient (x, x_alloc1, ...).
+/// Name of the hlfir.declare / fir.declare behind ``val``, "" if the chain breaks. Applies the alloc-alias map.
 std::string traceToDecl(mlir::Value val, int max = limits::kTraceToDeclMax);
 
 /// Fortran name of ``loop``'s induction variable: the declare its body first stores to, or "".
@@ -151,9 +145,8 @@ void restoreAllocAliases(std::unordered_map<std::string, std::string> aliases);
 /// Drop every alloc-alias binding (module-walk start, so each extractAST call sees a clean state).
 void clearAllocAliases();
 
-/// Register a declare (its mangled uniq_name) whose ALLOCATABLE storage belongs to the caller -- an entry dummy
-/// or a module-scope global the kernel does not own.  extractVariables fills the set; extractAST reads it to keep
-/// such a buffer at the caller extent and guard (never rebind) an in-kernel re-ALLOCATE.  Per thread.
+/// Declares (mangled uniq_name) whose ALLOCATABLE storage is the caller's: a kernel re-ALLOCATE is guarded, never
+/// rebinds. Per thread.
 void setCallerOwnedAllocatable(const std::string& uniqName);
 bool isCallerOwnedAllocatable(const std::string& uniqName);
 /// Drop every caller-owned registration (called at the start of extractVariables; extractAST must still see the
@@ -180,25 +173,20 @@ std::string declareUniqName(mlir::Value ref);
 /// The value a ``fir.global`` body hands to its ``fir.has_value`` terminator; null without an initialiser body.
 mlir::Value globalInitValue(fir::GlobalOp gop);
 
-/// The default of component ``path`` (``inner%flag`` as {"inner", "flag"}) in a derived-type global's initialiser,
-/// which flang builds as a ``fir.insert_value`` chain over ``fir.undefined`` (nested types as an inner chain); null
-/// when the chain does not name the component.  A component without a default inserts ``fir.zero_bits``.
+/// Default of component ``path`` ({"inner", "flag"}) in a record global's initialiser (a ``fir.insert_value`` chain),
+/// null when not named.
 mlir::Value componentInitValue(fir::GlobalOp gop, llvm::ArrayRef<std::string> path);
 
 /// A compile-time scalar constant (float, logical or integer) widened to ``double``, through any ``fir.convert``s (a
 /// LOGICAL init is ``arith.constant false : i1`` -> ``fir.convert`` to ``logical<4>``); nullopt otherwise.
 std::optional<double> scalarConstantValue(mlir::Value v);
 
-/// Recognise Flang's ASSOCIATED(ptr)/ALLOCATED(arr) lowering (arith.cmpi ne, fir.convert*(fir.box_addr(fir.load?
-/// %boxref)), 0) and return %boxref, to which callers append "_allocated"; null if cmp isn't that shape. Shared by
-/// buildExpr/buildBoolExpr and extract_vars.
-/// With ``negated`` given, also matches the ``cmpi eq`` form (``.NOT. ALLOCATED(x)``) and sets ``*negated``.
+/// ``%boxref`` of the ASSOCIATED/ALLOCATED lowering ``cmpi ne (box_addr(load %boxref)), 0``, else null. With
+/// ``negated`` also matches ``eq`` (``.NOT.``) and sets it.
 mlir::Value matchAssociatedStatusBoxRef(mlir::arith::CmpIOp cmp, bool* negated = nullptr);
 
-/// Render an integer SSA value as a Python expression of Fortran scalar names/literals/operators (e.g. Flang's clamped
-/// ub-lb+1 -> "max((endcol - startcol) + 1, 0)") for a symbolic shape dim; leaf scalars must be separately promoted to
-/// SDFG symbols (extract_vars::symbolNames). Empty string if unrecognised -- callers fall back to the "?"
-/// synthetic-symbol path.
+/// An integer SSA value as a Python expression over Fortran scalars, "" if unrecognised (callers then use "?"). Leaf
+/// scalars must be SDFG symbols.
 /// ``element`` names a runtime-indexed element load (``lo(k)``) the walk meets, or returns "" to give up there.
 using ElementSymbolFn = std::function<std::string(mlir::Value)>;
 std::string traceExtentExpr(mlir::Value v, const ElementSymbolFn& element = {});
@@ -208,19 +196,13 @@ std::string traceExtentExpr(mlir::Value v, const ElementSymbolFn& element = {});
 /// SDFG names.
 void collectExtentExprScalars(mlir::Value v, std::set<std::string>& out);
 
-/// Canonical SDFG symbol name for a constant-indexed element read <array>(<i1>,...); MUST match internPosSymbol (AST
-/// builder) so descriptor-shape and symbol_init sides agree. E.g. dims(1) -> __sym_dims_1, shp(1,2,1) ->
-/// __sym_shp_1_2_1.
+/// ``__sym_<array>_<i1>_...`` for a constant-indexed element read. MUST match internPosSymbol (AST builder).
 std::string posSymbolName(const std::string& array, const std::vector<int64_t>& one_based_idxs);
 
-/// If v is a fir.load of a hlfir.designate selecting a single compile-time-constant-indexed element, return {arr,
-/// [i1,...]}; nullopt otherwise. Used to lift an array element feeding a shape extent to a position symbol instead of
-/// the whole array's name.
+/// {array, 1-based indices} when ``v`` loads one constant-indexed element, else nullopt.
 std::optional<std::pair<std::string, std::vector<int64_t>>> constIndexedElementLoad(mlir::Value v);
 
-/// Walk an extent SSA value (same op set as traceExtentExpr) and invoke fn(arr, [i1,...]) for every constant-indexed
-/// element read; used at ALLOCATE sites to mint a position symbol for every shape element, not just loop-bound ones. fn
-/// should be idempotent.
+/// Calls ``fn`` (idempotent) for every constant-indexed element read in an extent expression.
 void forEachConstIndexedElement(mlir::Value v,
                                 const std::function<void(const std::string&, const std::vector<int64_t>&)>& fn);
 
@@ -240,27 +222,21 @@ ShapeOperandInfo classifyShapeOperand(mlir::Value shape);
 /// Extract extent SSA values from a fir.shape or fir.shape_shift; empty if neither (or null).
 llvm::SmallVector<mlir::Value, 4> extractExtents(mlir::Value shape);
 
-/// Detects hlfir-inline-all's assumed-shape callee alias pattern (decl has no shape operand; its memref traces via
-/// fir.convert to another hlfir.declare) and returns the outer declare, else null; callers skip registering the alias
-/// and walk index exprs through to the outer frame.
+/// The outer declare when ``decl`` is an inlined assumed-shape callee alias sharing its storage, else null.
 hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl);
 
-/// Peel storage-transparent reinterpret ops (fir.convert/load/embox/rebox/box_addr,
-/// hlfir.copy_in/coordinate_of/as_expr) off v to the underlying memref, stopping at the first non-transparent op
-/// (designate/declare/alloca/block-arg/arith). Single source of truth for this peel set -- every access-path walker
-/// must use it, not a hand-rolled subset. maxDepth bounds the walk.
+/// The storage operand of a box reinterpret (fir.convert/load/embox/rebox/box_addr, hlfir.copy_in), else null.
+mlir::Value boxOperand(mlir::Operation* op);
+
+/// Peel storage-transparent reinterpret ops (see ``boxOperand``, plus coordinate_of and as_expr). Every access-path
+/// walker must use it, not a hand-rolled subset.
 mlir::Value peelBoxReinterpret(mlir::Value v, int maxDepth = limits::kAliasMemrefWalkDepth);
 
-/// True iff mr (a declare's memref) peels to an hlfir.designate selecting a struct COMPONENT -- identifies an
-/// inlined-call dummy bound to a caller struct member (dummy scope but memref is a component designate, not a
-/// block-arg/alloca). Callers walk through to the caller-side member (gate #11 in traceToDecl; reused as gate #12 by
-/// rootedAtStructDummy/walkMemberChain).
+/// True iff ``mr`` peels to a component designate: an inlined dummy bound to a caller struct member.
 bool leadsToComponentDesignate(mlir::Value mr);
 
-/// If v peels to a PURE array-of-records SECTION designate (triplet/scalar subscripts, no component selector,
-/// RecordType element) whose base leads to a struct COMPONENT, return that section, else null. Narrow gate for the
-/// per-block AoR-section-with-%member-leaf shape (e.g. vec_in bound to p_diag % p_vn(:,:,blockno)); the RecordType
-/// requirement excludes plain-real member sections, which stay on the flattened-companion path.
+/// The array-of-records section (no component selector) over a struct component that ``v`` peels to, else null.
+/// Plain-real member sections stay on the flattened-companion path.
 hlfir::DesignateOp asSectionOverComponent(mlir::Value v);
 
 /// asSectionOverComponent applied to decl's memref: the inlined AoR-section dummy (vec_in) whose box_addr/copy_in peels
@@ -271,31 +247,23 @@ hlfir::DesignateOp asInlinedSectionOverComponent(hlfir::DeclareOp decl);
 /// pins. vec_in over p_vn(:,:,blockno) -> 1.
 unsigned countScalarSectionDims(hlfir::DesignateOp sec);
 
-/// If decl is a LOCAL pointer to a whole derived-type object rebound once via ptr => <source>, return the source value
-/// (peeled to its declare/component designate); null if not a local record-object pointer, rebind is ambiguous, or
-/// pointee is scalar/array (a view, handled by view_alias). traceToDecl/rootedAtStructDummy/walkMemberChain follow this
-/// hop so the pointer resolves to the caller-side flat name instead of its own. Mirrors
-/// RewritePointerAssigns::traceRebindChain's peel set.
+/// Source of a local record-object POINTER's single rebind, null otherwise (ambiguous, or a view handled by
+/// view_alias). Mirrors RewritePointerAssigns::traceRebindChain.
 mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl);
 
 /// Per-dim lower-bound constants for an hlfir.declare: from fir.shape_shift if present, else rank 1s (Fortran default);
 /// a non-constant lb comes back as nullopt.
 std::vector<std::optional<int64_t>> declareLowerBounds(hlfir::DeclareOp decl);
 
-/// Recognise a scalar type(T), pointer/allocatable member (box<heap|ptr<record>>); the bridge can't navigate through it
-/// but can safely ignore it if never read. Returns the pointed-to RecordType or null. Shared by hlfir-flatten-structs
-/// and hlfir-lift-alloc-array-of-records (must agree, hence one definition).
+/// The record type of a ``type(T), pointer|allocatable`` scalar member, else null. FlattenStructs and
+/// LiftAllocArrayOfRecords must agree on it.
 fir::RecordType pointerToRecordMember(mlir::Type t);
 
-/// Companion of pointerToRecordMember for the array-shaped case (box<heap|ptr<seq<? x record>>>); returns the inner
-/// element RecordType or null. Treated as opaque by collectFlatLeaves (no runtime alloc-count info to pre-allocate a
-/// flat companion); handled instead via the inlined-callee element-alias declare after hlfir-inline-all.
+/// Same for an array of records (``box<heap|ptr<seq<record>>>``): no companion can be pre-allocated for it.
 fir::RecordType allocOrPtrArrayOfRecordsMember(mlir::Type t);
 
-/// Flang lowers PRESENT of a POINTER/ALLOCATABLE actual forwarded to an OPTIONAL dummy as a runtime select on the
-/// pointer's association: %box = fir.if (box_addr(%p) != null) { result rebox(load %p) } else { result fir.absent }.
-/// Given that select's result value, return the NON-absent (present) branch's yielded value; {} when the op isn't this
-/// two-branch present/absent idiom. Lets memref walks (traceToDecl, the view-alias peel) reach the source declare.
+/// The present branch's value of the ``fir.if`` flang builds when a POINTER/ALLOCATABLE is forwarded to an OPTIONAL
+/// dummy, {} otherwise.
 mlir::Value presentBranchOfRuntimeOptional(fir::IfOp ifOp, mlir::Value result);
 
 /// The DaCe dtype name of a scalar element type, "" for a type with no DaCe dtype.  ``LOGICAL(KIND=k)`` is the

@@ -1,9 +1,7 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Named block builders -- one function per Fortran section of the generated wrapper
-module.  Each takes the canonical bundle ``(frozen, iface, plan)`` (or a subset) and
-returns one rendered string.  Flattening-plan logic lives in ``loop_copy.py``, called
-from ``build_wrapper_body`` / ``build_wrapper_tail``."""
+module, each returning one rendered string."""
 
 from __future__ import annotations
 
@@ -12,9 +10,19 @@ import re
 from collections.abc import Collection, Container, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
-from dace_fortran.bindings.acc_transfers import Directive
+from dace_fortran.bindings.acc_transfers import (
+    AccTransferPlan,
+    Directive,
+    render_data_close,
+    render_data_open,
+    render_host_data_close,
+    render_host_data_open,
+    render_post_call,
+    render_pre_call,
+    render_sync,
+)
 from dace_fortran.bindings.flatten_plan import (
     FlattenPlan,
     FlattenRecipe,
@@ -25,6 +33,7 @@ from dace_fortran.bindings.fortran_interface import (
     DerivedType,
     OriginalArg,
     OriginalInterface,
+    deferred_dims,
     fortran_c_type,
 )
 from dace_fortran.bindings.frozen_signature import FrozenArg, FrozenArgKind, FrozenSignature, ModuleOrigin
@@ -36,17 +45,13 @@ from dace_fortran.bindings.loop_copy import (
     render_copy_out_loop,
 )
 
-if TYPE_CHECKING:
-    from dace_fortran.bindings.acc_transfers import AccTransferPlan
-
 #: gfortran caps identifiers at 63 chars (no flag to lift it); longer generated names must be renamed.
 _FORTRAN_IDENT_LIMIT = 63
 
 
 def _shorten_long_idents(src: str, limit: int = _FORTRAN_IDENT_LIMIT) -> str:
-    """Rename every identifier longer than ``limit`` to a unique, deterministic ``<=limit`` form.
-    Safe because these names are binding-internal (C ABI is positional, bind(c) names are separate
-    literals); blake2b digest keeps renames stable across runs and disambiguates shared truncated stems."""
+    """Rename every identifier longer than ``limit`` to a unique ``<=limit`` form, stable across runs.
+    Safe because these names are binding-internal (C ABI is positional, bind(c) names are separate literals)."""
     all_idents = set(re.findall(r"[A-Za-z_]\w*", src))
     long_idents = sorted(i for i in all_idents if len(i) > limit)
     if not long_idents:
@@ -71,11 +76,6 @@ _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 def _load(name: str) -> str:
     return (_TEMPLATE_DIR / name).read_text()
-
-
-# ---------------------------------------------------------------------------
-# bind(c) interface block
-# ---------------------------------------------------------------------------
 
 
 def build_c_interface(
@@ -181,22 +181,12 @@ def _mpi_comm_local(sdfg_name: str) -> str:
     return f"{sdfg_name}__commc"
 
 
-def _free_sym_names(frozen: FrozenSignature) -> list:
-    """Free symbols DaCe folds into __program (shape symbols like n), sorted,
-    excluding those already a frozen.args entry or DaCe-internal.
-    Use _init_sym_names for __dace_init instead -- it passes every free symbol, including kernel args."""
-    argnames = {a.sdfg_name for a in frozen.args}
-    return sorted(s for s in frozen.free_symbols if s not in argnames and not s.startswith("__dace"))
-
-
 def _init_sym_names(frozen: FrozenSignature, init_symbols: Sequence[str] | None = None) -> list:
     """Symbol list for __dace_init_<entry>.
 
-    ``init_symbols`` is the parameter list the compiled library's ``__dace_init`` really declares (read from its
-    generated header): DaCe's init routine takes only the symbols its generated code uses, which can be fewer than
-    the SDFG's free symbols (a symbol only in the shape of an array no state touches is free but unused), and a
-    positional call with the wrong list misbinds every later argument.  Without it, fall back to every free symbol
-    (alphabetically), even ones that are also a kernel arg."""
+    ``init_symbols`` is what the compiled ``__dace_init`` really declares (read from its header): DaCe takes only the
+    symbols its generated code uses, and a positional call with a longer list misbinds every later argument.  Without
+    it, every free symbol, alphabetically."""
     if init_symbols is not None:
         return list(init_symbols)
     return sorted(s for s in frozen.free_symbols if not s.startswith("__dace"))
@@ -206,24 +196,16 @@ def _dace_call_order(frozen: FrozenSignature, dace_arglist: Sequence[str]) -> li
     """The exact __program_<entry> argument order DaCe codegen emitted
     (dace_arglist = CompiledSDFG._sig). Each name resolves to its FrozenArg;
     unmatched names are free symbols, yielded as str. No dace_arglist -> falls
-    back to frozen.args order then sorted free symbols."""
+    back to frozen.args order then sorted free symbols (those not already an arg or DaCe-internal)."""
     by_name = {a.sdfg_name: a for a in frozen.args}
     if dace_arglist:
         return [by_name.get(n, n) for n in dace_arglist]
-    return [*frozen.args, *_free_sym_names(frozen)]
+    return [*frozen.args, *sorted(s for s in frozen.free_symbols if s not in by_name and not s.startswith("__dace"))]
 
 
 def _module_arg_aliasable(a: FrozenArg) -> bool:
-    """True when an orphan module-global array can be zero-copy aliased via a
-    ``pointer, contiguous`` local and ``X => X__mod`` instead of a deep copy.
-
-    Criteria: rank > 0, host storage
-    is deferred (allocatable/pointer) and already allocated by the caller, and
-    the kernel does not allocate the array.
-    Read-only or inout intent is allowed; out-only still falls back to copy.
-    """
-    from dace_fortran.bindings.frozen_signature import FrozenArg
-
+    """True when a module-global array can be aliased (``pointer, contiguous`` local, ``X => X__mod``) instead of
+    deep-copied: deferred host storage that the kernel does not allocate; out-only args are still copied."""
     if not isinstance(a, FrozenArg):
         return False
     if a.kind is not FrozenArgKind.ARRAY or a.rank <= 0:
@@ -235,11 +217,6 @@ def _module_arg_aliasable(a: FrozenArg) -> bool:
     return a.intent != "out"
 
 
-# ---------------------------------------------------------------------------
-# Ref-counted handle state
-# ---------------------------------------------------------------------------
-
-
 def build_handle_state(iface: OriginalInterface) -> str:
     """Render the module-level dace_handle declaration
     (template: templates/handle_state.f90.in) -- save-scoped, shared by
@@ -247,19 +224,11 @@ def build_handle_state(iface: OriginalInterface) -> str:
     return _load("handle_state.f90.in").format(entry=iface.entry)
 
 
-# ---------------------------------------------------------------------------
-# Wrapper head  --  dummy decls, flat pointer / scratch decls, symbol / iter locals
-# ---------------------------------------------------------------------------
-
-
-def _enum_args(iface: OriginalInterface, enum_maps: dict) -> dict:
-    """Filter enum_maps ({arg_name: {literal_lower: int}}) down to the iface's
-    actual outer dummies (case-insensitive match); an unmatched key is silently
-    dropped (dummy may have been renamed/eliminated by a later bridge pass)."""
-    if not enum_maps:
-        return {}
+def _enum_args(iface: OriginalInterface, enum_maps: dict | None) -> dict:
+    """Filter enum_maps ({arg_name: {literal_lower: int}}) down to the iface's dummies (case-insensitive); an
+    unmatched key is dropped, a later bridge pass may have removed the dummy."""
     iface_names = {a.name.lower() for a in iface.args}
-    return {a: m for a, m in enum_maps.items() if a.lower() in iface_names}
+    return {a: m for a, m in (enum_maps or {}).items() if a.lower() in iface_names}
 
 
 def _enum_local_name(arg_name: str) -> str:
@@ -326,10 +295,9 @@ def build_wrapper_head(
     tpl = _load("wrapper_head.f90.in")
     outer_dummy_names = [a.name for a in iface.args]
     outer_dummy_set = set(outer_dummy_names)
-    enum_args = _enum_args(iface, enum_maps or {})
+    enum_args = _enum_args(iface, enum_maps)
 
-    # An arg declared POINTER upstream needs associated() on its presence fold,
-    # which is illegal on plain target -- mirror the POINTER attribute here.
+    # A POINTER dummy needs associated() in its presence fold, illegal on a plain target: mirror the attribute.
     _free_syms = set(frozen.free_symbols)
     ptr_outer_args = {a.name for a in iface.args if f"{a.name}_allocated" in _free_syms}
 
@@ -366,8 +334,7 @@ def build_wrapper_head(
     for entry in live_entries(frozen, plan):
         r = entry.recipe
         ftype = fortran_c_type(r.scratch_dtype)
-        # Rank-0 member takes no array spec -- ``real :: x()`` is invalid Fortran.
-        shape_dims = ("(" + ", ".join(":" for _ in range(r.rank)) + ")") if r.rank > 0 else ""
+        shape_dims = deferred_dims(r.rank)
         if r.aliasable:
             for flat in r.flat_names:
                 flat_ptr_lines.append(f"    {ftype}, pointer :: {flat}{shape_dims}")
@@ -382,13 +349,10 @@ def build_wrapper_head(
     for dt in sorted(guard_scratch_dtypes):
         flat_ptr_lines.append(f"    {fortran_c_type(dt)}, target :: {_presence_scratch_name(dt)}(1)")
 
-    # A free symbol that's also a frozen arg must use that arg's C type (e.g.
-    # int64 extents) -- a hardcoded integer(c_int) local mismatches the bind(c) dummy.
+    # A free symbol that is also a frozen arg takes that arg's C type (int64 extents) to match the bind(c) dummy.
     sym_dtype = {a.sdfg_name: a.dtype for a in frozen.args if a.kind in (FrozenArgKind.SCALAR, FrozenArgKind.SYMBOL)}
-    # A rank-0 struct member is BOTH a flat companion and a free symbol wanted by
-    # value -- skip re-declaring it here (duplicate "already has basic type" error).
-    # LIVE entries only: a dead entry declares no companion, so a same-named free
-    # symbol still needs its own scalar decl here.
+    # A rank-0 struct member is both a flat companion and a free symbol: declare it once.  LIVE entries only, a dead
+    # one declares no companion.
     flat_names = {f for entry in live_entries(frozen, plan) for f in entry.recipe.flat_names}
     # A symbol that's also an orphan/AoS module-global arg already has a target
     # local from those paths -- skip it here (duplicate decl error otherwise).
@@ -399,10 +363,8 @@ def build_wrapper_head(
     def _local_decl(s: str) -> str:
         """Wrapper-local Fortran decl for one free symbol. Mirrors build_c_interface's
         init_arg_decls overrides so pgrid params are typed consistently."""
-        if s == _USER_COMM_SYMBOL_NAME:
-            return "type(c_ptr)"
-        if s == _USER_COMM_SIZE_SYMBOL_NAME:
-            return "integer(c_long_long)"
+        if s in _INIT_SYMBOL_DECL_OVERRIDES:
+            return _INIT_SYMBOL_DECL_OVERRIDES[s].removesuffix(", value")
         return fortran_c_type(sym_dtype.get(s, "int32"))
 
     symbol_decls = "\n".join(
@@ -420,7 +382,7 @@ def build_wrapper_head(
     # keep an allocatable/target scratch.
     for a, _mod, _member in _orphan_module_args(frozen, iface, plan):
         ftype = fortran_c_type(a.dtype)
-        spec = "(" + ", ".join(":" for _ in range(a.rank)) + ")" if a.rank > 0 else ""
+        spec = deferred_dims(a.rank)
         if _module_arg_aliasable(a):
             scratch_lines.append(f"    {ftype}, pointer, contiguous :: {a.sdfg_name}{spec}")
         elif a.rank > 0:
@@ -432,8 +394,7 @@ def build_wrapper_head(
     # one cap per member dim (filled in build_wrapper_body, drained in build_wrapper_tail).
     for a in _aos_module_args(frozen):
         ftype = fortran_c_type(a.dtype)
-        spec = "(" + ", ".join(":" for _ in range(a.rank)) + ")" if a.rank else ""
-        scratch_lines.append(f"    {ftype}, allocatable, target :: {a.sdfg_name}{spec}")
+        scratch_lines.append(f"    {ftype}, allocatable, target :: {a.sdfg_name}{deferred_dims(a.rank)}")
         its, caps, _mrank, _elem = _aos_loop_pieces(a)
         int_names = its + caps  # scalar-struct (outer_rank 0): no loop vars
         if int_names:
@@ -442,8 +403,7 @@ def build_wrapper_head(
     # Absent-optional data buffers with no host source: a degenerate local.
     for a in _unsourced_array_args(frozen, iface, plan):
         ftype = fortran_c_type(a.dtype)
-        spec = "(" + ", ".join(":" for _ in range(a.rank)) + ")"
-        scratch_lines.append(f"    {ftype}, allocatable, target :: {a.sdfg_name}{spec}")
+        scratch_lines.append(f"    {ftype}, allocatable, target :: {a.sdfg_name}{deferred_dims(a.rank)}")
 
     # Unsourced scalar optionals + undeclared shape symbols (decl only; values
     # written in build_wrapper_body).
@@ -456,7 +416,7 @@ def build_wrapper_head(
         local = _optional_local_name(fa.sdfg_name)
         ftype = fortran_c_type(fa.dtype)
         if _optional_array_dummy(fa):
-            spec = "(" + ", ".join(":" for _ in range(fa.rank)) + ")"
+            spec = deferred_dims(fa.rank)
             scratch_lines.append(f"    {ftype}, pointer, contiguous :: {local}{spec}")
             scratch_lines.append(f"    {ftype}, allocatable, target :: {_optional_absent_scratch(fa.sdfg_name)}{spec}")
         else:
@@ -484,11 +444,6 @@ def build_wrapper_head(
         scratch_decls="\n".join(scratch_lines) or "    ! (no scratch)",
         symbol_decls=symbol_decls or "    ! (no free symbols)",
     )
-
-
-# ---------------------------------------------------------------------------
-# Wrapper body  --  per-entry alias calls / copy-in loops, symbol population
-# ---------------------------------------------------------------------------
 
 
 class SymbolBlocks(NamedTuple):
@@ -537,7 +492,7 @@ def build_wrapper_body(
     either alias it (zero-copy) or allocate + copy in, then populate SDFG free
     symbols from size(...) on the outer storage."""
     outer_dummy_set = {a.name for a in iface.args}
-    enum_args = _enum_args(iface, enum_maps or {})
+    enum_args = _enum_args(iface, enum_maps)
     body: list[str] = []
     # Enum CHARACTER -> SELECT CASE -> INTEGER scratch; runs FIRST so the value is
     # ready before the symbol-population block (which may reference it).
@@ -559,19 +514,14 @@ def build_wrapper_body(
             body.append(f"      {local} = -1")
             body.append("    end select")
         body.append("")
-    # Copy-in is BUILT here but DEFERRED -- appended after the module-global
-    # reconstruction blocks below. A double-buffer alias subscripts a record array
-    # with a module-global time-level symbol (nold/nnew) seeded only by that block;
-    # emitting the alias first subscripts an unallocated nold -> SIGSEGV.
+    # Appended after the module-global blocks below: a double-buffer alias subscripts a record array with a
+    # module-global time level (nold/nnew) that only they set.
     copyin: list[str] = []
     copyin.append("    ! ----- Copy-in / alias per flatten entry -----")
     for entry in live_entries(frozen, plan):
         r = entry.recipe
-        # Mutually exclusive emitter shapes -- see FlattenRecipe for the flag matrix.
-        #
-        # A deferred-storage member may be absent at runtime: unguarded c_loc/size
-        # then reads garbage descriptor bounds (gfortran's internal_pack smashes the
-        # stack). Guard the marshal; ABSENT branch gives the flat a degenerate binding.
+        # A deferred-storage member may be absent at run time, and c_loc/size of it reads a garbage descriptor: the
+        # ABSENT branch gives the flat a degenerate binding.
         guard = _recipe_presence_guard(iface, r)
         if r.aos_alloc:
             copyin.extend(render_aos_alloc_pack_in(r, entry.outer_expr))
@@ -605,21 +555,16 @@ def build_wrapper_body(
             else:
                 copyin.extend(lines)
 
-    # Symbol population is SPLIT by data dependency: a shape sym from a module
-    # global/dummy/constant must be assigned BEFORE the allocates below, while a
-    # buffer-EXTENT sym (size of a buffer we allocate) can only be assigned AFTER.
+    # Symbols sizing the allocates below are assigned before them, symbols reading those buffers after.
     sym_lines = _build_symbol_assigns(frozen, plan, outer_dummy_set, iface)
     extra_syms = _extra_local_symbols(frozen, iface, plan)
-    _buffer_names = {a.sdfg_name for a, _m, _mem in _orphan_module_args(frozen, iface, plan) if a.rank > 0}
+    orphans = _orphan_module_args(frozen, iface, plan)
+    _buffer_names = {a.sdfg_name for a, _m, _mem in orphans if a.rank > 0}
     _buffer_names |= {a.sdfg_name for a in _aos_module_args(frozen)}
     _buffer_names |= {a.sdfg_name for a in _unsourced_array_args(frozen, iface, plan)}
-    # Copy-in/alias companions are also buffer-derived: a symbol reading their
-    # lbound/size can only run AFTER the copy-in associates the companion, else it
-    # reads an unassociated pointer (garbage lbound -> out-of-bounds SDFG index).
-    if plan is not None:
-        _buffer_names |= {f for e in plan.entries for f in e.recipe.flat_names}
+    # Flat companions count too: their lbound/size is garbage until the copy-in associates them.
+    _buffer_names |= {f for e in plan.entries for f in e.recipe.flat_names}
 
-    # RHS reads size/lbound of a buffer this wrapper allocates below.
     early_syms, late_syms = partition_symbol_blocks(sym_lines, _buffer_names)
     early_extra = [(n, ft, r) for (n, ft, r) in extra_syms if not is_buffer_derived(r, _buffer_names)]
     late_extra = [(n, ft, r) for (n, ft, r) in extra_syms if is_buffer_derived(r, _buffer_names)]
@@ -630,7 +575,6 @@ def build_wrapper_body(
         for name, _ftype, rhs in early_extra:
             body.append(f"    {name} = {rhs}")
 
-    orphans = _orphan_module_args(frozen, iface, plan)
     if orphans:
         synth_members = _module_members(frozen, plan)
         body.append("")
@@ -766,13 +710,9 @@ def build_wrapper_body(
         )
         body.append(f"    {_USER_COMM_SIZE_SYMBOL_NAME} = int(dace_user_comm_size_buf, c_long_long)")
 
-    # Copy-in/alias (deferred from the top): now safe -- the module-global
-    # time-level indices its double-buffer aliases subscript are seeded above.
     body.append("")
     body.extend(copyin)
 
-    # Buffer-derived symbols (extent of a wrapper-allocated buffer) are valid only
-    # now that the allocates above have run; input-derived ones were emitted earlier.
     if late_syms or late_extra:
         body.append("")
         body.append("    ! ----- Symbol population (buffer-derived; after allocates) -----")
@@ -780,11 +720,6 @@ def build_wrapper_body(
         for name, _ftype, rhs in late_extra:
             body.append(f"    {name} = {rhs}")
     return "\n".join(body)
-
-
-# ---------------------------------------------------------------------------
-# Wrapper tail  --  init-count bump, SDFG call, copy-back, deallocate, end sub
-# ---------------------------------------------------------------------------
 
 
 def build_wrapper_tail(
@@ -803,7 +738,7 @@ def build_wrapper_tail(
 
     # Enum dummies pass their SELECT CASE INTEGER scratch, not the outer CHARACTER.
     # Extend name_override so _call_actual picks up the swap.
-    enum_args = _enum_args(iface, enum_maps or {})
+    enum_args = _enum_args(iface, enum_maps)
     name_override: dict[str, str] = {}
     if enum_args:
         # name_override is keyed by FrozenArg.sdfg_name; map each iface arg's outer
@@ -821,9 +756,7 @@ def build_wrapper_tail(
     for _oa, fa in _optional_outer_dummies(frozen, iface):
         name_override[fa.sdfg_name] = _optional_local_name(fa.sdfg_name)
 
-    # C interface declares every array arg as type(c_ptr), value: wrap the actual
-    # with c_loc(...) explicitly -- implicit pointer->c_ptr conversion only applies
-    # to intent-typed dummies, not value dummies (gfortran rejects otherwise).
+    # Array args are ``type(c_ptr), value`` in the C interface: gfortran converts no pointer to a value dummy.
     def _call_actual(a: FrozenArg | str) -> str:
         if isinstance(a, str):
             # Free symbol: wrapper-local DaCe sees by value (declared+populated earlier).
@@ -851,18 +784,16 @@ def build_wrapper_tail(
                 # intent(in): no copy-back, but pack-in's scratch still needs releasing.
                 copy_out_lines.append(f"    deallocate({r.flat_names[0]})")
             continue
-        # Presence guard mirrors copy-in: an ABSENT member's writeback must not
-        # touch the member, but its degenerate copy-in scratch still needs releasing.
-        guard = _recipe_presence_guard(iface, r)
-        if r.aliasable:
-            continue
-        if entry.writeback_intent not in ("out", "inout"):
+        if r.aliasable or entry.writeback_intent not in ("out", "inout"):
             continue
         # Writeable non-aliasable member -> copy flats back. A reconstruction
         # recipe carries write_expr (e.g. complex re/im -> cmplx); a plain
         # single-flat member has none and inverts its copy-in via read_exprs[0].
         if not r.write_expr and not (len(r.flat_names) == 1 and r.read_exprs):
             continue
+        # Presence guard mirrors copy-in: an ABSENT member's writeback must not touch the member, but its degenerate
+        # copy-in scratch still needs releasing.
+        guard = _recipe_presence_guard(iface, r)
         copy_out_lines.extend(_guarded_copy_out(render_copy_out_loop(r, entry.outer_expr), guard, r))
 
     # Module globals the kernel WRITES are host-shared inout state: copy the SDFG
@@ -911,10 +842,6 @@ def build_wrapper_tail(
     return pre + copy_out_block + writeback_block + aos_out_block + "\n" + marker + post
 
 
-# ---------------------------------------------------------------------------
-# OpenACC staging (optional; reuses the acc_transfers renderers)
-# ---------------------------------------------------------------------------
-
 #: Indent of a wrapper-body statement in the generated module.
 _ACC_INDENT = "    "
 
@@ -931,8 +858,6 @@ def build_acc_staging(plan: AccTransferPlan, directive: Directive = Directive.OP
     queue 1, ``UPDATE HOST ASYNC(1)`` before the copy-in reads host memory,
     ``UPDATE DEVICE ASYNC(1)`` after the copy-out has written it back, and a
     closing ``WAIT(1)``.  Empty when the plan needs no directives."""
-    from dace_fortran.bindings.acc_transfers import render_post_call, render_pre_call, render_sync
-
     if plan is None or not plan.active:
         return AccStaging([], [])
     pre = render_sync(plan, _ACC_INDENT, directive) + render_pre_call(plan, _ACC_INDENT, directive)
@@ -947,13 +872,6 @@ def splice_acc_staging(
     pre-staging at the top of ``wrapper_body``, the ``DATA``/``HOST_DATA USE_DEVICE``
     regions around the SDFG invocation, post-staging before the wrapper's end statement.
     ``plan`` inactive (or ``None``) returns ``blocks`` unchanged."""
-    from dace_fortran.bindings.acc_transfers import (
-        render_data_close,
-        render_data_open,
-        render_host_data_close,
-        render_host_data_open,
-    )
-
     pre, post = build_acc_staging(plan, directive)
     if plan is None or not plan.active:
         return blocks
@@ -987,11 +905,6 @@ def splice_acc_staging(
         tail_lines = tail_lines[:end_at] + post_block + tail_lines[end_at:]
     out["wrapper_tail"] = "\n".join(tail_lines)
     return out
-
-
-# ---------------------------------------------------------------------------
-# Module assembler
-# ---------------------------------------------------------------------------
 
 
 #: A downcast: the struct-member path the kernel reads through (``p_patch%comm_pat_c``) and the module and concrete
@@ -1075,16 +988,9 @@ def assemble_module(
     return _shorten_long_idents(module_src)
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-
 def _shape_references_non_dummy(shape: Sequence[str], dummy_set_lower: set[str]) -> bool:
-    """True iff an explicit extent in shape names an identifier that is not one of
-    this wrapper's dummies. A Fortran explicit-shape dummy bound may reference only
-    other dummies/literals/intrinsics -- a localized module global there is illegal
-    (gfortran rejects it), so such a dummy renders assumed-size instead (see _dim_spec)."""
+    """True iff an explicit extent in shape names an identifier that is not one of this wrapper's dummies, which
+    Fortran forbids in a dummy bound (see _dim_spec)."""
     for s in shape or ():
         if not s or s == "?":
             continue  # assumed-shape placeholder -- a separate, legal form
@@ -1099,11 +1005,8 @@ def _shape_references_non_dummy(shape: Sequence[str], dummy_set_lower: set[str])
 
 
 def _dim_spec(shape: Sequence[str], dummy_set_lower: set[str] | None = None) -> str:
-    """Render the dimension spec suffix as postfix shape (name(d1,d2)), not a
-    dimension(...) attribute -- the latter after :: is read as a SECOND variable
-    declaration (silent mis-declare). An illegal dummy bound collapses the array to
-    assumed-SHAPE (:,:,:), not assumed-size (*): assumed-size would drop to rank 1
-    and break a full-rank AoS gather loop."""
+    """The postfix shape ``(d1,d2)`` (a ``dimension(...)`` after ``::`` would silently declare a second variable).
+    An illegal dummy bound gives assumed-SHAPE ``(:,:)``: assumed-size ``*`` drops to rank 1 and breaks AoS gathers."""
     if not shape:
         return ""
     if dummy_set_lower is not None and _shape_references_non_dummy(shape, dummy_set_lower):
@@ -1165,10 +1068,8 @@ def _sym_from_intrinsic(sym: str, frozen: FrozenSignature) -> IntrinsicExtent | 
 def _sym_from_array_extent(
     sym: str, frozen: FrozenSignature, exclude: Container[str] | None = None
 ) -> ArrayExtent | None:
-    """A free symbol that's a NAMED extent of an array arg (e.g. n_zlev is dim 2 of
-    vn(nproma, n_zlev, nblks_e)). The binding asks this only for a symbol that is no
-    module scalar: a module scalar is read from its module. ``exclude`` skips degenerate
-    absent-optional args so the symbol falls to a PRESENT array's real extent."""
+    """A free symbol that names an extent of an array arg (n_zlev in vn(nproma, n_zlev, nblks_e)).  Not for module
+    scalars, which are read from their module.  ``exclude`` skips args whose extents say nothing about the caller."""
     exclude = exclude or set()
     for a in frozen.args:
         if a.kind is not FrozenArgKind.ARRAY:
@@ -1711,13 +1612,14 @@ def _build_symbol_assigns(
     arg_by_sdfg = {a.sdfg_name: a for a in frozen.args}
     # SCALAR outer dummies declared OPTIONAL: their <name>_present companion is
     # forwarded from the caller's present(<name>), not defaulted.
-    outer_optional_set = {oa.name for oa, _fa in _optional_outer_dummies(frozen, iface)}
+    optional_dummies = _optional_outer_dummies(frozen, iface)
+    outer_optional_set = {oa.name for oa, _fa in optional_dummies}
     # ARRAY optionals: size()/lbound() of an absent one reads an undefined descriptor,
     # so every symbol derived from one is guarded. Keyed by the Fortran name, which is
     # the expression those derivations read.
     optional_array_guards = {
         (fa.fortran_name or "").lower(): f"present({oa.name})"
-        for oa, fa in _optional_outer_dummies(frozen, iface)
+        for oa, fa in optional_dummies
         if _optional_array_dummy(fa)
     }
     # Deferred-shape module globals: (host alias, presence guard) per array arg. The
@@ -1759,17 +1661,10 @@ def _build_symbol_assigns(
             flat_guard[flat] = guard
         if r.rank == 0 and len(r.flat_names) == 1 and r.read_exprs:
             scalar_member[r.flat_names[0]] = strip_index_args(r.read_exprs[0])
-    # Flat companion -> leaf member path (``p_patch%cells%end_block``) for
-    # lower-bound offsets. The static struct_types layout backs
-    # _struct_member_sources, but a hand-authored interface may leave it
-    # empty; the bridge's own plan always carries the member path in
-    # read_exprs, so derive it here as the fallback source.
+    # Flat companion -> member path, for lower-bound offsets when a hand-authored interface has no struct_types.
     flat_member_path: dict[str, str] = {}
     for entry in plan.entries:
-        # Aliasable only: the flat c_f_pointer-aliases member storage, so the
-        # SDFG indexes it in the member's frame and the offset must be the
-        # member's lbound. Copy-path scratch is 1-based and self-consistent
-        # with the flat lbound, so it keeps the historical behavior.
+        # Aliasable only: the SDFG indexes an alias in the member's frame, copy-path scratch is 1-based.
         if not entry.recipe.aliasable:
             continue
         for flat, read in zip(entry.recipe.flat_names, entry.recipe.read_exprs or (), strict=False):
@@ -1797,6 +1692,9 @@ def _build_symbol_assigns(
         path = _struct_member_paths.get(base)
         return _entry_presence_guard(iface, path) if path else ""
 
+    def _flag(sym: str, present: str) -> str:
+        return f"    {sym} = int(merge(1, 0, {present}), c_int)"
+
     out: list[str] = []
     for sym in frozen.free_symbols:
         if sym in outer_dummy_set:
@@ -1813,20 +1711,14 @@ def _build_symbol_assigns(
         if sym in scalar_member:
             out.extend(_guarded_assign(sym, scalar_member[sym], flat_guard.get(sym, "")))
             continue
-        # A struct-member's lower-bound offset must come from the MEMBER itself,
-        # not the c_f_pointer flat companion (whose lbound is always 1): ICON's
-        # refinement-control arrays (verts/cells/edges%{start,end}_{block,index})
-        # allocate with non-default lower bounds, and offset 1 would read the
-        # SDFG's arr[(idx)-offset] out of bounds at negative rl.
+        # A member's lower bound comes from the MEMBER, not its c_f_pointer companion (lbound 1): ICON's
+        # refinement-control arrays have non-default bounds.
         if _OFFSET_SYM_RE.match(sym) and sym in _struct_member_sources:
             # Absent member -> neutral lower bound 1 (never evaluated on the absent branch).
             out.extend(_guarded_assign(sym, _struct_member_sources[sym], _member_sym_guard(sym), absent="1"))
             continue
         om = _OFFSET_SYM_RE.match(sym)
         if om and om.group(1) in flat_member_path:
-            # Same member-path rule from the plan (hand-authored interfaces
-            # lack struct_types): lbound of the MEMBER, never of the 1-based
-            # c_f_pointer flat companion.
             member = flat_member_path[om.group(1)]
             out.extend(
                 _guarded_assign(
@@ -1834,14 +1726,11 @@ def _build_symbol_assigns(
                 )
             )
             continue
-        # A deferred-shape MODULE global's lower bound must come from the HOST
-        # import, not the wrapper's copy: the copy is an allocatable assigned from
-        # the alias, so its own lbound is always 1 while the SDFG indexes in the
-        # host's frame (QE's eigts1(-nr:nr, nat), allocated by pw.x).
-        off_m = _OFFSET_SYM_RE.match(sym)
-        if off_m and off_m.group(1) in module_array_hosts:
-            alias, guard = module_array_hosts[off_m.group(1)]
-            out.extend(_guarded_assign(sym, f"lbound({alias}, dim={int(off_m.group(2)) + 1})", guard, absent="1"))
+        # A deferred-shape module global's lower bound comes from the HOST: the wrapper's copy is 1-based (QE's
+        # eigts1(-nr:nr, nat)).
+        if om and om.group(1) in module_array_hosts:
+            alias, guard = module_array_hosts[om.group(1)]
+            out.extend(_guarded_assign(sym, f"lbound({alias}, dim={int(om.group(2)) + 1})", guard, absent="1"))
             continue
         # No flatten-plan size expr: derive directly via lbound/size (covers plain
         # assumed-shape / non-default-lower-bound dummies).
@@ -1856,7 +1745,7 @@ def _build_symbol_assigns(
         # The allocation status of a whole module ALLOCATABLE the kernel only tests (QE's
         # ``ALLOCATED(comm_recv)``): its import alias names the entity itself.
         if sym in _module_sources and sym.endswith("_allocated") and sym not in _synth_members:
-            out.append(f"    {sym} = int(merge(1, 0, allocated({_module_symbol_alias(sym)})), c_int)")
+            out.append(_flag(sym, f"allocated({_module_symbol_alias(sym)})"))
             continue
         # A module scalar the kernel reads is read from its module, never off an array that names it as an extent:
         # QE's becpsi%r(nkb, nbnd) is allocated (1, 1) on the k-point path, and nkb = size(becpsi%r, 1) = 1 sized
@@ -1880,8 +1769,7 @@ def _build_symbol_assigns(
         if pres_base is not None:
             fa = arg_by_sdfg.get(pres_base)
             if fa is not None and (fa.module_origin_allocatable or fa.module_origin_pointer):
-                present = _present(_module_symbol_alias(pres_base), fa.module_origin_pointer)
-                out.append(f"    {sym} = int(merge(1, 0, {present}), c_int)")
+                out.append(_flag(sym, _present(_module_symbol_alias(pres_base), fa.module_origin_pointer)))
                 continue
             # An AoS-materialised companion's own local is unconditionally
             # allocated (a test on it is meaningless) and is an ALLOCATABLE, so
@@ -1893,8 +1781,7 @@ def _build_symbol_assigns(
                 and sym.endswith("_allocated")
                 and pres_base in _struct_member_paths
             ):
-                present = _present(_struct_member_paths[pres_base], fa.aos_member_pointer)
-                out.append(f"    {sym} = int(merge(1, 0, {present}), c_int)")
+                out.append(_flag(sym, _present(_struct_member_paths[pres_base], fa.aos_member_pointer)))
                 continue
             # A member of a SCALAR module record (QE ``dfftp_exx % nsp``): its local is a copy, always allocated,
             # so test the host member itself.
@@ -1905,8 +1792,8 @@ def _build_symbol_assigns(
                 and fa.aos_member_path
                 and sym.endswith("_allocated")
             ):
-                present = _present(f"{fa.aos_origin_struct}%{fa.aos_member_path}", fa.aos_member_pointer)
-                out.append(f"    {sym} = int(merge(1, 0, {present}), c_int)")
+                member = f"{fa.aos_origin_struct}%{fa.aos_member_path}"
+                out.append(_flag(sym, _present(member, fa.aos_member_pointer)))
                 continue
             # A STRUCT-MEMBER ASSOCIATED/ALLOCATED fold the kernel branches on
             # (ICON gates p_nh%prog(nnew)%w's output store on it). Every directly
@@ -1918,16 +1805,14 @@ def _build_symbol_assigns(
                 # degenerate scratch), so associated(<flat>) is always true --
                 # test the HOST member instead via its guard expression.
                 host_guard = flat_guard.get(pres_base, "")
-                present = host_guard or _present(pres_base, arg_is_pointer_local.get(pres_base, True))
-                out.append(f"    {sym} = int(merge(1, 0, {present}), c_int)")
+                out.append(_flag(sym, host_guard or _present(pres_base, arg_is_pointer_local.get(pres_base, True))))
                 continue
             # A NESTED struct-member POINTER/ALLOCATABLE the kernel branches on --
             # no flat array arg backs it (fa is None), but the static struct layout
             # knows the caller-side dotted path. Pointer default mirrors the
             # array-arg fold above.
             if sym.endswith("_allocated") and pres_base in _struct_member_paths:
-                present = _present(_struct_member_paths[pres_base], True)
-                out.append(f"    {sym} = int(merge(1, 0, {present}), c_int)")
+                out.append(_flag(sym, _present(_struct_member_paths[pres_base], True)))
                 continue
         # An OPTIONAL-presence flag, registered by the bridge for every present(x) fold.
         if sym.endswith("_present"):
@@ -1935,7 +1820,7 @@ def _build_symbol_assigns(
             # The wrapper's OWN optional dummy: forward present(base) so a PROVIDED
             # optional reads as present, not the hardwired absent default.
             if base in outer_optional_set:
-                out.append(f"    {sym} = int(merge(1, 0, present({base})), c_int)")
+                out.append(_flag(sym, f"present({base})"))
                 continue
             # No provider, not a wrapper dummy: an inlined-callee optional (QE
             # becphi/becpsi, run_on_gpu). Fortran present() of an omitted optional

@@ -31,43 +31,24 @@ struct MemberSpec {
   fir::BoxType boxTy;
 };
 
-/// Resolved shape of a rebind target's storage.  ``shape`` carries the
-/// per-dim static extent (the literal int from a static-shape target's
-/// sequence type or from a fir.shape with constant operands);
-/// ``extentVals`` carries the per-dim SSA value (for dynamic shapes,
-/// from the target declare's shape operand).  Exactly one of the two
-/// is populated per dim -- a static dim leaves the corresponding
-/// ``extentVals`` slot null; a dynamic dim leaves the corresponding
-/// ``shape`` slot equal to ``fir::SequenceType::getUnknownExtent()``.
-/// ``lbVals`` carries the per-dim lower bound of the Fortran index space
-/// (a null slot is the default 1).  The flat concat spans the union of the
-/// targets' index spaces, so it shares an index with every target.
+/// Inner shape of a rebind target. A static dim has its extent in ``shape`` and a null ``extentVals`` slot. A dynamic
+/// one is unknown in ``shape`` with the SSA value in ``extentVals``, or null there and queried from ``boxSource``.
+/// ``lbVals`` are the Fortran lower bounds, null for the default 1.
 struct InnerShape {
   mlir::Type elemTy;
   llvm::SmallVector<int64_t, 4> shape;
   llvm::SmallVector<mlir::Value, 4> extentVals;
   llvm::SmallVector<mlir::Value, 4> lbVals;
-  /// Box value to query at use-site via ``fir.box_dims`` when no
-  /// extent is statically known and no ``fir.shape`` op exposes the
-  /// SSA extents.  Always null when one of the above already provides
-  /// the per-dim extents.
   mlir::Value boxSource;
 };
 
 struct Candidate {
   hlfir::DeclareOp aosDecl;
-  fir::SequenceType seqTy;
   fir::RecordType recordTy;
   int64_t N;
-  /// The outer extent didn't fold to a compile-time constant (a DYNAMIC-extent
-  /// AoS -- ICON ``recv_sp(nfields_sp)`` where ``nfields_sp`` is a runtime
-  /// dummy).  ``N`` is left 0 by ``matchCandidate`` and filled in from the max
-  /// 1-based rebind index in ``processCandidate`` (the concat only needs to
-  /// cover the static ``recv1..recvM`` rebind slots the access loop indexes).
+  /// Outer extent not constant: ``N`` is 0 until ``processCandidate`` sets it from the largest rebind index.
   bool dynamicExtent = false;
-  /// Outer lower bound of the AoS: ``outerLbStatic`` when it folds to a
-  /// literal, ``outerLb`` when it is a runtime SSA value (the concat carries
-  /// it as a ``fir.shape_shift`` origin, so outer indices stay verbatim).
+  /// Outer lower bound: ``outerLbStatic`` when constant, ``outerLb`` when a runtime value.
   int64_t outerLbStatic = 1;
   mlir::Value outerLb;
   /// Runtime outer extent when the sequence type is dynamic but the declare's
@@ -81,22 +62,10 @@ struct Rebind {
   std::string memberName;
   hlfir::DeclareOp targetDecl;
   fir::StoreOp store;
-  mlir::Value boxValue;  ///< the pointer box assigned by the rebind (the view's target box)
 };
 
-/// ``foldConstIntMinimal`` that ALSO forwards through the storage-transparent + clamp +
-/// store-then-load shapes Flang emits for a loop counter or a dummy bound to a
-/// literal: ``fir.convert``, the ``max(x, 0)`` automatic-array clamp
-/// (``arith.select`` with a constant-0 arm), and ``fir.load %ref`` resolved to
-/// the nearest preceding ``fir.store`` / ``hlfir.assign`` of a constant in the
-/// SAME block (peeling ``hlfir.declare`` aliases of the storage).  ICON's
-/// ``mult_mixprec`` builds ``recv_dp(nfields_dp)`` and rebinds
-/// ``recv_dp(icount)%p`` via an incremented ``icount`` counter -- both the AoS
-/// extent and the per-rebind index are store-then-load literals that the
-/// arith.constant-only ``foldConstIntMinimal`` misses (nothing in the pipeline folds them
-/// because the counter/dummy stores are never store-to-load forwarded).  The
-/// rebind setup is straight-line, so same-block nearest-store resolution is
-/// sufficient; cross-block shapes fall back to ``nullopt`` (candidate skipped).
+/// ``foldConstIntMinimal`` that also looks through the ``max(x, 0)`` extent clamp and a load of a constant stored
+/// earlier in the same block: an incremented rebind counter or a literal-bound dummy, which nothing else folds.
 std::optional<int64_t> constIntForwarded(mlir::Value v) {
   auto isZeroConst = [](mlir::Value x) -> bool {
     if (auto c = x.getDefiningOp<mlir::arith::ConstantOp>())
@@ -115,8 +84,7 @@ std::optional<int64_t> constIntForwarded(mlir::Value v) {
       continue;
     }
     if (auto sel = mlir::dyn_cast<mlir::arith::SelectOp>(def)) {
-      // ``max(x, 0)`` automatic-array clamp: one arm is the constant 0; follow
-      // the other.  A genuine non-zero ``select`` is not a known constant.
+      // ``max(x, 0)``: follow the arm that is not the constant 0.
       if (isZeroConst(sel.getFalseValue())) {
         v = sel.getTrueValue();
         continue;
@@ -128,9 +96,7 @@ std::optional<int64_t> constIntForwarded(mlir::Value v) {
       return std::nullopt;
     }
     if (auto ld = mlir::dyn_cast<fir::LoadOp>(def)) {
-      // The load's storage and every ``hlfir.declare`` aliasing it (a store may
-      // target the declare RESULT or its underlying memref -- both the same
-      // storage).
+      // A store may target a declare result or its memref: collect both.
       llvm::SmallVector<mlir::Value, 4> refs;
       for (mlir::Value r = ld.getMemref(); r;) {
         refs.push_back(r);
@@ -142,10 +108,7 @@ std::optional<int64_t> constIntForwarded(mlir::Value v) {
       mlir::Value bestVal;
       auto consider = [&](mlir::Operation* op, mlir::Value target, mlir::Value value) {
         if (op->getBlock() != ld->getBlock() || !op->isBeforeInBlock(ld)) return;
-        bool match = false;
-        for (auto rr : refs)
-          if (rr == target) match = true;
-        if (!match) return;
+        if (!llvm::is_contained(refs, target)) return;
         if (!best || best->isBeforeInBlock(op)) {
           best = op;
           bestVal = value;
@@ -167,19 +130,10 @@ std::optional<int64_t> constIntForwarded(mlir::Value v) {
   return std::nullopt;
 }
 
-/// Placeholder inner shape from the member box TYPE alone, for a matched AoS
-/// with NO rebinds (the dead ``recv_sp`` exchange scaffolding when
-/// ``nfields_sp`` folds to 0).  With no rebind target there is no source for
-/// the assumed-shape ``?x?...`` extents, but every access to such an AoS is in
-/// a 0-trip exchange loop (dead, never executed), so a size-1 record per inner
-/// dim is a safe, fully-static placeholder: it keeps the concat transient
-/// static (no dynamic extents to resolve), registers the ``<name>_p``
-/// descriptor the dead accesses need, and is never touched at runtime.
+/// Size-1 placeholder shape from the member box type, for an AoS with no rebinds. All its accesses are dead code, but
+/// the concat must still be registered.
 std::optional<InnerShape> innerShapeFromMemberBox(fir::BoxType boxTy) {
-  auto inner = boxTy.getEleTy();
-  if (auto p = mlir::dyn_cast<fir::PointerType>(inner)) inner = p.getEleTy();
-  if (auto h = mlir::dyn_cast<fir::HeapType>(inner)) inner = h.getEleTy();
-  auto seq = mlir::dyn_cast<fir::SequenceType>(inner);
+  auto seq = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(boxTy));
   if (!seq) return std::nullopt;
   InnerShape s;
   s.elemTy = seq.getEleTy();
@@ -190,21 +144,6 @@ std::optional<InnerShape> innerShapeFromMemberBox(fir::BoxType boxTy) {
   return s;
 }
 
-/// Resolve a rebind target's static inner shape.  The target is the
-/// declare that owns the original storage (e.g. ``qa(n, k)``); its
-/// memref type is a ``ref<array<? x ? x f64>>`` (assumed-shape from
-/// the dummy-arg ABI).  When the target is a dummy, walk to its
-/// ``hlfir.declare`` ``shape`` operand and extract per-dim extents from
-/// the produced ``fir.shape`` op.  When the target is local with a
-/// static-shape declaration the sequence type itself carries the
-/// extents.
-/// Look at ``targetDecl``'s memref / result types and extract the
-/// element type + per-dim static extents.  ``shape`` slots with
-/// ``getUnknownExtent`` are dynamic; ``extentVals`` slots with a
-/// non-null Value carry an SSA extent that already dominates the
-/// declare.  Slots where the dim is dynamic AND no SSA extent is
-/// available leave ``extentVals[d]`` null -- the caller emits a
-/// ``fir.box_dims`` at the insertion point to recover it.
 /// Per-dim extents of a ``fir.shape`` or ``fir.shape_shift``; empty for anything else.
 llvm::SmallVector<mlir::Value, 4> shapeExtents(mlir::Value shape) {
   auto* def = shape ? shape.getDefiningOp() : nullptr;
@@ -234,9 +173,8 @@ llvm::SmallVector<mlir::Value, 4> shapeLowerBounds(mlir::Value shape) {
   return {};
 }
 
-/// The declare whose shape operand gives ``decl``'s extents: ``decl`` itself when it has one, else the storage an
-/// assumed-shape dummy's box wraps through unsliced embox / rebox / convert.  Null when a slice or anything else
-/// sits in between.
+/// The declare whose shape operand gives ``decl``'s extents: ``decl``, else the storage its box wraps through unsliced
+/// embox / rebox / convert.
 hlfir::DeclareOp storageDecl(hlfir::DeclareOp decl) {
   for (int hop = 0; hop < 32 && decl; ++hop) {
     if (decl.getShape()) return decl;
@@ -276,11 +214,10 @@ bool isAbsentTarget(hlfir::DeclareOp decl) {
   return false;
 }
 
+/// Element type, per-dim extents and lower bounds of a rebind target.
 std::optional<InnerShape> innerShapeFromTargetDecl(hlfir::DeclareOp targetDecl) {
   mlir::Type eleTy;
   unsigned rank = 0;
-  // Find the element type + rank from whichever typed view of the
-  // declare carries them (the memref or the box-typed result).
   auto memrefTy = targetDecl.getMemref().getType();
   if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(memrefTy)) {
     if (auto seq = mlir::dyn_cast<fir::SequenceType>(refTy.getEleTy())) {
@@ -288,10 +225,7 @@ std::optional<InnerShape> innerShapeFromTargetDecl(hlfir::DeclareOp targetDecl) 
       rank = seq.getShape().size();
     }
   } else if (auto boxTy = mlir::dyn_cast<fir::BoxType>(memrefTy)) {
-    auto inner = boxTy.getEleTy();
-    if (auto p = mlir::dyn_cast<fir::PointerType>(inner)) inner = p.getEleTy();
-    if (auto h = mlir::dyn_cast<fir::HeapType>(inner)) inner = h.getEleTy();
-    if (auto seq = mlir::dyn_cast<fir::SequenceType>(inner)) {
+    if (auto seq = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(boxTy))) {
       eleTy = seq.getEleTy();
       rank = seq.getShape().size();
     }
@@ -301,16 +235,8 @@ std::optional<InnerShape> innerShapeFromTargetDecl(hlfir::DeclareOp targetDecl) 
   InnerShape s;
   s.elemTy = eleTy;
 
-  // Extents: the ``shape`` operand of the declare, or of the storage an
-  // assumed-shape dummy's box wraps unsliced (an inlined call): it gives
-  // ready-to-use SSA per-dim extents.  ICON's ``z_dwdz_dd(nproma, kstart:nlev, nblks)``
-  // has no extent symbol of its own, so a ``fir.box_dims`` on the dummy renders as nothing.
-  // Lower bounds: the TARGET DECLARE's own shape only.  An assumed-shape dummy
-  // re-bases its actual to lb 1, so the actual's lower bounds must NOT be
-  // inherited (``z(4, 3:5, 3)`` passed to ``b(:,:,:)`` is still 1-based inside),
-  // while a genuinely shifted target declare carries its origin itself.
-  // ``fir.shape`` has none (default 1); ``fir.shape_shift`` / ``fir.shift``
-  // carry origins -- possibly runtime values.
+  // Extents may come from the underlying storage (a ``box_dims`` on the dummy would render as nothing for an array
+  // with no extent symbol). Lower bounds only from the target declare: an assumed-shape dummy re-bases to 1.
   mlir::Value shapeVal;
   if (auto storage = storageDecl(targetDecl)) shapeVal = storage.getShape();
   auto lbs = shapeLowerBounds(targetDecl.getShape());
@@ -329,31 +255,20 @@ std::optional<InnerShape> innerShapeFromTargetDecl(hlfir::DeclareOp targetDecl) 
     return s;
   }
 
-  // Fallback: pure-static seq type, no shape operand needed.
+  // Static sequence type, no shape operand needed.
   if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(memrefTy)) {
-    if (auto seq = mlir::dyn_cast<fir::SequenceType>(refTy.getEleTy())) {
-      bool allStatic = true;
+    if (auto seq = mlir::dyn_cast<fir::SequenceType>(refTy.getEleTy());
+        seq && !llvm::is_contained(seq.getShape(), fir::SequenceType::getUnknownExtent())) {
       for (auto d : seq.getShape()) {
-        if (d == fir::SequenceType::getUnknownExtent()) {
-          allStatic = false;
-          break;
-        }
+        s.shape.push_back(d);
+        s.extentVals.push_back(mlir::Value{});
+        s.lbVals.push_back(mlir::Value{});
       }
-      if (allStatic) {
-        for (auto d : seq.getShape()) {
-          s.shape.push_back(d);
-          s.extentVals.push_back(mlir::Value{});
-          s.lbVals.push_back(mlir::Value{});
-        }
-        return s;
-      }
+      return s;
     }
   }
 
-  // Last resort: assumed-shape box-of-array dummy.  Record the box
-  // value as the "source" so ``emitBoxDims`` can extract extents at
-  // the insertion point.  Keep any lower-bound origins the shape operand
-  // did expose (a shifted dummy is a ``fir.shift``, which has no extents).
+  // Assumed-shape dummy: the extents are queried from its box at the insertion point.
   s.shape.assign(rank, fir::SequenceType::getUnknownExtent());
   s.extentVals.assign(rank, mlir::Value{});
   for (size_t d = 0; d < rank; ++d) s.lbVals.push_back(d < lbs.size() ? lbs[d] : mlir::Value{});
@@ -374,12 +289,7 @@ std::optional<Candidate> matchCandidate(hlfir::DeclareOp d) {
   if (auto shapeVal = d.getShape()) {
     auto exts = shapeExtents(shapeVal);
     if (N == fir::SequenceType::getUnknownExtent() && exts.size() == 1) {
-      // Dynamic-shaped AoS whose outer EXTENT OPERAND is a compile-time constant
-      // (ICON ``recv_dp(nfields_dp)`` -- ``nfields_dp`` folds to a literal 2/3
-      // after monomorphisation but the alloca stays ``array<?>``).  Recover the
-      // constant from the declare's shape operand so the flat ``(N, inner)``
-      // transient can still be allocated with a static outer dim; a genuinely
-      // runtime extent is kept as the exact outer size of the concat.
+      // The extent operand may still be constant (``nfields_dp``). Else it sizes the concat's outer dim.
       if (auto c = constIntForwarded(exts[0]))
         N = *c;
       else
@@ -393,28 +303,15 @@ std::optional<Candidate> matchCandidate(hlfir::DeclareOp d) {
         outerLb = lbs[0];
     }
   }
-  // ``N`` still UNKNOWN after the constant-forward attempt is a DYNAMIC-extent
-  // AoS: ICON ``recv_sp(nfields_sp)`` where ``nfields_sp`` is a runtime dummy
-  // that never folds (unlike ``recv_dp``'s ``nfields_dp`` in the ``seq``
-  // variants).  Don't skip it -- its ``recv_sp(k)%p`` accesses (a
-  // ``DO k = 1, nfields_sp`` exchange loop) still emit ``<name>_p`` SDFG access
-  // nodes, so the flat transient MUST be registered or ``prune_unused_arrays``
-  // hits a KeyError on the dangling access.  The rebinds are the STATIC
-  // ``recv1_sp .. recvM_sp`` slots and the loop index is bounded by
-  // ``nfields_sp <= M``, so ``processCandidate`` fills ``N`` with the max
-  // 1-based rebind index -- a static ``(M, inner)`` concat that covers every
-  // access.  A genuinely EMPTY static AoS (``N == 0``) gets a size-1 placeholder
-  // in ``createConcatStorage`` (all uses dead).  Only a negative extent is
-  // unliftable.
+  // A still unknown ``N`` is sized from the rebinds: the AoS must be lifted even so, or its accesses dangle.
   bool const dynamicExtent = (N == fir::SequenceType::getUnknownExtent());
   if (!dynamicExtent && N < 0) return std::nullopt;
   auto recordTy = mlir::dyn_cast<fir::RecordType>(seqTy.getEleTy());
   if (!recordTy) return std::nullopt;
   Candidate c;
   c.aosDecl = d;
-  c.seqTy = seqTy;
   c.recordTy = recordTy;
-  c.N = dynamicExtent ? 0 : N;  // dynamic: filled from the max rebind index in processCandidate
+  c.N = dynamicExtent ? 0 : N;
   c.dynamicExtent = dynamicExtent;
   c.outerLbStatic = outerLbStatic;
   c.outerLb = outerLb;
@@ -423,14 +320,8 @@ std::optional<Candidate> matchCandidate(hlfir::DeclareOp d) {
     auto boxTy = mlir::dyn_cast<fir::BoxType>(member.second);
     if (!boxTy) return std::nullopt;
     auto inner = boxTy.getEleTy();
-    // Only POINTER members (``fir.ptr``) belong to this pass -- it lifts the
-    // ``q(c)%m => target`` rebind pattern.  An ALLOCATABLE member
-    // (``fir.heap``) is never rebound with ``=>``; it is allocated with
-    // ``allocate(A(i)%m(...))`` and belongs to flatten-structs' Phase 5c-A
-    // (padded AoS companion) / ``hlfir-lift-alloc-array-of-records``.  Matching
-    // a heap member here mints a bogus size-1 placeholder companion via the
-    // ``rebinds.empty()`` "dead exchange" path and silently steals the live
-    // member reads, so leave it for the alloc path.
+    // POINTER members only. Matching an allocatable one would mint a placeholder through the no-rebind path and
+    // steal its live reads from the allocatable lifting.
     if (!mlir::isa<fir::PointerType>(inner)) return std::nullopt;
     c.members.push_back({member.first, boxTy});
   }
@@ -479,16 +370,12 @@ std::optional<Rebind> matchRebindStore(fir::StoreOp store, const Candidate& cand
   if (!srcDecl || srcDecl != cand.aosDecl) return std::nullopt;
   auto idxs = elemRef.getIndices();
   if (idxs.size() != 1) return std::nullopt;
-  // ``recv_dp(icount)%p => ...`` rebinds index via an incremented counter, so
-  // the element index is a forwarded store-then-load literal, not a bare
-  // arith.constant -- resolve it through the counter's nearest store.
   auto outerC = constIntForwarded(idxs[0]);
   if (!outerC) return std::nullopt;
   Rebind r;
   r.outerIdx = *outerC;
   r.memberName = memberName.str();
   r.store = store;
-  r.boxValue = store.getValue();
   r.targetDecl = traceTarget(store.getValue());
   if (!r.targetDecl) return std::nullopt;
   return r;
@@ -498,30 +385,21 @@ std::optional<Rebind> matchRebindStore(fir::StoreOp store, const Candidate& cand
 // Materialisation helpers.
 // --------------------------------------------------------------------------
 
-/// Extent of inner dim ``d`` of ``s`` as an index value at the builder's insertion point.
+/// Extent of inner dim ``d`` as an index value, null if it cannot be had.
 mlir::Value extentValue(mlir::OpBuilder& b, mlir::Location loc, const InnerShape& s, size_t d) {
   auto idxTy = b.getIndexType();
   if (s.shape[d] != fir::SequenceType::getUnknownExtent())
     return b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(s.shape[d])).getResult();
-  if (mlir::Value ext = s.extentVals[d])
-    return ext.getType() == idxTy ? ext : b.create<fir::ConvertOp>(loc, idxTy, ext).getResult();
+  if (mlir::Value ext = s.extentVals[d]) return toIndexValue(b, loc, ext);
   if (!s.boxSource) return {};
   auto dimC = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(d)).getResult();
   return b.create<fir::BoxDimsOp>(loc, idxTy, idxTy, idxTy, s.boxSource, dimC).getResult(1);
 }
 
-/// Lower bound of inner dim ``d`` of ``s`` as an index value at the builder's
-/// insertion point: the shape operand's own origin, else Fortran's default 1.
-/// Deliberately NOT queried from ``boxSource``: a ``fir.box_dims`` lb is a
-/// runtime value that the SDFG cannot trace through the arithmetic a rebase
-/// would need, and an assumed-shape dummy whose declare carries no shift is
-/// 1-based (a shifted dummy records the origin on its declare's fir.shift).
+/// Lower bound of inner dim ``d``. Not queried from ``boxSource``: the SDFG cannot trace a ``box_dims`` lb, and a
+/// dummy with no shift on its declare is 1-based anyway.
 mlir::Value lbValue(mlir::OpBuilder& b, mlir::Location loc, const InnerShape& s, size_t d) {
-  auto idxTy = b.getIndexType();
-  if (d < s.lbVals.size() && s.lbVals[d]) {
-    mlir::Value const lb = s.lbVals[d];
-    return lb.getType() == idxTy ? lb : b.create<fir::ConvertOp>(loc, idxTy, lb).getResult();
-  }
+  if (d < s.lbVals.size() && s.lbVals[d]) return toIndexValue(b, loc, s.lbVals[d]);
   return b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1)).getResult();
 }
 
@@ -546,41 +424,41 @@ mlir::Value spanSize(mlir::OpBuilder& b, mlir::Location loc, mlir::Value lo, mli
   return b.create<mlir::arith::AddIOp>(loc, span, one).getResult();
 }
 
-/// ``min`` of two index values, folded when they are the same or both literal.
-mlir::Value minIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value a, mlir::Value c) {
+/// ``Op`` (signed min or max) of two index values, folded when they are the same or both literal.
+template <typename Op>
+mlir::Value minMaxIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value a, mlir::Value c) {
   if (a == c) return a;
   auto ca = foldConstIntMinimal(a);
   auto cc = foldConstIntMinimal(c);
-  if (ca && cc) return *ca <= *cc ? a : c;
-  return b.create<mlir::arith::MinSIOp>(loc, a, c).getResult();
+  if (ca && cc) {
+    bool const takeA = std::is_same_v<Op, mlir::arith::MinSIOp> ? *ca <= *cc : *ca >= *cc;
+    return takeA ? a : c;
+  }
+  return b.create<Op>(loc, a, c).getResult();
 }
 
-/// ``max`` of two index values, folded when they are the same or both literal.
-mlir::Value maxIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value a, mlir::Value c) {
-  if (a == c) return a;
-  auto ca = foldConstIntMinimal(a);
-  auto cc = foldConstIntMinimal(c);
-  if (ca && cc) return *ca >= *cc ? a : c;
-  return b.create<mlir::arith::MaxSIOp>(loc, a, c).getResult();
+/// ``fir.shape_shift`` from per-dim lower bounds and extents.
+mlir::Value shapeShift(mlir::OpBuilder& b, mlir::Location loc, llvm::ArrayRef<mlir::Value> lbs,
+                       llvm::ArrayRef<mlir::Value> extents) {
+  llvm::SmallVector<mlir::Value, 8> pairs;
+  for (size_t d = 0; d < extents.size(); ++d) pairs.append({lbs[d], extents[d]});
+  return b
+      .create<fir::ShapeShiftOp>(loc, fir::ShapeShiftType::get(b.getContext(), static_cast<unsigned>(extents.size())),
+                                 pairs)
+      .getResult();
 }
 
-/// The concat of one member and the inner extents of each rebind target in it,
-/// keyed by the outer index.  The concat's index space is the UNION of the
-/// targets' Fortran index spaces: its per-dim lower bound is the minimum lb and
-/// its size the span to the maximum upper index, so an access at a target index
-/// is reparented verbatim whichever target a runtime outer index selects.
+/// The concat of one member. Its index space is the union of the targets' Fortran index spaces (lb = smallest lb, up
+/// to the largest upper index), so a target index is used verbatim whichever target a runtime outer index selects.
 struct Concat {
   hlfir::DeclareOp decl;
   llvm::SmallVector<std::pair<int64_t, llvm::SmallVector<mlir::Value, 4>>, 4> extentsByIdx;
-  /// Per rebind outer index, the per-inner-dim lower bound of that target
-  /// (index-typed), for answering LBOUND and slicing the target's own range.
+  /// Lower bounds per outer index, for LBOUND and for slicing a target's own range.
   llvm::SmallVector<std::pair<int64_t, llvm::SmallVector<mlir::Value, 4>>, 4> lbsByIdx;
 };
 
-/// Select the per-dim entry of ``entries`` matching the runtime outer index
-/// ``outer``: a constant index picks its entry directly, a runtime one builds an
-/// ``arith.select`` chain.  ``fallback`` (when given) seeds the chain, so an
-/// index no rebind names keeps it; otherwise the first entry is the default.
+/// Entry ``d`` for the outer index ``outer``: picked directly for a constant index, else an ``arith.select`` chain
+/// seeded with ``fallback`` or the first entry.
 mlir::Value selectByOuter(mlir::OpBuilder& b, mlir::Location loc, mlir::Value outer,
                           llvm::ArrayRef<std::pair<int64_t, llvm::SmallVector<mlir::Value, 4>>> entries, size_t d,
                           mlir::Value fallback = {}) {
@@ -606,23 +484,16 @@ mlir::Value selectByOuter(mlir::OpBuilder& b, mlir::Location loc, mlir::Value ou
   return val;
 }
 
-/// Create a top-level concat transient ``q_<member>`` at the start of ``func``, each inner dim as large as the
-/// largest of ``shapes`` (the rebind targets, which may differ: ICON's ``recv_dp`` holds ``w(:, nlev+1, :)`` and
-/// ``z_dwdz_dd(:, kstart:nlev, :)``).  ``outerIdxs[i]`` is the outer index ``shapes[i]`` is rebound at.
-std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc, mlir::func::FuncOp func,
-                                          Candidate& cand, const MemberSpec& member, llvm::ArrayRef<InnerShape> shapes,
+/// Create the transient concat of ``member`` after ``insertAfter``, each inner dim covering all ``shapes`` (targets
+/// may differ in extent). ``outerIdxs[i]`` is the outer index ``shapes[i]`` is rebound at.
+std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc, Candidate& cand,
+                                          const MemberSpec& member, llvm::ArrayRef<InnerShape> shapes,
                                           llvm::ArrayRef<int64_t> outerIdxs, mlir::Operation* insertAfter,
                                           int64_t allocId) {
   mlir::OpBuilder::InsertionGuard const g(b);
-  if (insertAfter)
-    b.setInsertionPointAfter(insertAfter);
-  else
-    b.setInsertionPointToStart(&func.getBody().front());
+  b.setInsertionPointAfter(insertAfter);
 
-  // An EMPTY AoS (``cand.N == 0``) allocates a size-1 PLACEHOLDER outer dim: a
-  // zero-extent transient trips DaCe's memlet/shape validation, and every use
-  // of this storage is in a dead 0-trip loop, so a 1-record placeholder that is
-  // never touched is the safe registration.
+  // DaCe rejects a zero extent. An empty AoS is only used in 0-trip loops, so one placeholder record is safe.
   int64_t const allocN = cand.N > 0 ? cand.N : 1;
   size_t const rank = shapes.front().shape.size();
   // Each target's own extent and lower bound, materialised once.
@@ -641,9 +512,6 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
     ownLbs.push_back(std::move(lbs));
   }
 
-  // The concat spans the UNION of the targets' index spaces per dim: lb is the
-  // minimum lower bound, size the span to the maximum upper index.  A target
-  // access is then reparented verbatim.
   bool allStatic = !cand.outerExtentVal;
   llvm::SmallVector<int64_t, 4> typeDims{cand.outerExtentVal ? fir::SequenceType::getUnknownExtent() : allocN};
   llvm::SmallVector<mlir::Value, 4> sizes;
@@ -657,8 +525,8 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
     int64_t mn = dimStatic ? *lb0 : 0;
     int64_t mx = dimStatic ? mn + *e0 - 1 : 0;
     for (size_t i = 1; i < shapes.size(); ++i) {
-      minLb = minIndex(b, loc, minLb, ownLbs[i][d]);
-      maxHi = maxIndex(b, loc, maxHi, upperIndex(b, loc, ownLbs[i][d], ownExtents[i][d]));
+      minLb = minMaxIndex<mlir::arith::MinSIOp>(b, loc, minLb, ownLbs[i][d]);
+      maxHi = minMaxIndex<mlir::arith::MaxSIOp>(b, loc, maxHi, upperIndex(b, loc, ownLbs[i][d], ownExtents[i][d]));
       auto lbC = foldConstIntMinimal(ownLbs[i][d]);
       auto eC = foldConstIntMinimal(ownExtents[i][d]);
       if (!lbC || !eC)
@@ -686,9 +554,7 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
   }
   llvm::SmallVector<mlir::Value, 4> extents;
   if (cand.outerExtentVal) {
-    mlir::Value ext = cand.outerExtentVal;
-    if (ext.getType() != b.getIndexType()) ext = b.create<fir::ConvertOp>(loc, b.getIndexType(), ext).getResult();
-    extents.push_back(ext);
+    extents.push_back(toIndexValue(b, loc, cand.outerExtentVal));
   } else {
     extents.push_back(b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(allocN)).getResult());
   }
@@ -703,8 +569,7 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
                                      /*typeparams=*/mlir::ValueRange{},
                                      /*shape=*/mlir::ValueRange{extents});
   }
-  // The concat carries the AoS's outer lower bound and each dim's union lower
-  // bound as shape_shift origins, so every reparented index stays verbatim.
+  // Lower bounds are carried as shape_shift origins so that reparented indices stay verbatim.
   bool unitShape = (!cand.outerLb && cand.outerLbStatic == 1);
   for (auto lb : minLbs)
     if (auto c = foldConstIntMinimal(lb); !c || *c != 1) unitShape = false;
@@ -712,49 +577,40 @@ std::optional<Concat> createConcatStorage(mlir::OpBuilder& b, mlir::Location loc
   if (unitShape) {
     shapeOper = b.create<fir::ShapeOp>(loc, extents).getResult();
   } else {
-    llvm::SmallVector<mlir::Value, 8> pairs;
-    mlir::Value outerLbIdx = cand.outerLb;
-    if (!outerLbIdx)
-      outerLbIdx = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(cand.outerLbStatic)).getResult();
-    else if (outerLbIdx.getType() != b.getIndexType())
-      outerLbIdx = b.create<fir::ConvertOp>(loc, b.getIndexType(), outerLbIdx).getResult();
-    pairs.push_back(outerLbIdx);
-    pairs.push_back(extents.front());
-    for (size_t d = 0; d < rank; ++d) {
-      pairs.push_back(minLbs[d]);
-      pairs.push_back(sizes[d]);
-    }
-    shapeOper = b.create<fir::ShapeShiftOp>(
-                     loc, fir::ShapeShiftType::get(b.getContext(), static_cast<unsigned>(rank + 1)), pairs)
-                    .getResult();
+    mlir::Value const outerLbIdx =
+        cand.outerLb ? toIndexValue(b, loc, cand.outerLb)
+                     : b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(cand.outerLbStatic)).getResult();
+    llvm::SmallVector<mlir::Value, 5> lbs{outerLbIdx};
+    lbs.append(minLbs.begin(), minLbs.end());
+    shapeOper = shapeShift(b, loc, lbs, extents);
   }
   auto uniqName = "_QXaos_lift_" + cand.aosDecl.getUniqName().str() + "_" + member.name + "_" + std::to_string(allocId);
   out.decl = b.create<hlfir::DeclareOp>(loc, alloca.getResult(), uniqName, shapeOper);
   return out;
 }
 
-/// Emit a nested ``fir.do_loop`` tree that copies between two arrays of
-/// shape ``innerShape``, with an additional fixed outer index for one
-/// side.  The loops run over the target's real Fortran index range
-/// ``lb .. lb + extent - 1``; the concat is indexed in the same Fortran index
-/// space (its lb is the union minimum), so target and concat share indices.
-///
-/// ``directionCopyIn = true``  copies ``target(i...)`` into ``concat(c, i...)``
-/// ``directionCopyIn = false`` copies ``concat(c, i...)`` into ``target(i...)``.
-/// Final copy-outs use the common concat iteration domain so same-member maps
-/// can fuse; accesses beyond a smaller target's own extents are guarded off.
+/// A new ``fir.if cond`` at the insertion point. Returns the builder positioned inside its then-block.
+void enterIfThen(mlir::OpBuilder& b, mlir::Location loc, mlir::Value cond) {
+  auto ifOp = b.create<fir::IfOp>(loc, cond, /*withElseRegion=*/false);
+  mlir::Block& then = ifOp.getThenRegion().front();
+  if (then.empty() || !then.back().hasTrait<mlir::OpTrait::IsTerminator>()) {
+    b.setInsertionPointToEnd(&then);
+    b.create<fir::ResultOp>(loc);
+  }
+  b.setInsertionPoint(then.getTerminator());
+}
+
+/// Loop nest before ``insertBefore`` copying ``target(i...)`` into ``concat(c, i...)`` (``directionCopyIn``) or back,
+/// over the target's Fortran index range. A final copy-out loops over the concat's extents (so that copy-out maps can
+/// fuse) and guards the accesses beyond a smaller target.
 void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* insertBefore, hlfir::DeclareOp concatDecl,
                   int64_t outerC, hlfir::DeclareOp targetDecl, const InnerShape& innerShape, bool directionCopyIn,
                   bool commonConcatDomain = false) {
   mlir::OpBuilder::InsertionGuard const g(b);
   b.setInsertionPoint(insertBefore);
   auto c1 = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1)).getResult();
-  // Outer index as a Fortran literal (hlfir.designate uses Fortran subscripts);
-  // the concat's outer dim carries the AoS's own lb, so it is verbatim.
   auto outerVal = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(outerC)).getResult();
 
-  // The concat's shape is a plain fir.shape only when every lb is the default 1; a non-default lb makes it a
-  // fir.shape_shift, whose extents shapeExtents already extracts (getDefiningOp<fir::ShapeOp> would be null).
   llvm::SmallVector<mlir::Value, 4> concatExtents;
   if (commonConcatDomain) {
     concatExtents = shapeExtents(concatDecl.getShape());
@@ -769,7 +625,6 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
     mlir::Value upper = hi;
     auto const lbC = foldConstIntMinimal(lb);
     if (!lbC || *lbC != 1) {
-      // Real range [lb, lb + extent - 1].
       lower = lb;
       upper = upperIndex(b, loc, lb, hi);
     }
@@ -786,7 +641,6 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
       if (concatExtents[d + 1] == innerShape.extentVals[d]) continue;
       mlir::Value const own = extentValue(b, loc, innerShape, d);
       if (!own) return;
-      // The loop runs over [lb, lb + extent - 1] (see above), so the target's own last index is lb + own - 1.
       mlir::Value const lb = lbValue(b, loc, innerShape, d);
       auto const lbC = foldConstIntMinimal(lb);
       mlir::Value const last = (!lbC || *lbC != 1) ? upperIndex(b, loc, lb, own) : own;
@@ -794,101 +648,58 @@ void emitCopyLoop(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* inser
       inBounds = inBounds ? b.create<mlir::arith::AndIOp>(loc, inBounds, within).getResult() : within;
     }
     if (inBounds) {
-      auto ifOp = b.create<fir::IfOp>(loc, inBounds, /*withElseRegion=*/false);
-      mlir::Block& then = ifOp.getThenRegion().front();
-      if (then.empty() || !then.back().hasTrait<mlir::OpTrait::IsTerminator>()) {
-        b.setInsertionPointToEnd(&then);
-        b.create<fir::ResultOp>(loc);
-      }
-      b.setInsertionPoint(then.getTerminator());
+      enterIfThen(b, loc, inBounds);
     }
   }
 
-  // Concat indices: the outer literal plus the loop indices verbatim -- the
-  // concat's index space is the union of the targets', so it shares their lb.
-  llvm::SmallVector<mlir::Value, 5> concatIdxs;
-  concatIdxs.push_back(outerVal);
+  llvm::SmallVector<mlir::Value, 5> concatIdxs{outerVal};
   concatIdxs.append(ivs.begin(), ivs.end());
 
   auto elemRefTy = fir::ReferenceType::get(innerShape.elemTy);
   mlir::Value const srcRef = directionCopyIn ? targetDecl.getResult(0) : concatDecl.getResult(0);
   mlir::Value const dstRef = directionCopyIn ? concatDecl.getResult(0) : targetDecl.getResult(0);
-  llvm::SmallVector<mlir::Value, 5> srcIdxs;
-  llvm::SmallVector<mlir::Value, 5> dstIdxs;
-  if (directionCopyIn) {
-    for (auto v : ivs) srcIdxs.push_back(v);
-    for (auto v : concatIdxs) dstIdxs.push_back(v);
-  } else {
-    for (auto v : concatIdxs) srcIdxs.push_back(v);
-    for (auto v : ivs) dstIdxs.push_back(v);
-  }
+  mlir::ValueRange const srcIdxs = directionCopyIn ? mlir::ValueRange{ivs} : mlir::ValueRange{concatIdxs};
+  mlir::ValueRange const dstIdxs = directionCopyIn ? mlir::ValueRange{concatIdxs} : mlir::ValueRange{ivs};
 
-  auto srcDg = b.create<hlfir::DesignateOp>(loc, elemRefTy, srcRef, mlir::ValueRange{srcIdxs});
+  auto srcDg = b.create<hlfir::DesignateOp>(loc, elemRefTy, srcRef, srcIdxs);
   auto loaded = b.create<fir::LoadOp>(loc, srcDg.getResult());
-  auto dstDg = b.create<hlfir::DesignateOp>(loc, elemRefTy, dstRef, mlir::ValueRange{dstIdxs});
-  // ``hlfir.assign %loaded_scalar to %dst_element_ref`` -- a scalar
-  // store into one element.  The bridge's ``buildAssignNode`` routes
-  // this through the normal SDFG-emit path; a raw ``fir.store``
-  // surfaces an access node whose data field resolves to the loop
-  // iterator symbol instead of the destination array (a pre-existing
-  // bridge gap), so the assign form is the right shape.
+  auto dstDg = b.create<hlfir::DesignateOp>(loc, elemRefTy, dstRef, dstIdxs);
+  // ``hlfir.assign``, not ``fir.store``: the bridge turns a raw store into an access node on the loop iterator.
   b.create<hlfir::AssignOp>(loc, loaded.getResult(), dstDg.getResult(),
                             /*realloc=*/false,
                             /*keep_lhs_length_if_realloc=*/false,
                             /*temporary_lhs=*/false);
 }
 
-/// Rewrite one element designate ``q(idx)%m(i, j, ...)`` (reached through the box
-/// load) to a direct scalar designate over ``concat(idx, i, j, ...)``.  Scalar
-/// subscripts only -- safe to feed loop bounds / conditions / interstate edges.
-/// The concat's index space is the union of the targets' Fortran index spaces,
-/// so the inner subscripts are reparented verbatim.
+/// Rewrite ``q(idx)%m(i, j)`` to the scalar access ``concat(idx, i, j)``, which loop bounds and conditions can use.
 void rewriteAccess(mlir::OpBuilder& b, hlfir::DesignateOp innerDg, mlir::Value outerIdxVal,
                    hlfir::DeclareOp concatDecl) {
   mlir::OpBuilder::InsertionGuard const g(b);
   b.setInsertionPoint(innerDg);
-  auto idxTy = b.getIndexType();
-  mlir::Value outerCast = outerIdxVal;
-  if (outerCast.getType() != idxTy)
-    outerCast = b.create<fir::ConvertOp>(innerDg.getLoc(), idxTy, outerCast).getResult();
-  llvm::SmallVector<mlir::Value, 5> newIdxs;
-  newIdxs.push_back(outerCast);
+  llvm::SmallVector<mlir::Value, 5> newIdxs{toIndexValue(b, innerDg.getLoc(), outerIdxVal)};
   for (auto idx : innerDg.getIndices()) newIdxs.push_back(idx);
   auto newDg = b.create<hlfir::DesignateOp>(innerDg.getLoc(), innerDg.getResult().getType(), concatDecl.getResult(0),
                                             mlir::ValueRange{newIdxs});
   innerDg.getResult().replaceAllUsesWith(newDg.getResult());
 }
 
-/// Build a box of the gather-buffer slice ``concat(idx, lb:ub:1, ...)`` -- the
-/// idx-th rebind target's own Fortran index range in the concat -- typed to
-/// match the original pointer box ``loadBoxTy`` so it can replace a
-/// ``fir.load`` of ``q(idx)%member`` directly.  Every whole-box use (element
-/// designate, ``fir.box_dims`` shape query, ``fir.rebox``) then retargets to
-/// the concat with no per-use rewrite.  The extents and lower bounds are the
-/// idx-th target's own, selected at runtime when ``idx`` is not a constant:
-/// ``SIZE(recv_dp(n)%p, 2)`` must give field n's level count, not the concat's
-/// (ICON sized its pack buffer by the true sum, so the concat extent overran
-/// it), and ``LBOUND`` must give its own lower bound.
+/// The box ``concat(idx, lb:ub:1, ...)``, typed like the pointer box it replaces. Extents and lower bounds are those
+/// of target ``idx`` (selected at runtime if need be): ``SIZE`` / ``LBOUND`` must not report the padded concat's.
 mlir::Value buildConcatSliceBox(mlir::OpBuilder& b, mlir::Location loc, const Concat& concat, mlir::Value outerIdx,
                                 mlir::Type loadBoxTy, llvm::SmallVectorImpl<mlir::Value>& extents,
                                 llvm::SmallVectorImpl<mlir::Value>& lbs) {
-  // The original access is a box load, so the type is a box; bail (no rewrite)
-  // if not.  The per-target extents were materialised at the concat's creation
-  // site, which dominates every read site we rewrite here.
   hlfir::DeclareOp decl = concat.decl;  // op handle; MLIR accessors are non-const
   auto loadBox = mlir::dyn_cast<fir::BoxType>(loadBoxTy);
   if (!loadBox) return {};
   auto allExtents = shapeExtents(decl.getShape());
   auto allLower = shapeLowerBounds(decl.getShape());
   if (allExtents.size() < 2) return {};
-  auto idxTy = b.getIndexType();
-  mlir::Value outerCast = outerIdx;
-  if (outerCast.getType() != idxTy) outerCast = b.create<fir::ConvertOp>(loc, idxTy, outerCast).getResult();
+  mlir::Value const outerCast = toIndexValue(b, loc, outerIdx);
   mlir::Value const one = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1)).getResult();
   using Subscript = std::variant<mlir::Value, std::tuple<mlir::Value, mlir::Value, mlir::Value>>;
   llvm::SmallVector<Subscript, 5> subs;
-  subs.push_back(outerCast);                          // scalar outer index -> drops the N dim
-  for (unsigned d = 1; d < allExtents.size(); ++d) {  // skip the leading outer-N dim
+  subs.push_back(outerCast);  // a scalar subscript drops the outer dim
+  for (unsigned d = 1; d < allExtents.size(); ++d) {
     mlir::Value ext = selectByOuter(b, loc, outerCast, concat.extentsByIdx, d - 1, allExtents[d]);
     mlir::Value fallbackLb = d < allLower.size() ? allLower[d] : mlir::Value{};
     mlir::Value lb = selectByOuter(b, loc, outerCast, concat.lbsByIdx, d - 1, fallbackLb);
@@ -904,15 +715,7 @@ mlir::Value buildConcatSliceBox(mlir::OpBuilder& b, mlir::Location loc, const Co
       })) {
     shape = b.create<fir::ShapeOp>(loc, extents).getResult();
   } else {
-    llvm::SmallVector<mlir::Value, 8> pairs;
-    for (size_t d = 0; d < extents.size(); ++d) {
-      mlir::Value lb = d < lbs.size() && lbs[d] ? lbs[d] : one;
-      pairs.push_back(lb);
-      pairs.push_back(extents[d]);
-    }
-    shape = b.create<fir::ShapeShiftOp>(
-                 loc, fir::ShapeShiftType::get(b.getContext(), static_cast<unsigned>(extents.size())), pairs)
-                .getResult();
+    shape = shapeShift(b, loc, lbs, extents);
   }
   mlir::Type innerEle = loadBox.getEleTy();
   if (auto pt = mlir::dyn_cast<fir::PointerType>(innerEle))
@@ -928,9 +731,8 @@ mlir::Value buildConcatSliceBox(mlir::OpBuilder& b, mlir::Location loc, const Co
   return sliceBox;
 }
 
-/// Answer ``SIZE`` / ``LBOUND`` queries (``fir.box_dims`` with a constant dim) on a slice box with the extents it
-/// was built from and the target's lower bounds.  A runtime-selected extent keeps ``fir.box_dims`` from folding,
-/// and the bridge would render it as the concat's own extent symbol, which nothing defines.
+/// Answer ``box_dims`` on a slice box from the values it was built from: a runtime-selected extent does not fold and
+/// would render as an extent symbol of the concat that nothing defines.
 void answerShapeQueries(mlir::OpBuilder& b, mlir::Value sliceBox, llvm::ArrayRef<mlir::Value> extents,
                         llvm::ArrayRef<mlir::Value> lbs) {
   llvm::SmallVector<mlir::Value, 4> boxes{sliceBox};
@@ -945,23 +747,16 @@ void answerShapeQueries(mlir::OpBuilder& b, mlir::Value sliceBox, llvm::ArrayRef
       if (!dim || *dim < 0 || static_cast<size_t>(*dim) >= extents.size()) continue;
       mlir::OpBuilder::InsertionGuard const g(b);
       b.setInsertionPoint(bd);
-      mlir::Value lb = *dim < lbs.size() && lbs[*dim] ? lbs[*dim] : mlir::Value{};
-      if (!lb) lb = b.create<mlir::arith::ConstantOp>(bd.getLoc(), b.getIndexAttr(1)).getResult();
-      bd.getResult(0).replaceAllUsesWith(lb);
+      bd.getResult(0).replaceAllUsesWith(lbs[*dim]);
       bd.getResult(1).replaceAllUsesWith(extents[*dim]);
       if (bd.getResult(2).use_empty()) bd.erase();
     }
 }
 
-/// Replace every box load of ``q(idx)%member`` with a slice box of the gather
-/// buffer (``concat(idx, ...)``).  Element designates, shape queries and reboxes
-/// over that box then all read the concat; the now-dead load / member-slot /
-/// element-designate chain is swept by ``eraseDeadAosChain``.  Reads reach the
-/// slot directly or behind a re-``hlfir.declare`` / ``fir.rebox`` / ``fir.embox`` /
-/// ``fir.convert`` alias the fresh flang IR interposes -- follow those forward.
-unsigned rewriteAllAccesses(mlir::OpBuilder& b, Candidate& cand,
-                            const llvm::DenseMap<llvm::StringRef, Concat>& concatByMember) {
-  unsigned rewritten = 0;
+/// Redirect every access of ``q(idx)%member``, also behind re-declare / rebox / embox / convert aliases: element
+/// accesses to the concat, remaining whole-box uses to a slice box. ``eraseDeadAosChain`` sweeps the leftovers.
+void rewriteAllAccesses(mlir::OpBuilder& b, Candidate& cand,
+                        const llvm::DenseMap<llvm::StringRef, Concat>& concatByMember) {
   llvm::SmallVector<hlfir::DesignateOp, 8> elemDesignates;
   llvm::SmallVector<mlir::Value, 4> aliasRoots{cand.aosDecl.getResult(0), cand.aosDecl.getResult(1)};
   llvm::SmallPtrSet<mlir::Operation*, 8> seenAlias;
@@ -1000,11 +795,7 @@ unsigned rewriteAllAccesses(mlir::OpBuilder& b, Candidate& cand,
       for (auto* u : memberDg.getResult().getUsers())
         if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) loads.push_back(ld);
       for (auto load : loads) {
-        // Step 1: rewrite the element designates (scalar) reached through the box
-        // load -- directly or behind a ``fir.box_addr`` / ``fir.rebox`` /
-        // ``fir.convert`` reinterpret -- to direct designates over the concat.
-        // Scalar subscripts keep loop bounds and conditions (interstate edges)
-        // range-free, so element-only kernels (Graupel ``q``) need no view.
+        // Step 1: element accesses, scalar so that interstate edges stay range-free.
         llvm::SmallVector<hlfir::DesignateOp, 4> innerDgs;
         llvm::SmallVector<mlir::Operation*, 8> peelOps;
         llvm::SmallVector<mlir::Value, 4> boxVals{load.getResult()};
@@ -1033,16 +824,11 @@ unsigned rewriteAllAccesses(mlir::OpBuilder& b, Candidate& cand,
         for (auto innerDg : innerDgs) {
           rewriteAccess(b, innerDg, outerIdx, it->second.decl);
           innerDg.erase();
-          rewritten++;
         }
-        // Erase the now-dead reinterpret chain (innermost first) so the load's
-        // surviving users are only genuine whole-box uses.
+        // Erase the dead reinterpret chain, innermost first, leaving only whole-box uses.
         for (int pi = static_cast<int>(peelOps.size()) - 1; pi >= 0; --pi)
           if (peelOps[pi]->use_empty()) peelOps[pi]->erase();
-        // Step 2: any surviving whole-box use -- a ``fir.box_dims`` shape query or
-        // a whole-array rebox/pass -- cannot be an element designate, so re-point
-        // it at a concat slice box.  Element-only loads are use-empty here, so no
-        // range view is created for them (keeps Graupel ``q`` conditions scalar).
+        // Step 2: shape queries and whole-array uses get a slice box.
         if (!load.getResult().use_empty()) {
           b.setInsertionPointAfter(load);
           llvm::SmallVector<mlir::Value, 4> extents;
@@ -1052,22 +838,15 @@ unsigned rewriteAllAccesses(mlir::OpBuilder& b, Candidate& cand,
           if (sliceBox) {
             load.getResult().replaceAllUsesWith(sliceBox);
             answerShapeQueries(b, sliceBox, extents, lbs);
-            rewritten++;
           }
         }
       }
     }
   }
-  return rewritten;
 }
 
-/// After the gather replaces every read with a concat slice box and the copy-in
-/// erases the rebind stores, the AoS pointer array's designate / load / box
-/// chain is dead.  Sweep the use-less VALUE-producing ops in the forest rooted at
-/// the AoS declare so the lowered SDFG never mints the flattened
-/// ``<aos>_<member>`` symbol those dead designates would surface.  Side-effecting
-/// stores (no results, so trivially ``use_empty``) are skipped -- the copy-in
-/// already erased the rebinds, and sweeping a store would double-free it.
+/// Sweep the dead value-producing ops rooted at the AoS declare, else they surface a ``<aos>_<member>`` symbol.
+/// Stores have no results and are left alone: the copy-in already erased the rebinds.
 void eraseDeadAosChain(Candidate& cand) {
   llvm::SmallPtrSet<mlir::Operation*, 32> seen;
   llvm::SmallVector<mlir::Operation*, 32> forest{cand.aosDecl.getOperation()};
@@ -1097,13 +876,12 @@ void eraseDeadAosChain(Candidate& cand) {
 // Direct accesses to a rebind target while its alias lives in the concat.
 // --------------------------------------------------------------------------
 
-/// Where one rebind's alias is live: from the rebind out through the enclosing ``IF`` then-blocks toward the AoS's
-/// own block (ICON ``IF (PRESENT(recv1_dp)) ... recv_dp(1)%p => recv1_dp``), so the copy-out after the exchange loop
-/// sees the loop's writes.  ``levels[k]`` holds a block of the chain and the op in it the window starts after: the
-/// rebind, then each enclosing ``fir.if``.
+/// Where a rebind's alias is live: from the rebind out through enclosing ``IF`` then-blocks towards the AoS's block,
+/// so the copy-out after the exchange loop sees its writes. ``levels[k]`` is a block and the op the window starts
+/// after (the rebind, then each ``fir.if``).
 struct LiveScope {
   llvm::SmallVector<std::pair<mlir::Block*, mlir::Operation*>, 4> levels;
-  /// The conditions of the ``fir.if`` ops the scope left; the copy-out runs under their conjunction.
+  /// Conditions of the ``fir.if`` ops left. The copy-out runs under their conjunction.
   llvm::SmallVector<mlir::Value, 4> guards;
 };
 
@@ -1121,8 +899,7 @@ bool guardAvailableAtEnd(mlir::Value guard, mlir::Block* block) {
   return llvm::all_of(def->getOperands(), [&](mlir::Value o) { return availableAtEnd(o, block); });
 }
 
-/// Leave the rebind's block through enclosing ``fir.if`` then-regions while still inside the AoS's block and while
-/// the copy loop's operands and the guards stay in scope.
+/// Widen the scope through ``fir.if`` then-regions while the copy loop's operands and the guards stay in scope.
 LiveScope liveScope(Rebind& r, mlir::Block* aosBlock, const InnerShape& shape) {
   LiveScope s;
   s.levels.push_back({r.store->getBlock(), r.store.getOperation()});
@@ -1146,8 +923,7 @@ LiveScope liveScope(Rebind& r, mlir::Block* aosBlock, const InnerShape& shape) {
   return s;
 }
 
-/// The accesses to one rebind's target between the rebind and its copy-out, the window in which the concat holds
-/// the live values.
+/// Accesses to a rebind target between the rebind and its copy-out, while the concat holds the live values.
 struct TargetWindow {
   /// Element designates ``target(i, j)``, redirected to ``concat(c, i, j)``.
   llvm::SmallVector<hlfir::DesignateOp, 8> elements;
@@ -1165,16 +941,14 @@ bool isElementDesignate(hlfir::DesignateOp dg) {
   return mlir::isa<fir::ReferenceType>(dg.getResult().getType());
 }
 
-/// True when the declare maps Fortran subscripts one-to-one to the concat's 1-based inner subscripts, i.e. it has
-/// no lower-bound shift.
+/// True when the declare has no lower-bound shift.
 bool hasUnitLowerBounds(hlfir::DeclareOp decl) {
   mlir::Value const shape = decl.getShape();
   return !shape || mlir::isa_and_nonnull<fir::ShapeOp>(shape.getDefiningOp());
 }
 
-/// Collect the accesses to ``r.targetDecl`` that follow the rebind in any level of its live scope, looking through
-/// the re-declares, reboxes and converts that alias it (an inlined callee's dummy argument).  Call BEFORE the store
-/// is erased; ``clipTargetWindow`` later drops the accesses past the copy-out.
+/// The accesses to the target after the rebind within its live scope, through aliases (inlined dummies). Call before
+/// the rebind store is erased.
 TargetWindow collectTargetWindow(const Rebind& r, const LiveScope& scope) {
   TargetWindow w;
   auto inWindow = [&](mlir::Operation* user) {
@@ -1185,8 +959,7 @@ TargetWindow collectTargetWindow(const Rebind& r, const LiveScope& scope) {
   };
   llvm::SmallVector<mlir::Value, 8> roots;
   llvm::SmallPtrSet<mlir::Operation*, 16> seen;
-  // Whether an element designate on ``root`` subscripts like the target: every alias on the way must keep its
-  // lower bounds.
+  // Whether a root subscripts like the target: every alias on the way must keep the lower bounds.
   llvm::DenseMap<mlir::Value, bool> unitBounds;
   auto addRoots = [&](mlir::Operation* op, bool unit) {
     for (auto res : op->getResults()) {
@@ -1233,8 +1006,8 @@ void clipTargetWindow(TargetWindow& w, mlir::Block* block, mlir::Operation* end)
   llvm::erase_if(w.unsupported, after);
 }
 
-/// The last op of the scope's outermost block that uses ``concatDecl``: the copy-out goes right after it, before a
-/// later inlined exchange can touch the same target.
+/// The last use of the concat in the scope's outermost block: the copy-out goes after it, before a later inlined
+/// exchange can touch the same target.
 mlir::Operation* lastConcatUse(const LiveScope& scope, hlfir::DeclareOp concatDecl) {
   mlir::Block* block = scope.levels.back().first;
   mlir::Operation* last = scope.levels.back().second;
@@ -1244,11 +1017,12 @@ mlir::Operation* lastConcatUse(const LiveScope& scope, hlfir::DeclareOp concatDe
   return last;
 }
 
-/// Copy the concat back before ``at`` on the paths where the rebind is still live.  Every entry in
-/// ``superseding`` is a later rebind's guard conjunction: its execution revokes this rebind's copy-out.
-void emitCopyOutAt(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* at, hlfir::DeclareOp concatDecl,
-                   const Rebind& r, const InnerShape& shape, llvm::ArrayRef<mlir::Value> guards,
+/// Copy the concat back before ``at`` where the rebind is still live: under ``guards``, and unless a later rebind
+/// (``superseding``) ran.
+void emitCopyOutAt(mlir::OpBuilder& b, mlir::Operation* at, hlfir::DeclareOp concatDecl, const Rebind& r,
+                   const InnerShape& shape, llvm::ArrayRef<mlir::Value> guards,
                    llvm::ArrayRef<const LiveScope*> superseding = {}, bool commonConcatDomain = false) {
+  auto loc = at->getLoc();
   if (guards.empty() && superseding.empty()) {
     emitCopyLoop(b, loc, at, concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false,
                  commonConcatDomain);
@@ -1274,26 +1048,12 @@ void emitCopyOutAt(mlir::OpBuilder& b, mlir::Location loc, mlir::Operation* at, 
     mlir::Value const notLater = b.create<mlir::arith::XOrIOp>(loc, conjunction(later->guards), yes);
     cond = cond ? b.create<mlir::arith::AndIOp>(loc, cond, notLater).getResult() : notLater;
   }
-  auto ifOp = b.create<fir::IfOp>(loc, cond, /*withElseRegion=*/false);
-  mlir::Block& then = ifOp.getThenRegion().front();
-  if (then.empty() || !then.back().hasTrait<mlir::OpTrait::IsTerminator>()) {
-    b.setInsertionPointToEnd(&then);
-    b.create<fir::ResultOp>(loc);
-  }
-  emitCopyLoop(b, loc, then.getTerminator(), concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false,
+  enterIfThen(b, loc, cond);
+  emitCopyLoop(b, loc, &*b.getInsertionPoint(), concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false,
                commonConcatDomain);
 }
 
-/// Copy the concat back right after ``last``.
-void emitCopyOut(mlir::OpBuilder& b, const LiveScope& scope, mlir::Operation* last, hlfir::DeclareOp concatDecl,
-                 const Rebind& r, const InnerShape& shape, llvm::ArrayRef<const LiveScope*> superseding = {}) {
-  mlir::Operation* at = last->getNextNode();
-  emitCopyOutAt(b, at->getLoc(), at, concatDecl, r, shape, scope.guards, superseding,
-                /*commonConcatDomain=*/true);
-}
-
-/// Redirect and synchronise the window's accesses to the concat.  Call after the copy-in is emitted and before the
-/// final copy-out is.
+/// Redirect and synchronise the window's accesses. Call between emitting the copy-in and the final copy-out.
 void applyTargetWindow(mlir::OpBuilder& b, const Rebind& r, const TargetWindow& w, hlfir::DeclareOp concatDecl,
                        const InnerShape& shape) {
   for (auto dg : w.elements) {
@@ -1304,7 +1064,7 @@ void applyTargetWindow(mlir::OpBuilder& b, const Rebind& r, const TargetWindow& 
     dg.erase();
   }
   for (auto* op : w.others) {
-    // The op reads and may write the target itself: bring the target up to date first, the concat after.
+    // The op may read and write the target: update the target before it and the concat after it.
     emitCopyLoop(b, op->getLoc(), op, concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/false);
     if (auto* next = op->getNextNode())
       emitCopyLoop(b, op->getLoc(), next, concatDecl, r.outerIdx, r.targetDecl, shape, /*directionCopyIn=*/true);
@@ -1352,36 +1112,23 @@ struct LiftAosPointerRecordsPass
     func.walk([&](fir::StoreOp store) {
       if (auto r = matchRebindStore(store, cand)) rebinds.push_back(*r);
     });
-    // A rebind to an absent OPTIONAL actual sits in a dead ``IF (PRESENT(...))`` branch
-    // (ICON ``recv3_dp`` in a two-field exchange); its extents exist nowhere, so drop it.
+    // A rebind to an absent OPTIONAL sits in a dead ``IF (PRESENT(...))`` branch and has no extents: drop it.
     llvm::erase_if(rebinds, [](Rebind& r) {
       if (!isAbsentTarget(r.targetDecl)) return false;
       r.store.erase();
       return true;
     });
     if (rebinds.empty()) {
-      // A matched AoS-of-pointer-records with NO rebinds is DEAD exchange
-      // scaffolding: ICON ``recv_sp`` when ``nfields_sp`` folds to 0 (no
-      // single-precision fields this config) is allocated but never rebound.
-      // After ``hlfir-inline-all`` folds the exchange worker into the caller,
-      // its ``recv_sp(k)%p`` reads survive as 0-trip-loop bodies (dead, never
-      // executed) -- so the AoS declare is NOT ``use_empty`` and cannot simply
-      // be erased.  Those dead accesses still emit ``<name>_p`` SDFG access
-      // nodes, so the flat transient MUST be registered here -- otherwise
-      // ``hlfir-flatten-structs`` mints a broken ``recv_sp_p`` companion for the
-      // unsupported AoS-of-pointer shape and ``prune_unused_arrays`` KeyErrors
-      // on the dangling access.  With no rebind target to derive the
-      // assumed-shape inner extents from, size each member concat to a size-1
-      // placeholder from the member box TYPE (``innerShapeFromMemberBox``); the
-      // accesses are all dead, so the placeholder is never touched and
-      // ``prune_unused_arrays`` then drops the whole concat as unused.
+      // No rebinds: dead exchange scaffolding whose reads survive in 0-trip loops. The concat must still be
+      // registered, else ``hlfir-flatten-structs`` mints a broken companion and ``prune_unused_arrays`` raises
+      // KeyError. It is never touched and gets pruned.
       mlir::OpBuilder b(func.getContext());
       llvm::DenseMap<llvm::StringRef, Concat> concatByMember;
       mlir::Operation* insertAfter = cand.aosDecl.getOperation();
       for (auto& spec : cand.members) {
         auto s = innerShapeFromMemberBox(spec.boxTy);
         if (!s) break;
-        auto concat = createConcatStorage(b, func.getLoc(), func, cand, spec, {*s}, {1}, insertAfter, allocId++);
+        auto concat = createConcatStorage(b, func.getLoc(), cand, spec, {*s}, {1}, insertAfter, allocId++);
         if (!concat) break;
         insertAfter = concat->decl.getOperation();
         concatByMember[llvm::StringRef(spec.name)] = std::move(*concat);
@@ -1391,26 +1138,18 @@ struct LiftAosPointerRecordsPass
       return true;
     }
 
-    // DYNAMIC-extent AoS (matchCandidate couldn't fold the outer extent): size
-    // the concat by the max 1-based rebind index -- the rebinds are the static
-    // ``recv1_sp .. recvM_sp`` slots and the exchange loop index is bounded by
-    // ``nfields_sp <= M``, so a static ``(M, inner)`` concat covers every access.
+    // Dynamic extent: the loop index is bounded by the number of rebind slots, so size by the largest rebind index.
     if (cand.dynamicExtent) {
       int64_t maxIdx = 0;
       for (auto& r : rebinds) maxIdx = std::max<int64_t>(maxIdx, r.outerIdx);
-      // The concat's outer dim carries the AoS's own lb, so it must cover
-      // ``maxIdx - lb + 1`` records.  A runtime lb with no outer extent on the
-      // declare falls back to ``maxIdx + 1`` (safe for any lb >= 0).
+      // Cover ``maxIdx - lb + 1`` records. ``maxIdx + 1`` is safe for any runtime lb >= 0.
       if (!cand.outerLb)
         cand.N = std::max<int64_t>(1, maxIdx - cand.outerLbStatic + 1);
       else
         cand.N = maxIdx + 1;
     }
 
-    // Stamp the recognition attribute on the function unconditionally
-    // -- this surfaces the matched candidates to debug tools and the
-    // test suite regardless of whether materialisation runs (the
-    // materialiser bails when shapes can't fold to static integers).
+    // Recognition attribute for tests and debugging, stamped even if materialisation bails below.
     {
       auto* ctx = func.getContext();
       std::string const key = ("hlfir.aos_ptr_records." + cand.aosDecl.getUniqName().str());
@@ -1427,13 +1166,7 @@ struct LiftAosPointerRecordsPass
       func->setAttr(key, mlir::ArrayAttr::get(ctx, entries));
     }
 
-    // Gather path: materialise a flat ``(N, inner...)`` concat transient and copy
-    // each rebind target in / out, rewriting accesses to index it.  Required when a
-    // read index is a runtime value (no single target to alias) -- e.g. a
-    // runtime-indexed select over the rebound pointers.
-    // Each rebind target's own inner shape.  Targets of one member may differ in
-    // extent (ICON ``recv_dp``: ``w`` has nlev+1 levels, ``z_dwdz_dd`` fewer), so the
-    // concat takes the largest per dim and every copy uses its own target's shape.
+    // Each target's own shape: targets of one member may differ in extent, the concat takes the largest per dim.
     llvm::SmallVector<InnerShape, 8> rebindShapes;
     llvm::DenseMap<llvm::StringRef, llvm::SmallVector<size_t, 4>> rebindsByMember;
     for (size_t i = 0; i < rebinds.size(); ++i) {
@@ -1446,12 +1179,7 @@ struct LiftAosPointerRecordsPass
     }
 
     mlir::OpBuilder b(func.getContext());
-    // Find the latest declare that contributes a shape extent we depend
-    // on, so the concat declare is inserted in a position that sees
-    // every required SSA value.  At minimum the AoS declare itself
-    // must be visible (so its uniq_name is in scope for our derived
-    // name).  Targets dominated by their hlfir.declare ops feed the
-    // concat's per-dim extents.
+    // The concat goes after the AoS declare and after every value its shape needs.
     mlir::Operation* insertAfter = cand.aosDecl.getOperation();
     auto pushDep = [&](mlir::Value v) {
       if (!v) return;
@@ -1467,8 +1195,6 @@ struct LiftAosPointerRecordsPass
     }
     pushDep(cand.outerLb);
     pushDep(cand.outerExtentVal);
-    // Per-rebind: also account for the target declare itself, which is
-    // the SSA producer of any box-source the copy loops will read.
     for (auto& r : rebinds) {
       pushDep(r.targetDecl.getResult(0));
       pushDep(r.targetDecl.getResult(1));
@@ -1484,26 +1210,23 @@ struct LiftAosPointerRecordsPass
         shapes.push_back(rebindShapes[i]);
         outerIdxs.push_back(rebinds[i].outerIdx);
       }
-      auto concat = createConcatStorage(b, func.getLoc(), func, cand, spec, shapes, outerIdxs, insertAfter, allocId++);
+      auto concat = createConcatStorage(b, func.getLoc(), cand, spec, shapes, outerIdxs, insertAfter, allocId++);
       if (!concat) return true;
       insertAfter = concat->decl.getOperation();
       concatByMember[memberKey] = std::move(*concat);
     }
 
-    // Copy-in at each rebind; the store goes, so the pointer slot is no longer written.  The live scope and the
-    // target window are taken first, while the store still marks where the alias starts.
+    // Scopes and windows are taken while the rebind stores still mark where each alias starts.
     llvm::SmallVector<std::optional<LiveScope>, 4> scopes(rebinds.size());
     llvm::SmallVector<TargetWindow, 4> windows(rebinds.size());
     for (size_t i = 0; i < rebinds.size(); ++i) {
       auto& r = rebinds[i];
-      if (concatByMember.find(r.memberName) == concatByMember.end()) continue;
+      if (!concatByMember.contains(r.memberName)) continue;
       scopes[i] = liveScope(r, cand.aosDecl->getBlock(), rebindShapes[i]);
       windows[i] = collectTargetWindow(r, *scopes[i]);
     }
 
-    // Same-slot rebinds share one concat slot.  Remember their structural order
-    // before deleting the stores; a shape without a common ordered scope cannot
-    // be given sound path-sensitive copy-out guards.
+    // Same-slot rebinds share a concat slot. Without a common ordered scope there are no sound copy-out guards.
     llvm::SmallVector<llvm::SmallVector<char, 4>, 4> ordered(rebinds.size());
     for (auto& row : ordered) row.resize(rebinds.size(), false);
     for (size_t i = 0; i < rebinds.size(); ++i) {
@@ -1529,8 +1252,7 @@ struct LiftAosPointerRecordsPass
       if (!scopes[j]) continue;
       auto& r = rebinds[j];
       auto it = concatByMember.find(r.memberName);
-      // Flush every earlier target still live on this path before its concat
-      // slot is overwritten by the later target's copy-in.
+      // Flush earlier targets still live on this path before this copy-in overwrites their slot.
       for (size_t i = 0; i < j; ++i) {
         if (!ordered[i][j]) continue;
         llvm::SmallVector<const LiveScope*, 2> intervening;
@@ -1544,8 +1266,7 @@ struct LiftAosPointerRecordsPass
           intervening.push_back(&*scopes[k]);
         }
         if (live)
-          emitCopyOutAt(b, r.store.getLoc(), r.store, it->second.decl, rebinds[i], rebindShapes[i], scopes[i]->guards,
-                        intervening);
+          emitCopyOutAt(b, r.store, it->second.decl, rebinds[i], rebindShapes[i], scopes[i]->guards, intervening);
       }
       emitCopyLoop(b, r.store.getLoc(), r.store, it->second.decl, r.outerIdx, r.targetDecl, rebindShapes[j],
                    /*directionCopyIn=*/true);
@@ -1553,16 +1274,13 @@ struct LiftAosPointerRecordsPass
       r.store.erase();
     }
 
-    // Rewrite access chains.
     rewriteAllAccesses(b, cand, concatByMember);
 
-    // The copy-out follows the last concat use in the scope's outermost block (ICON: after the exchange loop, and
-    // before a later inlined exchange that rebinds the same field).  Anchors are taken before any copy-out exists.
+    // Anchors are taken before any copy-out exists.
     llvm::SmallVector<mlir::Operation*, 4> lastUse(rebinds.size(), nullptr);
     for (size_t i = 0; i < rebinds.size(); ++i)
       if (scopes[i]) lastUse[i] = lastConcatUse(*scopes[i], concatByMember.find(rebinds[i].memberName)->second.decl);
 
-    // Between a rebind and its copy-out the concat holds the live values, so route the target's own accesses there.
     for (size_t i = 0; i < rebinds.size(); ++i) {
       if (!scopes[i]) continue;
       auto& r = rebinds[i];
@@ -1590,8 +1308,8 @@ struct LiftAosPointerRecordsPass
         superseding.push_back(&*scopes[j]);
       }
       if (live)
-        emitCopyOut(b, *scopes[i], lastUse[i], concatByMember.find(rebinds[i].memberName)->second.decl, rebinds[i],
-                    rebindShapes[i], superseding);
+        emitCopyOutAt(b, lastUse[i]->getNextNode(), concatByMember.find(rebinds[i].memberName)->second.decl, rebinds[i],
+                      rebindShapes[i], scopes[i]->guards, superseding, /*commonConcatDomain=*/true);
     }
     eraseDeadAosChain(cand);
     return true;

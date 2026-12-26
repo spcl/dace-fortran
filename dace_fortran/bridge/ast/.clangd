@@ -1,12 +1,5 @@
 # clangd configuration for the HLFIR AST extraction TUs.
-#
-# The extraction is split across six real translation units
-# (expressions.cpp / assigns.cpp / elementals.cpp / control_flow.cpp /
-# dispatch.cpp, plus extract_ast.cpp holding the entry point), all compiled
-# into the core bridge library (see CMakeLists.txt) and sharing state via
-# ast_helpers.h.  No extra config is needed for those: clangd resolves each
-# TU on its own.  This file only adds the bridge include root so the
-# quoted "bridge/..." includes resolve from any working directory.
+# Adds the bridge include root, so the quoted "bridge/..." includes resolve from any working directory.
 CompileFlags:
   Add:
     - "-I../.."

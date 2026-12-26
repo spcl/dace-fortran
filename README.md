@@ -183,7 +183,7 @@ Order = `DEFAULT_PIPELINE` in `dace_fortran/builder/__init__.py` (`MULTI_FILE_PI
 
 ### Bridge (HLFIR → SDFG)
 
-- `dace_fortran/bridge/` — nanobind Python extension (`hlfir_bridge`). `bridge.cpp` owns an `MLIRContext`+`ModuleOp`, delegates to `trace_utils.cpp` (declaration tracing), `extract_vars.cpp` (variable/descriptor extraction), `extract_ast.cpp` + `bridge/ast/` (`expressions`, `assigns`, `elementals`, `control_flow`, `dispatch`) for the IR walk.
+- `dace_fortran/bridge/` — nanobind Python extension (`hlfir_bridge`). `bridge.cpp` owns an `MLIRContext`+`ModuleOp`, delegates to `trace_utils.cpp` (declaration tracing), `extract_vars.cpp` (variable/descriptor extraction), `bridge/ast/` (`expressions`, `assigns`, `elementals`, `control_flow`, `dispatch`) for the IR walk.
 - Passes live under `dace_fortran/passes/`, link into the `hlfir_bridge_passes` static library.
 - Python side: `dace_fortran/builder/` (`SDFGBuilder`) constructs the SDFG; `dace_fortran/intrinsics/` maps the intrinsics that become DaCe library nodes (matmul, transpose, dot_product, count, merge, ...).
 
@@ -504,7 +504,7 @@ dace_fortran/
   llvm_compat.h            LLVM_VERSION_MAJOR shims for the 22/23 C++ API delta
   bridge/                  C++/MLIR bridge (nanobind ext: hlfir_bridge)
     bridge.cpp             nanobind boundary
-    extract_vars.cpp / extract_ast.cpp / trace_utils.cpp
+    extract_vars.cpp / trace_utils.cpp
     ast/                   expressions, assigns, elementals, control_flow, dispatch
   passes/                  the MLIR passes (one .cpp per pass + Passes.cpp)
   builder/                 SDFG construction (SDFGBuilder, DEFAULT_PIPELINE, access, descriptors, emit_*)

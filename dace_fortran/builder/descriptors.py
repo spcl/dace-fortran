@@ -1,13 +1,6 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""SDFG descriptor registration + type mapping + synthetic-scalar lazy decl.
-
-``add_descriptors`` is called once from ``SDFGBuilder.build()`` to register
-symbols, arrays, and scalars on the fresh SDFG.  ``auto_declare_synth``
-runs on-demand from the emit path when the bridge introduces synthetic
-scalars (``__sc_N`` / ``__al_N``) that weren't in the original variable
-classification.
-"""
+"""SDFG descriptor registration (``add_descriptors``), type mapping, and lazy declaration of synthetic scalars."""
 
 from __future__ import annotations
 
@@ -21,111 +14,56 @@ from dace import SDFG
 from dace_fortran.builder.access import (
     apply_reserved,
     cc_alias_view_spec,
+    is_declared,
     resolve_object_member,
     resolve_object_member_expr,
 )
-from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
+from dace_fortran.builder.records import SyntheticVar, VarLike, global_is_baked_constant, walk_ast
 
 if TYPE_CHECKING:
     from dace_fortran.builder import SDFGBuilder
     from dace_fortran.builder.context import Ctx
 
-#: A pointer-ASSOCIATION right-hand side: a bare identifier or a flattened
-#: member chain (``patch_2d % edges % in_domain`` -> ``patch_2d_edges_in_domain``),
-#: optionally whole-array-indexed (``p_patch_2d(1)`` -> ``p_patch_2d[1]``).  It
-#: carries NO arithmetic -- an arithmetic RHS is a data assignment, not a
-#: ``=>`` rebind.  Used to tell an object/pointer rebind store apart from a
-#: value store when the bridge lowered ``obj_ptr => src`` as a plain assign.
+#: Pointer-association right-hand side: an identifier or flattened member chain, optionally indexed, with no
+#: arithmetic. Tells a ``=>`` rebind lowered as an assign apart from a value store.
 _REF_EXPR = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\Z")
 
-#: Pointer-association right-hand side that names a derived-type component
-#: chain (``obj_ptr => src % comp1 % comp2``).  The bridge lowers the
-#: association as a plain scalar assign, but the flattened storage for the
-#: component's members lives under ``src_comp1_comp2_<member>``.
+#: Association naming a component chain (``src % comp1 % comp2``), stored as ``src_comp1_comp2_<member>``.
 _MEMBER_REF_EXPR = re.compile(r"[A-Za-z_]\w*(?:\s*%\s*[A-Za-z_]\w*)+(?:\[[^\]]*\])?\Z")
 
-#: Reserved names the bridge's faithful scf.while walker mints and
-#: ``auto_declare_synth`` lazily registers as REAL SDFG scalars / symbols
-#: (``__sc_N`` scf.if results, ``__al_N`` scratch counters, ``__brk_N`` /
-#: ``__brkc_N`` break-continuation snapshots).  Because they are declared on
-#: the emit path -- AFTER ``scan_object_aliases`` snapshots the known
-#: names -- they would otherwise look like descriptor-less scalar sinks and be
-#: mis-swept into the opaque-struct-member alias set (two ``__brk_N`` / ``__sc_N``
-#: share a ``__brk`` / ``__sc`` prefix, tripping the >=2-sink opaque-owner
-#: heuristic), which drops their store and no-ops the loop.  Not Fortran-derived
-#: flat member names (those never start with ``__``), so excluding them narrows
-#: the alias heuristic to its real domain rather than special-casing.
+#: Synthetic scalars declared on the emit path, after ``scan_object_aliases`` took the known names. Without this
+#: exclusion they look like opaque struct members and their stores are dropped, which no-ops the loop.
 _SYNTH_SCALAR_PREFIXES = ("__sc_", "__al_", "__brk_", "__brkc_")
 
 
-def _is_synth_scalar(name: str) -> bool:
-    """True for a bridge-minted synthetic scalar / symbol (see
-    :data:`_SYNTH_SCALAR_PREFIXES`), lazily declared by ``auto_declare_synth``."""
-    return name.startswith(_SYNTH_SCALAR_PREFIXES)
-
-
 def is_character_dtype(dtype: object) -> bool:
-    """True for any Fortran ``CHARACTER`` datum (``!fir.char<...>``): a local
-    string, a named constant, or a flang literal-pool entry.
-
-    DaCe has no string data type and character data is outside the bridge's
-    numerical contract (``hlfir-strip-character-runtime`` folds the compares),
-    so :func:`add_descriptors` registers no descriptor for it.  Registering one
-    would also mint invalid array names -- a literal-pool entry is keyed by its
-    hex-encoded contents (``747874`` for ``txt``), which starts with a digit.
+    """True for any Fortran ``CHARACTER`` datum. DaCe has no string type and character compares are already folded, so
+    :func:`add_descriptors` registers no descriptor (a literal-pool name would also be invalid).
     """
     return str(dtype).startswith("!fir.char")
 
 
 def is_character_data(builder: SDFGBuilder, name: str) -> bool:
-    """True when ``name`` is a bridge variable of ``CHARACTER`` type, i.e. one
-    :func:`add_descriptors` deliberately left without an SDFG descriptor.
-
-    The emit path mirrors that refusal (``emit_assign`` drops the store): a
-    store into character data has no container to land in, and emitting it
-    fabricates an AccessNode whose ``data`` resolves to nothing -- an invalid
-    SDFG.  QE's ``xclib_dft_is`` (``cwhat(i:i) = capital(what(i:i))``) is the
-    pattern: it left ``Cupper`` / ``capital`` / ``cwhat`` nodes behind.  No
-    numeric value depends on the store -- ``hlfir-strip-character-runtime`` has
-    already folded every compare that reads the string.
-    """
+    """True when ``name`` is a ``CHARACTER`` variable. Stores into one are dropped, since there is no container."""
     v = builder.scalars.get(name) or builder.arrays.get(name)
     return v is not None and is_character_dtype(v.dtype)
 
 
 def _infer_component_aliases(builder: SDFGBuilder) -> dict[str, str]:
-    """Recover pointer-object aliases the bridge inlining chain dissolved.
-
-    When Fortran source contains ``p_pat_fn2 => p_patch % comm_pat_c``,
-    the inlined HLFIR no longer exposes a single association node: the
-    pointer object's member accesses surface as bare array names such as
-    ``p_pat_fn2_send_src_idx`` that have NO descriptor, while the real
-    flattened storage lives under ``p_patch_comm_pat_c_send_src_idx``.
-
-    This pass looks for such phantom prefixes by comparing the suffixes
-    of unresolved array subscripts against the registered arrays.  When
-    every member accessed through a phantom prefix has a matching member
-    under exactly one real prefix, we treat the phantom prefix as an
-    alias of that real prefix.
-
-    Returns ``prefix -> real_prefix``.
+    """``phantom prefix -> real prefix`` for pointer objects dissolved by inlining (``p_pat_fn2_send_src_idx`` stored
+    under ``p_patch_comm_pat_c_send_src_idx``), when every accessed member matches exactly one real prefix.
     """
     known = set(builder.arrays) | set(builder.scalars) | set(builder.symbols)
     unresolved: set[str] = set()
 
-    def walk(nodes: Sequence[NodeLike]) -> None:
-        for c in nodes:
-            for ac in c.accesses or []:
-                for expr in ac.index_exprs or []:
-                    if isinstance(expr, str):
-                        for m in re.finditer(r"([A-Za-z_]\w*)\[", expr):
-                            n = m.group(1)
-                            if n not in known and "_" in n:
-                                unresolved.add(n)
-            walk(c.children)
-            walk(c.else_children)
-
-    walk(builder.ast)
+    for c in walk_ast(builder.ast):
+        for ac in c.accesses or []:
+            for expr in ac.index_exprs or []:
+                if isinstance(expr, str):
+                    for m in re.finditer(r"([A-Za-z_]\w*)\[", expr):
+                        n = m.group(1)
+                        if n not in known and "_" in n:
+                            unresolved.add(n)
     if not unresolved:
         return {}
 
@@ -144,8 +82,6 @@ def _infer_component_aliases(builder: SDFGBuilder) -> dict[str, str]:
     real_names = set(builder.arrays)
     aliases: dict[str, str] = {}
     for prefix, suffixes in prefix_suffixes.items():
-        if not suffixes:
-            continue
         # A real prefix must supply every suffix the phantom prefix reads.
         candidate_prefixes: set[str] | None = None
         for suffix in suffixes:
@@ -167,13 +103,7 @@ def _infer_component_aliases(builder: SDFGBuilder) -> dict[str, str]:
 
 
 def _synth_view_alias(src: VarLike, fortran_name: str) -> SyntheticVar:
-    """Build a stand-in VarInfo for a phantom pointer-component array.
-
-    The real storage descriptor is ``src`` (already in ``builder.arrays``);
-    the phantom name ``fortran_name`` becomes a whole-array ``view_alias``
-    pointing at it.  Only the fields actually consulted by
-    ``add_descriptors`` and ``access.py`` are populated.
-    """
+    """Stand-in VarInfo making ``fortran_name`` a whole-array ``view_alias`` of ``src``."""
     return SyntheticVar(
         fortran_name=fortran_name,
         role="view_alias",
@@ -192,14 +122,8 @@ _POINTER_ASSOC_RE = re.compile(r"(?<!\w)([A-Za-z_]\w*)\s*=>\s*([A-Za-z_]\w*(?:\s
 
 
 def _pointer_aliases_from_source(builder: SDFGBuilder, source: str) -> dict[str, str]:
-    """Parse the original Fortran source for pointer-association statements.
-
-    The bridge's inlining pass dissolves object aliases such as
-    ``p_pat_fn2 => p_patch % comm_pat_c``; recovering them from the source
-    is the only unambiguous way to map the phantom prefix
-    ``p_pat_fn2`` to the real flattened component prefix
-    ``p_patch_comm_pat_c``.  Inline comments and ``&`` line continuations
-    are stripped before matching.
+    """``alias -> component prefix`` from the pointer associations in the Fortran source, the only unambiguous way to
+    recover aliases that inlining dissolved.
     """
     if not source:
         return {}
@@ -209,20 +133,8 @@ def _pointer_aliases_from_source(builder: SDFGBuilder, source: str) -> dict[str,
     out: dict[str, str] = {}
     real_names = set(builder.arrays)
     for left, right in _POINTER_ASSOC_RE.findall(cleaned):
-        left = left.strip()
-        right = right.strip()
-        if not left or not right:
-            continue
-        # Only component-chain or bare identifier RHS; arithmetic indicates
-        # a data assignment, not a pointer association.
-        if any(op in right for op in "+-*/()"):
-            continue
         flat = re.sub(r"\s+", "", right).replace("%", "_")
-        if not flat.isidentifier():
-            continue
-        # The alias must be useful: real arrays live under the flattened
-        # component prefix, and the alias prefix must not itself host real
-        # arrays (otherwise we would be renaming an existing descriptor).
+        # The alias prefix must not host real arrays, else an existing descriptor would be renamed.
         if not any(a.startswith(flat + "_") for a in real_names):
             continue
         if any(a.startswith(left + "_") for a in real_names):
@@ -232,133 +144,66 @@ def _pointer_aliases_from_source(builder: SDFGBuilder, source: str) -> dict[str,
 
 
 def scan_object_aliases(builder: SDFGBuilder) -> None:
-    """Collect whole-derived-type-OBJECT pointer rebinds (``obj_ptr => src_obj``)
-    the bridge lowered as plain scalar ``assign`` nodes.
+    """Collect pointer rebinds of whole derived-type objects (``params_oce => v_params``), which the bridge lowers as
+    scalar assigns. Such a store carries no data and would fabricate a descriptor-less AccessNode.
 
-    The target of such a rebind is a ``TYPE(...), POINTER`` object, not numeric
-    data, so it misses every array/view tag: it is absent from
-    ``builder.arrays`` / ``builder.scalars`` / ``builder.symbols`` and its RHS is
-    a bare reference (``params_oce => v_params``, ``this % patch_3d => patch_3d``,
-    ``edges_in_domain => patch_2d % edges % in_domain``).  Emitting the store as a
-    tasklet would fabricate a descriptor-less AccessNode that later crashes
-    ``read_and_write_sets`` / ``prune_unused_arrays``.
-
-    Three products land on ``builder``:
-
-    * ``object_aliases``  --  ``{tgt_obj: src_obj}`` for the WHOLE-object rebinds
-      whose RHS is a bare identifier, resolved transitively at access time
-      (``params_oce -> v_params``).
-    * ``object_alias_defs``  --  every rebind-store target name; the store itself
-      carries no SDFG data, so ``emit_scalar_assign`` returns early for these.
-    * ``object_alias_flat_members``  --  ``{member_suffix: flat_name}`` for the
-      UNIQUELY flattened struct members (from the bridge flatten plan), so a
-      member access on an aliased object whose own flat companion was never
-      materialised (``params_oce % a_veloc_v`` -> ``v_params % a_veloc_v``, which
-      has no descriptor) resolves to the real flattened storage of the SAME
-      derived type (``p_phys_param_a_veloc_v``).
+    Fills ``builder.object_aliases`` (``{target: source}``), ``object_alias_defs`` (every target, whose store is
+    dropped) and ``object_alias_flat_members`` (``{member: flat name}`` for uniquely flattened members).
     """
     known = set(builder.arrays) | set(builder.scalars) | set(builder.symbols)
     aliases: dict = {}
     defs: set = set()
     non_desc_targets: set = set()
 
-    # Names READ anywhere in the AST (any is_read access, a reduction / copy
-    # source, or a call argument).  A section-RHS pointer-rebind store may be
-    # dropped only when its target companion is never read -- a rebind whose
-    # reads DO depend on the store's data must survive.  Collected once up front
-    # so the rebind classifier below is O(1).
+    # A section rebind store may be dropped only if its target is never read.
     read_names: set = set()
 
-    def collect_reads(nodes: Sequence[NodeLike]) -> None:
-        for c in nodes:
-            for a in c.accesses or []:
-                if a.is_read and a.array_name:
-                    read_names.add(a.array_name)
-            if c.reduce_src:
-                read_names.add(c.reduce_src)
-            for arg in c.call_args or []:
-                read_names.add(str(arg).split("[", 1)[0].strip())
-            collect_reads(c.children)
-            collect_reads(c.else_children)
+    for c in walk_ast(builder.ast):
+        for a in c.accesses or []:
+            if a.is_read and a.array_name:
+                read_names.add(a.array_name)
+        if c.reduce_src:
+            read_names.add(c.reduce_src)
+        for arg in c.call_args or []:
+            read_names.add(str(arg).split("[", 1)[0].strip())
 
-    collect_reads(builder.ast)
-
-    def visit(nodes: Sequence[NodeLike]) -> None:
-        for c in nodes:
-            if (
-                c.kind == "assign"
-                and not c.target_is_array
-                and c.target not in known
-                and not _is_synth_scalar(c.target)
-            ):
-                # A SCALAR store into a name with no descriptor is a candidate
-                # opaque-struct-member sink (a write into an object the flatten
-                # pass never materialised); classified below.  Array-target
-                # stores route through ``emit_tasklet`` (which resolves object
-                # aliases), not the scalar early-return, so they are excluded.
-                # Bridge synthetic scalars (``__brk_N`` / ``__sc_N`` / ...) are
-                # lazily declared REAL scalars/symbols, not opaque members -- see
-                # ``_SYNTH_SCALAR_PREFIXES`` -- so they are excluded here too,
-                # else the opaque-owner clustering drops their break/counter store.
-                non_desc_targets.add(c.target)
-                src = str(c.expr).strip()
-                if _REF_EXPR.match(src):
-                    # A pointer ASSOCIATION store, not a data assignment.  The
-                    # target names a POINTER (object or data pointer); the store
-                    # itself moves no SDFG data -- drop it at emit time.
+    for c in walk_ast(builder.ast):
+        if (
+            c.kind == "assign"
+            and not c.target_is_array
+            and c.target not in known
+            and not c.target.startswith(_SYNTH_SCALAR_PREFIXES)
+        ):
+            # A scalar store into an undeclared name may be a write into an unflattened struct member.
+            non_desc_targets.add(c.target)
+            src = str(c.expr).strip()
+            if _REF_EXPR.match(src):
+                # A pointer association moves no data.
+                defs.add(c.target)
+                if src.isidentifier() and src not in known:
+                    # ``tgt_obj => src_obj``: member accesses redirect through this edge.
+                    aliases[c.target] = src
+            elif _MEMBER_REF_EXPR.match(src):
+                # Component association (``p_pat_fn2 => p_patch % comm_pat_c``): alias the target to the flattened
+                # prefix.
+                defs.add(c.target)
+                flat_prefix = re.sub(r"\s+", "", src).replace("[", "").replace("]", "").replace("%", "_")
+                if any(a.startswith(flat_prefix + "_") for a in builder.arrays):
+                    aliases[c.target] = flat_prefix
+        elif c.kind == "assign" and not c.target_is_array and c.target in builder.arrays:
+            # A section rebind onto a registered companion of another rank (``b_loc_wp => rhs_e(:, jk, :)``) loses its
+            # slice and renders a scalar store that fails validation. A rank change means a reshape (a same-rank copy
+            # does move data), so drop it, but only if the companion is never read.
+            src = str(c.expr).strip()
+            if _REF_EXPR.match(src) and c.target not in read_names:
+                src_base = src.split("[", 1)[0]
+                tgt_v = builder.arrays.get(c.target)
+                src_v = builder.arrays.get(src_base)
+                if tgt_v is not None and src_v is not None and tgt_v.rank != src_v.rank:
                     defs.add(c.target)
-                    if src.isidentifier() and src not in known:
-                        # Whole-OBJECT alias: ``tgt_obj => src_obj`` where the
-                        # source is itself an (unflattened) object.  Member
-                        # accesses on ``tgt_obj`` redirect through this edge.
-                        aliases[c.target] = src
-                elif _MEMBER_REF_EXPR.match(src):
-                    # Component-chain pointer association: ``p_pat_fn2 => p_patch % comm_pat_c``.
-                    # The target is an object pointer; its member accesses must
-                    # resolve to the already-flattened storage of the source
-                    # component (``p_patch_comm_pat_c_<member>``).  Record an
-                    # alias from the target to the flattened component prefix so
-                    # ``resolve_object_member`` can follow it transitively.
-                    defs.add(c.target)
-                    flat_prefix = re.sub(r"\s+", "", src).replace("[", "").replace("]", "").replace("%", "_")
-                    if any(a.startswith(flat_prefix + "_") for a in builder.arrays):
-                        aliases[c.target] = flat_prefix
-            elif c.kind == "assign" and not c.target_is_array and c.target in builder.arrays:
-                # Section-RHS pointer rebind onto a MATERIALISED array companion:
-                # ``inv_mm_solver % b_loc_wp => rhs_e(:, jk, :)`` flattens to a
-                # bare-name store ``inv_mm_solver_b_loc_wp = rhs_e`` whose target
-                # is a registered (deferred) RANK-2 companion but whose source
-                # ``rhs_e`` is RANK-3.  The section ``(:, jk, :)`` reshapes 3-D
-                # -> 2-D; the bridge left the slice off the flattened rebind, so
-                # the emit path renders a degenerate scalar ``companion[0] =
-                # ...`` -- a rank-1 memlet on the rank-2 array that fails
-                # ``validate``.  A ``=>`` association moves no data, and the rank
-                # CHANGE marks it as a (view) reshape rather than a same-rank
-                # whole-array copy that DOES move data (``iplev => metrics %
-                # pg_vertidx``, both rank-1, whose copy-in the reads depend on --
-                # left untouched).  Drop the rebind store ONLY when the companion
-                # is never READ (a live read would depend on the aliased data): a
-                # dead, write-only reshape target's degenerate store is pure
-                # noise.  ``emit_scalar_assign`` returns early for
-                # ``object_alias_defs`` targets.
-                src = str(c.expr).strip()
-                if _REF_EXPR.match(src) and c.target not in read_names:
-                    src_base = src.split("[", 1)[0]
-                    tgt_v = builder.arrays.get(c.target)
-                    src_v = builder.arrays.get(src_base)
-                    if tgt_v is not None and src_v is not None and tgt_v.rank != src_v.rank:
-                        defs.add(c.target)
-            visit(c.children)
-            visit(c.else_children)
 
-    visit(builder.ast)
-
-    # Uniquely flattened struct members, keyed by member suffix, from the bridge
-    # flatten plan.  ``outer_expr`` is ``<root>%<member>``; the flat name is
-    # ``<root>_<member>``.  A member that flattens under exactly ONE root is
-    # unambiguous, so an object-alias whose own flat companion is missing can
-    # borrow the real descriptor of the same derived type.  Ambiguous members
-    # (same suffix under two roots) are dropped so a wrong unification never fires.
+    # Members flattened under exactly one root, so an aliased object without its own companion can borrow it.
+    # Ambiguous suffixes are dropped.
     plan = builder.module.get_flatten_plan() or {}
     per_member: dict = {}
     for e in plan.get("entries") or []:
@@ -372,10 +217,7 @@ def scan_object_aliases(builder: SDFGBuilder) -> None:
                 per_member.setdefault(flat[len(root) + 1 :], set()).add(flat)
     flat_members = {m: next(iter(s)) for m, s in per_member.items() if len(s) == 1}
 
-    # Recover aliases dissolved by inlining (e.g. ``p_pat_fn2 => p_patch%comm_pat_c``)
-    # and materialise phantom pointer-component names as mirrors of the real
-    # flattened storage.  This must happen before ``add_descriptors`` registers the
-    # SDFG symbols/arrays because the synthetic views need their own offset symbols.
+    # Must run before ``add_descriptors`` registers symbols: the synthetic views need offset symbols.
     source_aliases = _pointer_aliases_from_source(builder, builder.fortran_source)
     inferred_aliases = _infer_component_aliases(builder)
     all_aliases: dict[str, str] = {**inferred_aliases, **source_aliases}
@@ -394,79 +236,58 @@ def scan_object_aliases(builder: SDFGBuilder) -> None:
     used_tokens: set[str] = set()
     _ident_re = re.compile(r"\b[A-Za-z_]\w*\b")
 
-    def _collect_tokens(nodes: Sequence[NodeLike]) -> None:
-        for c in nodes:
-            # Scan every string attribute of the AST node (loop bounds,
-            # conditions, expressions, ...) plus nested AccessInfo strings.
-            for val in (
-                c.kind,
-                c.loop_iter,
-                c.loop_bound,
-                c.loop_lower_expr,
-                c.loop_step_expr,
-                c.target,
-                c.expr,
-                c.condition,
-                c.callee,
-                c.reduce_src,
-                c.reduce_wcr,
-                c.reduce_identity,
-            ):
-                used_tokens.update(_ident_re.findall(val))
-            for ac in c.accesses or []:
-                for expr in ac.index_exprs or []:
-                    if isinstance(expr, str):
-                        used_tokens.update(_ident_re.findall(expr))
-                for iv in ac.index_vars or []:
-                    if isinstance(iv, str):
-                        used_tokens.update(_ident_re.findall(iv))
-            for arg in c.call_args or []:
-                used_tokens.update(_ident_re.findall(str(arg)))
-            _collect_tokens(c.children)
-            _collect_tokens(c.else_children)
+    for c in walk_ast(builder.ast):
+        # Scan every string attribute of the AST node (loop bounds,
+        # conditions, expressions, ...) plus nested AccessInfo strings.
+        for val in (
+            c.kind,
+            c.loop_iter,
+            c.loop_bound,
+            c.loop_lower_expr,
+            c.loop_step_expr,
+            c.target,
+            c.expr,
+            c.condition,
+            c.callee,
+            c.reduce_src,
+            c.reduce_wcr,
+            c.reduce_identity,
+        ):
+            used_tokens.update(_ident_re.findall(val))
+        for ac in c.accesses or []:
+            for expr in ac.index_exprs or []:
+                if isinstance(expr, str):
+                    used_tokens.update(_ident_re.findall(expr))
+            for iv in ac.index_vars or []:
+                if isinstance(iv, str):
+                    used_tokens.update(_ident_re.findall(iv))
+        for arg in c.call_args or []:
+            used_tokens.update(_ident_re.findall(str(arg)))
 
-    _collect_tokens(builder.ast)
-
-    # Array members (e.g. ``p_pat_fn2_send_src_idx``) become whole-array
-    # ``view_alias`` descriptors so ``collect_indirect`` / ``build_memlet_index``
-    # treat them like explicit pointer-to-array aliases.  Scalar members of a
-    # dissolved object alias are resolved at emit time (see
-    # ``access.resolve_object_member_expr``) because the AST string attributes
-    # are immutable nanobind properties.
+    # Array members of a dissolved alias become ``view_alias`` descriptors. Scalar members resolve at emit time, since
+    # AST string attributes are immutable.
     for prefix, real_prefix in all_aliases.items():
         for real_name in list(builder.arrays):
             if not real_name.startswith(real_prefix + "_"):
                 continue
             suffix = real_name[len(real_prefix) + 1 :]
             phantom = f"{prefix}_{suffix}"
-            if phantom in builder.arrays or phantom in builder.scalars or phantom in builder.symbols:
+            if is_declared(builder, phantom):
                 continue
             if phantom not in used_tokens:
                 continue
             builder.arrays[phantom] = _synth_view_alias(builder.arrays[real_name], phantom)
 
-    # Value stores into OPAQUE (unflattened) struct members.  ``this % patch_3d
-    # => patch_3d`` (a rebind) is dropped above, but the same opaque solver
-    # struct also takes plain scalar stores (``this % is_const = 0``); those are
-    # not rebinds, yet their flat target (``free_sfc_solver_lhs_t_lhs_agen_is_const``)
-    # has no descriptor either and would fabricate a dangling AccessNode.  An
-    # opaque struct is one whose members are written but never materialised:
-    # detect it as a name prefix shared by TWO OR MORE distinct member sinks
-    # that (a) have no descriptor and (b) do NOT resolve to a real object-alias
-    # member.  A lone missing name never forms such a cluster, so a genuinely
-    # missing NUMERIC descriptor still surfaces loudly at emit rather than being
-    # silently swallowed here.
+    # Plain stores into OPAQUE struct members (``this % is_const = 0``) have no descriptor either. An opaque struct
+    # shows as a prefix shared by two or more such sinks. A lone missing name forms no cluster, so a missing numeric
+    # descriptor still surfaces.
     sinks = {t for t in non_desc_targets if "_" in t and resolve_object_member(builder, t) is None}
     prefix_sinks: dict = {}
     for t in sinks:
         parts = t.split("_")
         for i in range(1, len(parts)):
             prefix = "_".join(parts[:i])
-            # An opaque-struct OWNER prefix must be a real identifier root; a run
-            # of underscores (``""`` / ``"_"`` from a leading-underscore name)
-            # is never a derived-type root, and clustering on it would unify
-            # every such name (the degenerate ``"_"`` that any two ``__``-prefixed
-            # synth transients share).
+            # A prefix of only underscores is no struct root and would cluster unrelated ``__`` names.
             if prefix.strip("_") and prefix not in known:
                 prefix_sinks.setdefault(prefix, set()).add(t)
     opaque_owners = {p for p, members in prefix_sinks.items() if len(members) > 1}
@@ -482,9 +303,7 @@ DTYPE = {
     "int16": dace.int16,
     "int32": dace.int32,
     "int64": dace.int64,
-    # MLIR ``index`` (pointer-width integer) backs array extents and the
-    # AoS-allocatable ``cap_<base>_<member>`` symbol; it is an integer,
-    # not the ``float64`` default.
+    # MLIR ``index`` backs extents and ``cap_`` symbols: an integer.
     "index": dace.int64,
     "bool": dace.bool_,
     # LOGICAL(KIND=1/2/4/8): the caller's storage, read as ``!= 0`` (see ``dtypeName`` in bridge/trace_utils.h).
@@ -512,18 +331,8 @@ def dt(s: str) -> dace.typeclass:
 
 
 def sdfg_name(builder: SDFGBuilder) -> str:
-    """Derive the SDFG name -- and therefore the generated ``.so``
-    library name -- from the procedure being built.
-
-    Prefers the entry procedure of :class:`SDFGBuilder` (its resolved
-    Flang symbol, demangled back to the procedure name).  Falls back to the first ``_QF<proc>``
-    mangled name on a registered variable, then to a generic ``sdfg``.
-
-    Using the entry-procedure name means
-    ``build_sdfg_from_hlfir(..., entry="mo_velocity_advection::velocity_tendencies")``
-    produces ``libvelocity_tendencies.so`` instead of a generic name,
-    so a registered external callee can be linked against it by
-    function-keyed library name.
+    """SDFG name, hence ``.so`` name, from the entry procedure, else the first ``_QF<proc>`` name, else ``sdfg``.
+    External callees link against it.
     """
     entry = builder.entry
     if entry:
@@ -538,16 +347,7 @@ def sdfg_name(builder: SDFGBuilder) -> str:
 
 
 def _fortran_strides(dims: Sequence[Any]) -> list[Any]:
-    """Column-major strides: ``stride[i]`` is the product of
-    ``dims[0..i-1]``.  Fortran's declaration ``real :: a(nproma, nlev,
-    nblks_e)`` has nproma as the fastest-varying index (stride 1),
-    matching what Flang's HLFIR expects  --  so the SDFG descriptor must
-    advertise the same layout or DaCe's C-order default will mis-index
-    when called with numpy F-order inputs.
-
-    :param dims: ordered extents (ints or symbolic).
-    :returns: column-major stride list, same length as ``dims``.
-    """
+    """Column-major strides of ``dims``, since DaCe's C-order default would mis-index Fortran-order inputs."""
     strides = []
     acc = 1
     for d in dims:
@@ -556,16 +356,14 @@ def _fortran_strides(dims: Sequence[Any]) -> list[Any]:
     return strides
 
 
-def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
-    """Add symbols, arrays, and scalars to ``sdfg`` from ``builder``'s
-    classified variable dicts.
+def _is_expr(s: str) -> bool:
+    """A closed-form extent (``max((endcol - startcol) + 1, 0)``): a bare symbol or literal has no operator."""
+    return any(c in s for c in "+-*/()")
 
-    Scalar rule: locals (``intent=''``) -> ``dace.data.Scalar`` transient.
-    Scalar OUTPUTS (``intent in/out/inout`` other than pure ``in``) land as
-    length-1 ``dace.data.Array`` because the caller needs a writable buffer.
-    Scalar INPUTS (``intent(in)`` or ``REAL(8), VALUE :: x``) register as
-    non-transient ``dace.data.Scalar`` so callers pass plain ``int`` /
-    ``float`` and the C++ codegen reads ``x`` directly.
+
+def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
+    """Add the symbols, arrays and scalars of ``builder``'s variable dicts to ``sdfg``. A local scalar is a transient
+    ``Scalar``, an output a length-1 ``Array`` (writable buffer), an input a non-transient ``Scalar``.
     """
     # Whole-derived-type-OBJECT pointer rebinds (``params_oce => v_params``,
     # ``this % patch_3d => patch_3d``): collect the alias edges + the flattened
@@ -577,70 +375,27 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
     for v in builder.symbols.values():
         sdfg.add_symbol(v.fortran_name, dt(v.dtype))
 
-    # Per-dim ``?`` entries (e.g. ``vn_ie(nproma, nlev+1, nblks_e)``  --
-    # ``resolveShapeSyms`` returns ``"?"`` for the arith-derived middle
-    # extent) become a synthetic ``<arr>_d<dim>`` name so DaCe sees a
-    # legal symbol; the caller-side binding emitter still passes the real
-    # extent at call time.  Same shape as the whole-list-empty fallback
-    # in the bridge, just applied per-dim.  ``v.shape_symbols`` is a
-    # fresh-copy nanobind property on every read, so we materialise the
-    # rewritten list in a Python-side dict keyed by name and route the
-    # downstream loops through it.
-    # Whole-array ``ptr => derived%pointer_member`` rebinds that the bridge
-    # left as PLAIN deferred transients (``role='array'``), not ``view_alias``.
-    # A rebind onto a POINTER / ALLOCATABLE member of a derived type (ICON
-    # ``iplev => p_nh%metrics%pg_vertidx``, ``icidx => p_patch%edges%cell_idx``)
-    # is out of scope for FlattenStructs (pointer members are not collapsed),
-    # so the rebind value keeps its component ``hlfir.designate`` chain and the
-    # view-tagging in RewritePointerAssigns -- whose whole-array arm needs an
-    # EMPTY chain -- never fires.  The target then stays a deferred ``iplev(:)``
-    # transient with a fresh, caller-UNBINDABLE ``iplev_d0`` shape symbol plus a
-    # whole-array copy-in from the source; the bindings emitter has no plan
-    # entry for ``iplev_d0`` and the SDFG allocates ``new int[iplev_d0]`` at an
-    # unset size, so the copy of ``pg_vertidx_d0`` elements overruns it.  The
-    # rebind aliases the WHOLE source at the same rank, so the deferred
-    # ``iplev(:)`` has exactly the source's shape: inherit the source's
-    # already-caller-bound extent symbols, exactly as the ``view_alias`` branch
-    # below does.  Only a target with a SINGLE source qualifies (interleaved
-    # rebinds are rejected upstream); the ``all == '?'`` guard restricts this to
-    # genuinely deferred targets, so a plain array copy is never mistaken for a
-    # rebind.
+    # Deferred ``ptr => derived%pointer_member`` rebinds left as plain transients (ICON ``iplev => ...%pg_vertidx``):
+    # FlattenStructs skips pointer members, so the target gets an unbindable ``iplev_d0`` extent and the copy overruns.
+    # Inherit the source's extents. Only single-source targets with all-``?`` dims qualify.
+    #
+    # A ``?`` dim (an arith-derived extent) becomes ``<arr>_d<dim>``. ``v.shape_symbols`` is a fresh copy on every
+    # read, so the rewritten lists live in a dict.
     rebind_srcs: dict = {}
 
-    def _scan_rebinds(nodes: Sequence[NodeLike]) -> None:
-        for c in nodes:
-            # A whole-array ``ptr => src`` rebind surfaces as an ``assign`` whose
-            # RHS is the bare source name and which carries
-            # ``target_is_array == False`` -- a POINTER ASSOCIATION, not an
-            # array-VALUED assignment.  A genuine whole-array data COPY
-            # (``a = b``, both real arrays -- ICON ``p_nh%prog(nnew)%w =
-            # p_nh%diag%w_concorr_c``) carries ``target_is_array == True`` and
-            # writes a real, caller-bound array whose extent symbols are used
-            # elsewhere; inheriting a source shape onto it would orphan those.
-            # Gate on the pointer-association form so only true rebinds inherit.
-            if c.kind == "assign" and not c.target_is_array and c.target in builder.arrays:
-                src = str(c.expr).strip()
-                if src.isidentifier() and src in builder.arrays:
-                    rebind_srcs.setdefault(c.target, set()).add(src)
-            _scan_rebinds(c.children)
-            _scan_rebinds(c.else_children)
-
-    _scan_rebinds(builder.ast)
+    for c in walk_ast(builder.ast):
+        # Only a pointer association (``target_is_array`` False) inherits the shape. A real array copy writes a
+        # caller-bound array whose own extents are used elsewhere.
+        if c.kind == "assign" and not c.target_is_array and c.target in builder.arrays:
+            src = str(c.expr).strip()
+            if src.isidentifier() and src in builder.arrays:
+                rebind_srcs.setdefault(c.target, set()).add(src)
     ptr_rebind_src = {t: next(iter(s)) for t, s in rebind_srcs.items() if len(s) == 1}
 
     shape_syms = {}
     for v in builder.arrays.values():
         syms = list(v.shape_symbols)
-        # Whole-array pointer-rebind view (``p => a`` / ``p => s%w``): the
-        # deferred ``p(:)`` spans the entire SOURCE at the SAME rank, so it
-        # has exactly the source's shape -- inherit it.  A rank-reinterpret
-        # ``view_alias`` (e.g. ``buts_tv(5, M, K)`` of a 1-D ``tv``) shares
-        # the same ``['']`` whole-array sentinel but has its OWN concrete
-        # declared shape at a DIFFERENT rank; rank-equality distinguishes
-        # the two.  (The old ``all == '?'`` guard missed this case once the
-        # bridge began minting ``p_d0`` placeholders for the deferred dims
-        # -- they are no longer literal ``?`` -- leaving ``p`` with an
-        # unbound free symbol instead of the source extent.)
+        # A whole-array rebind view of the SAME rank has the source's shape. A rank-reinterpreting view keeps its own.
         if (
             v.role == "view_alias"
             and list(v.view_subset) == [""]
@@ -648,12 +403,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             and len(syms) == len(builder.arrays[v.view_source].shape_symbols)
         ):
             syms = list(builder.arrays[v.view_source].shape_symbols)
-        # Plain (non-view) ``ptr => derived%pointer_member`` rebind target left
-        # deferred by the bridge: inherit the source's bound shape symbols (see
-        # the ``ptr_rebind_src`` construction above).  The deferred pointer has
-        # no real shape -- every dim is a synthetic placeholder (``?`` or the
-        # bridge-minted ``<name>_d<i>``), which is what marks it as a rebind
-        # target rather than a genuine concrete-shape array copied whole.
+        # A deferred non-view rebind target (every dim a placeholder) inherits the source's shape, see above.
         elif (
             v.fortran_name in ptr_rebind_src
             and all(s in ("?", f"{v.fortran_name}_d{i}") for i, s in enumerate(syms))
@@ -670,21 +420,11 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         for dim, s in enumerate(syms):
             if s == "?":
                 syms[dim] = f"{v.fortran_name}_d{dim}"
-        # Phantom object-alias scalar members (e.g. ``p_pat_fn1_n_pnts``)
-        # leak into extent symbols when the flattened component inherits the
-        # pointer object's name.  Rewrite them to the real SDFG symbol so the
-        # registration loop below sees a registered name.
+        # Phantom object-alias members can appear in extent symbols.
         syms = [resolve_object_member_expr(builder, str(s)) for s in syms]
         shape_syms[v.fortran_name] = syms
-        # A SEPARATE ``fir.box_dims`` synthetic ``<name>_d<i>`` -- minted by an
-        # inlined ``SIZE(arr, i+1)`` (e.g. the ``init_zero_3d_dp`` zero-fill) and
-        # rendered by trace_utils.cpp against dim i -- leaks as a free symbol
-        # when the array descriptor itself is already concrete.  For a
-        # concrete-extent dim the runtime extent equals the declared extent
-        # ``syms[i]`` (bit-exact), so bind the synthetic to it.  A deferred/
-        # allocatable dim keeps its own binding: there ``syms[i]`` IS that same
-        # synthetic (set just above) or a non-identifier (``?`` / literal /
-        # closed-form expr) -- ``ext == syn`` / ``not isidentifier`` skip those.
+        # An inlined ``SIZE(arr, i+1)`` mints ``<name>_d<i>`` even when the extent is concrete. Bind it to the declared
+        # extent, else it leaks as a free symbol. Deferred dims keep their own.
         for i, ext in enumerate(syms):
             syn = f"{v.fortran_name}_d{i}"
             # A section dummy's extent is the section's, often a literal (``f_in(:, 1:1)``) or a closed form.
@@ -692,19 +432,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 continue
             builder.extent_aliases[syn] = resolve_object_member_expr(builder, str(ext))
 
-    # Closed-form extent expressions (``traceExtentExpr`` output for a
-    # dynamic gather-temp first dim, e.g. ``"max((endcol - startcol) +
-    # 1, 0)"``).  Detect by presence of arithmetic operators or
-    # parentheses -- a bare symbol/literal won't contain any of those.
-    def _is_expr(s: str) -> bool:
-        return any(c in s for c in "+-*/()")
-
-    # Synthetic symbols for dims that stayed unresolved after passes.
-    # Literal-integer dimensions (e.g. the "3" in ``edge_idx(nc, 3)``) stay
-    # as Python ints and do not need a symbol registration.  Expression
-    # strings (gather-temp dynamic extents) reference leaf symbols that
-    # are registered separately (via the Pass 2c triplet-bound
-    # promotion) -- skip the registration here.
+    # Literal dims need no symbol, and expression strings have their leaf symbols registered separately.
     known = {v.fortran_name for v in builder.variables}
     for v in builder.arrays.values():
         for s in shape_syms[v.fortran_name]:
@@ -720,45 +448,20 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             return dace.symbolic.pystr_to_symbolic(apply_reserved(s))
         return dace.symbol(s)
 
-    # Flang emits internal temporaries with dotted names (e.g.
-    # ``.tmp.arrayctor`` for the array constructor backing an
-    # ``out = [n, m]``-style RHS, and ``.c.<type>`` /
-    # ``.dt.<type>`` for type-info records on derived-type uses).
-    # DaCe's ``NestedDict`` treats dots as nesting separators and
-    # rejects them as keys.  Skip these declares at descriptor time
-    #  --  the bridge's accesses still reference the original
-    # dummy/declare names, so dropping the internals is safe.
+    # DaCe rejects dotted names (flang temporaries like ``.tmp.arrayctor``). Accesses use the source names.
     def _is_flang_internal(nm: str) -> bool:
         return nm.startswith(".")
 
-    # Per-axis offset symbols for every array.  ``offset_<arr>_d<i>`` is
-    # the value subtracted from the Fortran 1-based index in every
-    # memlet (see ``access.py::build_memlet_index``).  Default value for
-    # a Fortran array is ``1`` (the standard lb); ``dimension(20:24)``
-    # picks up ``20`` from the declare's shape_shift; ``dimension(lo:hi)``
-    # with caller-supplied ``lo`` falls through to ``None`` and the
-    # symbol stays free on the SDFG signature.  Populated here so
-    # ``builder.offset_values`` is fully filled before any AST emission
-    # references the symbols in memlet subsets.
+    # ``offset_<arr>_d<i>`` is subtracted from each Fortran index. Filled here, before any memlet references it.
+    # ``None`` leaves the symbol free.
     def _offset_value(s: str) -> int | str | None:
         s = s.strip()
         if s.startswith("?") or not s:
-            # Unresolved lower bound -- left free ON PURPOSE for a dummy
-            # deferred-shape ALLOCATABLE/POINTER whose bound is set by the
-            # caller's ALLOCATE/association (e.g. ICON's ``end_block(min_rl:)``,
-            # a non-1 bound the bindings emitter passes via ``lbound(arr,dim)``
-            # at call time).  Do NOT bake a constant here -- that would strip
-            # the symbol and lose a non-default bound.  Direct ``sdfg()`` calls
-            # (no bindings emitter) default it to the Fortran 1-based lower
-            # bound in ``auto_dim_symbols``.
+            # Left free on purpose: the caller's ALLOCATE sets this bound (ICON ``end_block(min_rl:)``).
             return None
         if s.lstrip("-").isdigit():
             return int(s)
-        # Symbolic lb (e.g. caller-supplied ``arrsize``, or the expression
-        # ``lo + 1``).  If every name in it is declared on the SDFG (a known
-        # dummy / Fortran sym), pass it through; the offset symbol is
-        # replaced by it after emission.  Otherwise leave unknown so the
-        # offset stays free.
+        # A symbolic bound passes through only if all its names are declared, else the offset stays free.
         names = re.findall(r"[A-Za-z_]\w*", s)
         return s if names and all(n in sdfg.symbols or n in ("max", "min") for n in names) else None
 
@@ -766,15 +469,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype):
             continue
         if v.fortran_name in builder.complex_component_aliases:
-            # Complex-as-2-reals component alias (``REAL(2,N)`` dummy bound to a
-            # ``COMPLEX`` element, QE ``qvan2``'s ``qg(2, ngy)`` <- ``qgm(1,
-            # ijh)``).  Register it as a SAME-dtype COMPLEX View of the source
-            # slab: the leading size-2 component axis is dropped from the
-            # descriptor (handled per-access by the ``re``/``im`` mask), so the
-            # view is plain ``complex`` of ``complex`` -- expressible, unlike the
-            # bridge's invalid float-of-complex view.  The source->view linking
-            # memlet (``acc`` / ``ensure_view_writeback_link``) carries the
-            # slab; ``qg(c, i)`` lowers to ``qg[i-1].real()/.imag()`` in emit.
+            # ``REAL(2,N)`` alias of a COMPLEX element (QE ``qg`` <- ``qgm(1,ijh)``): a same-dtype COMPLEX view without
+            # the size-2 axis, since a float view of complex data is invalid. ``qg(c, i)`` lowers to ``.real()`` /
+            # ``.imag()``.
             spec = cc_alias_view_spec(builder, v.fortran_name)
             vdims = [_dim(s) for s in spec.shape]
             sdfg.add_view(
@@ -791,61 +488,13 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 builder.offset_values[sym_name] = _offset_value(lb)
             continue
         if v.role == "section_alias":
-            # Trivial section slice  --  no SDFG descriptor, no offset
-            # symbols.  Accesses through the inlined-body dummy rewrite
-            # to source-array memlets via ``view_dim_map`` in
-            # ``access.py`` / ``emit_tasklet.py``.
+            # Trivial section slices have no descriptor: accesses are rewritten to the source array.
             continue
         dims = [_dim(s) for s in shape_syms[v.fortran_name]]
         if v.bounds_remap_view:
-            # Fortran 2003 bounds-remapping pointer assignment lowered
-            # to a 1-D contiguous view of the parent array.  See
-            # ``passes/MarkBoundsRemapViews.cpp`` for the detection
-            # contract.  The View shares storage with
-            # ``v.bounds_remap_source``; element ``ptr(i)`` lowers to
-            # ``parent_flat[offset_<ptr>_d0 + i - 1]`` at codegen.
-            #
-            # Shape: ``[total_extent]`` -- the flat 1-D size flang
-            # encodes on the rebox's shape-shift extent operand.  When
-            # ``v.bounds_remap_total_extent`` is a plain symbol /
-            # arithmetic expression the bridge extracted from the
-            # rebox, use it directly; otherwise fall back to a
-            # synthesised ``<ptr>_total_extent_d0`` symbol the caller
-            # binds.
-            #
-            # Strides: ``[1]`` -- per the spec, the contiguous case.
-            # QE's two sites flatten a column-major rank-2 slice over
-            # the last dim, which IS stride 1.  Other contiguous-
-            # column shapes also land here; non-contiguous slices
-            # wouldn't have triggered the mark pass in the first
-            # place (those produce a different rebox shape).
-            #
-            # Offset: ``0`` -- the View descriptor itself is offset-0.
-            # The per-rebind column offset into the parent is bound to
-            # a fresh ``offset_<ptr>_d0`` symbol (minted below
-            # alongside every array's offset symbols), assigned per
-            # loop iteration via interstate edge (a follow-up commit
-            # wires the assignment).
-            # Two flavours of bounds-remap-view reach this branch:
-            #
-            #  * Same-rank rebind (QE's ``ptr(:) => parent(:, k)``):
-            #    pointer and target both 1D.  Original flat-view
-            #    path: shape ``[total_extent]``, strides ``[1]``.
-            #    Element ``ptr(i)`` lowers to
-            #    ``parent_flat[offset + i - 1]`` at codegen.
-            #
-            #  * Rank-changing rebind (``p(1:M, 1:K) => arr1d`` --
-            #    Fortran 2003 multi-D pointer remap of a 1D target):
-            #    pointer is multi-D, target is 1D contiguous.  The
-            #    kernel writes ``p(i, j)`` with multi-D subsets;
-            #    register the view with the POINTER's own shape so
-            #    those subsets match.  Strides are column-major over
-            #    the view's shape (``(1, M, M*K2, ...)``) so a
-            #    ``p(i, j)`` access flattens to linear offset
-            #    ``i + M*(j-1)`` in the source's 1D storage --
-            #    matching the rank-reinterpretation view-alias path
-            #    for dummy reshapes (see access.py / extract_vars
-            #    asAssumedShapeAlias rank-mismatch refusal).
+            # Bounds-remap pointer assignment (``MarkBoundsRemapViews.cpp``): a View of the contiguous parent storage. A
+            # same-rank remap is a flat 1-D view. A rank-changing one (``p(1:M, 1:K) => arr1d``) takes the pointer's
+            # shape with column-major strides. The column offset into the parent is on the linking memlet.
             same_rank = len(dims) == 1
             if same_rank:
                 extent_str = v.bounds_remap_total_extent
@@ -860,41 +509,18 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                     strides=[1],
                 )
             else:
-                view_strides: list[Any] | None = _fortran_strides(dims)
-                sdfg.add_view(
-                    v.fortran_name,
-                    shape=dims,
-                    dtype=dt(v.dtype),
-                    strides=view_strides,
-                )
+                sdfg.add_view(v.fortran_name, shape=dims, dtype=dt(v.dtype), strides=_fortran_strides(dims))
         elif v.role == "view_alias":
-            # Pointer alias of ``v.view_source``  --  no separate storage.
-            # ``sdfg.add_view`` registers a static reference that DaCe
-            # codegen lowers to a typed pointer into the source's
-            # buffer; per-state linking memlets (added by the ``acc``
-            # factory) tell DaCe which slice of the source the view
-            # covers.
-            #
-            # View strides are derived from the source array's Fortran
-            # column-major strides times each surviving section dim's
-            # triplet stride.  Example: source ``a(100, 10)`` has
-            # strides ``(1, 100)``; section ``a(:, 1:10:2)`` keeps both
-            # dims (full range on dim 0, stride-2 on dim 1) so the view
-            # has shape ``(100, 5)`` strides ``(1, 200)``.  Source dims
-            # collapsed to a scalar are dropped.  Section ``a(i, :)``
-            # has shape ``(10,)`` stride ``(100,)``.
+            # View of ``v.view_source``: strides are the source's column-major strides times each surviving section
+            # dim's triplet stride. The linking memlets added by ``acc`` select the slab.
             src_v = builder.arrays.get(v.view_source)
             src_dims = shape_syms.get(v.view_source) if src_v is not None else None
             src_strides = _fortran_strides([_dim(s) for s in src_dims]) if src_dims else None
-            view_strides = []
+            view_strides: list[Any] = []
             # The bridge keeps the unstrided extent: the elements of a strided section dimension, by view dimension.
             section_extents = {}
-            # Whole-array rank reinterpretation -- ssor's ``tv(N)``
-            # 1D passed unmodified to buts's ``tv(5, M, K)`` 3D.
-            # ``extract_vars`` signals this with a single empty
-            # entry in ``view_subset``.  Build view strides as
-            # column-major over the view's OWN shape; the source's
-            # flat storage is reinterpreted as the multi-D view.
+            # An empty ``view_subset`` entry marks a whole-array rank reinterpretation (``tv(N)`` seen as
+            # ``tv(5,M,K)``): column-major over the view's own shape.
             if len(v.view_subset) == 1 and v.view_subset[0] == "" and len(dims) >= 1:
                 view_strides = _fortran_strides(dims) if len(dims) > 1 else [1]
             elif src_strides is not None and len(v.view_subset) == len(src_strides):
@@ -908,20 +534,12 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                             f"int_floor(({hi}) - ({lo}) - 1 + {sec_stride}, {sec_stride})"
                         )
                     view_strides.append(src_strides[src_d] * sec_stride)
-            # Only honour the derived strides if their length matches
-            # the view's rank.  ``view_reshape`` cases use a
-            # ``fir.convert`` to flatten the section (rank reduction
-            # beyond just scalar dims), so the per-surviving-section-
-            # dim stride list has more entries than the view has dims.
-            # In those cases the section is contiguous in storage and
-            # ``[1, ...]`` is correct.
+            # A flattening ``fir.convert`` yields more strides than the view has dims. The section is then contiguous.
             if len(view_strides) != len(dims):
-                view_strides = [1] * len(dims) if len(dims) > 0 else None
+                view_strides = [1] * len(dims)
             else:
                 dims = [section_extents.get(d, extent) for d, extent in enumerate(dims)]
-            # An assumed-size dummy has no extent of its own: aliasing a whole actual (``ind(*)`` <- ``igk(n, nks)``)
-            # or, by sequence association, an element of one (``ind(*)`` <- ``igk(1, ik)``), its last dimension is
-            # what the actual's storage from that element on leaves after the leading ones.
+            # An assumed-size dummy takes its last extent from what the actual's storage leaves.
             last = len(dims) - 1
             element_actual = (
                 src_dims is not None
@@ -947,32 +565,15 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 v.fortran_name,
                 shape=dims,
                 dtype=dt(v.dtype),
-                strides=view_strides,
+                strides=view_strides or None,
             )
         else:
-            # Length-1 transient arrays become Scalars for better
-            # compatibility with DaCe transformations (which often
-            # recognise ``Scalar`` natively but skip ``Array(shape=(1,))``).
-            # Caller-provided length-1 args stay ``Array(1,)`` -- the
-            # caller owns the buffer and the pass-by-pointer ABI needs
-            # a real array descriptor.  Rank-0 source vars don't hit
-            # this branch (they live in ``builder.scalars``); this only
-            # triggers for explicit ``REAL :: x(1)`` declarations whose
-            # source already names a length-1 array.
-            #
-            # ``transient`` follows the bake / kwarg classification
-            # mirrored from ``hlfir-preserve-mutable-globals`` -- a
-            # baked constant (PARAMETER or function-scope local) is a
-            # transient backed by ``add_constant`` data; every other
-            # intent-empty global is a caller kwarg (non-transient
-            # (1,)-Array surfacing on the SDFG signature).
+            # A length-1 transient becomes a Scalar, which DaCe transformations handle better. A caller's length-1
+            # argument stays an Array (pointer ABI). Baked constants are transient, other intent-less globals are
+            # kwargs.
             transient = v.intent == "" and global_is_baked_constant(v)
-            # An inlined-callee dummy bound to an unrepresentable struct-
-            # component section (AoS-global ``becxx(ikq)%k``) is the kernel's
-            # OWN internal data, never a true external input -- register it as a
-            # read-only transient (full-view SoA, no copy-back) instead of
-            # leaking it onto the SDFG signature as a required argument.  Its
-            # reads are dead on every path that doesn't allocate the global.
+            # An inlined dummy bound to an unrepresentable struct-component section is internal data: a read-only
+            # transient, not a required argument.
             if v.unbindable_section:
                 transient = True
             # A global the kernel allocates and frees within the call is scratch the kernel owns (QE's qgm): the
@@ -990,33 +591,19 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                     transient=transient,
                     strides=_fortran_strides(dims) if len(dims) > 1 else None,
                 )
-        # Declare an offset symbol per dim, sized from the SDFG array's
-        # rank (not ``v.lower_bounds`` which may be shorter for some
-        # synth shapes).  Unknown lower bounds default to ``1``.
+        # Sized by the array's rank, ``v.lower_bounds`` may be shorter.
         rank = len(dims)
         for d in range(rank):
             sym_name = f"offset_{v.fortran_name}_d{d}"
             if sym_name not in sdfg.symbols:
                 sdfg.add_symbol(sym_name, dace.int64)
             if v.bounds_remap_view:
-                # The view's OWN access offset is its Fortran lower bound: the
-                # remap shape-shift's per-dim lb, surfaced by extract_vars as
-                # ``lower_bounds`` (``p(1:n*k) => ...`` pins them to 1; a
-                # ``p(-1:0, 0:1) => ...`` remap carries -1 / 0).  A
-                # ``p(i)`` / ``p(i, j)`` access subtracts it to reach the
-                # 0-based view element.  The per-rebind SOURCE column offset
-                # (``a(:, c0:c1)``) is carried by the original->view linking
-                # memlet's source subset (see
-                # ``VarInfo.bounds_remap_source_subset`` / access.py), NOT
-                # here.  An unknown bound stays FREE: never bake 1, which
-                # would silently misindex a non-default remap lb.
+                # A view's offset is its remap lower bound. The source column offset lives in the linking memlet.
+                # Unknown bounds stay free, since baking 1 would misindex.
                 lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
                 builder.offset_values[sym_name] = _offset_value(lb)
                 continue
-            # A dim the VarInfo has no bound for is NOT known to be 1-based:
-            # struct-member companions list only the bounds they recovered
-            # (record dims, ...), and a deferred member desc is runtime-bounded.
-            # Keep its offset free and caller-bindable rather than baking 1.
+            # A dim without a known bound is not known to be 1-based: keep it free.
             lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
             offset = _offset_value(lb)
             if offset is None and v.role == "view_alias" and v.view_subset == [""]:
@@ -1027,13 +614,8 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                     sdfg.add_symbol(offset, dace.int64)
             builder.offset_values[sym_name] = offset
 
-    # Scalars that are the TARGET of a scalar POINTER rebind (``tmp => x``)
-    # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind
-    # is lowered as a length-1 ``view_alias`` of the target, and a View can
-    # only alias an Array source (a ``Scalar`` source is emitted ``const`` in
-    # codegen so the view write-back fails to compile).  DaCe's
-    # ``ConvertLengthOneArraysToScalars`` pass skips view-sources, so the
-    # length-1 Array survives the later scalar-folding cleanup.
+    # Targets of a scalar pointer rebind must be length-1 arrays: a View only aliases an Array, and a ``Scalar`` source
+    # is ``const`` in codegen.
     scalar_view_sources = {
         a.view_source for a in builder.arrays.values() if a.role == "view_alias" and a.view_source in builder.scalars
     }
@@ -1047,73 +629,29 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             # transient; a dummy target keeps the caller-visible buffer.
             sdfg.add_array(v.fortran_name, shape=(1,), dtype=dt(v.dtype), transient=(v.intent == ""))
             continue
-        # Cross-role collision guard.  When ``hlfir-inline-all`` splices
-        # multiple callees into the entry, the bridge's collector can
-        # surface several declares with the same bare ``fortran_name``
-        # in different roles -- e.g. graupel's ``qs`` shows up once as
-        # the entry's INTENT(INOUT) ARRAY dummy (added via ``arrays``
-        # above) AND again as the scalar dummy of each inlined PURE
-        # FUNCTION (``snow_lambda``, ``cloud_to_snow``, ...).  Without
-        # this guard, ``sdfg.add_scalar`` raises FileExistsError on
-        # the second add.  The array binding already represents the
-        # storage the caller hands in; the inlined-callee scalars are
-        # value-passed locals whose downstream uses route through the
-        # array's access node, so skipping the scalar add is the right
-        # choice.  Same applies to symbol collisions (a callee-local
-        # whose name collides with a shape symbol).
+        # Inlining can surface one name in several roles (graupel ``qs``: entry array and scalar dummy of pure
+        # functions). The array or symbol already holds the storage, and a second add would raise.
         if v.fortran_name in sdfg.arrays or v.fortran_name in sdfg.symbols:
             continue
         if v.intent == "":
-            # Local transient scalar.  It is declared WITHOUT an initializer, exactly like the Fortran local:
-            # the frontend emits a read only where the source reads it.  gcc's ``-Wmaybe-uninitialized`` can
-            # still fire for a local the source assigns under one condition and reads under a correlated one
-            # (graupel: ``eta`` / ``ice_dep`` are assigned on every path that reaches the ``IF (sig)`` read,
-            # and ``eflx`` is zeroed by the ``k == kstart`` first iteration of the loop that reads it).  Those
-            # are false positives of the flow analysis, not a read before a definite write, so the warnings are
-            # left visible rather than masked by a zero-init that would hide a genuine source-level bug.
+            # No zero-init: the local is uninitialised in Fortran too, and masking gcc's ``-Wmaybe-uninitialized`` would
+            # hide real source bugs.
             sdfg.add_scalar(v.fortran_name, dtype=dt(v.dtype), transient=True)
         elif v.intent in ("out", "inout"):
-            # Scalar OUTPUT must remain a length-1 array on the SDFG
-            # signature -- the runtime needs a writable buffer the
-            # caller hands in (Python ``float`` would be pass-by-value
-            # so updates wouldn't surface on the caller side).
+            # A scalar output needs a caller-owned buffer, by value the update would be lost.
             sdfg.add_array(v.fortran_name, shape=(1,), dtype=dt(v.dtype), transient=False)
         elif v.dtype in ("complex64", "complex128"):
-            # Scalar INPUT of COMPLEX type.  DaCe's ctypes interop
-            # mis-handles a by-value complex scalar argument:
-            # ``complex128.as_ctypes()`` returns ``c_longdouble`` (a
-            # REAL 80-bit type) and ``complex64.as_ctypes()`` returns
-            # ``c_ulong`` -- both drop the imaginary part (or fail to
-            # construct from a Python complex).  Fortran passes scalar
-            # dummies BY REFERENCE anyway, so register the complex
-            # scalar input as a length-1 ``Array`` (pointer ABI):
-            # the C++ codegen reads ``z[0]`` (``complex128*``) which
-            # marshals correctly, and ``z[0].real()`` / ``z[0].imag()``
-            # extract the parts.  Callers bind a 1-element numpy
-            # complex array.  (A by-value fix would require correcting
-            # DaCe core's complex ``as_ctypes`` + the SysV 2-SSE-reg
-            # complex ABI, which is out of scope here.)
+            # Complex scalar inputs become length-1 Arrays: DaCe's ``as_ctypes`` maps complex to real ctypes and drops
+            # the imaginary part.
             sdfg.add_array(v.fortran_name, shape=(1,), dtype=dt(v.dtype), transient=False)
         else:
-            # Scalar INPUT (``intent(in)`` or ``REAL(8), VALUE :: x``).
-            # Register as a true Scalar -- DaCe accepts plain Python
-            # ``int`` / ``float`` for these and the C++ codegen reads
-            # ``x`` directly instead of ``x[0]``.  Matches Fortran's
-            # pass-by-value semantics (the kernel gets its own copy
-            # of the constant).
+            # By-value input: a true Scalar.
             sdfg.add_scalar(v.fortran_name, dtype=dt(v.dtype), transient=False)
 
 
 def declare_synth_array(builder: SDFGBuilder, name: str, shape: Sequence[Any], dtype: str, ctx: Ctx) -> None:
-    """Register a bridge-synthesised transient array on the SDFG and in
-    ``builder.arrays``.  Used by the ``kind="declare_transient"`` AST
-    handler: when the bridge emits a per-element loop that fills a
-    scratch mask before a reduction or select library node, this is the
-    one-stop helper that creates the array descriptor.
-
-    ``shape`` is a list of strings; literal-integer entries are parsed
-    as Python ints, anything else is treated as a symbol name and looked
-    up via ``dace.symbol``.  No-op if ``name`` already exists.
+    """Register a bridge-synthesised transient array. ``shape`` holds integer literals, symbol names or expressions.
+    No-op if ``name`` exists.
     """
     if name in ctx.sdfg.arrays:
         return
@@ -1126,15 +664,8 @@ def declare_synth_array(builder: SDFGBuilder, name: str, shape: Sequence[Any], d
         if s_str.lstrip("-").isdigit():
             dims.append(int(s_str))
             continue
-        # Compound shape expression (e.g. QE's bridge-derived
-        # ``((offset + extent - 1) - offset + 1)`` for a section-view
-        # transient): parse via sympy so it simplifies AND the leaf
-        # symbol-registration walks the sub-expression's free names
-        # rather than registering the whole string as one identifier
-        # (which DaCe rejects with NameError).  Mirrors the
-        # ``_dim``/``_is_expr`` path used for non-synth arrays a few
-        # screens up.
-        if any(c in s_str for c in "+-*/()"):
+        # A compound expression is parsed, so its leaf names get registered instead of the whole string.
+        if _is_expr(s_str):
             sym_expr = dace.symbolic.pystr_to_symbolic(s_str)
             for leaf in sym_expr.free_symbols:
                 leaf_name = str(leaf)
@@ -1145,11 +676,7 @@ def declare_synth_array(builder: SDFGBuilder, name: str, shape: Sequence[Any], d
         if s_str not in ctx.sdfg.symbols:
             ctx.sdfg.add_symbol(s_str, dace.int64)
         dims.append(dace.symbol(s_str))
-    # Fortran-style transient: rank > 1 -> column-major strides so the
-    # matmul / transpose / dot_product library nodes (which inherit
-    # layout from the source operands' strides) write the result in the
-    # same layout the bridge-declared dummy arrays use.  Single-rank
-    # transients (or scalars) take DaCe's default contiguous stride.
+    # Column-major like the declared arrays, so library nodes write the layout their readers expect.
     strides = _fortran_strides(dims) if len(dims) > 1 else None
     # Length-1 synthesised transient -> Scalar (same rule as the
     # outer add_descriptors path).  Better DaCe-pass compatibility.
@@ -1177,36 +704,17 @@ def declare_synth_array(builder: SDFGBuilder, name: str, shape: Sequence[Any], d
 
 
 def auto_declare_synth(builder: SDFGBuilder, name: str, ctx: Ctx) -> None:
-    """Lazy-declare a synthetic scalar minted by the bridge's faithful
-    scf.while walker.  ``__sc_N`` names materialise ``scf.if -> T``
-    results; ``__al_N`` names come from bare ``fir.alloca`` ops that
-    lift-cf-to-scf uses as scratch counters.  Both need an SDFG
-    descriptor + an entry in ``builder.scalars`` so ``emit_assign``'s
-    existing dispatch (scalar pending, or symbol state-change) can
-    fire normally.  Treated as transient ints  --  they only live for
-    the loop's lifetime and are read only by downstream generated
-    conditions.
+    """Declare a synthetic scalar of the bridge's scf.while walker: ``__sc_N`` (``scf.if`` results) and ``__al_N``
+    (scratch counters).
     """
     if name in builder.scalars or name in builder.symbols:
         return
-    if not _is_synth_scalar(name):
+    if not name.startswith(_SYNTH_SCALAR_PREFIXES):
         return
-    # Fake a VarInfo-like record so _add_descriptors-consistent paths work.
-    # A ``SyntheticVar`` is enough  --  scalar dispatch only reads ``.intent`` and ``.dtype``.
-    # ``__al_<N>`` is the lift-cf-to-scf scratch counter that drives the
-    # ``do istep = 1, niter`` shape (NPB LU's ssor istep loop): each
-    # iteration DECREMENTS it on an interstate edge (``__al = __al - 1``)
-    # and the surrounding scf.while breaks when it hits 0.  It is genuine
-    # interstate counter arithmetic, so it registers as a SYMBOL.
-    # ``__brk_<N>`` is the pre-body snapshot of a PURE-SCALAR / counter-only
-    # break continuation (no array reads) -- a plain symbol assignment is
-    # exact, so it is a SYMBOL too.
+    # ``__al_N`` is a loop counter decremented on an interstate edge, and ``__brk_N`` a pure-scalar break snapshot, so
+    # both are symbols.
     is_sym = name.startswith(("__brk_", "__al_"))
-    # ``__brkc_<N>`` is the array-dependent break continuation (see
-    # dispatch.cpp): a tasklet writes the boolean into it and the break
-    # guard reads it by its BARE name.  It is a SCALAR transient (verified
-    # that a scalar reads correctly on a ConditionalBlock branch /
-    # interstate edge -- no length-1 array needed).
+    # ``__brkc_N`` is written by a tasklet, so it is a scalar transient.
     v = SyntheticVar(fortran_name=name, dtype="int32", role="symbol" if is_sym else "scalar")
     if is_sym:
         builder.symbols[name] = v

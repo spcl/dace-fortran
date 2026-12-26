@@ -17,16 +17,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import dace
+from dace import SDFG
 from dace.data import Data
 from dace.properties import Property
 
 from dace_fortran.bindings.serde import lists_to_tuples, tuples_to_lists
-
-if TYPE_CHECKING:
-    from dace import SDFG
 
 # Where a Fortran caller's buffers live unless a pass says otherwise.  Anything a
 # transformation moves into a ``GPU_*`` storage is a device relocation the binding has
@@ -175,24 +173,21 @@ class FrozenSignature:
     # time.  None if no runtime MPI comm.
     user_comm_source: str | None = None
 
-    # ----- I/O ---------------------------------------------------------
-
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (every tuple becomes a list).
 
         Also the on-SDFG storage form -- see :func:`attach_to_sdfg`.
         """
-        d: dict = {
+        return {
             "entry": self.entry,
             "mangled": self.mangled,
             "args": [a.to_dict() for a in self.args],
-            "free_symbols": self.free_symbols,
+            "free_symbols": list(self.free_symbols),
             "schema_version": self.schema_version,
             "module_symbol_origins": {k: list(v) for k, v in self.module_symbol_origins.items()},
             "module_symbol_members": dict(self.module_symbol_members),
             "user_comm_source": self.user_comm_source,
         }
-        return tuples_to_lists(d, "free_symbols")
 
     @classmethod
     def from_dict(cls, d: dict) -> FrozenSignature:
@@ -217,8 +212,6 @@ class FrozenSignature:
     def from_json(cls, json_obj: dict[str, Any], context=None) -> FrozenSignature:
         """Rebuild a snapshot from :meth:`to_json`."""
         return cls.from_dict(json_obj)
-
-    # ----- Drift check -------------------------------------------------
 
     def verify_against(self, sdfg: SDFG) -> None:
         """Compare live ``sdfg.arglist()`` + free symbols against this
@@ -266,11 +259,8 @@ class FrozenSignature:
             )
 
 
-# ----- On-SDFG storage ----------------------------------------------------
-#
-# dace-fortran owns this property and registers it on SDFG. Its JSON hooks make
-# the snapshot part of ordinary SDFG serialization without a core dependency on
-# dace-fortran or wrappers around SDFG.save/from_file.
+# The snapshot is a typed SDFG property registered here, so ordinary SDFG serialization carries it without DaCe
+# depending on dace-fortran.
 
 _STORAGE_ATTR = "_frozen_signature_value"
 
@@ -303,8 +293,6 @@ def _frozen_signature_from_json(json_obj: dict[str, Any] | None, context=None) -
 
 def _install_sdfg_accessor() -> None:
     """Register the dace-fortran signature as a regular serialized SDFG property."""
-    from dace.sdfg import SDFG
-
     if isinstance(SDFG.__dict__.get("_frozen_signature"), Property):
         return
 
@@ -387,12 +375,6 @@ def refreeze(sdfg: SDFG) -> FrozenSignature:
             f"args {dropped_buffers}; only scalars and free symbols may shrink"
         )
 
-    def _survives(a: FrozenArg) -> bool:
-        # Anything gone from both the arglist and the free symbols was folded to a constant:
-        # drop it so the regenerated binding stops deriving and passing it.  Only scalars and
-        # symbols reach here -- the rest are refused above.
-        return a.sdfg_name in live_arglist or a.sdfg_name in live_fs
-
     def _relocate(a: FrozenArg) -> FrozenArg:
         # Host-side storage churn (Register, Pinned) still hands the caller's pointer
         # straight through, so only a move into device memory is worth recording.
@@ -405,12 +387,15 @@ def refreeze(sdfg: SDFG) -> FrozenSignature:
         return a if dtype is None else replace(a, kind=FrozenArgKind.SYMBOL, dtype=dtype.to_string())
 
     order = list(live_arglist)
+    # Gone from both the arglist and the free symbols: folded to a constant, so the binding stops passing it.  Only
+    # scalars and symbols can be, the rest are refused above.
+    survivors = [a for a in frozen.args if a.sdfg_name in live_arglist or a.sdfg_name in live_fs]
     new = replace(
         frozen,
         # A promoted scalar moves to its symbol's place in the entry point's argument list.
         args=tuple(
             sorted(
-                (_promote(_relocate(a)) for a in frozen.args if _survives(a)),
+                (_promote(_relocate(a)) for a in survivors),
                 key=lambda a: order.index(a.sdfg_name) if a.sdfg_name in order else len(order),
             )
         ),

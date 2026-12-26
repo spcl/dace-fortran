@@ -1,11 +1,6 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``WRITE`` library node: list-directed write of its inputs to a file.
-
-Lowers a Fortran ``write`` statement (fused with its ``open``/``close``) to a
-C++ tasklet calling the shipped ``dace_fio_*`` wrappers, so the real Fortran
-runtime performs the transfer.
-"""
+"""``WRITE`` library node: list-directed write of its inputs to a file."""
 
 from __future__ import annotations
 
