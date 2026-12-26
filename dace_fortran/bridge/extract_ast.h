@@ -25,8 +25,7 @@ struct AccessInfo {
   bool is_write = false;
 };
 
-/// `kind` selects which fields below are populated; see the per-field-group comments in the struct body for the
-/// mapping.
+/// `kind` selects which fields below are populated, as grouped by the comments inside.
 struct ASTNode {
   std::string kind;
 
@@ -79,14 +78,13 @@ struct ASTNode {
   std::vector<ASTNode> children, else_children;
 };
 
-/// Builds the AST for the first func.func in the module. `entry_symbol` (same as passed to extractVariables) anchors
-/// on-demand scope qualification in trace_utils.cpp; empty disables it. Keeps the two extraction paths in lockstep for
-/// inlined-callee dummy naming.
 /// A Fortran construct the bridge cannot lower; surfaces in Python as a ``NotImplementedError`` subclass.
 struct UnsupportedConstruct : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+/// Builds the AST for the first func.func in ``module``. ``entry_symbol`` (as passed to extractVariables) keeps both
+/// extraction paths naming inlined-callee dummies alike; empty disables scope qualification.
 std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_symbol = "");
 
 }  // namespace hlfir_bridge

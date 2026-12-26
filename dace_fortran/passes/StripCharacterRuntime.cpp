@@ -1,64 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// StripCharacterRuntime.cpp  --  Delete calls to flang's Fortran character
-//                                runtime that don't carry numerical content.
-// ============================================================================
-// Problem:
-//     Fortran string operations (``CHARACTER`` comparisons, ``TRIM``,
-//     ``ADJUSTL`` / ``ADJUSTR``, etc.) lower to opaque runtime calls
-//     into ``_FortranACharacter*`` library entries:
-//
-//       %res = fir.call @_FortranACharacterCompareScalar1(
-//                  %a, %b, %la, %lb) : (... ) -> i32
-//
-//     Flang inlines these from helper routines like ``start_clock(name)``
-//     that dispatch on a name string by scanning a clock-name table.
-//     The bridge's SDFG is a numerical-equivalence model -- string-keyed
-//     dispatch into diagnostic / timing code is orthogonal to that
-//     contract.  Worse, the runtime call's i32 result is consumed by
-//     ``arith.cmpi`` chains the AST builder traces with ``leafExpr``,
-//     and the runtime callee is not recognised: the renderer falls
-//     through to ``?``, then ``emit_scalar_assign`` emits
-//     ``_out = (? == 0)`` and DaCe's ``ast.parse`` rejects it.
-//
-// Approach:
-//     Walk the module for every ``fir.call`` whose callee starts with
-//     ``_FortranACharacter`` (LLVM 22: ``hlfir.cmpchar`` too).  A COMPARE of
-//     two known strings folds to its Fortran result: both operands are traced
-//     through the inlined dummies to the literals the callers pass, so
-//     ``CALL addusxx_g(..., 'r', ...)`` takes the ``flag == 'r'`` arm.
-//     A dummy of the entry takes the value the build gives it
-//     (``character_values``); without one the pass FAILS, as only the
-//     caller knows which arm runs.  Any other entity of unknown value (a
-//     local buffer, a module variable) folds per literal: the first literal
-//     it is tested against reads as equal, every other literal as not-equal,
-//     and the pass WARNS.  The canonicalizer then bakes the
-//     chosen dispatch arm AND drops the sibling arms -- including the
-//     separate input-validation IFs that reference them, which would otherwise
-//     keep the dead arms' optionals on the SDFG's call surface (QE addusxx_g /
-//     newdxx_g).
-//     Every other character call keeps the benign ``0``.  Calls with no result
-//     (``Trim``) get erased outright -- the destination box stays
-//     uninitialised, but the bridge doesn't model character data
-//     anyway and the downstream chain dies in the AST builder's
-//     character handler.
-//
-// Safety:
-//     - Pure deletion + result replacement; never synthesises an
-//       abort or a return.  Matches the bridge's existing
-//       ``hlfir-strip-error-helpers`` / ``hlfir-strip-runtime-io``
-//       contract: stay in the no-error, no-output path of the source.
-//     - A non-character ``fir.call`` is untouched (the match is on
-//       the callee symbol prefix, not the signature).
-//     - Calls with result types the pass doesn't recognise are
-//       skipped with a debug log message; downstream uses are left
-//       alone.
-//
-// Pre-requisites:
-//     Runs AFTER ``hlfir-inline-all``: only then is the literal a caller
-//     passes visible at the compare in the callee.
-// ============================================================================
+// Deletes calls into flang's CHARACTER runtime that carry no numerical content.
 
 #include <algorithm>
 #include <optional>
@@ -86,9 +28,7 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// ``_FortranACharacter`` is the prefix flang uses for every
-/// character-domain runtime entry point.  No non-character symbol
-/// shares this prefix.
+/// Prefix of every character runtime entry point and of nothing else.
 constexpr llvm::StringLiteral kFortranCharPrefix = "_FortranACharacter";
 
 /// Constant length of the character type behind ``type``, or -1.
@@ -247,10 +187,7 @@ int foldCharCompare(mlir::Value lhs, mlir::Value rhs, mlir::ModuleOp module, mli
   return selection.selects(leftText ? right.root : left.root, leftText ? *leftText : *rightText, loc) ? 0 : 1;
 }
 
-/// Build a benign constant of ``ty`` immediately before ``call`` to
-/// replace one of its results.  Returns ``nullptr`` if the result
-/// type isn't one of the integer types the Fortran character
-/// runtime is known to produce (currently always ``i32``).
+/// An integer stand-in for a character runtime result, null for any other type.
 mlir::Value makeReplacement(mlir::OpBuilder& builder, mlir::Location loc, mlir::Type ty, int value) {
   if (auto intTy = mlir::dyn_cast<mlir::IntegerType>(ty)) {
     return builder.create<mlir::arith::ConstantOp>(loc, builder.getIntegerAttr(intTy, value));

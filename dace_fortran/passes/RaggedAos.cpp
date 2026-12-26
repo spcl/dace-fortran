@@ -1,28 +1,12 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// RaggedAos.cpp  --  runtime-sized ALLOCATABLE members of an array of records.
-// ============================================================================
-// See ``ragged_aos.h`` for the representation.  The work splits into
+// RaggedAos.cpp, runtime-sized ALLOCATABLE members ``a(i...) % w`` of an array of records, flattened
+// ELLPACK-style (see ``ragged_aos.h``):
 //
-//   1. *Sites*: every ``fir.store embox(fir.allocmem) to a(i...) % m`` (an
-//      ALLOCATE) and every store of a null box (the descriptor reset after a
-//      DEALLOCATE) on an element of the array.
-//   2. *Bounds*: before the top-level operation holding the first site, the
-//      loops enclosing each site are re-created (bounds only, conditions are
-//      ignored -- an over-approximation is still a bound) and each extent is
-//      re-evaluated into a running maximum.  ``Bounder::pure`` clones
-//      side-effect-free arithmetic over values available there, the loop
-//      indices of the re-created loops included; ``Bounder::upper`` also
-//      bounds a monotone expression of a counter of the
-//      ``x = 0; DO ...; [IF (c)] x = x + 1; END DO`` idiom by the counting
-//      loop's trip count.
-//   3. *Rewrite*: the companion is allocated once from the maxima; every
-//      ALLOCATE records its live extents in the ``_len`` table, every access
-//      of the member goes to the companion (element and section designates
-//      gain the element's indices in front, whole-member uses become the live
-//      section, ``SIZE`` and ``ALLOCATED`` read the table).
-// ============================================================================
+//   * ``<a>_<w>(outer..., cap_1, ..., cap_r)``, one padded companion allocated before the first ALLOCATE, each cap
+//     the maximum of that extent over all sites and their enclosing loops (conditions may be ignored, an
+//     over-approximation is still a bound).
+//   * ``<a>_<w>_len(outer..., r)``, each element's live extents + 1, written at its ALLOCATE, 0 while unallocated.
 
 #include <optional>
 #include <tuple>
@@ -91,10 +75,7 @@ RootKey rootKey(mlir::Value v) {
 }
 
 bool isElementDesignate(hlfir::DesignateOp dg) {
-  if (dg.getComponentAttr() || dg.getIndices().empty()) return false;
-  for (bool const t : dg.getIsTriplet())
-    if (t) return false;
-  return true;
+  return !dg.getComponentAttr() && !dg.getIndices().empty() && !llvm::is_contained(dg.getIsTriplet(), true);
 }
 
 /// ``a(i...) % memName`` designates of ``decl`` (or of an inlined alias of it).
@@ -127,9 +108,6 @@ fir::AllocMemOp allocationOf(mlir::Value box) {
   }
   return {};
 }
-
-/// The ancestor of ``op`` that sits directly in ``block``, or null.
-mlir::Operation* ancestorIn(mlir::Block* block, mlir::Operation* op) { return block->findAncestorOpInBlock(*op); }
 
 /// One ALLOCATE of the member.
 struct Site {
@@ -478,7 +456,7 @@ std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
   if (!block) return std::nullopt;
   mlir::Operation* last = nullptr;
   for (Site const s : plan.sites) {
-    mlir::Operation* top = ancestorIn(block, s.store);
+    mlir::Operation* top = block->findAncestorOpInBlock(*s.store);
     if (!plan.point || top->isBeforeInBlock(plan.point)) plan.point = top;
     if (!last || last->isBeforeInBlock(top)) last = top;
   }
@@ -660,7 +638,8 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
   mlir::DominanceInfo dom(func);
   mlir::Operation* last = plan.point;
   for (Site const s : plan.sites)
-    if (mlir::Operation* top = ancestorIn(plan.point->getBlock(), s.store); last->isBeforeInBlock(top)) last = top;
+    if (mlir::Operation* top = plan.point->getBlock()->findAncestorOpInBlock(*s.store); last->isBeforeInBlock(top))
+      last = top;
   Bounder bounder(plan.point, last, dom);
   for (Site s : plan.sites) {
     mlir::OpBuilder::InsertionGuard const guard(b);
@@ -689,8 +668,7 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
   // The element's indices, and its live extent ``d`` (0-based).
   auto outerIndices = [&](hlfir::DesignateOp parent) {
     llvm::SmallVector<mlir::Value, 4> out;
-    for (mlir::Value const v : parent.getIndices())
-      out.push_back(v.getType() == idxTy ? v : b.create<fir::ConvertOp>(loc, idxTy, v).getResult());
+    for (mlir::Value const v : parent.getIndices()) out.push_back(toIndexValue(b, loc, v));
     return out;
   };
   auto lenRef = [&](hlfir::DesignateOp parent, unsigned d) {
@@ -719,8 +697,7 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
         .getResult();
   };
 
-  llvm::SmallVector<mlir::Operation*, 16> dead;
-  for (mlir::Operation* free : plan.frees) dead.push_back(free);
+  llvm::SmallVector<mlir::Operation*, 16> dead(plan.frees.begin(), plan.frees.end());
   for (Site s : plan.sites) {
     b.setInsertionPoint(s.store);
     for (unsigned d = 0; d < plan.rank; ++d) {

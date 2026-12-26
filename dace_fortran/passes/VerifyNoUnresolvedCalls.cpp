@@ -1,30 +1,8 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// VerifyNoUnresolvedCalls.cpp  --  fail fast on missing HLFIR inputs.
-// ============================================================================
-// Motivation:
-//     The multi-file driver parses several ``.hlfir`` files, merges them,
-//     and runs ``hlfir-inline-all`` to collapse cross-file call trees into
-//     a single flat body.  If the caller forgot to pass one of the
-//     dependencies, inlining silently leaves a fir.call to an external
-//     declaration  --  the SDFG builder then produces something wrong
-//     (or fails deep in extraction).
-//
-//     This pass runs right after ``hlfir-inline-all`` and errors out if
-//     any fir.call still points at an external declaration that is not
-//     on the Flang-runtime / intrinsic allowlist.  The message lists the
-//     offending callees so the caller can add the missing HLFIR file.
-//
-// Allowlist:
-//     We tolerate callees that clearly come from the Flang runtime or
-//     libm (mathematical intrinsics)  --  these are resolved at link time
-//     against libFortranRuntime / libm and are not expected to have an
-//     HLFIR body.
-// ============================================================================
+// Fails on any call to an external declaration that is no Flang runtime or libm function.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -37,21 +15,15 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// True if ``name`` names a runtime / intrinsic entry we don't expect to
-/// ship as HLFIR.  Intentionally conservative  --  we want real unresolved
-/// calls to ICON-level kernels to show up, not be swallowed here.
+/// True for the Flang runtime, the libm entries math intrinsics lower to and a few C stdlib calls.  Intentionally
+/// narrow, so that unresolved kernels are not swallowed.
 bool isAllowedCallee(llvm::StringRef name) {
-  // Flang runtime: ``_FortranA...`` / ``_Fortran...``.
   if (name.starts_with("_Fortran")) return true;
-  // Common libm entries Flang lowers math intrinsics to.
-  static const llvm::StringSet<> kLibm = {
-      "sinf", "cosf", "tanf", "expf", "logf",   "sqrtf", "powf",   "sin",   "cos",   "tan",
-      "exp",  "log",  "sqrt", "pow",  "atan2f", "atan2", "hypotf", "hypot", "fabsf", "fabs",
+  static const llvm::StringSet<> kAllowed = {
+      "sinf", "cosf", "tanf",   "expf",  "logf",   "sqrtf", "powf",  "sin",  "cos",    "tan",  "exp",   "log",
+      "sqrt", "pow",  "atan2f", "atan2", "hypotf", "hypot", "fabsf", "fabs", "malloc", "free", "abort",
   };
-  if (kLibm.contains(name)) return true;
-  // C stdlib we might legitimately leave in the IR.
-  static const llvm::StringSet<> kStd = {"malloc", "free", "abort"};
-  return kStd.contains(name);
+  return kAllowed.contains(name);
 }
 
 struct VerifyNoUnresolvedCallsPass
@@ -69,32 +41,23 @@ struct VerifyNoUnresolvedCallsPass
     auto module = getOperation();
     mlir::SymbolTable symTab(module);
 
-    llvm::SmallVector<std::string, 4> unresolved;
+    // Each missing callee once, in first-seen order.
+    std::string missing;
+    llvm::StringSet<> seen;
     auto checkCallee = [&](llvm::StringRef name) {
       auto callee = symTab.lookup<mlir::func::FuncOp>(name);
-      if (callee && !callee.isDeclaration()) return;  // fully resolved
-      if (isAllowedCallee(name)) return;
-      unresolved.push_back(name.str());
+      if (callee && !callee.isDeclaration()) return;
+      if (isAllowedCallee(name) || !seen.insert(name).second) return;
+      missing += " ";
+      missing += name;
     };
     module.walk([&](fir::CallOp call) {
       if (auto sym = call.getCallee()) checkCallee(sym->getLeafReference().getValue());
     });
-    // func.call is the canonical form too  --  belt-and-suspenders.
     module.walk([&](mlir::func::CallOp call) { checkCallee(call.getCallee()); });
 
-    if (unresolved.empty()) return;
-
-    std::string msg = "unresolved calls after inlining (missing HLFIR inputs?):";
-    // Deduplicate while preserving first-seen order so the message
-    // isn't noisy when a single missing callee is called many times.
-    llvm::StringSet<> seen;
-    for (auto& n : unresolved) {
-      if (seen.insert(n).second) {
-        msg += " ";
-        msg += n;
-      }
-    }
-    module.emitError() << msg;
+    if (missing.empty()) return;
+    module.emitError() << "unresolved calls after inlining (missing HLFIR inputs?):" << missing;
     signalPassFailure();
   }
 };

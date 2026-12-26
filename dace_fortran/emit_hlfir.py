@@ -33,55 +33,46 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from dace_fortran.entry_names import resolve_entry_name
-from dace_fortran.llvm_toolchain import intrinsic_modules_path, require_flang
+from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
 
 #: (source_path, include_dirs, cpp_defines) of one Fortran translation unit.
 CompileEntry = tuple[Path, list[str], list[str]]
 
-#: ``MODULE <name>`` opener at the top of a Fortran source.  Used for
-#: the (fallback) ``--source`` topo-sort when no ``compile_commands.json``
-#: artefact is supplied.
+#: ``MODULE <name>`` opener and ``USE <name>``, for the ``USE``-graph scan.
 _MODULE_DEF_RE = re.compile(r"^\s*MODULE\s+([A-Za-z_]\w*)\s*$", re.IGNORECASE | re.MULTILINE)
-#: ``USE <name>`` -- captured for the same fallback topo-sort.
 _USE_DEP_RE = re.compile(r"^\s*USE[\s,]*(?:INTRINSIC\s*::\s*)?\s*([A-Za-z_]\w*)", re.IGNORECASE | re.MULTILINE)
 
 
-def _topo_order(sources: Sequence[Path]) -> list[Path]:
-    """USE-graph topo-sort over an explicit file list (fallback path
-    for projects without ``compile_commands.json``).  Files defining
-    no module sort last.  Multi-module files are emitted once.  A
-    ``USE`` cycle (rare in well-formed Fortran) is broken silently --
-    the ``"visiting"`` re-entry just returns, leaving the back-edge
-    file wherever the recursion first reached it.
-    """
-    file_modules: dict = {}
-    module_owner: dict = {}
-    file_uses: dict = {}
+def _module_graph(sources: Iterable[Path]) -> tuple[dict[str, Path], dict[Path, list[str]]]:
+    """``(module name -> defining file, file -> USE-d module names)`` by regex scan."""
+    module_owner: dict[str, Path] = {}
+    file_uses: dict[Path, list[str]] = {}
     for src in sources:
         txt = src.read_text(errors="ignore")
-        file_modules[src] = [m.group(1).lower() for m in _MODULE_DEF_RE.finditer(txt)]
+        for m in _MODULE_DEF_RE.finditer(txt):
+            module_owner[m.group(1).lower()] = src
         file_uses[src] = [m.group(1).lower() for m in _USE_DEP_RE.finditer(txt)]
-        for nm in file_modules[src]:
-            module_owner[nm] = src
+    return module_owner, file_uses
 
-    order: list = []
-    state: dict = {}
+
+def _topo_order(sources: Sequence[Path]) -> list[Path]:
+    """USE-graph topo-sort of an explicit file list. A ``USE`` cycle is broken silently."""
+    module_owner, file_uses = _module_graph(sources)
+    order: list[Path] = []
+    visited: set[Path] = set()
 
     def _visit(src: Path) -> None:
-        if state.get(src) == "done":
+        if src in visited:
             return
-        if state.get(src) == "visiting":
-            return
-        state[src] = "visiting"
+        visited.add(src)
         for nm in file_uses[src]:
             owner = module_owner.get(nm)
             if owner is not None and owner is not src:
                 _visit(owner)
-        state[src] = "done"
         order.append(src)
 
     for src in sources:
@@ -90,88 +81,49 @@ def _topo_order(sources: Sequence[Path]) -> list[Path]:
 
 
 def parse_compile_commands(cc_path: Path) -> list[CompileEntry]:
-    """Return ``[(source_path, include_dirs, cpp_defines), ...]``
-    in the order cmake / ninja recorded -- they topo-sort Fortran
-    via the same scanner the regular build uses, so reusing that
-    order is robust and matches the user's expectations exactly.
-
-    Only Fortran entries (``.f90`` / ``.F90``) are kept; C / C++
-    entries that share the same ``compile_commands.json`` (mixed
-    project) are filtered.  ``-I`` / ``-D`` flags are extracted from
-    the recorded command so the flang invocation sees the same cpp
-    surface gfortran did.
-    """
+    """The Fortran entries of a ``compile_commands.json`` as ``(source, include_dirs, cpp_defines)``, in build order."""
     with open(cc_path) as f:
         entries = json.load(f)
     out: list[CompileEntry] = []
     for e in entries:
-        src = Path(e["file"])
-        # Fortran TUs only -- a mixed project's C/C++ entries (yaxt,
-        # cdi, ...) share the same compile_commands.json and must be
-        # skipped.  Suffix already lower-cased, so ``.F90`` is covered.
+        # ``file`` and relative ``-I`` paths are relative to the entry's ``directory``
+        directory = Path(e.get("directory", "."))
+        src = directory / e["file"]
         if src.suffix.lower() not in (".f90", ".f", ".for"):
             continue
-        # Skip entries whose source no longer exists.  ``bear`` captures
-        # cmake's compiler-ABI probe TUs (``CMakeFortranCompilerABI.F90``
-        # under ``/usr/share/cmake-*/Modules``), whose throw-away sources are
-        # gone once configure finishes -- they are never part of any project
-        # USE-closure, and a non-existent source can't be emitted anyway, so
-        # the closure scan + flang invocation must never see them.
+        # ``bear`` records cmake's compiler-probe sources, which are deleted after configure
         if not src.is_file():
             continue
-        # Recorded command may be a string ("cc -I/x foo.c") or a list.
         cmd = e["command"] if "command" in e else " ".join(e.get("arguments", []))
         tokens = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
         includes: list[str] = []
         defines: list[str] = []
+        flag_values = {"-I": includes, "-D": defines}
         i = 0
         while i < len(tokens):
-            t = tokens[i]
-            if t == "-I":
-                includes.append(tokens[i + 1])
-                i += 2
-                continue
-            if t.startswith("-I"):
-                includes.append(t[2:])
-                i += 1
-                continue
-            if t == "-D":
-                defines.append(tokens[i + 1])
-                i += 2
-                continue
-            if t.startswith("-D"):
-                defines.append(t[2:])
-                i += 1
-                continue
+            flag, value = tokens[i][:2], tokens[i][2:]
+            if flag in flag_values:
+                if not value:
+                    i += 1
+                    value = tokens[i]
+                flag_values[flag].append(value)
             i += 1
-        out.append((src, includes, defines))
+        out.append((src, [str(directory / inc) for inc in includes], defines))
     return out
 
 
 def _select_use_closure(parsed: list[CompileEntry], root_module: str) -> list[CompileEntry]:
-    """Filter parsed ``(src, includes, defines)`` entries down to the TU
-    that defines ``root_module`` plus the transitive ``USE``-closure it
-    needs, preserving the original (build) order.
+    """Keep the TU that defines ``root_module`` and its transitive ``USE``-closure, in build order.
 
-    A whole project's ``compile_commands.json`` lists every TU (ICON's is
-    ~900); emitting all of them to lower one entry is wasteful and drags
-    in modules flang need never see.  The bridge inlines only the entry's
-    call tree, so it only needs the entry's TU + the modules it ``USE``s
-    (transitively) for the ``.mod`` chain.  Falls back to the full list
-    if the root module's defining TU isn't found (safe over-emit)."""
-    module_owner: dict = {}
-    file_uses: dict = {}
-    for src, _, _ in parsed:
-        txt = src.read_text(errors="ignore")
-        for m in _MODULE_DEF_RE.finditer(txt):
-            module_owner[m.group(1).lower()] = src
-        file_uses[src] = [u.group(1).lower() for u in _USE_DEP_RE.finditer(txt)]
+    Returns ``parsed`` unchanged when no TU defines ``root_module`` (safe over-emit).
+    """
+    module_owner, file_uses = _module_graph(src for src, _, _ in parsed)
 
     root = module_owner.get(root_module)
     if root is None:
         return parsed
 
-    needed: set = set()
+    needed: set[Path] = set()
     stack = [root]
     while stack:
         s = stack.pop()
@@ -185,36 +137,22 @@ def _select_use_closure(parsed: list[CompileEntry], root_module: str) -> list[Co
     return [t for t in parsed if t[0] in needed]
 
 
-def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], defines: Sequence[str]) -> None:
-    """Run one ``flang -fc1 -emit-hlfir`` invocation.  ``cwd`` and
-    ``-J/-I`` all point at ``out_dir`` so flang only ever sees the
-    ``.mod`` files it wrote itself -- with ``cwd`` set to ``out_dir`` the
-    implicit ``.`` lookup and the leading ``-I`` both resolve there, ahead
-    of any build ``-I`` dir, so the gfortran-format binary ``.mod`` files
-    the regular build emits next door (and the stubs') never shadow ours.
-    ``out_dir`` is resolved to an absolute path first: it doubles as
-    ``cwd``, so a relative ``-J/-I out_dir`` would otherwise nest under
-    itself.
+def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], defines: Sequence[str]) -> Path:
+    """Run one ``flang -fc1 -emit-hlfir`` invocation in ``out_dir`` and return the emitted path.
 
-    We deliberately do NOT pass ``-fhermetic-module-files``: a hermetic
-    ``.mod`` embeds a private copy of every type it transitively uses, so a
-    type reaching a module by two ``USE`` paths (e.g. ICON's
-    ``t_tracer_meta`` arriving both directly and inside
-    ``t_var_metadata_dynamic``) loses identity, and ``SELECT TYPE`` /
-    ``TYPE IS`` against it fails with "must be an extension of itself".
-    Plain (path-referencing) ``.mod`` files keep one identity per type, and
-    the ``out_dir``-first search order already prevents cross-format
-    collisions, so hermetic mode buys nothing here."""
+    ``out_dir`` leads the module search path, ahead of any build ``-I`` holding gfortran-format ``.mod`` files.
+    No ``-fhermetic-module-files``: a type reached by two ``USE`` paths would lose its identity.
+    """
+    hlfir = out_dir / f"{src.stem}.hlfir"
     out_dir = out_dir.resolve()
-    cmd = [flang, "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-J", str(out_dir), "-I", str(out_dir)]
-    # -fc1 searches only <bin>/../include/flang, which LLVM 23 no longer ships.
-    cmd += ["-fintrinsic-modules-path", str(intrinsic_modules_path(flang))]
+    cmd = [*flang_fc1_command(flang), "-J", str(out_dir), "-I", str(out_dir)]
     for d in includes:
         cmd += ["-I", str(d)]
     for d in defines:
         cmd += ["-D", d]
-    cmd += ["-emit-hlfir", str(src), "-o", str(out_dir / f"{src.stem}.hlfir")]
+    cmd += ["-emit-hlfir", str(src.resolve()), "-o", str(out_dir / hlfir.name)]
     subprocess.check_call(cmd, cwd=str(out_dir))
+    return hlfir
 
 
 def emit(
@@ -228,46 +166,26 @@ def emit(
     entry: str | None = None,
     flang: str | None = None,
 ) -> list[Path]:
-    """Emit ``.hlfir`` files under ``out_dir``.  Exactly one of
-    ``compile_commands`` or ``sources`` must drive the file list:
+    """Emit one ``.hlfir`` per translation unit under ``out_dir``.
 
-    * ``compile_commands`` -- a path to a cmake/ninja- or
-      ``bear``/autotools-emitted ``compile_commands.json``; build order
-      + per-TU ``-I`` / ``-D`` flags come from there (recommended).
-    * ``sources`` -- explicit ``.f90`` list, topo-sorted by ``USE``;
-      ``extra_includes`` becomes ``-I`` for every invocation.
-
-    ``extra_defines`` are extra ``-D`` cpp macros (``NAME`` or
-    ``NAME=val``) passed to flang on top of whatever the build flags
-    already carry -- the only way to set the cpp configuration when
-    there is no build system to read it from (the ``sources`` path), and
-    an override/augment for the ``compile_commands`` path.
-
-    ``stubs`` is a list of flang-buildable stub sources for external
-    modules flang has no shipped ``.mod`` for (``mpi`` / ``netcdf``
-    / ``hdf5`` / ...); they are emitted first (in the order given)
-    so the project sources' ``USE`` lines resolve.
-
-    ``entry`` (the Fortran name ``proc`` or ``module::proc``) restricts the
-    ``compile_commands`` run to the entry's TU + its transitive
-    ``USE``-closure -- the only TUs the bridge needs to lower that entry.
-    Without it every TU in the database is emitted (fine for small
-    projects, wasteful for a whole-codebase ``compile_commands.json``).
-
+    :param compile_commands: cmake / ``bear`` database giving build order and per-TU ``-I`` / ``-D`` flags.
+    :param sources: explicit ``.f90`` list, used instead of ``compile_commands`` and topo-sorted by ``USE``.
+    :param stubs: flang-buildable stand-ins for modules flang ships no ``.mod`` for, compiled first.
+    :param out_dir: output directory.
+    :param extra_includes: ``-I`` paths for the ``sources`` run.
+    :param extra_defines: ``-D`` macros (``NAME`` / ``NAME=val``) added to every invocation.
+    :param entry: ``proc`` or ``module::proc``; restricts a ``compile_commands`` run to its ``USE``-closure.
+    :param flang: flang binary (default: the first supported one on ``PATH``).
     :returns: the emitted ``.hlfir`` paths in build order.
     """
-    # XOR: exactly one of the two file-list sources must drive the run.
     if (compile_commands is None) == (not sources):
         raise ValueError("emit() takes exactly one of compile_commands= or sources=")
     flang = flang or require_flang()
     out_dir.mkdir(parents=True, exist_ok=True)
     extra_defs = list(extra_defines)
-    emitted: list = []
-    # 1. stubs first (USE-order across stubs; usually a flat list).
+    emitted: list[Path] = []
     for src in _topo_order([Path(s) for s in stubs]):
-        _flang_emit(flang, src, out_dir, (), extra_defs)
-        emitted.append(out_dir / f"{src.stem}.hlfir")
-    # 2. project sources.
+        emitted.append(_flang_emit(flang, src, out_dir, (), extra_defs))
     if compile_commands is not None:
         parsed = parse_compile_commands(Path(compile_commands))
         if entry is not None:
@@ -276,13 +194,11 @@ def emit(
             if module is not None:
                 parsed = _select_use_closure(parsed, module)
         for src, incs, defs in parsed:
-            _flang_emit(flang, src, out_dir, incs, list(defs) + extra_defs)
-            emitted.append(out_dir / f"{src.stem}.hlfir")
+            emitted.append(_flang_emit(flang, src, out_dir, incs, list(defs) + extra_defs))
     else:
-        incs = [str(d) for d in extra_includes]
+        incs = [str(Path(d).resolve()) for d in extra_includes]
         for src in _topo_order([Path(s) for s in sources]):
-            _flang_emit(flang, src, out_dir, incs, extra_defs)
-            emitted.append(out_dir / f"{src.stem}.hlfir")
+            emitted.append(_flang_emit(flang, src, out_dir, incs, extra_defs))
     return emitted
 
 

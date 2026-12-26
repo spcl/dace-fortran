@@ -1,19 +1,18 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PassUtils.h -- shared helpers deduplicated from the HLFIR passes.
-// Each is the most capable existing copy: peelFirConverts (null-safe, unbounded),
-// foldConstIntMinimal (index constants, addi/subi/muli), unwrapFIRWrappers
-// (box/class/ref/heap/pointer) and toIndexValue (guarded).  Pass-specific variants
-// that intentionally differ stay in their passes.
+// Helpers shared by the HLFIR passes.
 
 #pragma once
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
+#include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Value.h"
@@ -86,6 +85,51 @@ inline mlir::Value toIndexValue(mlir::OpBuilder& b, mlir::Location loc, mlir::Va
   auto idxTy = b.getIndexType();
   if (v.getType() == idxTy) return v;
   return b.create<fir::ConvertOp>(loc, idxTy, v).getResult();
+}
+
+/// The first user of ``v`` that is an ``OpT``, null when there is none.
+template <typename OpT>
+OpT firstUser(mlir::Value v) {
+  for (auto* u : v.getUsers())
+    if (auto op = mlir::dyn_cast<OpT>(u)) return op;
+  return {};
+}
+
+/// The declare behind an element access, through converts, loads and designates, null for any other chain.
+inline hlfir::DeclareOp traceToRootDeclare(mlir::Value v) {
+  for (int i = 0; i < 128 && v; ++i) {
+    auto* d = v.getDefiningOp();
+    if (!d) return {};
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d))
+      v = ld.getMemref();
+    else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d))
+      v = dg.getMemref();
+    else
+      return mlir::dyn_cast<hlfir::DeclareOp>(d);
+  }
+  return {};
+}
+
+/// The function part of a ``_QF<encl>E<name>`` uniq_name for a temp local to the function around ``op``:
+/// ``_QPfn`` -> ``fn``, ``_QMmodPfn`` -> ``mod_fn``.
+inline std::string enclosingScopeName(mlir::Operation* op) {
+  auto fn = op->getParentOfType<mlir::func::FuncOp>();
+  if (!fn) return "anon";
+  std::string const sym = fn.getSymName().str();
+  if (sym.rfind("_QP", 0) == 0) return sym.substr(3);
+  if (sym.rfind("_QM", 0) != 0) return sym;
+  auto const p = sym.find('P', 3);
+  if (p == std::string::npos) return sym.substr(3);
+  return sym.substr(3, p - 3) + "_" + sym.substr(p + 1);
+}
+
+/// The result of a signed or equality ``arith.cmpi`` predicate, nullopt for an unsigned one.
+inline std::optional<bool> evalSignedCmp(mlir::arith::CmpIPredicate pred, int64_t lhs, int64_t rhs) {
+  using P = mlir::arith::CmpIPredicate;
+  if (pred == P::ult || pred == P::ule || pred == P::ugt || pred == P::uge) return std::nullopt;
+  return mlir::arith::applyCmpPredicate(pred, llvm::APInt(64, lhs, true), llvm::APInt(64, rhs, true));
 }
 
 }  // namespace hlfir_bridge

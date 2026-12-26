@@ -27,8 +27,6 @@ from dace_fortran.llvm_toolchain import (
     requested_version,
 )
 
-# --- Configuration: override via env vars ---
-
 _HERE = Path(__file__).resolve().parent
 _BUILD_DIR = Path(os.environ.get("DACE_FORTRAN_BUILD_DIR", _HERE / "build"))
 
@@ -138,21 +136,8 @@ def _detect_dirs() -> None:
     )
 
 
-# --- Build logic ---
-
-
-def _ext_suffix() -> str:
-    """Python extension suffix, e.g. '.cpython-312-x86_64-linux-gnu.so'."""
-    return sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-
-
 def _so_name() -> str:
-    return f"hlfir_bridge{_ext_suffix()}"
-
-
-def _built_so() -> Path:
-    """Path to the .so inside the build directory."""
-    return _BUILD_DIR / _so_name()
+    return f"hlfir_bridge{sysconfig.get_config_var('EXT_SUFFIX') or '.so'}"
 
 
 def _local_so() -> Path:
@@ -168,7 +153,7 @@ def needs_build() -> bool:
     so_mtime = so.stat().st_mtime
     for pat in ("**/*.cpp", "**/*.h", "CMakeLists.txt"):
         for src in _HERE.glob(pat):
-            if "build" in src.parts:
+            if "build" in src.relative_to(_HERE).parts:
                 continue
             if src.stat().st_mtime > so_mtime:
                 return True
@@ -266,7 +251,6 @@ def build(clean: bool = False, verbose: bool = True) -> None:
 
     nproc = os.cpu_count() or 4
 
-    # --- cmake configure ---
     cmake_args = [
         "cmake",
         str(_HERE),
@@ -281,14 +265,13 @@ def build(clean: bool = False, verbose: bool = True) -> None:
         print(f"[build_bridge] configure: {' '.join(cmake_args)}", file=sys.stderr)
     subprocess.check_call(cmake_args, cwd=_BUILD_DIR)
 
-    # --- cmake build ---
     build_args = ["cmake", "--build", ".", f"-j{nproc}"]
     if verbose:
         print(f"[build_bridge] build: {' '.join(build_args)}", file=sys.stderr)
     subprocess.check_call(build_args, cwd=_BUILD_DIR)
 
-    # --- symlink .so next to this file ---
-    target = _built_so()
+    # symlink the .so next to this file
+    target = _BUILD_DIR / _so_name()
     link = _local_so()
     if not target.exists():
         candidates = list(_BUILD_DIR.rglob(_so_name()))
@@ -301,8 +284,6 @@ def build(clean: bool = False, verbose: bool = True) -> None:
     if verbose:
         print(f"[build_bridge] linked {link} -> {target}", file=sys.stderr)
 
-
-# --- Import-or-build ---
 
 _BRIDGE_MODULE = "dace_fortran.hlfir_bridge"
 
@@ -350,8 +331,6 @@ def __getattr__(name: str) -> ModuleType:
         return bridge
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-
-# --- CLI ---
 
 if __name__ == "__main__":
     import argparse

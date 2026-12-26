@@ -1,15 +1,7 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LowerFirLogicalOps.cpp  --  Lower fir.logical_and/or and fir.eqv/neqv to i1 arithmetic.
-// ============================================================================
-// LLVM 23 lowers ``.and.`` / ``.or.`` / ``.eqv.`` / ``.neqv.`` on LOGICAL(K) to
-// ``fir.logical_and`` / ``fir.logical_or`` / ``fir.eqv`` / ``fir.neqv`` on ``!fir.logical<K>``.
-// LLVM 22 emits ``fir.convert`` to ``i1``, ``arith.andi`` / ``ori`` / ``cmpi eq`` / ``xori``,
-// and ``fir.convert`` back, and the bridge's expression builders only know that shape.  Rewriting
-// the four ops into it keeps every reader unchanged.  The ops are matched by name, so this file
-// builds against any LLVM major.
-// ============================================================================
+// Lowers LLVM 23's fir.logical_and/or and fir.eqv/neqv to the fir.convert + arith on i1 shape of LLVM 22, the only
+// one the bridge's expression builders know.  Ops are matched by name, so this builds against any LLVM major.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallVector.h"
@@ -29,7 +21,7 @@ struct LowerFirLogicalOpsPass : public mlir::PassWrapper<LowerFirLogicalOpsPass,
   llvm::StringRef getArgument() const final { return "lower-fir-logical-ops"; }
   llvm::StringRef getDescription() const final {
     return "Lower LLVM 23's fir.logical_and/or and fir.eqv/neqv to fir.convert + arith on i1, the shape LLVM 22 "
-           "emit.";
+           "emits.";
   }
 
   void runOnOperation() override {

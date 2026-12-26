@@ -543,8 +543,6 @@ def optimize(
 
 def num_maps(sdfg: SDFG) -> int:
     """Map entries anywhere in ``sdfg``, nested SDFGs included -- the parallelization yardstick."""
-    from dace.sdfg import nodes
-
     return sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
 
 

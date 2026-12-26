@@ -94,8 +94,9 @@ class MakeTransientsPersistent(ppl.Pass):
                         refused.add(node.data)
                     else:
                         ok.add(node.data)
-            for name in ok - refused:
+            persistent = ok - refused
+            for name in persistent:
                 nsdfg.arrays[name].lifetime = dtypes.AllocationLifetime.Persistent
-            if ok - refused:
-                promoted[nsdfg.cfg_id] = ok - refused
+            if persistent:
+                promoted[nsdfg.cfg_id] = persistent
         return promoted or None

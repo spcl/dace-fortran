@@ -1,14 +1,7 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Drop the Fortran offset / dimension symbols of genuine scalars.
-
-The HLFIR bridge synthesises ``<name>_d<i>``/``offset_<name>_d<i>`` symbols
-per array dimension/lower bound.  When ``<name>`` is (or becomes) a true
-``Scalar``, those symbols are spurious and a stray free one raises
-``KeyError: Missing program argument`` at call time -- so they're removed.
-Genuine array dimension symbols are untouched (every extent stays a required
-SDFG input).  Keeps any symbol still referenced by some array's shape/offset;
-recurses into nested SDFGs.
+"""Drop the ``<name>_d<i>`` / ``offset_<name>_d<i>`` symbols of genuine scalars: a stray free one raises
+``KeyError: Missing program argument`` at call time. Symbols some array shape or offset references stay.
 """
 
 from __future__ import annotations
@@ -60,15 +53,14 @@ class RemoveScalarFortranShapeSymbols(ppl.Pass):
                 if sym in referenced:
                     continue
                 if pat.match(sym):
-                    if sym in sdfg.symbols:
-                        sdfg.remove_symbol(sym)
+                    sdfg.remove_symbol(sym)
                     removed.add(sym)
 
         if self.recursive:
             for state in sdfg.states():
                 for node in state.nodes():
                     if isinstance(node, dace.nodes.NestedSDFG):
-                        self._rewrite(node.sdfg)
+                        removed |= self._rewrite(node.sdfg)
         return removed
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict) -> set[str] | None:

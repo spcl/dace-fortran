@@ -1,8 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// Passes.cpp  --  Registration dispatch for every bridge pass.
-// ============================================================================
+// Registers every bridge pass.
 
 #include "passes/Passes.h"
 
@@ -19,16 +17,13 @@ void registerAllBridgePasses() {
   if (registered) return;
   registered = true;
 
-  // Upstream MLIR conversion / transform passes we run as part of the
-  // default bridge pipeline.  The generated headers expose factories but
-  // not registry calls, so we wrap them ourselves.
+  // Upstream passes of the default pipeline, registered here because their headers expose only factories.
   mlir::registerPass([]() { return mlir::createLiftControlFlowToSCFPass(); });
   mlir::registerPass([]() { return mlir::createSCCPPass(); });
   mlir::registerPass([]() { return mlir::createCanonicalizerPass(); });
   mlir::registerPass([]() { return mlir::createCSEPass(); });
   mlir::registerPass([]() { return mlir::createSymbolDCEPass(); });
-  // Upstream interprocedural inliner  --  relies on FIRInlinerInterface
-  // registered by the Flang dialect to know how to inline fir.call.
+  // The inliner needs the FIRInlinerInterface the Flang dialect registers.
   mlir::registerPass([]() { return mlir::createInlinerPass(); });
 
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createPropagateShapesPass(); });
@@ -67,12 +62,8 @@ void registerAllBridgePasses() {
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createFoldAssumedRankQueriesPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createPruneNeverAllocatedMemberDerefPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createFoldConstantScalarsPass(); });
-  // Flang's polymorphic-op conversion: statically devirtualises
-  // ``fir.dispatch`` / ``fir.select_type`` ops whose target is
-  // resolvable at compile time.  Run BEFORE
-  // ``hlfir-reject-polymorphism`` so legitimately-monomorphic
-  // dispatches succeed; surviving ops after the conversion are
-  // truly runtime-polymorphic and get rejected.
+  // Devirtualises statically resolvable ``fir.dispatch`` / ``fir.select_type``.  Runs before
+  // ``hlfir-reject-polymorphism``, which rejects what survives.
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return fir::createPolymorphicOpConversion(); });
 }
 

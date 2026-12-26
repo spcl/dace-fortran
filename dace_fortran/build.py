@@ -37,6 +37,7 @@ import contextlib
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Union
@@ -44,7 +45,8 @@ from typing import Union
 from dace import SDFG
 
 from dace_fortran.build_bridge import hb  # noqa: F401  -- ensures the bridge is built
-from dace_fortran.builder import DEFAULT_PIPELINE, SDFGBuilder
+from dace_fortran.builder import DEFAULT_PIPELINE, SDFGBuilder, demangle_fortran_proc, module_of_fortran_sym
+from dace_fortran.emit_hlfir import emit
 from dace_fortran.entry_names import (
     procedure_definitions,
     require_fortran_name,
@@ -58,7 +60,7 @@ from dace_fortran.external import (
     register_external,
     registered_names,
 )
-from dace_fortran.llvm_toolchain import intrinsic_modules_path, require_flang
+from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
 from dace_fortran.preprocess import MergeEngine, preprocess_fortran_source
 
 __all__ = [
@@ -84,14 +86,10 @@ def _scratch_dir(out_dir: Union[str, Path] | None, prefix: str) -> Iterator[Path
 
 
 def _merge_external_names(external_names: Sequence[str] = ()) -> list[str]:
-    """The procedure names the module-merge must keep external (NOT inline) =
-    any explicit ``external_names`` unioned with every name in the bridge's
-    external registry (:func:`dace_fortran.external.registered_names`).
+    """``external_names`` plus every registered external: the procedures the module-merge stubs instead of inlining.
 
-    Sourcing from the registry is what makes a single ``keep_external`` /
-    ``apply_external_functions`` declaration govern BOTH halves of the build:
-    the merge stubs the procedure's body, and the bridge later externalises the
-    surviving call.  Order-stable and de-duplicated."""
+    One ``keep_external`` declaration thereby governs both the merge and the bridge's externalisation.
+    """
     return list(dict.fromkeys([*external_names, *registered_names()]))
 
 
@@ -100,80 +98,38 @@ def _emit_hlfir(
     out_dir: Path,
     name: str,
     *,
-    merge: bool,
     preprocess: bool,
-    merge_entry: str | None = None,
     merge_engine: MergeEngine = MergeEngine.REGEX,
-    external_names: Sequence[str] = (),
     defines: Sequence[str] = (),
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
 ) -> Path:
-    """Write ``source`` to ``<out_dir>/<name>.F90``, preprocess
-    (module-merge + opt-in rewrites), ``flang -fc1 -cpp -emit-hlfir``
-    it, and return the ``.hlfir`` path.
+    """Write the merged and preprocessed ``source`` to ``<out_dir>/<name>.F90``, emit HLFIR and return its path.
 
-    The module-merge keeps every procedure registered as external (via
-    ``keep_external`` / ``apply_external_functions``) OUT of the inlined TU:
-    its body is stubbed to empty so halo-exchange / MPI / I/O internals never
-    reach flang.  Those names are sourced from the bridge's external registry
-    (:func:`dace_fortran.external.registered_names`, unioned with any explicit
-    ``external_names``), so one registration governs BOTH the merge and the
-    later ``externalize_symbols`` / ``ExternalCall`` lowering -- the merge no
-    longer relies on the post-merge bridge pass alone to keep externals
-    external.
-
-    ``out_dir`` is the merge search path -- ``merge_used_modules``
-    inlines any ``.f90`` staged there by ``build_sdfg_from_files`` so
-    flang sees one self-contained TU.  For codebases too large /
-    dep-tangled for the text-merge to handle cleanly, use
-    :func:`build_sdfg_from_hlfir` instead and let the project's own
-    build system emit the ``.hlfir``.
-
-    flang runs with ``-cpp -U_OPENMP -U_OPENACC`` so kernels that ship
-    ``#ifdef`` blocks are still consumable; the macros are forced
-    undefined to match what :func:`strip_openmp_directives` already
-    applies at the Fortran-text level.  ``defines`` are extra ``-D`` cpp
-    macros (``NAME`` / ``NAME=val``) for sources whose ``#if`` branches
-    select code by a build-time configuration -- the no-build-system
-    equivalent of the ``-D`` flags tier 3 reads from
-    ``compile_commands.json``.
+    ``out_dir`` is also the merge search path. Procedures registered as external are stubbed, not inlined.
+    ``defines`` are extra ``-D`` cpp macros (``NAME`` / ``NAME=val``).
     """
+    # flang runs with ``cwd=out_dir``, so a relative path would nest under itself
+    out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    # The bridge's external registry is the single source of truth: every
-    # registered external (emit or stub) must NOT be inlined by the merge.
-    merge_external = _merge_external_names(external_names)
-    # ``.F90`` routes through flang's built-in preprocessor by extension
-    # convention; combined with ``-cpp`` this stays consistent if a
-    # future flang changes its default.
     src = out_dir / f"{name}.F90"
     src.write_text(
         preprocess_fortran_source(
             source,
             search_dirs=[out_dir],
-            merge=merge,
             merge_engine=merge_engine,
-            merge_entry=merge_entry,
-            external_names=merge_external,
+            external_names=_merge_external_names(),
             if_intvar=preprocess,
             kind_map=kind_map,
             kind_passthrough=kind_passthrough,
         )
     )
     hlfir = out_dir / f"{name}.hlfir"
-    cmd = [require_flang(), "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-I", str(out_dir)]
-    cmd += ["-fintrinsic-modules-path", str(intrinsic_modules_path(cmd[0]))]
+    cmd = [*flang_fc1_command(require_flang()), "-I", str(out_dir)]
     for d in defines:
         cmd += ["-D", d]
     cmd += ["-emit-hlfir", str(src), "-o", str(hlfir)]
-    # flang resolves ``USE iso_c_binding`` (and the other intrinsic modules)
-    # by first checking cwd for a matching ``.mod`` file, then falling back
-    # on the install's intrinsic-modules path.  An earlier failed build can
-    # leave a stale stub ``iso_c_binding.mod`` (or similar) in cwd that
-    # checksums different from the install's ``__fortran_builtins`` -- flang
-    # then refuses to resolve ``c_int`` etc. with a misleading
-    # ``No explicit type declared`` error.  Run flang in a clean scratch
-    # cwd to avoid the cwd-precedence trap.
+    # cwd is searched for ``.mod`` files first: run in out_dir, away from stale ones
     subprocess.check_call(cmd, cwd=str(out_dir))
     return hlfir
 
@@ -221,9 +177,7 @@ def make_builder(
             source,
             d,
             name,
-            merge=True,
             preprocess=preprocess,
-            merge_entry=None,
             merge_engine=merge_engine,
             defines=defines,
             kind_map=kind_map,
@@ -301,31 +255,12 @@ def build_sdfg(
     ).build()
 
 
-#: ``func.func @<symbol>(`` -- the MLIR opener for a procedure
-#: **definition** inside a flang-emitted ``.hlfir``.  The negative
-#: lookahead drops the ``func.func private @<sym>(...)`` form, which
-#: is just a forward declaration for a cross-TU call site (flang
-#: emits one of those in every ``.hlfir`` whose source calls the
-#: procedure); only the file with the actual body should match.
+#: Opener of a procedure definition in ``.hlfir``. ``private`` marks a forward declaration of a cross-TU callee.
 _HLFIR_FUNC_RE = re.compile(r"func\.func\s+(?!private\b)@([A-Za-z_]\w*)\s*\(")
 
 
 def _resolve_hlfir_for_entry(root: Path, entry: str) -> Path:
-    """Walk ``root`` for ``.hlfir`` files and return the one whose
-    MLIR text defines ``func.func @<entry>(...)``.
-
-    Real build systems (cmake / make / fpm) emit one ``.hlfir`` per
-    translation unit into a build / artefact tree -- the caller knows
-    the entry symbol, not which TU it lives in.  This scan keeps the
-    caller from having to track that mapping by hand.
-
-    ``entry`` is the Fortran name (``csr_spmv``) or a ``module::proc``
-    qualifier; the ``.hlfir`` defines the flang-mangled symbol, so we
-    demangle-compare each ``func.func @<sym>`` against the requested proc
-    (and module, when qualified).
-    """
-    from dace_fortran.builder import demangle_fortran_proc, module_of_fortran_sym
-
+    """The one ``.hlfir`` under ``root`` that defines ``entry`` (Fortran name or ``module::proc``)."""
     want_mod, want_proc = split_qualified_entry(entry)
 
     def _is_entry(sym: str) -> bool:
@@ -454,8 +389,6 @@ def build_sdfg_from_project(
         values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     """
-    from dace_fortran.emit_hlfir import emit
-
     with _scratch_dir(out_dir, "hlfir_project_") as d:
         # ``entry`` restricts a whole-project compile_commands.json to the
         # entry's USE-closure (a codebase like ICON lists ~900 TUs; we only
@@ -522,6 +455,10 @@ def build_sdfg_from_files(
     ]
     if not roots:
         raise ValueError(f"no input file defines procedure {entry!r}; given {[p.name for p in paths]}")
+
+    duplicates = sorted(n for n, count in Counter(p.name for p in {p.resolve() for p in paths}).items() if count > 1)
+    if duplicates:
+        raise ValueError(f"input files share a base name and would overwrite each other when staged: {duplicates}")
 
     with _scratch_dir(out_dir, f"hlfir_{name}_") as d:
         d.mkdir(parents=True, exist_ok=True)

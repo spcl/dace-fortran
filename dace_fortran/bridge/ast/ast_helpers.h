@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Cross-file API for HLFIR AST extraction: thread-local state, cross-TU function declarations, and the NoSubscriptGuard
-// helper, shared by every ast/*.cpp and bridge/extract_ast.cpp. Globals are inline thread_local so the C++17
+// helper, shared by every ast/*.cpp. Globals are inline thread_local so the C++17
 // single-definition rule holds across TUs without a separate ast_state.cpp.
 #pragma once
 
@@ -24,37 +24,19 @@
 
 namespace hlfir_bridge {
 
-/// Throws with the unhandled op's name + MLIR location instead of returning "?" silently; pass __func__ as fn.
-[[noreturn]] inline void throwUnhandled(mlir::Operation* op, const char* fn) {
-  std::string const opName = op ? op->getName().getStringRef().str() : "<null>";
-  std::string loc;
-  if (op) {
-    llvm::raw_string_ostream os(loc);
-    op->getLoc().print(os);
-  }
-  throw std::runtime_error(std::string(fn) + ": unhandled HLFIR op '" + opName + "' at " +
-                           (loc.empty() ? "<unknown loc>" : loc) +
-                           ".  Add a handler in the bridge/ast/*.cpp file that defines " + fn + ".");
-}
-
 // ============================================================================
 // Thread-local state
 // ============================================================================
 
-/// Synthetic-scalar registry for scf.if results (name __sc_<N>); reset between SDFG builds by buildAST setup.
+/// Synthetic-scalar registry for scf.if results (name __sc_<N>). extractAST resets all of this state.
 inline thread_local int kScfValueCounter = 0;
 inline thread_local llvm::DenseMap<mlir::Value, std::string> kScfValueMap;
 
-/// Negative cache of ops buildExpr already found unrenderable (returned "?" via the unhandled-op path). An op with no
-/// handler is context-independent -- it always yields "?" -- so re-visits (frequent on a deeply-inlined body where the
-/// same merge feeds many consumers) short-circuit instead of re-walking regions and re-logging. Reset per SDFG build.
+/// Ops buildExpr found unrenderable: they always yield "?", so re-visits skip the region walk and the log line.
 inline thread_local llvm::DenseSet<mlir::Operation*> kUnrenderableOps;
 
-/// Side-effecting scf.index_switch ops whose RESULT was read in expression context before the statement walk reached
-/// them (GOTO-heavy do-whiles: the break-condition pre-scan renders before the block's switch chain is emitted).
-/// buildExpr registers the result's __sc_<id> synth name lazily (same scfSynthName memo the statement pass uses);
-/// buildIndexSwitchNodes erases the op when it materialises the assignments. extractAST asserts the set drains --
-/// a leftover means a read synth with no defining assignment (silent garbage), which must fail loudly.
+/// Side-effecting scf.index_switch ops whose result was read before the statement walk reached them (GOTO-heavy
+/// do-whiles). buildIndexSwitchNodes erases them; extractAST throws on a leftover, a synth nothing assigns.
 inline thread_local llvm::DenseSet<mlir::Operation*> kPendingSwitchResults;
 
 /// Synthetic-scalar registry for un-named fir.alloca scratch ops (e.g. DO WHILE counters lowered without a surrounding
@@ -62,13 +44,12 @@ inline thread_local llvm::DenseSet<mlir::Operation*> kPendingSwitchResults;
 inline thread_local int kAllocaCounter = 0;
 inline thread_local llvm::DenseMap<mlir::Operation*, std::string> kAllocaMap;
 
-/// The module's fir.allocmem sites by uniq_name, built once per extractAST after the extraction-state renames: an
-/// ALLOCATE statement looks its buffer class up here instead of walking the module (quadratic on an inlined entry).
+/// The module's fir.allocmem sites by uniq_name, built after the extraction-state renames: a module walk per ALLOCATE
+/// is quadratic on an inlined entry.
 inline thread_local AllocSitesIndex kAllocSitesIndex;
 
-/// Mangled uniq_names of caller-owned allocatables already DEALLOCATEd in this AST walk: their next ALLOCATE is a
-/// re-allocation, so bindAllocSite checks it against the caller extent instead of rebinding the caller's buffer.
-/// Cleared per extractAST.
+/// Caller-owned allocatables already DEALLOCATEd in this walk: their next ALLOCATE is checked against the caller
+/// extent instead of rebinding the caller's buffer.
 inline thread_local std::set<std::string> kFreedCallerAllocatables;
 
 /// Maps a libcall-producing hlfir op (matmul/transpose/dot_product) inlined inside an elemental body to the synthetic
@@ -80,8 +61,7 @@ inline thread_local std::map<mlir::Operation*, std::string> kHlfirExprToTransien
 /// inline-unrolling. See materialiseCondReductions in dispatch.cpp.
 inline thread_local std::map<mlir::Operation*, std::string> kCondReductionScalars;
 
-/// Position-array registry: __sym_<arr>_<i1>_<i2>... symbol minted for each arr(consts) read as an index/bound/extent,
-/// keyed by (array, per-dim 1-based indices) so multi-dim elements get distinct symbols.
+/// __sym_<arr>_<i1>... symbols of the arr(consts) reads used as index, bound or extent, by (array, 1-based indices).
 inline thread_local std::map<std::pair<std::string, std::vector<int64_t>>, std::string> kPosSymbolRegistry;
 
 /// Synthetic-transient counter used by elemental walks (__libcall_tmp_<N>).
@@ -121,8 +101,6 @@ struct ForceSubscriptsGuard {
 // Cross-file API
 // ============================================================================
 
-// All inline (ODR-safe across TUs); each function's body lives in the .cpp chunk that owns it.
-
 /// Build a Python-syntax expression string for val (bare-name form, tasklet contexts); depth-limited against runaway
 /// recursion on malformed IR. See expressions.cpp.
 std::string buildExpr(mlir::Value val, int d);
@@ -143,6 +121,9 @@ std::pair<mlir::Value, mlir::Value> complexDivSources(fir::CallOp call);
 /// ``op``'s operands in the order and count buildExpr prints them: emit_tasklet pairs the Nth printed occurrence of an
 /// array with its Nth read access, so every read collector walks this list.
 llvm::SmallVector<mlir::Value, 5> printedOperands(mlir::Operation* op);
+/// Fortran lower bound of dimension ``dim`` of the storage behind ``memref``, as the literal or offset symbol a memlet
+/// subtracts.
+std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim);
 /// ``arr[...]`` for an element designate in a condition, with the same 0-based subscripts its memlet would carry.
 std::string subscriptedElement(hlfir::DesignateOp dg, const std::string& arr);
 
@@ -157,19 +138,15 @@ std::string buildBoolExpr(mlir::Value val, int d);
 /// value (bare name or subscripted, per the caller's context).
 std::string logicalTruth(mlir::Value logical, int d, std::string (*render)(mlir::Value, int));
 
-/// Render the dim-th index expression of an hlfir.designate, applying section/assumed-shape lower-bound rebases. See
-/// expressions.cpp.
+/// The dim-th index of an hlfir.designate with section and assumed-shape lower-bound rebases. See expressions.cpp.
 std::string buildDesignateIndexExpr(hlfir::DesignateOp dg, unsigned dim, mlir::Value idx, int depth);
 
 /// Per-dim AccessInfo entry produced by ``expandDesignateChain``.
 struct DimEntry {
   std::string var;   // identifier for AccessInfo::index_vars
   std::string expr;  // 1-based expression for AccessInfo::index_exprs
-  // True when this entry is a SLICED dim carrying a loop iterator, false when the dim is addressed at a
-  // fixed index.  Callers that compose a rank-reduced section onto its full-rank parent need the
-  // distinction: a parent triplet slot must be filled by a sliced dim, and a fixed-index entry spliced
-  // there would silently drop that dim's loop.  Defaults to false, so the ``{var, expr}`` aggregate
-  // initialisers elsewhere stay valid.
+  // A sliced dim carrying a loop iterator, not a fixed index: composing onto a parent section must not put a fixed
+  // entry into a triplet slot, which would drop that dim's loop.
   bool sliced = false;
 };
 
@@ -178,8 +155,7 @@ struct DimEntry {
 /// view. See elementals.cpp.
 std::pair<std::string, std::vector<DimEntry>> expandDesignateChain(hlfir::DesignateOp innermost);
 
-/// Resolve an SSA index to its source name inside an elemental body (tracked synth-iter block arg); empty string on no
-/// match. See expressions.cpp.
+/// The name of an SSA index: an indexStack() binding, else traceToDecl. See expressions.cpp.
 std::string resolveIndex(mlir::Value idx);
 
 /// Lower fir.is_present %v -> i1 to a Python expression (<name>_present for OPTIONAL dummies, else constant 0/1). See

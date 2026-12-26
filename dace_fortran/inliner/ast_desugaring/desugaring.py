@@ -23,7 +23,7 @@ from fparser.two.utils import Base, BinaryOpBase, BlockBase, UnaryOpBase, walk
 
 from dace_fortran.inliner import ast_utils
 
-from . import analysis, pruning, types, utils
+from . import analysis, cleanup, pruning, types, utils
 
 
 def deconstruct_enums(ast: f03.Program) -> f03.Program:
@@ -165,12 +165,7 @@ def deconstruct_interface_calls(ast: f03.Program) -> f03.Program:
         else:
             # Importing from a different module -- alias to avoid a name collision.
             pname_alias, COUNTER = f"{pname}_{SUFFIX}_{COUNTER}", COUNTER + 1
-            if not specification_part:
-                utils.append_children(
-                    subprog, f03.Specification_Part(get_reader(f"use {mod}, only: {pname_alias} => {pname}"))
-                )
-            else:
-                utils.prepend_children(specification_part, f03.Use_Stmt(f"use {mod}, only: {pname_alias} => {pname}"))
+            cleanup.add_use_to_specification(subprog, f"use {mod}, only: {pname_alias} => {pname}")
 
         # Replace the generic name at the call site with the resolved concrete name.
         utils.replace_node(name, f03.Name(pname_alias))
@@ -218,25 +213,10 @@ def deconstruct_procedure_calls(ast: f03.Program) -> f03.Program:
         callsite = pd.parent
         assert isinstance(callsite, (f03.Function_Reference, f03.Call_Stmt))
 
-        # Find out the module name.
-        cmod = callsite.parent
-        while cmod and not isinstance(cmod, (f03.Module, f03.Main_Program)):
-            cmod = cmod.parent
-        if cmod:
-            stmt, _, _, _ = utils.get_module_or_program_parts(cmod)
-            cmod = ast_utils.singular(ast_utils.children_of_type(stmt, f03.Name)).string.lower()
-        else:
-            subp = list(ast_utils.children_of_type(ast, f03.Subroutine_Subprogram))
-            assert subp
-            stmt = ast_utils.singular(ast_utils.children_of_type(subp[0], f03.Subroutine_Stmt))
-            cmod = ast_utils.singular(ast_utils.children_of_type(stmt, f03.Name)).string.lower()
-
-        # Find the enclosing execution + specification parts.
-        execution_part = callsite.parent
-        while not isinstance(execution_part, f03.Execution_Part):
-            execution_part = execution_part.parent
+        cmod = utils.enclosing_unit_name(callsite, ast)
+        execution_part = utils.find_ancestor(callsite, f03.Execution_Part)
+        assert execution_part is not None
         subprog = execution_part.parent
-        specification_part = ast_utils.atmost_one(ast_utils.children_of_type(subprog, f03.Specification_Part))
 
         scope_spec = analysis.find_scope_spec(callsite)
         dref_type = analysis.find_type_dataref(dref, scope_spec, alias_map)
@@ -256,10 +236,8 @@ def deconstruct_procedure_calls(ast: f03.Program) -> f03.Program:
                 bspec = analysis.ident_spec(inherited)
         if genc_map.get(bspec):
             for cand in genc_map[bspec]:
-                # A generic's candidate is registered on the DECLARING type (an abstract base,
-                # where it may be DEFERRED/absent from proc_map) -- resolve on the CONCRETE
-                # receiver instead (e.g. after a monomorphize ladder,
-                # `this%trans__t_trivial_transfer%into`), remapping (base,spec)->(receiver,spec).
+                # A generic's candidate is registered on the DECLARING type (maybe DEFERRED there): resolve on the
+                # CONCRETE receiver, remapping ``(base, spec)`` to ``(receiver, spec)``.
                 rcand = (*dref_type.spec, cand[-1])
                 if rcand not in proc_map and rcand in alias_map:
                     inherited_spec = alias_map[rcand]
@@ -308,14 +286,7 @@ def deconstruct_procedure_calls(ast: f03.Program) -> f03.Program:
         else:
             # Importing from a different module -- alias to avoid a name collision.
             pname_alias, COUNTER = f"{proc_name}_{SUFFIX}_{COUNTER}", COUNTER + 1
-            if not specification_part:
-                utils.append_children(
-                    subprog, f03.Specification_Part(get_reader(f"use {mod}, only: {pname_alias} => {proc_name}"))
-                )
-            else:
-                utils.prepend_children(
-                    specification_part, f03.Use_Stmt(f"use {mod}, only: {pname_alias} => {proc_name}")
-                )
+            cleanup.add_use_to_specification(subprog, f"use {mod}, only: {pname_alias} => {proc_name}")
 
         # Replace bname with pname_alias and pass dref as the first argument.
         _, args = callsite.children
@@ -623,13 +594,8 @@ end function {fn}
 
 
 def deconstruct_goto_statements(ast: f03.Program) -> f03.Program:
-    """Converts `GOTO`s into structured `IF`/`DO WHILE` constructs, classifying each
-    as forward/backward and deconstructing with the matching helper.
-
-    Ordering matters: all backward `GOTO`s must be deconstructed before forward ones,
-    and in descending line-number order (each adds a `DO WHILE` that must nest correctly).
-    Only `GOTO`s in the subtree from the target's parent are supported.
-    TODO: complex nesting."""
+    """Turn ``GOTO``s into ``IF``/``DO WHILE``. All backward jumps go first, in descending line order,
+    so that the ``DO WHILE``s nest. Only jumps inside the target's parent subtree are supported."""
     for node in walk(ast, Base):
         # Move a label off a non-continue statement onto one (formats keep their own label).
         if not isinstance(node, (f03.Continue_Stmt, f03.Format_Stmt)) and node.item and node.item.label is not None:
@@ -656,9 +622,7 @@ def deconstruct_goto_statements(ast: f03.Program) -> f03.Program:
             label = label.string
 
             # Walk up to the enclosing subprogram (subroutines can nest) then search its scope for the target.
-            ancestor = goto.parent
-            while ancestor and not isinstance(ancestor, (f03.Function_Subprogram, f03.Subroutine_Subprogram)):
-                ancestor = ancestor.parent
+            ancestor = utils.find_ancestor(goto, (f03.Function_Subprogram, f03.Subroutine_Subprogram))
             assert ancestor, f"Ancestor not found for GOTO {goto.item}."
             ancestor_subroutine = ancestor
 
@@ -706,26 +670,14 @@ def deconstruct_forward_goto_statements(
     goto: f03.Goto_Stmt,
     target: f03.Continue_Stmt,
 ) -> Union[f03.Function_Subprogram, f03.Subroutine_Subprogram]:
-    """
-    Replaces forward-facing `GOTO` statements (i.e. forward jumps) with structured control flow by
-    introducing boolean flag variables.
+    """Replace a forward ``GOTO`` with a flag ``goto_<label>``: the jump sets it, loops between jump and
+    target ``EXIT`` on it, and the other statements up to the ``CONTINUE`` run only while it is unset.
+    Only jumps inside the target's parent subtree are supported.
 
-    Current implementation:
-    - A boolean variable (e.g., `goto_10`) is created for each `GOTO`, and initialized to `.false.` .
-    - The `GOTO` is replaced by an assignment setting the flag to `.true.`.
-    - The AST is traversed upwards from the replaced `GOTO` to the parent containing the target `CONTINUE`,
-      adding conditional execution/exits to code between `GOTO` and `CONTINUE` for the following cases:
-      + If parent is a loop construct and does not contain target `CONTINUE`, add a conditional `EXIT` that
-        executes if flag is `.true.`.
-      + Otherwise, conditional execution is added to succeeding code until `CONTINUE` statement, to execute
-        only if flag is `.false.`.
-
-    NOTE: Only `GOTO`s in the subtree from parent of `CONTINUE` are currently implemented.
-
-    :param ancestor_subroutine: The subroutine or function AST containing `GOTO` and target.
-    :param goto: `GOTO` statement node.
-    :param target: 'CONTINUE` statement node that is target of `GOTO`.
-    :return: The modified subroutine/function containing deconstructed `GOTO`-target.
+    :param ancestor_subroutine: subprogram holding jump and target.
+    :param goto: the ``GOTO``.
+    :param target: the ``CONTINUE`` it jumps to.
+    :return: the modified subprogram.
     """
     exec_part = ast_utils.singular(ast_utils.children_of_type(ancestor_subroutine, f03.Execution_Part))
     spec_part = ast_utils.singular(ast_utils.children_of_type(ancestor_subroutine, f03.Specification_Part))
@@ -764,16 +716,8 @@ def deconstruct_forward_goto_statements(
         if isinstance(par, (f03.Block_Label_Do_Construct, f03.Block_Nonlabel_Do_Construct)) and (
             par is not target.parent
         ):
-            # if EXIT has been previously added, break loop
-            if (
-                (len(par.children) > (child_pos + 1))
-                and isinstance(par.children[child_pos + 1], f03.If_Stmt)
-                and (f"IF ({goto_var}) EXIT" in par.children[child_pos + 1].tostr())
-            ):
+            if not _add_conditional_exit(par, child_w_goto, child_pos, goto_var):
                 break
-
-            # otherwise, insert conditional EXIT after child with goto
-            utils.replace_node(child_w_goto, (child_w_goto, f03.If_Stmt(f"IF ( {goto_var} ) EXIT")))
 
         else:
             # For operations between (1) `GOTO` and end of parent block, (2) an ancestor of `GOTO` and `CONTINUE`, or (3) `GOTO` and `CONTINUE`,
@@ -792,32 +736,14 @@ def deconstruct_backward_goto_statements(
     goto: f03.Goto_Stmt,
     target: f03.Continue_Stmt,
 ) -> Union[f03.Function_Subprogram, f03.Subroutine_Subprogram]:
-    """
-    Replaces backward-facing `GOTO` statements (i.e. forward jumps) with `DO WHILE` loop and structured
-    control flow with an introduced boolean flag variables.
+    """Replace a backward ``GOTO`` with a ``DO WHILE (goto_<label>)`` from the ``CONTINUE`` to the last
+    jump (reused by later jumps to the same label). The jump sets the flag, inner loops ``EXIT`` on it and
+    the other statements after it run only while it is unset.
 
-    If backward `GOTO` is already in a `DO WHILE` block implemented for the same target `CONTINUE`, the
-    existing `DO WHILE` and boolean flag is reused.
-
-    Current implementation:
-    - If not existing, a boolean flag (e.g., `goto_10`) is created for each `CONTINUE`.
-    - If not existing, the `CONTINUE` is replaced with a statement setting boolean flag to `.true.`.
-    - If not existing, the code between `CONTINUE` and the last `GOTO` targeting it (highest line number)
-      is wrapped in a `DO WHILE` block, which executes when the flag is `.true.`. Upon entry to the loop
-      block, the flag is set to `.false.`.
-    - The `GOTO` is replaced by an assignment setting the flag to `.true.`.
-    - The AST is traversed upwards from the replaced `GOTO` to the added `DO WHILE`, adding conditional
-      execution/exits to the succeeding code after the `GOTO` (similar to foward `GOTO`s):
-      + If parent is a loop construct that is NOT the added `DO WHILE`, add a conditional `EXIT` that
-        executes if flag is `.true.`.
-      + Otherwise, conditional execution is added to succeeding code to execute if flag is `.false.`.
-
-    NOTE: Only `GOTO`s in the subtree from parent of `CONTINUE` are currently implemented.
-
-    :param ancestor_subroutine: The subroutine or function AST containing `GOTO` and target.
-    :param goto: `GOTO` statement node.
-    :param target: 'CONTINUE` statement node that is target of `GOTO`.
-    :return: The modified subroutine/function containing deconstructed `GOTO`-target.
+    :param ancestor_subroutine: subprogram holding jump and target.
+    :param goto: the ``GOTO``.
+    :param target: the ``CONTINUE`` it jumps to.
+    :return: the modified subprogram.
     """
     spec_part = ast_utils.singular(ast_utils.children_of_type(ancestor_subroutine, f03.Specification_Part))
     label = target.item.label
@@ -871,16 +797,8 @@ def deconstruct_backward_goto_statements(
             break
 
         if isinstance(par, (f03.Block_Label_Do_Construct, f03.Block_Nonlabel_Do_Construct)):
-            # if EXIT has been previously added, break loop
-            if (
-                (len(par.children) > (child_pos + 1))
-                and isinstance(par.children[child_pos + 1], f03.If_Stmt)
-                and (f"IF ({goto_var}) EXIT" in par.children[child_pos + 1].tostr())
-            ):
+            if not _add_conditional_exit(par, child_w_goto, child_pos, goto_var):
                 break
-
-            # otherwise, insert conditional EXIT after child with goto
-            utils.replace_node(child_w_goto, (child_w_goto, f03.If_Stmt(f"IF ( {goto_var} ) EXIT")))
 
         else:
             # For operations between (1) `GOTO` and end of parent block, (2) an ancestor of `GOTO` and `CONTINUE`, or (3) `GOTO` and `CONTINUE`,
@@ -894,15 +812,25 @@ def deconstruct_backward_goto_statements(
     return ancestor_subroutine
 
 
+def _add_conditional_exit(par: Base, child: Base, child_pos: int, goto_var: str) -> bool:
+    """Put ``IF (goto_var) EXIT`` after ``child``, False when the loop already has it."""
+    if (
+        len(par.children) > child_pos + 1
+        and isinstance(par.children[child_pos + 1], f03.If_Stmt)
+        and f"IF ({goto_var}) EXIT" in par.children[child_pos + 1].tostr()
+    ):
+        return False
+    utils.replace_node(child, (child, f03.If_Stmt(f"IF ( {goto_var} ) EXIT")))
+    return True
+
+
 def add_condition_to_node_execution(
     cond: Union[str, UnaryOpBase, BinaryOpBase], nodes: Union[Base, list[Base]]
 ) -> None:
-    """
-    Adds a condition to the execution of given nodes. Nodes are executed only if condition is evaluated
-    as `.true.`.
+    """Execute ``nodes`` only if ``cond`` holds.
 
-    :param cond: The condition (logical expression) to add.
-    :param nodes: Node or list of nodes to add conditional execution.
+    :param cond: logical expression.
+    :param nodes: node or nodes to guard.
     """
     if isinstance(cond, (UnaryOpBase, BinaryOpBase)):
         cond = cond.tostr()
@@ -943,26 +871,9 @@ def add_condition_to_node_execution(
 
 
 def coalesce_split_specification_parts(ast: f03.Program) -> f03.Program:
-    """Merge a scope's specification / execution parts when fparser split them.
-
-    fparser starts a fresh ``Specification_Part`` whenever a declaration
-    follows an executable statement -- the ECMWF ``fcttre.func.h`` /
-    ``fccld.func.h`` idiom that interleaves statement functions with type
-    declarations (``REAL :: FOEEW`` then ``FOEEW(PTARE) = ...`` then another
-    ``REAL :: ...``).  The result is a ``Spec, Exec, Spec, Exec`` sequence, but
-    the rest of the desugaring pipeline assumes at most one of each
-    (``atmost_one`` / ``singular`` over ``Specification_Part`` /
-    ``Execution_Part``; the first such site,
-    ``deconstruct_external_statements``, otherwise raises an
-    "at most 1 item" assertion).
-
-    Fold every scope back to a single specification part (declarations carry no
-    runtime order, so concatenating them is safe) and a single execution part
-    (statement order preserved by concatenating in document order).  A
-    declaration hoisted ahead of executable statements it textually followed
-    still precedes every use of the declared name, so semantics are unchanged.
-    Runs before any pass that queries these parts.
-    """
+    """Merge split specification / execution parts. fparser opens a new one when a declaration follows a
+    statement (ECMWF ``fcttre.func.h`` statement functions), while later passes assume one of each.
+    Hoisting a declaration still precedes every use."""
     for scope in walk(ast, (f03.Subroutine_Subprogram, f03.Function_Subprogram, f03.Main_Program)):
         for part_type in (f03.Specification_Part, f03.Execution_Part):
             parts = list(ast_utils.children_of_type(scope, part_type))
@@ -975,17 +886,22 @@ def coalesce_split_specification_parts(ast: f03.Program) -> f03.Program:
     return ast
 
 
+def _external_names(node: Base) -> tuple | None:
+    """Names an ``EXTERNAL`` statement or ``EXTERNAL``-attributed declaration declares, else None."""
+    if isinstance(node, f03.External_Stmt):
+        return node.children[1].children
+    attr_spec_list = ast_utils.atmost_one(ast_utils.children_of_type(node, f08.Attr_Spec_List))
+    if attr_spec_list and "EXTERNAL" in attr_spec_list.tostr():
+        return ast_utils.singular(ast_utils.children_of_type(node, f03.Entity_Decl_List)).children
+    return None
+
+
 def deconstruct_external_statements(ast: f03.Program) -> f03.Program:
-    """
-    Attemps to convert `EXTERNAL` statements to `USE` statements.
-    Raises warning if target module/subroutine/function is not found in program. In this case, the target
-    likely requires a library node that should be created separately.
+    """Convert ``EXTERNAL`` statements to ``USE``, wrapping a module-less target in ``<name>_module``.
+    A target not in the program only warns: it needs a library node.
 
-    If target subroutine/function is in the program but not contained in a module, the subroutine/function
-    is wrapped in a new module with similar name (e.g. `foo_module`).
-
-    :param ast: The Fortran AST to modify.
-    :return: The modified Fortran AST.
+    :param ast: program, modified in place.
+    :return: ``ast``.
     """
     # Build a dictionary of subprogram name to subprogram node
     subprograms_wo_modules: dict[str, Union[f03.Function_Subprogram, f03.Subroutine_Subprogram]] = {}
@@ -1000,10 +916,7 @@ def deconstruct_external_statements(ast: f03.Program) -> f03.Program:
         subprogram = node.parent
 
         # Check whether already in Module. If yes, do nothing and continue to next subprogram.
-        anc = subprogram
-        while anc and not isinstance(anc, f03.Module):
-            anc = anc.parent
-        if isinstance(anc, f03.Module):
+        if utils.find_ancestor(subprogram, f03.Module):
             continue
 
         # TODO: Check Fortran standard on referencing subroutines/functions contained inside other subroutine/function.
@@ -1020,16 +933,9 @@ def deconstruct_external_statements(ast: f03.Program) -> f03.Program:
 
     # (2) Create new modules for subprograms referenced by `EXTERNAL` statements.
     for node in walk(ast, (f03.External_Stmt, f03.Type_Declaration_Stmt)):
-        # Get external subprogram names ( EXTERNAL :: [ ext_subprogram_names:list ] )
-        if isinstance(node, f03.External_Stmt):
-            ext_subprogram_names = node.children[1].children
-        else:  # f03.Type_Declaration_Stmt
-            attr_spec_list = ast_utils.atmost_one(ast_utils.children_of_type(node, f08.Attr_Spec_List))
-            if attr_spec_list and ("EXTERNAL" in attr_spec_list.tostr()):
-                entity_decl_list = ast_utils.singular(ast_utils.children_of_type(node, f03.Entity_Decl_List))
-                ext_subprogram_names = entity_decl_list.children
-            else:
-                continue
+        ext_subprogram_names = _external_names(node)
+        if ext_subprogram_names is None:
+            continue
 
         # Process each external reference
         for name_node in ext_subprogram_names:
@@ -1080,17 +986,9 @@ def deconstruct_external_statements(ast: f03.Program) -> f03.Program:
 
         nodes_to_remove = []
         for ext_node in walk(spec_part, (f03.External_Stmt, f03.Type_Declaration_Stmt)):
-            # Get external subprogram names ( EXTERNAL :: [ ext_subprogram_names:list ] )
-            # This part is repetitive, but object management is cleaner by separating passes (2) and (3)
-            if isinstance(ext_node, f03.External_Stmt):
-                ext_subprogram_names = ext_node.children[1].children
-            else:  # f03.Type_Declaration_Stmt
-                attr_spec_list = ast_utils.atmost_one(ast_utils.children_of_type(ext_node, f08.Attr_Spec_List))
-                if attr_spec_list and ("EXTERNAL" in attr_spec_list.tostr()):
-                    entity_decl_list = ast_utils.singular(ast_utils.children_of_type(ext_node, f03.Entity_Decl_List))
-                    ext_subprogram_names = entity_decl_list.children
-                else:
-                    continue
+            ext_subprogram_names = _external_names(ext_node)
+            if ext_subprogram_names is None:
+                continue
 
             for name_node in ext_subprogram_names:
                 name_str = name_node.tostr()

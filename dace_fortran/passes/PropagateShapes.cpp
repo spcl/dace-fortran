@@ -1,35 +1,7 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// PropagateShapes.cpp  --  Caller -> callee shape propagation.
-// ============================================================================
-// Problem:
-//     When Flang emits HLFIR for a subroutine with an assumed-shape dummy
-//     argument A(:,:), the hlfir.declare for that dummy has no fir.shape
-//     operand  --  the extents live in the incoming fir.box and are opaque
-//     inside the callee.  The bridge falls back to synthetic symbols
-//     (A_d0, A_d1), which is correct but uninformative.
-//
-// Approach:
-//     For every fir.call in the module, inspect the actual arguments and
-//     trace them back to the fir.shape / fir.shape_shift that described
-//     them at the call site.  Resolve each extent SSA value to a Fortran
-//     name via traceToDecl, and stamp an ArrayAttr of StringAttrs on the
-//     callee's dummy declare.  extract_vars.cpp picks this up before
-//     falling back to synthetics.
-//
-// Multi-site merge policy:
-//     If the same callee dummy is invoked from multiple sites with
-//     different shapes (e.g. sub(A(nlev,nproma)) and sub(B(nz,nx))), we
-//     keep names that agree per-dimension and empty-string out the rest.
-//     The bridge then emits synthetics only for the disagreeing dims.
-//     When you want perf from shape-specialisation across all callers,
-//     a SpecializeCallees pass can clone the callee per shape tuple.
-//
-// Transitive propagation:
-//     main -> sub1 -> sub2 where sub1 forwards its own dummy.  Handled
-//     by iterating the whole-module walk to a fixed point.
-// ============================================================================
+// Stamps extent names known at the call sites on assumed-shape dummy declares.
+// Dimensions on which call sites disagree stay synthetic.
 
 #include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
@@ -41,32 +13,14 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Helpers local to this pass
-// ---------------------------------------------------------------------------
-
-/// Find the first hlfir.declare that uses `formal` as its memref operand.
-/// This is the dummy argument's declaration inside the callee body.
-hlfir::DeclareOp findEntryDeclare(mlir::Value formal) {
-  for (auto* user : formal.getUsers())
-    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(user)) return decl;
-  return {};
-}
-
-/// True if a declare already has a local shape operand resolved to Fortran
-/// names  --  no need to propagate, we already know the shape.
-bool hasLocalShape(hlfir::DeclareOp decl) { return static_cast<bool>(decl.getShape()); }
-
-/// Walk backward from an actual argument through fir.rebox / fir.embox /
-/// fir.convert to find the shape that described the array at the call
-/// site.  Returns the extent SSA values, or empty if the chain breaks
-/// without finding a shape.
+/// The extents of the shape that described an actual argument at the call site, empty when none is found.
 llvm::SmallVector<mlir::Value, 4> traceShapeAtCallSite(mlir::Value actual) {
   mlir::Value v = actual;
   for (int i = 0; i < limits::kShapeWalkDepth && v; ++i) {
@@ -84,13 +38,8 @@ llvm::SmallVector<mlir::Value, 4> traceShapeAtCallSite(mlir::Value actual) {
       continue;
     }
     if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) {
-      // The caller's own declare  --  either has a shape directly,
-      // or has been stamped with a hint by a previous iteration.
       if (decl.getShape()) return extractExtents(decl.getShape());
-      // A ``kShapeHintAttr`` here is by-name only: we can't synthesise
-      // SSA extent values from it, so give up this round  --  the
-      // fixed-point iteration catches it next round once the inner
-      // declare's shape has propagated.
+      // A shape hint alone gives no SSA extents.  A later fixed-point round can.
       return {};
     }
     if (auto conv = mlir::dyn_cast<fir::ConvertOp>(def)) {
@@ -102,10 +51,7 @@ llvm::SmallVector<mlir::Value, 4> traceShapeAtCallSite(mlir::Value actual) {
   return {};
 }
 
-/// Merge new names into an existing hint.  Per-dimension rule:
-///   existing empty or absent -> take new
-///   existing == new          -> keep
-///   existing != new          -> ""  (disagreement, fall back to synthetic)
+/// Merge ``fresh`` into an existing hint per dimension: an empty entry takes the other, a disagreement becomes "".
 mlir::ArrayAttr mergeHint(mlir::MLIRContext* ctx, mlir::ArrayAttr existing, llvm::ArrayRef<std::string> fresh) {
   llvm::SmallVector<mlir::Attribute, 4> out;
   out.reserve(fresh.size());
@@ -121,16 +67,12 @@ mlir::ArrayAttr mergeHint(mlir::MLIRContext* ctx, mlir::ArrayAttr existing, llvm
     else if (neu.empty() || old == neu)
       chosen = old;
     else
-      chosen = "";  // disagreement
+      chosen = "";
 
     out.push_back(mlir::StringAttr::get(ctx, chosen));
   }
   return mlir::ArrayAttr::get(ctx, out);
 }
-
-// ---------------------------------------------------------------------------
-// The pass
-// ---------------------------------------------------------------------------
 
 struct PropagateShapesPass : public mlir::PassWrapper<PropagateShapesPass, mlir::OperationPass<mlir::ModuleOp>> {
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
@@ -157,28 +99,17 @@ struct PropagateShapesPass : public mlir::PassWrapper<PropagateShapesPass, mlir:
       for (unsigned i = 0, e = args.size(); i < e; ++i) {
         if (i >= callee.getNumArguments()) break;
         auto formal = callee.getArgument(i);
-        auto decl = findEntryDeclare(formal);
-        if (!decl || hasLocalShape(decl)) continue;
+        auto decl = firstUser<hlfir::DeclareOp>(formal);  // the dummy's declare
+        if (!decl || decl.getShape()) continue;
 
         auto extents = traceShapeAtCallSite(args[i]);
         if (extents.empty()) continue;
 
-        // Resolve extent SSA values to Fortran names.
+        // Fortran names of the extents, "" where unresolvable.
         llvm::SmallVector<std::string, 4> names;
         names.reserve(extents.size());
-        for (auto v : extents) {
-          auto n = traceToDecl(v);
-          names.push_back(n);  // may be empty if unresolvable
-        }
-
-        // Don't bother if *every* name is empty.
-        bool anyKnown = false;
-        for (auto& n : names)
-          if (!n.empty()) {
-            anyKnown = true;
-            break;
-          }
-        if (!anyKnown) continue;
+        for (auto v : extents) names.push_back(traceToDecl(v));
+        if (llvm::all_of(names, [](const std::string& n) { return n.empty(); })) continue;
 
         auto existing = decl->getAttrOfType<mlir::ArrayAttr>(kShapeHintAttr);
         auto merged = mergeHint(ctx, existing, names);
@@ -196,8 +127,7 @@ struct PropagateShapesPass : public mlir::PassWrapper<PropagateShapesPass, mlir:
     auto module = getOperation();
     mlir::SymbolTable symTab(module);
 
-    // Fixed-point iteration for transitive propagation.
-    // Bounded to 16 rounds to guard against pathological IR.
+    // Fixed point for transitive propagation, bounded against pathological IR.
     for (int round = 0; round < 16; ++round) {
       if (!sweep(module, symTab)) break;
     }

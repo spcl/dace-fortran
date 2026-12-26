@@ -1,100 +1,14 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LiftAllocArrayOfRecords.cpp  --  lift alloc-array-of-records struct members
-// into direct accesses on the pointer-rebind target storage.
-// ============================================================================
-//
-// Motivation:
-//     Fortran pattern (canonical ICON shape, see
-//     ``icon-artifacts/solve_nh/solve_nh_fake.f90:1576``):
-//
-//         type t_inner
-//           real(kind=8), pointer, contiguous :: w(:, :, :)
-//         end type t_inner
-//         type t_outer
-//           type(t_inner), allocatable :: items(:)   ! alloc-array of records
-//         end type t_outer
-//
-//         type(t_outer) :: p_nh
-//         real(kind=8), target :: storage(...)
-//         allocate(p_nh%items(N))
-//         do n = 1, N
-//           p_nh%items(n)%w => storage(..., n)
-//         end do
-//         ! User code (with const or runtime element index ``jg``):
-//         val = p_nh%items(jg)%w(jc, jk, jb)
-//
-//     FlattenStructs bails on ``box<heap|ptr<seq<? x record>>>`` members
-//     because there's no static way to enumerate the alloc-array's
-//     elements.  This pass closes the gap by exploiting a fundamental
-//     fact: the runtime pointer rebinds inside the kernel bind each
-//     element's pointer member to a slice of an existing storage array.
-//     After those rebinds, ``p_nh%items(jg)%w(jc, jk, jb)`` is
-//     observably equivalent to ``storage(jc, jk, jb, jg)`` (or some
-//     other re-shaped slice access).
-//
-// What the pass does:
-//
-//     1. **Discovery**  --  walk for ``hlfir.designate %X{"<member>"}``
-//        where the result's element type peels to
-//        ``box<heap|ptr<seq<? x record>>>``.  Collect every distinct
-//        ``(parent_decl, member_name)`` pair.
-//
-//     2. **Rebind tracking**  --  walk for ``fir.store %embox to
-//        %dest`` where ``%dest`` is the per-element-pointer field
-//        ``hlfir.designate (hlfir.designate (load
-//        %parent_member))(%idx){"<inner>"}``. Parse the embox source (a
-//        designate over an existing storage declare).  Record:
-//           ``(parent_decl, member_name, element_idx_value, inner_member_name)
-//             -> (storage_decl, slice_chain)``
-//
-//     3. **Access rewrite**  --  walk for ``fir.load %addr`` where
-//        ``%addr`` is the same per-element-pointer field shape as in
-//        Phase 2.  For each load of the box, find downstream
-//        ``hlfir.designate %loaded_box (<access_indices>)`` ops.
-//        Look up the matching rebind by tuple and replace the terminal
-//        designate with a new designate over the storage parent that
-//        merges the slice indices with the access indices.
-//
-//     4. **Cleanup**  --  erase the now-orphan setup ops:
-//          * ``fir.call @_FortranAAllocatableAllocate / Deallocate``
-//            whose first arg traces back to the parent member.
-//          * The rebind ``fir.store`` ops (their target designates
-//            have no remaining users).
-//          * Walk the function once more to delete dead designate /
-//            load / embox / fir.shape chains rooted in the parent
-//            member.  Trust the canonicalizer that runs after this
-//            pass to clean up anything we miss.
-//
-// Pipeline position:
-//     After ``hlfir-inline-all`` (so inlined-callee element-alias
-//     declares are visible) and BEFORE ``hlfir-flatten-structs`` (so
-//     flatten sees clean top-level arrays after the lift).
-//
-// Uniformity contract:
-//     Each element's inner pointer-member must be rebound (the
-//     pattern requires the user to perform the rebind before any
-//     access).  Non-uniform per-element shape is not statically
-//     verified  --  trust the user-side contract.
-//
-// Out of scope:
-//     - Multiple rebinds for the same `(idx, inner)` slot interleaved
-//       with accesses: bail loudly with ``emitError``.
-//     - Whole-AoS copies (``a = p%items``): hard-fail in validation.
-//     - Reallocate-in-kernel of the alloc-array: hard-fail (the
-//       discovery's allocate-site check rejects multi-allocate).
-// ============================================================================
+// Rewrites pointer members of allocatable arrays of records into direct accesses on the rebind target.
 
 #include "bridge/trace_utils.h"  // limits::kAliasMemrefWalkDepth
 #include "flang/Optimizer/Dialect/FIRDialect.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringMap.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -106,57 +20,30 @@ namespace hlfir_bridge {
 
 namespace {
 
-// ``allocOrPtrArrayOfRecordsMember`` moved to ``bridge/trace_utils``
-// (shared with ``hlfir-flatten-structs``; the two passes must agree).
-
-// ---------------------------------------------------------------------------
-// Per-(parent, member) lift state
-// ---------------------------------------------------------------------------
-
-/// A discovered ``(parent_decl, member_name)`` pair.  This is the
-/// outer-struct slot we're lifting away.
+/// A struct member holding an allocatable / pointer array of records: the slot being lifted away.
 struct LiftTarget {
-  hlfir::DeclareOp parent;      // The struct holding the alloc-array member.
-  std::string memberName;       // The member field name.
-  fir::RecordType innerRecord;  // The element record type.
+  hlfir::DeclareOp parent;
+  std::string memberName;
 };
 
-/// One rebind site: ``parent%member(idx)%inner_member => storage_chain``.
-///
-/// ``idx`` is the SSA value selecting the element (const or runtime).
-/// ``sliceOp`` is the ``hlfir.designate`` op that produces the slice
-/// of the parent storage, OR null if the bind target is the storage
-/// declare itself (whole-array bind).
+/// One rebind ``parent%member(idx)%inner => storage_slice``.
 struct RebindInfo {
   fir::StoreOp storeOp;
-  mlir::Value elemIdx;           // SSA value of the element index.
-  std::string innerMemberName;   // The inner record's field name.
-  hlfir::DeclareOp storageDecl;  // The backing storage declare.
-  hlfir::DesignateOp sliceOp;    // Designate of the slice (may be null).
-  // When the rebind store is inside a ``fir.do_loop`` whose induction
-  // variable feeds ``elemIdx``, this rebind is a "wildcard"  --  it
-  // symbolically establishes the equivalence
-  //   ``parent%member(<I>)%inner === storage(<slice with I substituted>)``
-  // for ANY value of ``I``.  Access sites with a runtime elemIdx
-  // (not a constant, not the same SSA as any rebind's elemIdx) match
-  // the wildcard rebind and substitute their own elemIdx for the
-  // loop iter in the slice.
-  bool isLoopIter = false;
-  mlir::Value loopIterStorage;  // The alloca / declare that the
-                                // loop counter writes into; used
-                                // to identify slice scalars that
-                                // reference the iter.
+  mlir::Value elemIdx;
+  std::string innerMemberName;
+  hlfir::DeclareOp storageDecl;
+  hlfir::DesignateOp sliceOp;  // null when the whole array is bound
+  /// Set for a rebind in a ``fir.do_loop`` whose counter feeds ``elemIdx``: the counter's storage. Such a rebind is a
+  /// template for any element index, substituted into the slice subscripts that read the counter.
+  mlir::Value loopIterStorage;
 };
 
 // ---------------------------------------------------------------------------
 // Phase 1  --  Discovery
 // ---------------------------------------------------------------------------
 
-/// Walk a function and collect every distinct ``(parent_decl, member)``
-/// pair where the member is alloc-array-of-records.
+/// Every distinct ``(parent declare, array-of-records member)`` pair in ``func``.
 void discoverLiftTargets(mlir::func::FuncOp func, llvm::SmallVectorImpl<LiftTarget>& out) {
-  llvm::StringMap<unsigned> seen;
-
   func.walk([&](hlfir::DesignateOp dg) {
     auto compAttr = dg.getComponentAttr();
     if (!compAttr) return;
@@ -165,8 +52,7 @@ void discoverLiftTargets(mlir::func::FuncOp func, llvm::SmallVectorImpl<LiftTarg
     auto resTy = dg.getResult().getType();
     mlir::Type peeled = resTy;
     if (auto rt = mlir::dyn_cast<fir::ReferenceType>(peeled)) peeled = rt.getEleTy();
-    auto innerRec = allocOrPtrArrayOfRecordsMember(peeled);
-    if (!innerRec) return;
+    if (!allocOrPtrArrayOfRecordsMember(peeled)) return;
 
     mlir::Value mr = dg.getMemref();
     hlfir::DeclareOp parentDecl;
@@ -197,15 +83,8 @@ void discoverLiftTargets(mlir::func::FuncOp func, llvm::SmallVectorImpl<LiftTarg
     }
     if (!parentDecl) return;
 
-    std::string const key = std::to_string(reinterpret_cast<uintptr_t>(parentDecl.getOperation())) + "::" + memberName;
-    auto [it, inserted] = seen.try_emplace(key, static_cast<unsigned>(out.size()));
-    if (inserted) {
-      LiftTarget t;
-      t.parent = parentDecl;
-      t.memberName = memberName;
-      t.innerRecord = innerRec;
-      out.push_back(std::move(t));
-    }
+    if (llvm::none_of(out, [&](const LiftTarget& t) { return t.parent == parentDecl && t.memberName == memberName; }))
+      out.push_back({parentDecl, memberName});
   });
 }
 
@@ -213,11 +92,8 @@ void discoverLiftTargets(mlir::func::FuncOp func, llvm::SmallVectorImpl<LiftTarg
 // Chain matching helpers
 // ---------------------------------------------------------------------------
 
-/// Match a value of the shape
-///   ``hlfir.designate (load (hlfir.designate %parent{"<member>"})) (%idx)``
-/// against a known ``(parent, member)`` pair.  On match, returns the
-/// SSA value of the element index (``%idx``) AND the inner element-
-/// selection designate op.  On non-match, returns ``{null, null}``.
+/// The element index and element designate of ``hlfir.designate (load (designate parent{member})) (idx)``, both null
+/// on mismatch.
 struct ElemMatch {
   mlir::Value elemIdx;
   hlfir::DesignateOp elemDg;
@@ -225,10 +101,7 @@ struct ElemMatch {
 
 ElemMatch matchElementSelect(mlir::Value v, hlfir::DeclareOp parent, llvm::StringRef memberName) {
   ElemMatch r{};
-  // Peel through any intermediate ``hlfir.declare`` aliases  --  inlined
-  // callees materialise these on per-element selections (e.g. the
-  // inlined ``stuff`` alias declare between ``designate(elem_idx)``
-  // and ``designate{"<inner>"}``).
+  // Inlined callees put alias declares on element selections.
   for (int hops = 0; hops < limits::kAliasMemrefWalkDepth && v; ++hops) {
     auto* vd = v.getDefiningOp();
     if (!vd) return r;
@@ -240,13 +113,10 @@ ElemMatch matchElementSelect(mlir::Value v, hlfir::DeclareOp parent, llvm::Strin
   if (!def) return r;
   auto elemDg = mlir::dyn_cast<hlfir::DesignateOp>(def);
   if (!elemDg) return r;
-  // Element-select designate: has no component name, takes a single
-  // index operand.
   if (elemDg.getComponentAttr()) return r;
   auto idxs = elemDg.getIndices();
   if (idxs.size() != 1) return r;
 
-  // The memref must trace back to load(designate %parent{"<member>"}).
   mlir::Value mr = elemDg.getMemref();
   for (int hops = 0; hops < limits::kAliasMemrefWalkDepth && mr; ++hops) {
     auto* mdef = mr.getDefiningOp();
@@ -256,7 +126,6 @@ ElemMatch matchElementSelect(mlir::Value v, hlfir::DeclareOp parent, llvm::Strin
       if (auto memberDg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(ldef)) {
         auto comp = memberDg.getComponentAttr();
         if (!comp || comp.str() != memberName.str()) return r;
-        // Check the memberDg's memref is parent's result.
         if (memberDg.getMemref() != parent.getResult(0) && memberDg.getMemref() != parent.getResult(1)) return r;
         r.elemIdx = idxs[0];
         r.elemDg = elemDg;
@@ -277,21 +146,31 @@ ElemMatch matchElementSelect(mlir::Value v, hlfir::DeclareOp parent, llvm::Strin
   return r;
 }
 
-/// Match ``hlfir.designate <elem_value>{"<inner_member>"}``.
-/// Returns the inner-member designate op, or null.
+/// The component designate defining ``v``, or null.
 hlfir::DesignateOp matchInnerMember(mlir::Value v) {
-  auto* def = v.getDefiningOp();
-  if (!def) return {};
-  auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def);
-  if (!dg) return {};
-  if (!dg.getComponentAttr()) return {};
+  auto dg = v.getDefiningOp<hlfir::DesignateOp>();
+  if (!dg || !dg.getComponentAttr()) return {};
   return dg;
 }
 
-/// Walk an embox source value to find a (storage_decl, slice_op) pair.
-/// Handles:
-///   * ``fir.embox %slice`` where ``%slice = hlfir.designate %decl (...)``.
-///   * ``fir.rebox %inner_box`` similarly.
+/// An element access ``designate (load (designate elem{inner})) (idxs)`` on an element of the lifted member.
+struct AccessMatch {
+  mlir::Value elemIdx;
+  std::string innerMemberName;
+};
+
+std::optional<AccessMatch> matchAccess(hlfir::DesignateOp accessDg, const LiftTarget& target) {
+  if (accessDg.getComponentAttr() || accessDg.getIndices().empty()) return std::nullopt;
+  auto ld = accessDg.getMemref().getDefiningOp<fir::LoadOp>();
+  if (!ld) return std::nullopt;
+  auto innerDg = matchInnerMember(ld.getMemref());
+  if (!innerDg) return std::nullopt;
+  auto em = matchElementSelect(innerDg.getMemref(), target.parent, target.memberName);
+  if (!em.elemDg) return std::nullopt;
+  return AccessMatch{em.elemIdx, innerDg.getComponentAttr().str()};
+}
+
+/// The (storage declare, slice designate or null) behind a rebound box, both null if unrecognised.
 std::pair<hlfir::DeclareOp, hlfir::DesignateOp> parseEmboxSource(mlir::Value emboxVal) {
   auto* def = emboxVal.getDefiningOp();
   while (def) {
@@ -308,8 +187,7 @@ std::pair<hlfir::DeclareOp, hlfir::DesignateOp> parseEmboxSource(mlir::Value emb
   auto embox = mlir::dyn_cast_or_null<fir::EmboxOp>(def);
   if (!embox) return {{}, {}};
 
-  // The embox operand is typically ``fir.convert`` of the slice designate (the static
-  // ``ref<array<2x3x2xf64>>`` slice is cast to the pointer's ``ref<array<?x?x?xf64>>``).
+  // The embox operand is typically a ``fir.convert`` of the slice (static shape cast to the pointer's).
   mlir::Value src = embox.getMemref();
   for (int hops = 0; hops < limits::kConvertChainDepth && src; ++hops) {
     auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(src.getDefiningOp());
@@ -319,10 +197,7 @@ std::pair<hlfir::DeclareOp, hlfir::DesignateOp> parseEmboxSource(mlir::Value emb
   auto* srcDef = src.getDefiningOp();
   if (!srcDef) return {{}, {}};
 
-  // The embox source may be a designate of a storage declare, or the
-  // declare itself.
   if (auto sliceDg = mlir::dyn_cast<hlfir::DesignateOp>(srcDef)) {
-    // Walk the slice's memref back to the storage declare.
     mlir::Value mr = sliceDg.getMemref();
     for (int hops = 0; hops < limits::kAliasMemrefWalkDepth && mr; ++hops) {
       auto* mdef = mr.getDefiningOp();
@@ -344,11 +219,7 @@ std::pair<hlfir::DeclareOp, hlfir::DesignateOp> parseEmboxSource(mlir::Value emb
 // Phase 2  --  Rebind tracking
 // ---------------------------------------------------------------------------
 
-/// Walk a value back through ``fir.convert`` / ``fir.load`` peels and
-/// return the underlying ``hlfir.declare`` (or ``fir.alloca``) memref
-/// if the chain bottoms out at one, else null.  Used to identify when
-/// an SSA value is "the loop counter alloca" so a rebind inside a
-/// ``fir.do_loop`` can be recognised as a wildcard rebind.
+/// The storage ``v`` is loaded from through converts (a loop counter), or null.
 mlir::Value traceToCounterAlloca(mlir::Value v) {
   for (int i = 0; i < limits::kConvertChainDepth && v; ++i) {
     auto* def = v.getDefiningOp();
@@ -365,27 +236,15 @@ mlir::Value traceToCounterAlloca(mlir::Value v) {
   return {};
 }
 
-/// True iff ``op`` has a ``fir.do_loop`` ancestor anywhere up the
-/// region tree.
-fir::DoLoopOp findEnclosingDoLoop(mlir::Operation* op) {
-  for (auto* p = op->getParentOp(); p; p = p->getParentOp())
-    if (auto dl = mlir::dyn_cast<fir::DoLoopOp>(p)) return dl;
-  return {};
-}
-
-/// Walk a function and collect every rebind store targeting an
-/// inner-pointer-member of ``target.parent``'s alloc-array-of-records.
+/// Every rebind store into an inner member of the target's elements.
 void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& out) {
   func.walk([&](fir::StoreOp store) {
-    // The dest must be the inner-member designate.
     auto destDg = matchInnerMember(store.getMemref());
     if (!destDg) return;
 
-    // The dest's memref must be the element-select chain.
     auto em = matchElementSelect(destDg.getMemref(), target.parent, target.memberName);
     if (!em.elemDg) return;
 
-    // The stored value must be an embox of a slice / declare.
     auto [storageDecl, sliceDg] = parseEmboxSource(store.getValue());
     if (!storageDecl) return;
 
@@ -396,17 +255,7 @@ void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
     info.storageDecl = storageDecl;
     info.sliceOp = sliceDg;
 
-    // Detect loop-iter rebind: store is inside a ``fir.do_loop``
-    // AND the elemIdx traces back through ``convert/load`` to a
-    // counter alloca that is itself written by the loop's iter
-    // arg.  When this holds, the rebind is a TEMPLATE valid for
-    // any element index.
-    if (findEnclosingDoLoop(store)) {
-      if (auto counter = traceToCounterAlloca(em.elemIdx)) {
-        info.isLoopIter = true;
-        info.loopIterStorage = counter;
-      }
-    }
+    if (store->getParentOfType<fir::DoLoopOp>()) info.loopIterStorage = traceToCounterAlloca(em.elemIdx);
     out.push_back(std::move(info));
   });
 }
@@ -415,73 +264,36 @@ void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
 // Phase 3  --  Access rewrite
 // ---------------------------------------------------------------------------
 
-/// Try to look up a rebind matching ``(elemIdx, innerMemberName)``.
-/// Idx matching is structural: same SSA value, OR same constant.
-///
-/// Returns the first matching rebind, or null on no match.
-RebindInfo* findRebind(llvm::SmallVectorImpl<RebindInfo>& rebinds, mlir::Value elemIdx,
-                       llvm::StringRef innerMemberName) {
-  // Try same-value match first.
-  for (auto& r : rebinds) {
-    if (r.innerMemberName != innerMemberName.str()) continue;
-    if (r.elemIdx == elemIdx) return &r;
-  }
-  // Constant-value fallback.
-  std::optional<int64_t> needed;
-  if (auto* def = elemIdx.getDefiningOp())
-    if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-      if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) needed = ia.getInt();
-  if (needed) {
-    for (auto& r : rebinds) {
-      if (r.innerMemberName != innerMemberName.str()) continue;
-      if (auto* def = r.elemIdx.getDefiningOp())
-        if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-          if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue()))
-            if (ia.getInt() == *needed) return &r;
-    }
-  }
-  // Wildcard (loop-iter template) fallback  --  symbolic match.
-  //
-  // When a rebind is inside a ``fir.do_loop`` whose iter feeds the
-  // rebind's elemIdx, the rebind establishes a symbolic template
-  // ``parent%member(<I>)%inner === storage(<slice with I substituted>)``
-  // for any element index ``I``.  Match on inner_member name alone
-  // and let ``buildLiftedAccess`` substitute the access's elemIdx
-  // into the slice's loop-iter-referencing scalar slots.
-  for (auto& r : rebinds) {
-    if (!r.isLoopIter) continue;
-    if (r.innerMemberName != innerMemberName.str()) continue;
-    return &r;
-  }
+/// The value of an integer ``arith.constant``.
+std::optional<int64_t> constantIndex(mlir::Value v) {
+  if (auto cst = v.getDefiningOp<mlir::arith::ConstantOp>())
+    if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) return ia.getInt();
+  return std::nullopt;
+}
+
+/// The first entry for ``innerMemberName`` whose element index is the same SSA value, else the same constant.
+template <typename Info>
+Info* findByElement(llvm::SmallVectorImpl<Info>& infos, mlir::Value elemIdx, llvm::StringRef innerMemberName) {
+  for (auto& i : infos)
+    if (i.innerMemberName == innerMemberName && i.elemIdx == elemIdx) return &i;
+  if (auto needed = constantIndex(elemIdx))
+    for (auto& i : infos)
+      if (i.innerMemberName == innerMemberName && constantIndex(i.elemIdx) == needed) return &i;
   return nullptr;
 }
 
-/// Materialise an access through the lifted-out chain as a direct
-/// designate over the rebind's storage parent.
-///
-/// Inputs:
-///   * ``accessDg``  --  the user-side designate selecting one element
-///     of the rebound pointer-array (e.g. ``%w_box(%c1, %c1)``).  Its
-///     result type is ``ref<T>`` for some scalar T.
-///   * ``rebind``  --  the matching rebind site.
-///   * ``elemIdx``  --  the per-access element index value (matches the
-///     rebind's same-element).
-///
-/// Returns a fresh ``hlfir::DesignateOp`` whose result has the SAME
-/// type as ``accessDg`` and accesses the equivalent location in the
-/// rebind's storage parent.  Insertion point is set immediately
-/// before ``accessDg``.
-///
-/// Strategy: build new indices = ``rebind.sliceOp``'s scalar indices
-/// PLUS ``accessDg``'s indices.  For example:
-///   * rebind ``storage(:, :, jg)`` (slice = triplet, triplet, scalar=jg)
-///   * access ``w_box(i, j)`` (indices = i, j)
-///   * merged: ``storage(i, j, jg)``
-///
-/// The triplet entries in the slice get consumed by the access
-/// indices (rebased by ``lo - 1`` if non-1, but for ``(:, :, jg)``
-/// the lower bounds are 1, so no rebase).  Scalar entries pass
-/// through verbatim from the slice.
+/// ``findByElement``, falling back to a loop template rebind of that member.
+RebindInfo* findRebind(llvm::SmallVectorImpl<RebindInfo>& rebinds, mlir::Value elemIdx,
+                       llvm::StringRef innerMemberName) {
+  if (auto* r = findByElement(rebinds, elemIdx, innerMemberName)) return r;
+  for (auto& r : rebinds)
+    if (r.loopIterStorage && r.innerMemberName == innerMemberName) return &r;
+  return nullptr;
+}
+
+/// The access ``accessDg`` expressed on the rebind's storage, inserted before it, or null if unsupported. Slice
+/// triplets consume the access indices in order and scalar slice subscripts pass through: ``storage(:, :, jg)``
+/// accessed at ``(i, j)`` is ``storage(i, j, jg)``.
 mlir::Value buildLiftedAccess(mlir::OpBuilder& b, hlfir::DesignateOp accessDg, RebindInfo& rebind,
                               mlir::Value accessElemIdx) {
   auto loc = accessDg.getLoc();
@@ -490,20 +302,11 @@ mlir::Value buildLiftedAccess(mlir::OpBuilder& b, hlfir::DesignateOp accessDg, R
   auto accessIdxs = accessDg.getIndices();
   llvm::SmallVector<mlir::Value, 6> newIdxs;
 
-  // For a wildcard (loop-iter) rebind, the slice's scalar slot that
-  // references the loop counter alloca gets substituted with the
-  // access-site element index.  Helper: given a slice scalar value,
-  // walk through ``fir.convert`` / ``fir.load`` to see if it traces
-  // to the same counter alloca recorded on the rebind.  If yes,
-  // return the access elemIdx (with a type-matching ``fir.convert``
-  // if the slice slot's i64-ness disagrees with the access elemIdx).
+  // In a loop template, a slice subscript reading the loop counter becomes the access's element index.
   auto substIfLoopIter = [&](mlir::Value sliceScalar) -> mlir::Value {
-    if (!rebind.isLoopIter) return sliceScalar;
     if (!rebind.loopIterStorage) return sliceScalar;
     if (auto traced = traceToCounterAlloca(sliceScalar)) {
       if (traced == rebind.loopIterStorage) {
-        // Type-match: if the slice scalar is i64 and the access
-        // elemIdx is i32 (or vice versa), insert a convert.
         if (accessElemIdx.getType() != sliceScalar.getType()) {
           return b.create<fir::ConvertOp>(loc, sliceScalar.getType(), accessElemIdx).getResult();
         }
@@ -520,57 +323,30 @@ mlir::Value buildLiftedAccess(mlir::OpBuilder& b, hlfir::DesignateOp accessDg, R
     unsigned accessCursor = 0;
     for (bool const sliceTriplet : sliceTriplets) {
       if (sliceTriplet) {
-        // Triplet  --  consume one access index.  The access index is
-        // 1-based into the VIEW; the storage index is
-        // ``triplet_lo + (access - 1)``.  Every AoR slice rebind in the
-        // corpus uses a unit lower bound (``storage(:, :, jg)``), so the
-        // access index passes straight through.  A KNOWN non-unit lower
-        // bound would need a ``+ (lo - 1)`` rebase that isn't emitted
-        // here; rather than silently address the wrong element, bail so
-        // the access falls back to hlfir-rewrite-pointer-assigns.  A
-        // symbolic / unknown lower bound keeps the old unit assumption
-        // (unchanged behaviour).
+        // Only a unit lower bound passes the access index through. A known other one would need a rebase that is not
+        // emitted: bail. A symbolic one is assumed to be 1.
         if (accessCursor >= accessIdxs.size()) return {};  // Shape mismatch: bail.
         auto tripLo = traceConstInt(sliceIdxs[cursor]);
         if (tripLo && *tripLo != 1) return {};  // non-unit slice lower bound: unsupported, fall back.
         newIdxs.push_back(accessIdxs[accessCursor++]);
         cursor += 3;
       } else {
-        // Scalar  --  pass through from the slice, unless this is
-        // a wildcard rebind and the scalar references the loop
-        // counter (in which case substitute access elemIdx).
         newIdxs.push_back(substIfLoopIter(sliceIdxs[cursor]));
         cursor += 1;
       }
     }
-    // Any remaining access indices (shouldn't happen  --  the slice
-    // should have one triplet per access index): bail.
     if (accessCursor != accessIdxs.size()) return {};
   } else {
-    // Whole-array bind: storage parent is accessed directly with
-    // the access indices.
     for (auto idx : accessIdxs) newIdxs.push_back(idx);
   }
 
-  // Build the result designate over the storage parent.  Use the
-  // short-form builder which handles all the operand-segment-sizes
-  // and ``is_triplet`` attributes (all-false for an element-access
-  // designate, which is what we always produce).
   auto declRef = rebind.storageDecl.getResult(0);
   auto newDg = b.create<hlfir::DesignateOp>(loc, accessDg.getResult().getType(), declRef, mlir::ValueRange{newIdxs});
   return newDg.getResult();
 }
 
-/// Walk a function for every access through the lifted chain and
-/// rewrite each one.  Returns true if any rewrite happened.
-bool rewriteAccesses(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& rebinds) {
-  // Pattern to match the access shape:
-  //   ``%addr = hlfir.designate %inner_box (<access_indices>)``
-  //   where ``%inner_box = fir.load %field_addr``
-  //   where ``%field_addr = hlfir.designate %elem{"<inner>"}``
-  //   where ``%elem = hlfir.designate (load (designate %parent{"<member>"}))
-  //   (%idx)``
-  bool changed = false;
+/// Rewrite every access through the lifted chain onto its rebind's storage.
+void rewriteAccesses(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& rebinds) {
   mlir::OpBuilder b(func.getContext());
 
   struct Job {
@@ -581,89 +357,42 @@ bool rewriteAccesses(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVec
   llvm::SmallVector<Job, 8> jobs;
 
   func.walk([&](hlfir::DesignateOp accessDg) {
-    // Element-access designate: no component, has indices.
-    if (accessDg.getComponentAttr()) return;
-    if (accessDg.getIndices().empty()) return;
-
-    // Walk the memref: must be a load of an inner-member designate.
-    auto* mdef = accessDg.getMemref().getDefiningOp();
-    auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(mdef);
-    if (!ld) return;
-    auto innerDg = matchInnerMember(ld.getMemref());
-    if (!innerDg) return;
-    auto em = matchElementSelect(innerDg.getMemref(), target.parent, target.memberName);
-    if (!em.elemDg) return;
-
-    // Find the matching rebind.
-    RebindInfo* r = findRebind(rebinds, em.elemIdx, innerDg.getComponentAttr().str());
-    if (!r) return;
-
-    jobs.push_back({accessDg, r, em.elemIdx});
+    auto access = matchAccess(accessDg, target);
+    if (!access) return;
+    if (RebindInfo* r = findRebind(rebinds, access->elemIdx, access->innerMemberName))
+      jobs.push_back({accessDg, r, access->elemIdx});
   });
 
   mlir::DominanceInfo const dom(func);
   for (auto& job : jobs) {
-    // The rewrite roots the access at the rebind's backing-storage declare, so
-    // that declare must dominate the access.  An access is matched to a rebind
-    // by (element index, inner-member name) only; when the same pointer member
-    // is rebound at several program points (e.g. a prognostic field rebound per
-    // time level inside a loop), the matched rebind's storage may be defined
-    // after -- or off the dominating path of -- this access.  Rewriting anyway
-    // would produce ``operand does not dominate this use``; skip it instead and
-    // leave the original pointer-chain access for
-    // hlfir-rewrite-pointer-assigns.
+    // Matching is by element and member name only, so a member rebound at several points can match storage that does
+    // not dominate the access. Leave that one to ``hlfir-rewrite-pointer-assigns``.
     if (!dom.dominates(job.rebind->storageDecl.getOperation(), job.accessDg.getOperation())) continue;
     auto newVal = buildLiftedAccess(b, job.accessDg, *job.rebind, job.accessElemIdx);
     if (!newVal) continue;
     job.accessDg.getResult().replaceAllUsesWith(newVal);
     job.accessDg.erase();
-    changed = true;
   }
-  return changed;
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3b  --  alias-without-rebind redirection
+// Phase 3b, no rebind in scope: redirect to inlined-callee aliases
 // ---------------------------------------------------------------------------
 //
-// Some test patterns (notably ``type_arg`` with callee inlining) have
-// NO explicit rebind in scope  --  the user calls a subroutine that takes
-// the inner pointer-array as an assumed-shape dummy.  After
-// ``hlfir-inline-all``, Flang materialises an alias declare on the
-// loaded pointer box (``%my_arr = hlfir.declare (fir.rebox (fir.load
-// %w_field)))``).  That alias is what the bridge already registers
-// as a top-level variable.
-//
-// But Flang also emits a SECOND access through the bare designate
-// chain (the original Fortran-source-author's read in main).  That
-// chain doesn't go through the inlined alias  --  it walks the
-// ``designate{member} -> load -> designate(idx) -> designate{inner_member}
-// -> load -> designate(access_indices)`` shape directly.  ``traceToDecl``
-// on its terminal element returns the OUTER struct's name (``p_prog``)
-// instead of the inlined alias's name (``my_arr``), and the bridge
-// emits an access against ``p_prog`` which isn't a registered array.
-//
-// Fix: walk the function for inlined-callee alias declares whose
-// memref chain matches ``rebox?(load(designate(elemSelect, member)))``
-// on a known (parent, member) target.  Record
-// ``(parent, member, elemIdx_const, inner_member) -> alias_decl``.
-// Then walk for access chains matching the same shape but ending
-// at the bare ``fir.load`` (no alias declare).  Rewrite the terminal
-// designate to use the alias declare's result instead.
+// A callee taking the inner array as an assumed-shape dummy leaves, once inlined, an alias declare on the loaded box,
+// which the bridge registers as a variable. The caller's own reads walk the bare designate chain, which traces to the
+// outer struct's name, not a registered array, so they are rerouted to the alias.
 
 struct AliasInfo {
-  hlfir::DeclareOp aliasDecl;   // The inlined-callee alias declare.
-  mlir::Value elemIdx;          // The element index value.
-  std::string innerMemberName;  // The inner member name.
+  hlfir::DeclareOp aliasDecl;
+  mlir::Value elemIdx;
+  std::string innerMemberName;
 };
 
-/// Walk a function and find every inlined-callee alias declare whose
-/// memref chain matches the (parent, member) target.
+/// Every alias declare over a box loaded from an inner member of the target's elements.
 void collectAliases(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<AliasInfo>& out) {
   func.walk([&](hlfir::DeclareOp decl) {
     if (decl == target.parent) return;
-    // The alias's memref must peel back through rebox / load to
-    // an inner-member designate chain.
     mlir::Value mr = decl.getMemref();
     for (int hops = 0; hops < limits::kAliasMemrefWalkDepth && mr; ++hops) {
       auto* mdef = mr.getDefiningOp();
@@ -677,8 +406,6 @@ void collectAliases(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
         continue;
       }
       if (auto ld = mlir::dyn_cast<fir::LoadOp>(mdef)) {
-        // Got the load  --  the load's memref is an inner-member
-        // designate.
         auto innerDg = matchInnerMember(ld.getMemref());
         if (!innerDg) return;
         auto em = matchElementSelect(innerDg.getMemref(), target.parent, target.memberName);
@@ -695,104 +422,44 @@ void collectAliases(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
   });
 }
 
-/// Find an alias matching ``(elemIdx, innerMemberName)``, using the
-/// same SSA-value-or-constant matching as ``findRebind``.
-AliasInfo* findAlias(llvm::SmallVectorImpl<AliasInfo>& aliases, mlir::Value elemIdx, llvm::StringRef innerMemberName) {
-  for (auto& a : aliases) {
-    if (a.innerMemberName != innerMemberName.str()) continue;
-    if (a.elemIdx == elemIdx) return &a;
-  }
-  std::optional<int64_t> needed;
-  if (auto* def = elemIdx.getDefiningOp())
-    if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-      if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) needed = ia.getInt();
-  if (!needed) return nullptr;
-  for (auto& a : aliases) {
-    if (a.innerMemberName != innerMemberName.str()) continue;
-    if (auto* def = a.elemIdx.getDefiningOp())
-      if (auto cst = mlir::dyn_cast<mlir::arith::ConstantOp>(def))
-        if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue()))
-          if (ia.getInt() == *needed) return &a;
-  }
-  return nullptr;
-}
-
-/// Walk the function for direct-chain accesses that match an alias's
-/// shape but use the bare load chain instead of the alias declare.
-/// Rewrite each one to use the alias's result.
-bool redirectAccessesToAliases(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<AliasInfo>& aliases) {
-  if (aliases.empty()) return false;
-  bool changed = false;
+/// Reroute direct-chain accesses that match an alias to the alias's result.
+void redirectAccessesToAliases(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<AliasInfo>& aliases) {
   mlir::OpBuilder b(func.getContext());
 
   llvm::SmallVector<std::pair<hlfir::DesignateOp, AliasInfo*>, 8> jobs;
   func.walk([&](hlfir::DesignateOp accessDg) {
-    // Element access: no component, has indices.
-    if (accessDg.getComponentAttr()) return;
-    if (accessDg.getIndices().empty()) return;
-    // Memref must be a load of inner-member designate.
-    auto* mdef = accessDg.getMemref().getDefiningOp();
-    auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(mdef);
-    if (!ld) return;
-    auto innerDg = matchInnerMember(ld.getMemref());
-    if (!innerDg) return;
-    auto em = matchElementSelect(innerDg.getMemref(), target.parent, target.memberName);
-    if (!em.elemDg) return;
-    // Find matching alias.
-    // NOLINTNEXTLINE(misc-const-correctness): stored non-const into ``jobs`` (pair<..., AliasInfo*>).
-    AliasInfo* a = findAlias(aliases, em.elemIdx, innerDg.getComponentAttr().str());
-    if (!a) return;
-    // Skip if this access is already rooted at the alias.
-    if (em.elemDg == nullptr) return;  // guard for null
-    jobs.push_back({accessDg, a});
+    auto access = matchAccess(accessDg, target);
+    if (!access) return;
+    if (AliasInfo* a = findByElement(aliases, access->elemIdx, access->innerMemberName)) jobs.push_back({accessDg, a});
   });
 
   mlir::DominanceInfo const dom(func);
   for (auto& [accessDg, a] : jobs) {
-    // The alias declare must dominate the access it is rerouted to.  Aliases
-    // are matched to accesses by (element index, inner-member name) only, so a
-    // per-iteration alias materialised inside a loop can match an access on a
-    // path it does not dominate; rerouting anyway yields ``operand does not
-    // dominate this use``.  Skip such an access and leave its original chain.
+    // A per-iteration alias may not dominate an access it matches: keep that access's chain.
     if (!dom.dominates(a->aliasDecl.getOperation(), accessDg.getOperation())) continue;
-    // Build replacement: ``hlfir.designate %alias (accessIdxs...)``.
     b.setInsertionPoint(accessDg);
     llvm::SmallVector<mlir::Value, 4> const idxs(accessDg.getIndices().begin(), accessDg.getIndices().end());
     auto newDg = b.create<hlfir::DesignateOp>(accessDg.getLoc(), accessDg.getResult().getType(),
                                               a->aliasDecl.getResult(0), mlir::ValueRange{idxs});
     accessDg.getResult().replaceAllUsesWith(newDg.getResult());
     accessDg.erase();
-    changed = true;
   }
-  return changed;
 }
 
 // ---------------------------------------------------------------------------
 // Phase 4  --  Cleanup
 // ---------------------------------------------------------------------------
 
-/// After rewrites, the rebind store / embox / inner-member designate /
-/// elem-select / load chains have no remaining users for the lifted
-/// member.  Erase the rebind stores and the runtime allocate /
-/// deallocate calls so downstream passes don't choke.
+/// Erase the rebind stores and the member's runtime allocation calls so that later passes don't choke.
 void cleanup(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& rebinds) {
-  // Erase rebind stores (their dest designates have no users now).
-  for (auto& r : rebinds) {
-    if (r.storeOp) r.storeOp.erase();
-  }
+  for (auto& r : rebinds) r.storeOp.erase();
 
-  // Erase Fortran runtime allocate / deallocate calls touching the
-  // member.  The first argument is a fir.convert of the member-
-  // designate's result; check that the underlying designate matches.
   llvm::SmallVector<fir::CallOp, 4> deadCalls;
   func.walk([&](fir::CallOp call) {
     auto callee = call.getCallee();
     if (!callee) return;
     auto name = callee->getRootReference().getValue();
-    // Family predicate, then the exact kinds this cleanup retires: the inline allocate/deallocate it just synthesised
-    // are the two basic entry points (see the emission above), so a Source/Polymorphic variant is deliberately left
-    // alone rather than swept.
-    if (name != "_FortranAAllocatableSetBounds" && !isAllocationRuntimeCall(name)) return;
+    // Exact entry points only: Source / Polymorphic variants are deliberately kept.
     if (name != "_FortranAAllocatableSetBounds" && name != "_FortranAAllocatableAllocate" &&
         name != "_FortranAAllocatableDeallocate")
       return;
@@ -849,11 +516,6 @@ struct LiftAllocArrayOfRecordsPass
           cleanup(func, t, rebinds);
           continue;
         }
-        // No explicit rebind in scope  --  fall back to alias
-        // redirection.  This handles the callee-inlining case
-        // where Flang materialises an alias declare on the
-        // loaded pointer-array; redirect direct-chain accesses
-        // to that alias.
         llvm::SmallVector<AliasInfo, 4> aliases;
         collectAliases(func, t, aliases);
         if (!aliases.empty()) redirectAccessesToAliases(func, t, aliases);

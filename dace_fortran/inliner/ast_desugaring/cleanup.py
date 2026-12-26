@@ -52,10 +52,8 @@ def correct_for_function_calls(ast: f03.Program) -> f03.Program:
             continue
 
         stmt_fn = f03.Stmt_Function_Stmt(asgn.tofortran())
-        ex = asgn.parent
-        # Walk up to the enclosing execution part.
-        while not isinstance(ex, f03.Execution_Part):
-            ex = ex.parent
+        ex = utils.find_ancestor(asgn, f03.Execution_Part)
+        assert ex is not None
         sp = ast_utils.atmost_one(ast_utils.children_of_type(ex.parent, f03.Specification_Part))
         assert sp
         utils.append_children(sp, stmt_fn)
@@ -165,24 +163,61 @@ def remove_access_and_bind_statements(ast: f03.Program) -> f03.Program:
 
     for bind in walk(ast, f03.Language_Binding_Spec):
         if isinstance(bind.parent, (f03.Suffix, f03.Subroutine_Stmt, f03.Function_Stmt)):
-            # Part of a tuple -- replace with None to keep tuple structure.
+            # Part of a tuple: keep its shape.
             utils.replace_node(bind, None)
         else:
-            par = bind.parent
-            utils.remove_self(bind)
-            if not par.children:
-                # Replace empty parent with None.
-                utils.replace_node(par, None)
+            _remove_and_blank_parent(bind)
     for bind in walk(ast, f03.Type_Attr_Spec):
         b, _c = bind.children
         if b == "BIND":
-            par = bind.parent
-            utils.remove_self(bind)
-            if not par.children:
-                # Replace empty parent with None.
-                utils.replace_node(par, None)
+            _remove_and_blank_parent(bind)
 
     return ast
+
+
+def _remove_and_blank_parent(node: f03.Base) -> None:
+    """Remove ``node``, and replace its parent with None if that empties it."""
+    par = node.parent
+    utils.remove_self(node)
+    if not par.children:
+        utils.replace_node(par, None)
+
+
+def _fresh_name(name: str, suffix: str, counter: int, known_names: set[str]) -> tuple[str, int]:
+    """``<name>_<suffix>_<n>`` not in ``known_names``, and the next counter."""
+    while (uname := f"{name}_{suffix}_{counter}") in known_names:
+        counter += 1
+    return uname, counter + 1
+
+
+def _drop_renamed_imports(
+    ast: f03.Program,
+    alias_map: types.SPEC_TABLE,
+    ident_map: types.SPEC_TABLE,
+    uident_map: dict[types.SPEC, str],
+    renamed_classes: type | tuple[type, ...],
+) -> None:
+    """Drop ``ONLY:`` entries (renames, and names of ``renamed_classes``) that are re-imported under
+    their new names later."""
+    for use in walk(ast, f03.Use_Stmt):
+        mod_name = ast_utils.singular(ast_utils.children_of_type(use, f03.Name)).string
+        mod_spec = (mod_name,)
+        olist = ast_utils.atmost_one(ast_utils.children_of_type(use, f03.Only_List))
+        if not olist:
+            continue
+        survivors = []
+        for c in olist.children:
+            if isinstance(c, f03.Rename):
+                continue
+            assert isinstance(c, f03.Name)
+            tgt_spec = analysis.find_real_ident_spec(c.string, mod_spec, alias_map)
+            assert tgt_spec in ident_map and tgt_spec in uident_map
+            if not isinstance(ident_map[tgt_spec], renamed_classes):
+                survivors.append(c)
+        if survivors:
+            utils.set_children(olist, survivors)
+        else:
+            utils.remove_self(use)
 
 
 def assign_globally_unique_subprogram_names(ast: f03.Program, keepers: set[types.SPEC]) -> f03.Program:
@@ -206,37 +241,14 @@ def assign_globally_unique_subprogram_names(ast: f03.Program, keepers: set[types
         if k in keepers:
             continue
         if k[-1] in name_collisions:
-            # Suffix + counter, bumping past any existing name.
-            uname, COUNTER = f"{k[-1]}_{SUFFIX}_{COUNTER}", COUNTER + 1
-            while uname in known_names:
-                uname, COUNTER = f"{k[-1]}_{SUFFIX}_{COUNTER}", COUNTER + 1
+            uname, COUNTER = _fresh_name(k[-1], SUFFIX, COUNTER, known_names)
         else:
             uname = k[-1]
         uident_map[k] = uname
     uident_map.update({k: k[-1] for k in keepers})
 
     # PHASE 1.a: remove imports of to-be-renamed functions (re-imported under the new name later).
-    for use in walk(ast, f03.Use_Stmt):
-        mod_name = ast_utils.singular(ast_utils.children_of_type(use, f03.Name)).string
-        mod_spec = (mod_name,)
-        olist = ast_utils.atmost_one(ast_utils.children_of_type(use, f03.Only_List))
-        if not olist:
-            continue
-        survivors = []
-        for c in olist.children:
-            if isinstance(c, f03.Rename):
-                # Renamed uses don't survive -- replaced by direct uses.
-                continue
-            assert isinstance(c, f03.Name)
-            tgt_spec = analysis.find_real_ident_spec(c.string, mod_spec, alias_map)
-            assert tgt_spec in ident_map and tgt_spec in uident_map
-            if not isinstance(ident_map[tgt_spec], (f03.Function_Stmt, f03.Subroutine_Stmt)):
-                # Leave non-function uses alone.
-                survivors.append(c)
-        if survivors:
-            utils.set_children(olist, survivors)
-        else:
-            utils.remove_self(use)
+    _drop_renamed_imports(ast, alias_map, ident_map, uident_map, (f03.Function_Stmt, f03.Subroutine_Stmt))
 
     # PHASE 1.b: replace all the function callsites.
     for fref in walk(ast, (f03.Function_Reference, f03.Call_Stmt)):
@@ -255,26 +267,10 @@ def assign_globally_unique_subprogram_names(ast: f03.Program, keepers: set[types
         ufspec = (*fspec[:-1], uname)
         name.string = uname
 
-        # Find the enclosing execution + specification parts.
-        execution_part = fref.parent
-        while not isinstance(execution_part, f03.Execution_Part):
-            execution_part = execution_part.parent
+        execution_part = utils.find_ancestor(fref, f03.Execution_Part)
+        assert execution_part is not None
         subprog = execution_part.parent
-        specification_part = ast_utils.atmost_one(ast_utils.children_of_type(subprog, f03.Specification_Part))
-
-        # Find the current module/program name (to decide if a USE is needed).
-        cmod = fref.parent
-        while cmod and not isinstance(cmod, (f03.Module, f03.Main_Program)):
-            cmod = cmod.parent
-        if cmod:
-            stmt, _, _, _ = utils.get_module_or_program_parts(cmod)
-            cmod = ast_utils.singular(ast_utils.children_of_type(stmt, f03.Name)).string.lower()
-        else:
-            # If not in a module/main program, it must be a nested subprogram.
-            subp = list(ast_utils.children_of_type(ast, f03.Subroutine_Subprogram))
-            assert subp
-            stmt = ast_utils.singular(ast_utils.children_of_type(subp[0], f03.Subroutine_Stmt))
-            cmod = ast_utils.singular(ast_utils.children_of_type(stmt, f03.Name)).string.lower()
+        cmod = utils.enclosing_unit_name(fref, ast)
 
         assert len(ufspec) >= 1
         if len(ufspec) == 1:
@@ -285,11 +281,7 @@ def assign_globally_unique_subprogram_names(ast: f03.Program, keepers: set[types
             # If the function is defined in the current module, no USE statement needed.
             continue
 
-        # Add a USE for the renamed function (consolidated later).
-        if not specification_part:
-            utils.append_children(subprog, f03.Specification_Part(get_reader(f"use {mod}, only: {uname}")))
-        else:
-            utils.prepend_children(specification_part, f03.Use_Stmt(f"use {mod}, only: {uname}"))
+        add_use_to_specification(subprog, f"use {mod}, only: {uname}")
 
     # PHASE 1.d: replaces actual function names in their definitions.
     for k, v in ident_map.items():
@@ -377,37 +369,14 @@ def assign_globally_unique_variable_names(ast: f03.Program, keepers: set[Union[s
             # Bare variable name (anywhere) requested to keep.
             continue
         if k[-1].lower() in name_collisions:
-            # Suffix + counter, bumping past any existing name.
-            uname, COUNTER = f"{k[-1]}_{SUFFIX}_{COUNTER}", COUNTER + 1
-            while uname in known_names:
-                uname, COUNTER = f"{k[-1]}_{SUFFIX}_{COUNTER}", COUNTER + 1
+            uname, COUNTER = _fresh_name(k[-1], SUFFIX, COUNTER, known_names)
         else:
             uname = k[-1]
         uident_map[k] = uname
     uident_map.update({k: k[-1] for k in keepers if isinstance(k, tuple)})
 
     # PHASE 1.a: remove imports of to-be-renamed variables (re-imported under the new name later).
-    for use in walk(ast, f03.Use_Stmt):
-        mod_name = ast_utils.singular(ast_utils.children_of_type(use, f03.Name)).string
-        mod_spec = (mod_name,)
-        olist = ast_utils.atmost_one(ast_utils.children_of_type(use, f03.Only_List))
-        if not olist:
-            continue
-        survivors = []
-        for c in olist.children:
-            if isinstance(c, f03.Rename):
-                # Renamed uses don't survive -- replaced by direct uses.
-                continue
-            assert isinstance(c, f03.Name)
-            tgt_spec = analysis.find_real_ident_spec(c.string, mod_spec, alias_map)
-            assert tgt_spec in ident_map and tgt_spec in uident_map
-            if not isinstance(ident_map[tgt_spec], f03.Entity_Decl):
-                # Leave non-variable uses alone.
-                survivors.append(c)
-        if survivors:
-            utils.set_children(olist, survivors)
-        else:
-            utils.remove_self(use)
+    _drop_renamed_imports(ast, alias_map, ident_map, uident_map, f03.Entity_Decl)
 
     # PHASE 1.b: replace variable names used as call keywords -- must run early to avoid ambiguity (e.g. `fn(kw=kw)`).
     for kv in walk(ast, f03.Actual_Arg_Spec):
@@ -456,25 +425,7 @@ def assign_globally_unique_variable_names(ast: f03.Program, keepers: set[Union[s
         uname = uident_map[vspec]
         vref.string = uname
 
-        # Global (module-level) var -- add a USE statement if needed.
-        if len(vspec) > analysis.MODULE_MEMBER_DEPTH:
-            # Not directly in a toplevel module -- nothing to import.
-            continue
-        mod, _ = vspec
-        if not isinstance(alias_map[(mod,)], f03.Module_Stmt):
-            # We can only import modules.
-            continue
-
-        # Find the nearest specification part (or lack thereof).
-        scdef = alias_map[scope_spec].parent
-        # Find out the current module name.
-        cmod = scdef
-        while not isinstance(cmod.parent, f03.Program):
-            cmod = cmod.parent
-        if utils.find_name_of_node(cmod) == mod:
-            # If the variable is already defined in the current module, no import needed.
-            continue
-        add_use_to_specification(scdef, f"use {mod}, only: {uname}")
+        _import_global(alias_map, vspec, scope_spec, uname)
 
     # PHASE 1.d: replace variable names used as "kind" specifiers in literal constants.
     for lit in walk(ast, f03.Real_Literal_Constant):
@@ -490,25 +441,7 @@ def assign_globally_unique_variable_names(ast: f03.Program, keepers: set[Union[s
         uname = uident_map[kind_spec]
         utils.set_children(lit, (val, uname))
 
-        # Global kind var -- add a USE statement if needed.
-        if len(kind_spec) > analysis.MODULE_MEMBER_DEPTH:
-            # Not directly in a toplevel module -- nothing to import.
-            continue
-        mod, _ = kind_spec
-        if not isinstance(alias_map[(mod,)], f03.Module_Stmt):
-            # We can only import modules.
-            continue
-
-        # Find the nearest specification part (or lack thereof).
-        scdef = alias_map[scope_spec].parent
-        # Find out the current module name.
-        cmod = scdef
-        while not isinstance(cmod.parent, f03.Program):
-            cmod = cmod.parent
-        if utils.find_name_of_node(cmod) == mod:
-            # If the variable is already defined in the current module, no import needed.
-            continue
-        add_use_to_specification(scdef, f"use {mod}, only: {uname}")
+        _import_global(alias_map, kind_spec, scope_spec, uname)
 
     # PHASE 1.e: replace variable names in their declarations.
     for k, v in ident_map.items():
@@ -525,6 +458,21 @@ def assign_globally_unique_variable_names(ast: f03.Program, keepers: set[Union[s
         ast_utils.singular(ast_utils.children_of_type(v, f03.Name)).string = uname
 
     return ast
+
+
+def _import_global(alias_map: types.SPEC_TABLE, spec: types.SPEC, scope_spec: types.SPEC, uname: str) -> None:
+    """``USE`` the renamed module variable ``spec`` in ``scope_spec`` if it lives in another module."""
+    if len(spec) > analysis.MODULE_MEMBER_DEPTH:
+        return
+    mod, _ = spec
+    if not isinstance(alias_map[(mod,)], f03.Module_Stmt):
+        return
+    scdef = alias_map[scope_spec].parent
+    cmod = scdef
+    while not isinstance(cmod.parent, f03.Program):
+        cmod = cmod.parent
+    if utils.find_name_of_node(cmod) != mod:
+        add_use_to_specification(scdef, f"use {mod}, only: {uname}")
 
 
 def lower_identifier_names(ast: f03.Program) -> f03.Program:
@@ -672,14 +620,12 @@ end module {GLOBAL_DATA_MOD_NAME}
 
 
 def rename_clashing_specifics(ast: f03.Program, renames: dict[str, str]) -> int:
-    """Renames a specific procedure that shares its name with its own generic
-    interface (ICON's ``mo_mpi``: ``INTERFACE p_wait`` has a specific also named
-    ``p_wait``) -- breaks once the inliner renames the generic's specifics, since
-    the bare name turns ambiguous and ``USE ... => p_wait`` dangles. ``renames``
-    maps ``old -> new``: only the specific's definition (+ ``MODULE PROCEDURE``
-    entry) is renamed when ``old`` names both; the generic and call sites stay
-    untouched. Non-colliding names (e.g. external ``mpi_*``) are skipped;
-    returns the rename count."""
+    """Rename a specific that shares its name with its own generic (ICON's ``mo_mpi`` ``p_wait``): the
+    bare name turns ambiguous once the generic's specifics are renamed. Only the specific's definition
+    and ``MODULE PROCEDURE`` entry change.
+
+    :param renames: ``{old: new}``, non-colliding names are skipped.
+    :return: number of renames."""
     renamed = 0
     for old, new in renames.items():
         old = old.lower()

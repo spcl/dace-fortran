@@ -37,24 +37,11 @@ def consolidate_uses(ast: f03.Program, alias_map: types.SPEC_TABLE | None = None
     alias_map = alias_map or analysis.alias_specs(ast)
     for sp in reversed(walk(ast, f03.Specification_Part)):
         # Fix the kind parameter of literals referring to a variable: fparser leaves them as plain strings, not Names.
-        for lit in walk(
-            sp.parent,
-            (
-                f03.Real_Literal_Constant,
-                f03.Signed_Real_Literal_Constant,
-                f03.Int_Literal_Constant,
-                f03.Signed_Int_Literal_Constant,
-                f03.Logical_Literal_Constant,
-            ),
-        ):
+        for lit in walk(sp.parent, types.LITERAL_CLASSES):
             val, kind = lit.children
             if not isinstance(kind, str):
                 continue
-            # Only a *named* kind (``0.0_wp``) needs wrapping into a ``Name`` so
-            # later passes can resolve it.  A *numeric* kind suffix (``0.0_8``,
-            # ``1_4`` -- ubiquitous in real Fortran) is left as the plain string
-            # fparser produced: ``f03.Name('8')`` is not a valid identifier and
-            # would raise ``NoMatchError``.
+            # A numeric suffix (``0.0_8``) stays a string: ``f03.Name('8')`` raises ``NoMatchError``.
             if kind.isidentifier():
                 utils.set_children(lit, (val, f03.Name(kind)))
 
@@ -67,10 +54,7 @@ def consolidate_uses(ast: f03.Program, alias_map: types.SPEC_TABLE | None = None
             if not sc_spec:
                 continue
             box = alias_map[sc_spec].parent
-            # `nm` used in a deeper subprogram is consolidated there, when that subprogram's own
-            # Specification_Part is processed -- UNLESS it has none (a body of only host-associated references),
-            # in which case the import must be retained at the nearest enclosing scope that does (here), or it
-            # would be dropped and dangle.
+            # A deeper subprogram with its own spec part consolidates its own imports.
             if (
                 box is not sp.parent
                 and isinstance(box, (f03.Function_Subprogram, f03.Subroutine_Subprogram, f03.Main_Program))
@@ -306,29 +290,13 @@ def prune_coarsely(ast: f03.Program, keepers: Iterable[types.SPEC]) -> f03.Progr
                     utils.remove_self(elist_tdecl)
                 removed_something = True
 
-    for iface in walk(ast, f03.Interface_Stmt):
-        (name,) = iface.children
-        if name and name != "ABSTRACT":
-            continue
-        idef = iface.parent
-        if not idef.children[1:-1]:
-            utils.remove_self(idef)
-
+    _drop_empty_interfaces(ast)
     return keep_sorted_used_modules(ast, keepers)
 
 
 def prune_dangling_interface_bodies(ast: f03.Program) -> f03.Program:
-    """Removes interface bodies left dangling by pruning.
-
-    An interface body's ``IMPORT`` can name a type/kind pruning drops as unused
-    external baggage (ICON's halo ``interface_exchange_data_*`` importing
-    ``t_comm_pattern_collection`` etc.) -- it then imports a name that no longer
-    exists and cannot compile. Such a body is also unreferenced (its DEFERRED
-    binding was pruned with its type), so drop it; then remove any interface
-    block emptied as a result.
-
-    Gated by the caller on :data:`analysis.OPTIONS.tolerate_external_uses`: with full
-    resolution every ``IMPORT`` resolves, so this is a no-op."""
+    """Remove interface bodies whose ``IMPORT`` names a pruned type (ICON's ``interface_exchange_data_*``),
+    and generic ``MODULE PROCEDURE`` members whose subprogram was pruned. No-op under full resolution."""
     alias_map = analysis.alias_specs(ast)
     for imp in list(walk(ast, f03.Import_Stmt)):
         body = imp.parent.parent  # Specification_Part -> (Subroutine|Function)_Body
@@ -337,15 +305,7 @@ def prune_dangling_interface_bodies(ast: f03.Program) -> f03.Program:
         host_scope = analysis.find_scope_spec(body.parent)
         if any(analysis.search_real_ident_spec(nm.string, host_scope, alias_map) is None for nm in walk(imp, f03.Name)):
             utils.remove_self(body)
-    # Drop generic-interface MODULE PROCEDURE members whose target subprogram was pruned:
-    # reachability prunes unused specifics but their names linger in the generic's member
-    # list -- gfortran: "Procedure 'x' in generic interface 'y' is neither function nor subroutine".
-    defined: set[str] = set()
-    for sp in walk(ast, (f03.Subroutine_Subprogram, f03.Function_Subprogram)):
-        stmt = ast_utils.atmost_one(ast_utils.children_of_type(sp, (f03.Subroutine_Stmt, f03.Function_Stmt)))
-        nm = utils.find_name_of_stmt(stmt) if stmt is not None else None
-        if nm:
-            defined.add(nm.lower())
+    defined = utils.defined_proc_names(ast)
     for proc_stmt in list(walk(ast, f03.Procedure_Stmt)):
         if not isinstance(proc_stmt.parent, f03.Interface_Block):
             continue
@@ -358,6 +318,12 @@ def prune_dangling_interface_bodies(ast: f03.Program) -> f03.Program:
             utils.remove_self(proc_stmt)
         else:
             name_list.items = tuple(kept)
+    _drop_empty_interfaces(ast)
+    return ast
+
+
+def _drop_empty_interfaces(ast: f03.Program) -> None:
+    """Remove emptied anonymous and ``ABSTRACT`` interface blocks."""
     for iface in walk(ast, f03.Interface_Stmt):
         (name,) = iface.children
         if name and name != "ABSTRACT":
@@ -365,7 +331,6 @@ def prune_dangling_interface_bodies(ast: f03.Program) -> f03.Program:
         idef = iface.parent
         if not idef.children[1:-1]:
             utils.remove_self(idef)
-    return ast
 
 
 def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe: bool = False) -> f03.Program:
@@ -428,10 +393,8 @@ def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe:
             if isinstance(keep_node, PRUNABLE_OBJECT_CLASSES):
                 _keep_from(keep_node.parent)
             elif isinstance(keep_node, f03.Interface_Stmt):
-                # An UNRESOLVED generic INTERFACE reference (deconstruct_interface_calls couldn't
-                # pick a specific, e.g. a keyword-arg call to ICON's smooth_oncells) keeps the whole
-                # block: its MODULE PROCEDURE names recurse to candidates, so it stays bindable
-                # rather than being emptied to a dangling generic. A resolved generic never hits this.
+                # An UNRESOLVED generic (ICON's keyword-argument ``smooth_oncells``) keeps the whole block, else it is
+                # emptied to a dangling generic.
                 _keep_from(keep_node.parent)
         # Component accesses keep the components they touch. A pointer-component WRITE
         # (``this % comp => x``) is a Data_Pointer_Object, not a Data_Ref, so it's invisible to
@@ -513,10 +476,8 @@ def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe:
             utils.remove_self(ns_node.parent)
         killed.add(ns)
 
-    # An emptied derived type (CLOUDSC's stubbed PERFORMANCE_TIMER) breaks numpy f2py: it builds a
-    # NULL module wrapper for a variable of that type, segfaulting on import (PyInit_*). Give it a
-    # placeholder member. Gated: only the f2py path needs it; empty types are legal to gfortran, and
-    # emitting the placeholder on the gfortran-only extraction path would drift the committed TUs.
+    # An emptied derived type (CLOUDSC's ``PERFORMANCE_TIMER``) makes numpy f2py segfault on import: add a
+    # placeholder. f2py path only, or the committed gfortran TUs would drift.
     if f2py_safe:
         for tdef in walk(ast, f03.Derived_Type_Def):
             if walk(tdef, f03.Component_Decl):
@@ -543,13 +504,10 @@ def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe:
 
 
 def prune_branches(ast: f03.Program, alias_map: types.SPEC_TABLE | None = None) -> f03.Program:
-    """Prunes dead branches from `If_Construct`/`If_Stmt` by evaluating their conditions
-    at compile time.
+    """Prune ``If_Construct``/``If_Stmt`` branches with compile-time conditions.
 
-    `alias_map`: None builds it from `ast` (whole-program case). A caller holding a
-    substituted FRAGMENT (whose USEd modules aren't present, so alias_specs can't run)
-    passes an empty map: only already-folded .TRUE./.FALSE. conditions then fold --
-    exactly what's needed to prune PRESENT(absent)-dead branches."""
+    ``alias_map`` None builds one from ``ast``. An empty map (a fragment without its modules) folds only
+    literal conditions."""
     if alias_map is None:
         alias_map = analysis.alias_specs(ast)
     for ib in walk(ast, f03.If_Construct):

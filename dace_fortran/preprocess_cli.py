@@ -6,19 +6,23 @@ Passes run in the same order as ``preprocess_fortran_source`` (merge ->
 strip-openmp -> normalize-kind -> rewrite-integer-powers -> extras);
 keep defaults in sync with it.
 
-Exit codes: 0 success, 2 argument error, 3 pass refusal.
+Exit codes: 0 success, 2 argument error.
 """
 
 import argparse
 import contextlib
 import json
+import os
+import shutil
 import sys
+import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
 from dace_fortran.preprocess import (
     MergeEngine,
+    fparser_merge,
     merge_used_modules,
     normalize_kind_parameters,
     preprocess_fortran,
@@ -160,8 +164,6 @@ def _apply_passes(source: str, args: argparse.Namespace) -> PassResult:
         args.rewrite_integer_powers = True
     if args.merge_modules:
         if args.merge_engine is MergeEngine.FPARSER:
-            from dace_fortran.preprocess import fparser_merge
-
             source = fparser_merge(source, search_dirs=args.search_dirs, entry=args.merge_entry)
         else:
             source = merge_used_modules(source, search_dirs=args.search_dirs)
@@ -181,13 +183,14 @@ def _apply_passes(source: str, args: argparse.Namespace) -> PassResult:
     return PassResult(source, enum_maps)
 
 
+def _enum_maps_json(enum_maps: dict) -> str:
+    return json.dumps(enum_maps, indent=2, sort_keys=True)
+
+
 def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
     """Read ``in_path``, apply passes, atomically replace the original
     via a sibling tempfile + rename.  Returns the enum_maps (empty
     when --rewrite-string-enum is off)."""
-    import os
-    import tempfile
-
     src_text = in_path.read_text()
     rewritten, emaps = _apply_passes(src_text, args)
     if rewritten == src_text:
@@ -200,6 +203,7 @@ def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(rewritten)
+        shutil.copymode(in_path, tmp)  # mkstemp creates the file 0600
         os.replace(tmp, str(in_path))
     except Exception:
         with contextlib.suppress(OSError):
@@ -207,12 +211,12 @@ def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
         raise
     if emaps:
         sidecar = in_path.with_name(in_path.name + ".enum_maps.json")
-        sidecar.write_text(json.dumps(emaps, indent=2, sort_keys=True))
+        sidecar.write_text(_enum_maps_json(emaps))
     return emaps
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Runs the CLI; returns 0 on success, 2 on argument error, 3 on pass refusal."""
+    """Runs the CLI; returns 0 on success."""
     args = _build_parser().parse_args(argv)
 
     # argparse can't express this 3-way exclusivity (--inplace/--out/stdout); check by hand.
@@ -245,12 +249,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         out.write_text(source)
         if args.rewrite_string_enum and enum_maps:
             sidecar = out.with_suffix(out.suffix + ".enum_maps.json")
-            sidecar.write_text(json.dumps(enum_maps, indent=2, sort_keys=True))
+            sidecar.write_text(_enum_maps_json(enum_maps))
             print(f"wrote {sidecar} ({sum(len(t) for t in enum_maps.values())} args)", file=sys.stderr)
     else:
         sys.stdout.write(source)
         if args.rewrite_string_enum and enum_maps:
-            print(json.dumps(enum_maps, indent=2, sort_keys=True), file=sys.stderr)
+            print(_enum_maps_json(enum_maps), file=sys.stderr)
 
     return 0
 

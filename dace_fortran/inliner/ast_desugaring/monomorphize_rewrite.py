@@ -1,34 +1,15 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Static-vtable rewrite (the M2 engine) for the monomorphisation feature.
+"""Static-vtable rewrite consuming :class:`MonomorphizationPlan`: type-bound dispatch becomes a static
+``if`` ladder over all concrete arms (every arm emitted), so only direct ``fir.call``s reach the bridge.
 
-Consumes the :class:`MonomorphizationPlan` produced by
-:mod:`dace_fortran.inliner.ast_desugaring.monomorphize` and rewrites runtime
-type-bound-procedure dispatch into a static ``if`` ladder over the closed set of
-concrete arms -- the *emit-all-always* model (every arm emitted; no collapse), so
-the program lowers with only direct ``fir.call``s and never trips the bridge's
-``RejectPolymorphism``.
-
-Two slot shapes are handled, both expanded into an integer type-tag plus one
-concrete allocatable per arm:
-
-  * a polymorphic ``CLASS(base)`` *local variable* (:func:`monomorphize_local_dispatch`),
-    where ``ALLOCATE(concrete :: v)`` sets the tag and ``CALL v%binding(args)`` becomes
-    the per-arm ladder; and
-  * a polymorphic ``CLASS(base)`` *component* of a container type
-    (:func:`monomorphize_component_dispatch`, e.g. ICON's ``t_ocean_solve%act``), where
-    the container type def is expanded and *every* statement that references the slot --
-    a dispatch, a whole-statement data-member assignment, or a slot member buried in a
-    sub-expression -- is re-emitted once per arm with ``%slot`` retargeted to
-    ``%slot__arm`` (a static concrete-``TYPE`` bind).
-
-(The shared-interposer-clone and sibling-axis retype cases build on these primitives
-and follow.)
-"""
+A polymorphic ``CLASS(base)`` local or component becomes an integer type tag plus one concrete slot per
+arm."""
 
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 from typing import NamedTuple
@@ -48,6 +29,7 @@ from dace_fortran.inliner.ast_desugaring.monomorphize import (
 from dace_fortran.inliner.ast_desugaring.pruning import keep_sorted_used_modules
 from dace_fortran.inliner.ast_desugaring.utils import (
     append_children,
+    find_ancestor,
     find_name_of_node,
     prepend_children,
     remove_self,
@@ -72,16 +54,9 @@ _FORTRAN_MAX_NAME = 63
 
 
 def _clone_name(proc: str, arm: str) -> str:
-    """Compose a per-arm interposer/constructor clone name ``proc__arm``, shortened
-    to stay within Fortran's 63-char identifier limit.  A ladder that composes
-    several dispatch axes (ICON's solver = backend x agen x transfer, whose shared
-    ``construct``/``solve`` interposer is cloned once per axis) chains a ``__<arm>``
-    suffix per axis and overruns the limit.  When it would, keep a readable prefix
-    of the full name plus a stable hash of it -- the definition and every redirected
-    call / ``USE`` all read the one computed name back from the clone dicts, so a
-    deterministic transform keeps them in agreement.  (Component slot names built by
-    :func:`_arm_slot` compose a single axis and never overrun, so they are left
-    verbatim -- other passes match them by the literal ``__<arm>`` tail.)"""
+    """``proc__arm``, or a readable prefix plus a stable hash when over Fortran's 63 characters (stacked
+    axes overrun). Every definition and call reads the name back from the clone dicts. :func:`_arm_slot`
+    names stay verbatim: other passes match their ``__<arm>`` tail."""
     full = f"{proc}__{arm}"
     if len(full) <= _FORTRAN_MAX_NAME:
         return full
@@ -121,13 +96,8 @@ def _parse_expr(text: str) -> f03.Base:
 
 
 def _rewrite_allocated_queries(program: f03.Program, slot_names: set[str]) -> None:
-    """``ALLOCATED(<prefix>%<slot>)`` -> ``(<prefix>%<slot>__tag /= 0)``.
-
-    After a component is laddered into a tag + per-arm concrete slots it has no
-    allocation status of its own; the tag (set at the construction site, 0 before)
-    *is* the "is it constructed?" status. These guards are the ``IF
-    (ALLOCATED(this%act)) CALL finish(...)`` init checks -- an ``If_Stmt`` the slot
-    ladder (Call/Assignment/Pointer-assignment only) never visits."""
+    """``ALLOCATED(<prefix>%<slot>)`` -> ``(<prefix>%<slot>__tag /= 0)``: a laddered component has no
+    allocation status, the tag is it. These ``If_Stmt`` init guards are not visited by the slot ladder."""
     for fref in walk(program, (f03.Intrinsic_Function_Reference, f03.Function_Reference)):
         name, args = fref.children
         if str(name).upper() != "ALLOCATED" or args is None:
@@ -167,16 +137,40 @@ def _allocation_rewrite(
     return _parse_exec(f"{_tag_var(var)} = {tag}\nallocate({_arm_slot(var, arm)})")
 
 
-def _dispatch_ladder(var: str, binding: str, argstr: str, plan: MonomorphizationPlan) -> list[f03.Base]:
-    """``call v%binding(args)`` -> one ``if (v__tag == k) call <arm-proc>(v__arm, args)`` per arm."""
+def _tag_ladder(tag_ref: str, bodies: list[str]) -> list[f03.Base]:
+    """``if (tag_ref == 1) then <bodies[0]> else if (tag_ref == 2) then ... end if``."""
     lines = []
-    for tag, arm in enumerate(plan.arms, start=1):
-        proc = arm.bindings[binding]
-        callee_args = _arm_slot(var, arm.type_name) + (f", {argstr}" if argstr else "")
-        lines.append(f"{'if' if tag == 1 else 'else if'} ({_tag_var(var)} == {tag}) then")
-        lines.append(f"  call {proc}({callee_args})")
+    for tag, body in enumerate(bodies, start=1):
+        lines.append(f"{'if' if tag == 1 else 'else if'} ({tag_ref} == {tag}) then")
+        lines.append(body)
     lines.append("end if")
     return _parse_exec("\n".join(lines))
+
+
+class DerivedTypes(NamedTuple):
+    infos: dict  # name -> read_type_info
+    definitions: dict  # name -> Derived_Type_Def
+
+
+def _derived_types(program: f03.Program) -> DerivedTypes:
+    definitions = {read_type_info(d).name: d for d in walk(program, f03.Derived_Type_Def)}
+    return DerivedTypes({name: read_type_info(d) for name, d in definitions.items()}, definitions)
+
+
+def _type_defs_named(program: f03.Program, name: str) -> Iterator[f03.Derived_Type_Def]:
+    for dtdef in walk(program, f03.Derived_Type_Def):
+        stmt = ast_utils.singular(ast_utils.children_of_type(dtdef, f03.Derived_Type_Stmt))
+        if str(stmt.children[1]).lower() == name.lower():
+            yield dtdef
+
+
+def _dispatch_ladder(var: str, binding: str, argstr: str, plan: MonomorphizationPlan) -> list[f03.Base]:
+    """``call v%binding(args)`` -> one ``if (v__tag == k) call <arm-proc>(v__arm, args)`` per arm."""
+    bodies = []
+    for arm in plan.arms:
+        callee_args = _arm_slot(var, arm.type_name) + (f", {argstr}" if argstr else "")
+        bodies.append(f"  call {arm.bindings[binding]}({callee_args})")
+    return _tag_ladder(_tag_var(var), bodies)
 
 
 class ClassLocals(NamedTuple):
@@ -206,6 +200,14 @@ def _class_locals(spec: f03.Specification_Part, base: str) -> list[ClassLocals]:
     ]
 
 
+def _class_names(scope: f03.Base, base: str) -> set[str]:
+    """Lowercased names declared ``CLASS(base)`` in the spec part of ``scope``."""
+    spec = ast_utils.atmost_one(ast_utils.children_of_type(scope, f03.Specification_Part))
+    if spec is None:
+        return set()
+    return {n.lower() for _, ns in _class_locals(spec, base) for n in ns}
+
+
 def _locally_constructed(scope: f03.Base, plan: MonomorphizationPlan) -> set[str]:
     """Names of entities constructed *in this scope* via ``ALLOCATE(arm :: v)`` with a
     plain-name target -- the source construction sites that seed a type tag.  A
@@ -222,15 +224,10 @@ def _locally_constructed(scope: f03.Base, plan: MonomorphizationPlan) -> set[str
 
 
 def monomorphize_local_dispatch(program: f03.Program, plan: MonomorphizationPlan, stack_slots: bool = False) -> int:
-    """Rewrite ``CLASS(plan.abstract_base)`` *local-variable* dispatch in ``program``
-    into the static emit-all-always ladder, in place.  Returns the number of
-    polymorphic locals rewritten (so callers can detect a no-op).
+    """Ladder ``CLASS(base)`` local-variable dispatch in place and return the number of locals rewritten.
 
-    A target is a ``CLASS(base)`` entity *constructed in its scope* via
-    ``ALLOCATE(concrete :: v)`` -- the tag construction site.  This deliberately
-    excludes a ``CLASS(base)`` dummy argument (e.g. a shared interposer's
-    passed-object), which carries no local construction and is the clone/retype
-    primitives' responsibility, not local-variable dispatch's."""
+    Only entities ``ALLOCATE``d in their scope (the tag site): a ``CLASS(base)`` dummy belongs to the
+    clone and retype primitives."""
     base = plan.abstract_base
     deferred = {d.lower() for d in plan.deferred}
     rewritten = 0
@@ -362,18 +359,9 @@ def _stmt_refs_slot(node: f03.Base, slot_names: set[str]) -> bool:
 
 
 def _slot_is_data_carrying(program: f03.Program, slot: str) -> bool:
-    """True if ``slot`` is read as a *data member* -- some ``...%slot%<member>`` where
-    ``slot`` is not the final path part, so ``<member>`` is a stored-component access
-    on it (ICON's ``this%trans%nidx``).  A whole-slot reference (``this%slot => x``) or
-    a dispatch receiver (``this%slot%binding(...)``, where ``slot`` is the receiver
-    ``Data_Ref``'s last part and the binding is the ``Procedure_Designator``'s own
-    child, not a ``Data_Ref`` part) does *not* count.
-
-    A data-carrying ``CLASS(base), POINTER`` slot is kept ``CLASS`` rather than
-    expanded away: its data reads then lower natively -- including declaration
-    dimensions (``REAL :: x_t(this%trans%nidx)``) and DO bounds a statement ladder
-    cannot reach, and without routing them through a per-arm ``POINTER`` (the
-    unflattened ptr-member-struct read) -- while only its dispatch is laddered."""
+    """Whether ``...%slot%<member>`` reads stored data (ICON's ``this%trans%nidx``). Whole-slot references and
+    dispatch receivers do not count. Such a ``POINTER`` slot stays ``CLASS``, so its data reads (also in
+    declaration dimensions and DO bounds, which a ladder cannot reach) lower natively."""
     sl = slot.lower()
     for ref in walk(program, f03.Data_Ref):
         parts = ref.children
@@ -407,7 +395,7 @@ def _component_slot_owner_types(program: f03.Program, base: str) -> set[str]:
     ``t_stack_op`` slot ``p``) is unrelated and must not be retargeted by the ladder."""
     owners: set[str] = set()
     for comp, _ in _component_slots(program, base):
-        dtd = _enclosing_of_type(comp, (f03.Derived_Type_Def,))
+        dtd = find_ancestor(comp, (f03.Derived_Type_Def,))
         if dtd is not None:
             owners.add(read_type_info(dtd).name)
     return owners
@@ -447,17 +435,12 @@ def _slot_statement_ladder(
     dtds: dict | None = None,
     tinfos: dict | None = None,
 ) -> list[f03.Base] | None:
-    """If ``stmt`` references a slot ``<prefix>%<slot>`` (anywhere, even buried in a
-    sub-expression), return a tag ladder that re-emits ``stmt`` once per arm with
-    every ``%slot`` retargeted to ``%slot__arm``; ``None`` if it touches no slot.
-    Because each arm slot is a concrete ``TYPE``, every retargeted reference -- a
-    type-bound dispatch or a plain data-member access -- becomes a static bind.
+    """Tag ladder re-emitting ``stmt`` per arm with ``%slot`` retargeted to ``%slot__arm``, or None if it
+    touches no slot.
 
-    When ``owner_types``/``scope`` are given, the ladder is TYPE-AWARE: a ``%slot``
-    reference whose container POSITIVELY resolves to a type that does not own the slot
-    (nor extend an owner) is left alone -- ``re.sub`` would otherwise corrupt an
-    unrelated same-named component (ICON's ``t_p_comm_pattern_orig%p``).  Conservative:
-    an unresolvable container (``None``) still ladders, preserving prior behaviour."""
+    With ``owner_types``/``scope``, a container that resolves to a non-owner type is left alone, else
+    ``re.sub`` corrupts a same-named component (ICON's ``t_p_comm_pattern_orig%p``). Unresolvable
+    containers still ladder."""
     prefix = slot = None
     container_parts: tuple[f03.Base, ...] | None = None
     for ref in walk(stmt, f03.Data_Ref):
@@ -477,35 +460,21 @@ def _slot_statement_ladder(
             return None
 
     text = str(stmt)
-    lines = []
-    for tag, arm in enumerate(plan.arms, start=1):
+    bodies = []
+    for arm in plan.arms:
         arm_slot = _arm_slot(slot, arm.type_name)
         retargeted = re.sub(rf"(%\s*){re.escape(str(slot))}\b", rf"\g<1>{arm_slot}", text)
-        lines.append(f"{'if' if tag == 1 else 'else if'} ({prefix}%{_tag_var(slot)} == {tag}) then")
-        lines.append(f"  {retargeted}")
-    lines.append("end if")
-    return _parse_exec("\n".join(lines))
+        bodies.append(f"  {retargeted}")
+    return _tag_ladder(f"{prefix}%{_tag_var(slot)}", bodies)
 
 
 def monomorphize_component_dispatch(program: f03.Program, plan: MonomorphizationPlan, stack_slots: bool = False) -> int:
-    """Rewrite dispatch on a ``CLASS(plan.abstract_base)`` *component*, in place, and
-    return the number of polymorphic components handled.
+    """Rewrite dispatch on ``CLASS(base)`` components in place and return their number.
 
-    Two slot shapes, distinguished by whether the slot carries *data*:
-
-      * a *full-expansion* slot -- an ``ALLOCATE``-constructed one (ICON's
-        ``t_ocean_solve%act``), or a dispatch-only ``POINTER`` -- is replaced by a
-        tag + one concrete slot per arm, and *every* statement/condition that
-        references it is re-emitted per arm with ``%slot`` retargeted to
-        ``%slot__arm`` (so a data-member access on the now-gone slot goes through the
-        concrete per-arm slot); and
-      * a *hybrid* slot -- a ``CLASS(base), POINTER`` slot read as a data member
-        (``this%trans%nidx``, :func:`_slot_is_data_carrying`) -- KEEPS its ``CLASS``
-        component (its data reads lower natively, including declaration dimensions a
-        statement ladder cannot reach) and gains a tag + per-arm ``POINTER`` slots
-        beside it; only its *dispatch* (``CALL this%trans%into(...)``) is laddered.
-        The pointer association that sets the tag is completed by
-        :func:`devirtualize_pointer_flow`, which keeps the kept slot's association."""
+    A full-expansion slot (``ALLOCATE``d, or dispatch-only ``POINTER``) is replaced by a tag plus one slot
+    per arm, and every statement referencing it is emitted per arm. A hybrid slot (data-carrying
+    ``POINTER``) keeps its ``CLASS`` component beside the tag and arm slots and only its dispatch is
+    laddered. :func:`devirtualize_pointer_flow` completes its pointer association."""
     base = plan.abstract_base
     slots = _component_slots(program, base)
     if not slots:
@@ -520,18 +489,12 @@ def monomorphize_component_dispatch(program: f03.Program, plan: Monomorphization
         for n in names:
             (hybrid_names if pointer and _slot_is_data_carrying(program, n) else full_names).add(n.lower())
 
-    # The types that OWN a laddered slot (declare the ``CLASS(base)`` component) --
-    # captured NOW, before step 1 deletes a full slot's CLASS component.  The slot
-    # ladder's textual ``%slot`` retarget is restricted to these (and their
-    # extensions) so a same-named component on an unrelated type (ICON's concrete
-    # ``t_p_comm_pattern_orig%p`` vs the abstract 18-arm ``t_stack_op`` slot ``p``)
-    # is left alone.
+    # Types owning a laddered slot, captured before step 1 deletes it: the ``%slot`` retarget is limited
+    # to them and their extensions.
     owner_types = _component_slot_owner_types(program, base)
 
-    # 1. expand the container component.  A hybrid slot keeps its CLASS component and
-    #    adds the tag + per-arm POINTER slots beside it; a full slot is replaced by
-    #    them.  A ``POINTER`` slot expands to ``POINTER`` arm slots so the tag
-    #    source's ``this%slot => target`` type-checks and the aliasing survives.
+    # 1. Expand the container component. ``POINTER`` slots expand to ``POINTER`` arm slots so that
+    # ``this%slot => target`` type-checks and aliasing survives.
     for comp, names in slots:
         pointer = _component_is_pointer(comp)
         additions = [d for n in names for d in _expanded_component_decls(n, plan, stack_slots, pointer)]
@@ -564,48 +527,32 @@ def monomorphize_component_dispatch(program: f03.Program, plan: Monomorphization
 
     # Type maps for the ladder's owner-aware ``%slot`` retarget (``owner_types`` was
     # captured before step 1 deleted the CLASS component).
-    dtds = {read_type_info(d).name: d for d in walk(program, f03.Derived_Type_Def)}
-    tinfos = {read_type_info(d).name: read_type_info(d) for d in walk(program, f03.Derived_Type_Def)}
+    tinfos, dtds = _derived_types(program)
 
-    # 3. Ladder executable CONSTRUCTS whose CONDITION reads a FULL slot member (an
-    #    `IF (this%act%...)` / else-if / one-line-IF) -- the statement ladder below
-    #    only visits Call/Assign/Ptr-assign, so a slot read in a condition would
-    #    survive as a reference to the expanded-away slot.  Re-emit the whole
-    #    enclosing construct once per arm; the shared `%slot`->`%slot__arm` retarget
-    #    covers its body too, so those inner statements are not re-laddered by step
-    #    4.  A hybrid slot's condition read (`IF (this%trans%is_solver_pe)`) is a
-    #    data read that stays on the kept CLASS slot; only a hybrid *dispatch* buried
-    #    in a condition (rare) needs laddering.
+    # 3. Re-emit per arm the constructs whose CONDITION reads a full slot, which the statement ladder
+    # below does not visit. A hybrid slot's condition read stays on the kept CLASS slot.
     cond_units: list[f03.Base] = []
     seen_units: set[int] = set()
     for carrier in walk(program, (f03.If_Then_Stmt, f03.Else_If_Stmt, f03.If_Stmt)):
         if not (_stmt_refs_slot(carrier, full_names) or _stmt_has_slot_dispatch(carrier, hybrid_names)):
             continue
-        unit = carrier if isinstance(carrier, f03.If_Stmt) else _enclosing_of_type(carrier, (f03.If_Construct,))
+        unit = carrier if isinstance(carrier, f03.If_Stmt) else find_ancestor(carrier, (f03.If_Construct,))
         if unit is not None and id(unit) not in seen_units:
             seen_units.add(id(unit))
             cond_units.append(unit)
     for unit in cond_units:
         ladder = _slot_statement_ladder(
-            unit, full_names | hybrid_names, plan, owner_types, _enclosing_of_type(unit, SCOPES), dtds, tinfos
+            unit, full_names | hybrid_names, plan, owner_types, find_ancestor(unit, SCOPES), dtds, tinfos
         )
         if ladder is not None:
             replace_node(unit, ladder)
 
-    # 4. every other statement -> ladder over the tag with `%slot` retargeted to
-    #    `%slot__arm`.  A full slot is laddered on ANY reference (dispatch or data,
-    #    since its CLASS slot is gone): the call becomes a static concrete-TYPE bind,
-    #    a whole-statement data-member assignment (`this%act%res_loc_wp => ...`) and a
-    #    slot member buried in a sub-expression (`call timer_start(this%act%lhs%timer)`)
-    #    retarget too, as does ICON's non-deferred shared `this%act%solve`.  A hybrid
-    #    slot is laddered ONLY when the statement DISPATCHES through it
-    #    (`CALL this%trans%into(...)`); its plain data reads/writes stay on the kept
-    #    CLASS slot and lower natively.
+    # 4. Ladder every other statement: any reference to a full slot, only dispatches through a hybrid one.
     for stmt in walk(program, SLOT_STMT_TYPES):
         if not (_stmt_refs_slot(stmt, full_names) or _stmt_has_slot_dispatch(stmt, hybrid_names)):
             continue
         ladder = _slot_statement_ladder(
-            stmt, full_names | hybrid_names, plan, owner_types, _enclosing_of_type(stmt, SCOPES), dtds, tinfos
+            stmt, full_names | hybrid_names, plan, owner_types, find_ancestor(stmt, SCOPES), dtds, tinfos
         )
         if ladder is not None:
             replace_node(stmt, ladder)
@@ -618,10 +565,7 @@ def _base_nondeferred_bindings(program: f03.Program, base: str) -> dict:
     These are the interposers (``solve``/``construct``) every backend inherits and that
     dispatch internally on their ``CLASS(base)`` passed-object."""
     out = {}
-    for dtdef in walk(program, f03.Derived_Type_Def):
-        stmt = ast_utils.singular(ast_utils.children_of_type(dtdef, f03.Derived_Type_Stmt))
-        if str(stmt.children[1]).lower() != base.lower():
-            continue
+    for dtdef in _type_defs_named(program, base):
         for binding in walk(dtdef, f03.Specific_Binding):
             _, _, _, bname, target = binding.children
             if target is not None:
@@ -655,16 +599,9 @@ def _clone_interposer(sub: f03.Base, proc: str, base: str, arm_type: str, clone_
     return walk(prog, SCOPES)[0]
 
 
-def _enclosing_of_type(node: f03.Base, types_: tuple) -> f03.Base | None:
-    p = node.parent
-    while p is not None and not isinstance(p, types_):
-        p = p.parent
-    return p
-
-
 def _module_name_of(node: f03.Base) -> str | None:
     """Lower-cased name of the module / main program that lexically contains ``node``."""
-    mod = _enclosing_of_type(node, (f03.Module, f03.Main_Program))
+    mod = find_ancestor(node, (f03.Module, f03.Main_Program))
     if mod is None:
         return None
     stmt = ast_utils.atmost_one(ast_utils.children_of_type(mod, (f03.Module_Stmt, f03.Program_Stmt)))
@@ -672,13 +609,8 @@ def _module_name_of(node: f03.Base) -> str | None:
 
 
 def _ensure_use(sub: f03.Base, module: str, name: str) -> None:
-    """Add ``USE <module>, ONLY: <name>`` to subprogram ``sub`` if not already there.
-
-    A monomorphised ladder redirects a (formerly type-bound, explicit-interface)
-    dispatch to a direct call of a per-arm clone that lives in the interposer's
-    module. When the call site is in a *different* module the direct call needs an
-    explicit interface, or flang rejects the keyword arguments and the pruner drops
-    the clone as unreferenced -- so import the clone at the call site."""
+    """Add ``USE <module>, ONLY: <name>`` to ``sub`` unless present: a direct call to a clone in another
+    module needs its interface, or flang rejects keyword arguments and the pruner drops the clone."""
     spec = ast_utils.atmost_one(ast_utils.children_of_type(sub, f03.Specification_Part))
     if spec is not None:
         for u in ast_utils.children_of_type(spec, f03.Use_Stmt):
@@ -732,7 +664,7 @@ def clone_shared_interposers(program: f03.Program, plan: MonomorphizationPlan) -
             continue
         clone_name, clone_mod = clones[(proc, arm_type)]
         # Capture the call's scope/module BEFORE replacing it (replace detaches it).
-        call_sub = _enclosing_of_type(call, SCOPES)
+        call_sub = find_ancestor(call, SCOPES)
         call_mod = _module_name_of(call)
         args = call.children[1]
         argstr = ", ".join(str(a) for a in args.children) if args is not None else ""
@@ -764,10 +696,7 @@ def _has_binding_dispatch(program: f03.Program, binding: str) -> bool:
 
 def _drop_interposer(program: f03.Program, proc: str, binding: str, base: str) -> None:
     """Remove the dead interposer subprogram ``proc`` and the base's ``binding => proc`` TBP."""
-    for dtdef in walk(program, f03.Derived_Type_Def):
-        stmt = ast_utils.singular(ast_utils.children_of_type(dtdef, f03.Derived_Type_Stmt))
-        if str(stmt.children[1]).lower() != base.lower():
-            continue
+    for dtdef in _type_defs_named(program, base):
         for spec in walk(dtdef, f03.Specific_Binding):
             _, _, _, bname, target = spec.children
             if str(bname).lower() == binding.lower() and target is not None:
@@ -792,13 +721,8 @@ def _concrete_type_spec(concrete: str) -> f03.Declaration_Type_Spec:
 
 
 def retype_to_concrete(program: f03.Program, base: str, concrete: str) -> int:
-    """Specialise an axis that is *fixed* to one concrete type at the call site
-    (ICON's ``trans`` -> ``t_trivial_transfer``, ``agen`` -> ``t_primal_flip_flop_lhs``):
-    rewrite every ``CLASS(base)`` declaration -- component, dummy or local -- to
-    ``TYPE(concrete)``, so each ``%binding`` on it becomes a static bind and the
-    pointer associations stay type-consistent.  Declarations inside an abstract
-    interface are left alone (the deferred-interface signature must stay
-    polymorphic).  Returns the number of declarations retyped."""
+    """Rewrite every ``CLASS(base)`` declaration to ``TYPE(concrete)`` for an axis fixed to one type, except
+    in abstract interfaces (deferred signatures stay polymorphic). Returns the number retyped."""
     count = 0
     for decl in walk(program, (f03.Type_Declaration_Stmt, f03.Data_Component_Def_Stmt)):
         if _in_interface(decl):
@@ -814,28 +738,9 @@ def retype_to_concrete(program: f03.Program, base: str, concrete: str) -> int:
     return count
 
 
-# ---------------------------------------------------------------------------
-# Pointer-association tag source.
-#
-# The ``ALLOCATE(arm :: slot)`` tag source (component dispatch) names the concrete
-# arm inline.  ICON's ``t_lhs%trans`` / ``%agen`` are instead ``CLASS(base),
-# POINTER`` slots bound by *pointer association* one interprocedural hop away: a
-# constructor ``ctor(this, .., dummy)`` with a ``CLASS(base), TARGET :: dummy``
-# does ``this%slot => dummy``, and the concrete arm arrives as the actual argument
-# at the call site (``CALL obj%ctor(.., a_concrete_local)``).  This clones the
-# constructor per concrete arm -- the dummy retyped to ``TYPE(arm)`` (so every
-# ``dummy%binding`` inside becomes a static bind) and the association rewritten to
-# set the slot's tag + associate the concrete per-arm slot -- and redirects each
-# call to the matching clone, mirroring :func:`clone_shared_interposers`.
-# ---------------------------------------------------------------------------
-
-
-def _arm_index(plan: MonomorphizationPlan, type_name: str) -> int | None:
-    """1-based tag value for a concrete arm type, or ``None`` if it is not an arm."""
-    try:
-        return _find_arm(plan, type_name).tag
-    except KeyError:
-        return None
+# Pointer-association tag source: ICON binds ``t_lhs%trans``/``%agen`` by ``this%slot => dummy`` in a
+# constructor, with the concrete arm arriving as an actual one call away. The constructor is cloned per
+# arm, dummy retyped and association rewritten to set the tag, and each call redirected.
 
 
 def _dummy_arg_names(sub: f03.Base) -> list[str]:
@@ -849,33 +754,6 @@ def _dummy_arg_names(sub: f03.Base) -> list[str]:
     # a single dummy is a lone Name in the statement, not a Dummy_Arg_List.
     names = [str(n) for n in ast_utils.children_of_type(stmt, f03.Name)]
     return names[1:] if names else []  # drop the subprogram's own name
-
-
-class PointerAssociation(NamedTuple):
-    dummy: str
-    target: str
-
-
-def _ptr_assoc_sites_by_dummy(scope: f03.Base, base: str) -> list[PointerAssociation]:
-    """``(slot, dummy)`` for each ``<prefix>%<slot> => <dummy>`` in ``scope`` whose
-    ``<dummy>`` is a plain-name ``CLASS(base)`` entity -- the pointer-association
-    tag sources.  Detected by the (still-``CLASS``) dummy rather than the slot name,
-    so it works after the slot component has been expanded away."""
-    spec = ast_utils.atmost_one(ast_utils.children_of_type(scope, f03.Specification_Part))
-    if spec is None:
-        return []
-    class_names = {n.lower() for _, ns in _class_locals(spec, base) for n in ns}
-    if not class_names:
-        return []
-    out = []
-    for pa in walk(scope, f03.Pointer_Assignment_Stmt):
-        lhs, _, rhs = pa.children
-        pt = _member_prefix_and_tail(lhs)
-        if pt is None:
-            continue
-        if isinstance(rhs, f03.Name) and str(rhs).lower() in class_names:
-            out.append(PointerAssociation(pt[1], str(rhs)))
-    return out
 
 
 def _arm_ancestor_rank(tinfos: dict, type_name: str) -> dict:
@@ -954,17 +832,9 @@ def _clone_ptr_constructor(
     hybrid_slots: set[str],
     tinfos: dict,
 ) -> f03.Base:
-    """Clone constructor ``proc`` as ``clone_name`` with its ``CLASS(base)`` dummy
-    ``dummy`` retyped to ``TYPE(arm_type)``, and each ``this%slot => dummy``
-    association rewritten to set the tag + associate the concrete per-arm slot
-    (``this%slot__tag = <tag>`` + ``this%slot__arm => dummy``).  A concrete dummy
-    makes every ``dummy%binding`` call inside the body a static bind, so no further
-    body edits are needed for the association's own use.
-
-    A *hybrid* slot (kept ``CLASS`` for its data reads, in ``hybrid_slots``) KEEPS its
-    original ``this%slot => dummy`` association alongside the tag + per-arm assoc, so
-    the CLASS slot its data reads target is still bound (``TYPE(arm_type)`` dummy ->
-    ``CLASS(base)`` slot is a valid pointer association)."""
+    """Clone constructor ``proc`` with ``dummy`` retyped to ``TYPE(arm_type)`` and each ``this%slot => dummy``
+    rewritten to set the tag and associate the arm slot. A hybrid slot also keeps the original
+    association, so the CLASS slot its data reads target stays bound."""
     text = sub.tofortran()
     text = re.sub(r"\b" + re.escape(proc) + r"\b", clone_name, text)
     text = re.sub(r"CLASS\s*\(\s*" + re.escape(base) + r"\s*\)", f"TYPE({arm_type})", text, flags=re.IGNORECASE)
@@ -1003,7 +873,7 @@ def _host_scope_specs(scope: f03.Base) -> list[f03.Specification_Part]:
         sp = ast_utils.atmost_one(ast_utils.children_of_type(node, f03.Specification_Part))
         if sp is not None:
             specs.append(sp)
-        node = _enclosing_of_type(node, (*SCOPES, f03.Module, f03.Main_Program))
+        node = find_ancestor(node, (*SCOPES, f03.Module, f03.Main_Program))
     return specs
 
 
@@ -1113,8 +983,7 @@ def _resolved_call_targets(program: f03.Program) -> set[str]:
     whose receiver type cannot be resolved is treated conservatively (every arm
     that overrides that binding is kept live) so a still-referenced constructor is
     never dropped out from under a caller."""
-    tinfos = {read_type_info(d).name: read_type_info(d) for d in walk(program, f03.Derived_Type_Def)}
-    dtds = {read_type_info(d).name: d for d in walk(program, f03.Derived_Type_Def)}
+    tinfos, dtds = _derived_types(program)
     targets: set[str] = set()
     for call in walk(program, f03.Call_Stmt):
         des = call.children[0]
@@ -1123,7 +992,7 @@ def _resolved_call_targets(program: f03.Program) -> set[str]:
         elif isinstance(des, f03.Procedure_Designator):
             obj, _, binding = des.children
             b = str(binding).lower()
-            scope = _enclosing_of_type(call, SCOPES)
+            scope = find_ancestor(call, SCOPES)
             tn = _type_of_ref(scope, obj, dtds) if scope is not None else None
             tgt = _binding_target(tinfos, tn, b) if tn is not None else None
             if tgt is not None:
@@ -1193,13 +1062,8 @@ class Callee(NamedTuple):
 
 
 def _callee_of(call: f03.Call_Stmt, scope: f03.Base | None, tinfos: dict, dtds: dict) -> Callee:
-    """``(proc_name, passed_object_or_None, has_passed_object)`` for a call: a
-    plain ``CALL proc`` (no passed object), or a type-bound dispatch ``obj%binding``
-    resolved *precisely* by ``obj``'s static type (:func:`_type_of_ref` +
-    :func:`_binding_target`).  Precision matters: a binding name is shared across
-    types (``bconstruct`` on every backend arm, ``construct`` on the solver, lhs
-    and transfers), so a name-keyed map would mis-resolve a laddered dispatch on a
-    concrete slot (``this%act__t_cg%bconstruct``) to the wrong arm's procedure."""
+    """``(proc_name, passed_object, has_passed_object)`` of a call. A type-bound ``obj%binding`` is resolved by
+    the static type of ``obj``: binding names repeat across types, so a name-keyed map picks wrong arms."""
     des = call.children[0]
     if isinstance(des, f03.Name):
         return Callee(str(des).lower(), None, False)
@@ -1225,38 +1089,37 @@ def _dummy_is_dispatched(sub: f03.Base, dummy: str) -> bool:
 
 
 def _class_base_dummies(sub: f03.Base, base: str) -> dict:
-    """``{dummy_name: position}`` for each ``CLASS(base)`` *dummy argument* of
-    ``sub`` -- the arguments a concrete arm can flow into to be devirtualised."""
-    spec = ast_utils.atmost_one(ast_utils.children_of_type(sub, f03.Specification_Part))
-    if spec is None:
-        return {}
-    class_names = {n.lower() for _, ns in _class_locals(spec, base) for n in ns}
+    """``{dummy: position}`` for the ``CLASS(base)`` dummies of ``sub``, which a concrete arm can flow into."""
+    class_names = _class_names(sub, base)
     dummies = [d.lower() for d in _dummy_arg_names(sub)]
     return {d: i for i, d in enumerate(dummies) if d in class_names}
 
 
-def devirtualize_pointer_flow(program: f03.Program, plan: MonomorphizationPlan) -> int:
-    """Devirtualise a pointer-association tag source (see the section comment) by
-    an interprocedural forward fixed point over concrete-arm argument flow.
+def _actuals_by_class_dummy(call: f03.Call_Stmt, cbd: dict, passed_object: bool) -> Iterator[tuple[str, int, f03.Base]]:
+    """``(dummy, actual index, actual)`` for each ``CLASS(base)`` dummy of ``cbd`` that ``call`` passes."""
+    args = call.children[1]
+    actuals = list(args.children) if args is not None else []
+    for dummy, dummy_idx in cbd.items():
+        # A passed object binds dummy 0, so the actual of dummy k is at k-1.
+        actual_idx = dummy_idx - 1 if passed_object else dummy_idx
+        if 0 <= actual_idx < len(actuals):
+            yield dummy, actual_idx, actuals[actual_idx]
 
-    A concrete arm reaches a ``this%slot => dummy`` association several call hops
-    from where its type is known: ICON seeds it with a typed local at the entry
-    (``ocean_solve_construct(.., a_trivial_transfer)``), which forwards it through
-    a *pass-through* constructor's ``CLASS(base)`` dummy, through the (already
-    laddered) backend dispatch, into ``lhs_construct``'s dummy, and finally into
-    ``this%trans => trans``.  Each round: find every call passing a concrete-arm
-    actual into a ``CLASS(base)`` dummy, clone the callee with that dummy retyped
-    to ``TYPE(arm)`` (so every ``dummy%binding`` inside is a static bind and any
-    ``this%slot => dummy`` becomes a tag set + concrete association), and redirect
-    the call.  Retyping the dummy makes the clone forward a *concrete* actual on
-    its own out-edges, exposing the next hop -- so the fixed point walks the whole
-    constructor chain.  Returns the number of ``(proc, arm)`` clones emitted."""
+
+def _actual_texts(call: f03.Call_Stmt) -> list[str]:
+    args = call.children[1]
+    return [str(a) for a in args.children] if args is not None else []
+
+
+def devirtualize_pointer_flow(program: f03.Program, plan: MonomorphizationPlan) -> int:
+    """Interprocedural fixed point over concrete-arm argument flow: clone each callee receiving a concrete
+    actual in a ``CLASS(base)`` dummy with that dummy retyped, and redirect the call. The clone then
+    forwards a concrete actual itself, so the rounds walk ICON's constructor chain down to
+    ``this%trans => trans``. Returns the number of ``(proc, arm)`` clones."""
     base = plan.abstract_base
-    # Only bases with a pointer-association tag source are devirtualised this way;
-    # an ``ALLOCATE``-constructed axis (ICON's ``%act``) is handled entirely by the
-    # component ladder, and running the flow fixed point on it would be a no-op at
-    # best and clone unrelated call chains at worst.
-    if not any(_ptr_assoc_sites_by_dummy(s, base) for s in walk(program, SCOPES)):
+    # ``ALLOCATE``-constructed axes belong to the component ladder: flow cloning would clone unrelated
+    # chains.
+    if not any(_ptr_assoc_slot_sites(s, base) for s in walk(program, SCOPES)):
         return 0
     # Slots the component pass kept as CLASS (data-carrying hybrids) still appear as
     # CLASS(base) components; their ``this%slot => dummy`` association is preserved
@@ -1268,30 +1131,21 @@ def devirtualize_pointer_flow(program: f03.Program, plan: MonomorphizationPlan) 
     while changed:
         changed = False
         subs = {(find_name_of_node(s) or "").lower(): s for s in walk(program, SCOPES)}
-        tinfos = {read_type_info(d).name: read_type_info(d) for d in walk(program, f03.Derived_Type_Def)}
-        dtds = {read_type_info(d).name: d for d in walk(program, f03.Derived_Type_Def)}
+        tinfos, dtds = _derived_types(program)
         flows = []  # (call, obj, proc, arm, dummy, passed_object)
         for call in walk(program, f03.Call_Stmt):
-            scope = _enclosing_of_type(call, SCOPES)
+            scope = find_ancestor(call, SCOPES)
             proc, obj, passed_object = _callee_of(call, scope, tinfos, dtds)
             if proc is None or proc not in subs:
                 continue
             cbd = _class_base_dummies(subs[proc], base)
             if not cbd:
                 continue
-            args = call.children[1]
-            actuals = list(args.children) if args is not None else []
-            for dummy, dummy_idx in cbd.items():
-                # passed-object binds dummy 0 (default PASS): actual for dummy k is
-                # at index k-1; a plain call has no passed object (index k).
-                actual_idx = dummy_idx - 1 if passed_object else dummy_idx
-                if actual_idx < 0 or actual_idx >= len(actuals):
-                    continue
-                actual = actuals[actual_idx]
+            for dummy, _, actual in _actuals_by_class_dummy(call, cbd, passed_object):
                 if not isinstance(actual, f03.Name) or scope is None:
                     continue
                 arm = _entity_concrete_type(scope, str(actual))
-                if arm is not None and _arm_index(plan, arm) is not None:
+                if arm is not None and arm.lower() in {a.type_name.lower() for a in plan.arms}:
                     flows.append((call, obj, proc, arm, dummy, passed_object))
 
         for _, _, proc, arm, dummy, _ in flows:
@@ -1306,66 +1160,44 @@ def devirtualize_pointer_flow(program: f03.Program, plan: MonomorphizationPlan) 
 
         for call, obj, proc, arm, _, passed_object in flows:
             clone_name, clone_mod = cloned[(proc, arm)]
-            call_sub = _enclosing_of_type(call, SCOPES)
+            call_sub = find_ancestor(call, SCOPES)
             call_mod = _module_name_of(call)
-            args = call.children[1]
-            actuals = [str(a) for a in args.children] if args is not None else []
-            callee = ", ".join(([str(obj)] if passed_object else []) + actuals)
+            callee = ", ".join(([str(obj)] if passed_object else []) + _actual_texts(call))
             replace_node(call, _parse_exec(f"call {clone_name}({callee})"))
             if call_sub is not None and clone_mod is not None and call_mod != clone_mod:
                 _ensure_use(call_sub, clone_mod, clone_name)
 
-    # Drop the now-dead originals (their post-expansion ``this%slot => dummy`` is
-    # invalid and their ``dummy%binding`` calls stay polymorphic).  Composed over
-    # axes this also clears the previous axis's partial clones: after the ``agen``
-    # flow redirects the entry to a ``(trans, agen)``-specialised clone, the
-    # ``trans``-only clone the ``trans`` flow left is dead and dropped here.
+    # Drop dead originals (their ``this%slot => dummy`` is now invalid), including partial clones left by
+    # a previous axis.
     _drop_dead_constructors(program, {p for (p, _) in cloned})
 
     return len(cloned)
 
 
 def devirtualize_dummy_dispatch(program: f03.Program, plan: MonomorphizationPlan) -> int:
-    """Devirtualise a dispatch on a ``CLASS(base)`` DUMMY of a helper that is CALLED
-    with a hybrid slot actual whose concrete arm is only known at runtime.
-
-    The component ladder devirtualises a slot DISPATCH (``CALL this%trans%into(...)``)
-    but leaves a slot PASS (``CALL restart(x, this%trans)``) on the kept CLASS slot, so
-    a ``dummy%binding`` inside the helper stays polymorphic (ICON's
-    ``ocean_restart_gmres(trans)%sync``).  For each call passing a hybrid slot into a
-    ``CLASS(base)`` dummy the helper DISPATCHES on, clone the helper per arm with that
-    dummy retyped to ``TYPE(arm)`` -- so every ``dummy%binding`` is a static bind -- and
-    replace the call with a tag ladder routing each arm to its clone with the matching
-    per-arm slot.  The direct concrete-arm-actual flow is handled by
-    :func:`devirtualize_pointer_flow`; this is its runtime-tag sibling for the kept
-    hybrid slot.  Returns the number of ``(proc, arm)`` clones emitted."""
+    """Runtime-tag sibling of :func:`devirtualize_pointer_flow`: a hybrid slot PASSED to a helper that
+    dispatches on its ``CLASS(base)`` dummy (ICON's ``ocean_restart_gmres(trans)%sync``). Clone the helper
+    per arm and replace the call with a tag ladder. Returns the number of clones."""
     base = plan.abstract_base
     hybrid_slots = _slot_component_names(program, base)
     if not hybrid_slots:
         return 0
     subs = {(find_name_of_node(s) or "").lower(): s for s in walk(program, SCOPES)}
-    tinfos = {read_type_info(d).name: read_type_info(d) for d in walk(program, f03.Derived_Type_Def)}
-    dtds = {read_type_info(d).name: d for d in walk(program, f03.Derived_Type_Def)}
+    tinfos, dtds = _derived_types(program)
 
     # (call, proc, actual_idx, prefix, slot) for each hybrid-slot -> dispatched-dummy pass.
     sites = []
     for call in walk(program, f03.Call_Stmt):
-        scope = _enclosing_of_type(call, SCOPES)
+        scope = find_ancestor(call, SCOPES)
         proc, _, passed_object = _callee_of(call, scope, tinfos, dtds)
         if proc is None or proc not in subs:
             continue
         cbd = _class_base_dummies(subs[proc], base)
         if not cbd:
             continue
-        args = call.children[1]
-        actuals = list(args.children) if args is not None else []
-        for dummy, dummy_idx in cbd.items():
+        for dummy, actual_idx, actual in _actuals_by_class_dummy(call, cbd, passed_object):
             if not _dummy_is_dispatched(subs[proc], dummy):
                 continue
-            actual_idx = dummy_idx - 1 if passed_object else dummy_idx
-            if actual_idx < 0 or actual_idx >= len(actuals):
-                continue
-            actual = actuals[actual_idx]
             if not isinstance(actual, f03.Data_Ref):
                 continue  # a concrete-arm local Name is handled by devirtualize_pointer_flow
             prefix, tail = _ref_prefix_and_tail(actual)
@@ -1384,42 +1216,24 @@ def devirtualize_dummy_dispatch(program: f03.Program, plan: MonomorphizationPlan
             append_children(sub.parent, _clone_interposer(sub, proc, base, arm.type_name, clone_name))
 
     for call, proc, actual_idx, prefix, slot in sites:
-        call_sub = _enclosing_of_type(call, SCOPES)
+        call_sub = find_ancestor(call, SCOPES)
         call_mod = _module_name_of(call)
-        args = call.children[1]
-        actuals = [str(a) for a in args.children] if args is not None else []
-        lines = []
-        for tag, arm in enumerate(plan.arms, start=1):
+        actuals = _actual_texts(call)
+        bodies = []
+        for arm in plan.arms:
             clone_name, clone_mod = clones[(proc, arm.type_name)]
             per = list(actuals)
             per[actual_idx] = f"{prefix}%{_arm_slot(slot, arm.type_name)}"
-            lines.append(f"{'if' if tag == 1 else 'else if'} ({prefix}%{_tag_var(slot)} == {tag}) then")
-            lines.append(f"  call {clone_name}({', '.join(per)})")
+            bodies.append(f"  call {clone_name}({', '.join(per)})")
             if call_sub is not None and clone_mod is not None and call_mod != clone_mod:
                 _ensure_use(call_sub, clone_mod, clone_name)
-        lines.append("end if")
-        replace_node(call, _parse_exec("\n".join(lines)))
+        replace_node(call, _tag_ladder(f"{prefix}%{_tag_var(slot)}", bodies))
 
     return len(clones)
 
 
-# ---------------------------------------------------------------------------
-# Driver: compose the four primitives over a per-translation-unit spec.
-#
-# A translation unit can carry several orthogonal polymorphic axes at once
-# (ICON's solver TU has three: the backend ``t_ocean_solve%act``, the transfer
-# ``trans`` and the lhs ``agen``).  Each axis is one of two shapes:
-#
-#   * *ladder* -- the entity is runtime-allocated to one of a closed set of
-#     concrete arms; the analyzer's :class:`MonomorphizationPlan` drives the tag
-#     ladder (local and/or component) and the shared interposers are cloned; or
-#   * *retype* -- the entity is pinned to a single concrete type at its
-#     construction site, so a plain ``CLASS(base)`` -> ``TYPE(concrete)`` retype
-#     of its declarations makes every access static, no tag needed.
-#
-# The spec names each axis and its strategy; for now it is hand-written (the
-# locked design: a second pass will auto-generate it from the construction site).
-# ---------------------------------------------------------------------------
+# Driver over a per-translation-unit spec of independent axes (ICON's solver has three). A *ladder*
+# axis is allocated to one of several arms, a *retype* axis is pinned to one type.
 LADDER = "ladder"
 RETYPE = "retype"
 
@@ -1461,17 +1275,10 @@ class MonomorphizationStats:
 
 
 def monomorphize(program: f03.Program, spec: MonomorphizationSpec, stack_slots: bool = False) -> MonomorphizationStats:
-    """Apply ``spec`` to ``program`` in place, collapsing every listed polymorphic
-    axis into static dispatch, and return the per-strategy rewrite counts.
+    """Collapse every axis of ``spec`` in place and return the rewrite counts. Plans are read from the
+    pristine AST, retypes run before ladders.
 
-    Order: the analyzer plans are taken from the *pristine* AST first; then retype
-    axes run (pure declaration rewrites that make member accesses concrete), then
-    ladder axes (slot expansion + tag ladder + interposer clone) using those plans.
-
-    Raises :class:`UnsupportedProgram` (from the analyzer) if a ladder axis's
-    hierarchy is outside the soundly-monomorphisable class, or ``ValueError`` for a
-    malformed spec (unknown strategy, retype without a concrete type, or a ladder
-    axis with no matching dispatch plan in the unit)."""
+    Raises :class:`UnsupportedProgram` for an unsupported hierarchy, ``ValueError`` for a malformed spec."""
     unknown = sorted({a.strategy for a in spec.axes if a.strategy not in (LADDER, RETYPE)})
     if unknown:
         raise ValueError(f"unknown monomorphisation strategy(s): {unknown}")
@@ -1479,12 +1286,8 @@ def monomorphize(program: f03.Program, spec: MonomorphizationSpec, stack_slots: 
     retype_axes = [a for a in spec.axes if a.strategy == RETYPE]
     ladder_axes = [a for a in spec.axes if a.strategy == LADDER]
 
-    # Plans are pure data (names), so reading them from the pristine AST keeps the
-    # ladder independent of the retype rewrites that run between here and its use.
-    # Scope the analysis to the spec's ladder axes: a large extraction closure
-    # carries unrelated dispatch roots / generic CLASS(*) containers the spec
-    # never rewrites, and validating those would reject a hierarchy the pass does
-    # not touch.
+    # Plans are pure names, so the retypes below cannot stale them. Scoped to the spec's ladder axes:
+    # unrelated dispatch roots in a large closure must not reject the unit.
     plans = (
         {p.abstract_base.lower(): p for p in analyze(program, only_bases=[a.base for a in ladder_axes])}
         if ladder_axes
@@ -1510,34 +1313,19 @@ def monomorphize(program: f03.Program, spec: MonomorphizationSpec, stack_slots: 
         stats.components_rewritten += monomorphize_component_dispatch(program, plan, stack_slots)
         stats.interposers_cloned += clone_shared_interposers(program, plan)
 
-    # Pointer-association devirtualisation runs as a second phase, after *every*
-    # axis's slots are expanded and dispatches laddered.  The transfer/lhs flow
-    # threads through the (now laddered) backend dispatch and through constructors
-    # that also carry the other pointer axis's dummy; running it only once both are
-    # in their expanded form keeps the interprocedural clones consistent.
+    # After every axis is expanded and laddered: the transfer and lhs flows cross the backend dispatch and
+    # each other's constructors.
     for plan in ladder_plans:
         stats.pointer_constructors_cloned += devirtualize_pointer_flow(program, plan)
 
-    # A kept hybrid slot can also be PASSED to a helper that dispatches on its
-    # CLASS(base) dummy (ICON's ocean_restart_gmres(trans)%sync) -- the runtime-tag
-    # sibling of the pointer flow above.  Runs last, once every slot is expanded and
-    # every construct-chain clone settled.
+    # Last, once every slot is expanded and every clone settled.
     for plan in ladder_plans:
         stats.dummy_dispatch_cloned += devirtualize_dummy_dispatch(program, plan)
 
     return stats
 
 
-# ---------------------------------------------------------------------------
-# Auto-discovery: the default fparser pass.
-#
-# The driver above takes a hand-written spec.  In the inliner pipeline we want
-# monomorphisation to run *by default and always*, with no per-kernel spec --
-# so single-level abstract dispatch (ICON's halo ``t_comm_pattern``) collapses
-# to static calls the bridge can lower, and nobody has to remember to ask for
-# it.  :func:`discover_axes` finds every soundly-monomorphisable axis in a
-# program and picks its strategy; :func:`monomorphize_auto` applies them.
-# ---------------------------------------------------------------------------
+# Auto-discovery: the inliner pipeline monomorphises by default, without a hand-written spec.
 
 
 def _dispatch_binding_names(program: f03.Program) -> set[str]:
@@ -1580,25 +1368,17 @@ class SlotAssociation(NamedTuple):
     dummy: str
 
 
-def _ptr_assoc_slot_sites(scope: f03.Base, base: str, slot_names: set[str]) -> list[SlotAssociation]:
-    """``(pointer_assign_stmt, slot, dummy_name)`` for each ``<prefix>%<slot> =>
-    <dummy>`` in ``scope`` where ``slot`` is one of ``slot_names`` and ``<dummy>``
-    is a plain-name entity declared ``CLASS(base)`` in ``scope`` -- the interior
-    of a constructor that pointer-associates an abstract slot to its (still
-    abstract) dummy.  This is the pointer-association analogue of an
-    ``ALLOCATE(arm :: slot)`` tag source, one interprocedural hop away: the
-    concrete arm arrives as the actual argument bound to ``<dummy>``."""
-    spec = ast_utils.atmost_one(ast_utils.children_of_type(scope, f03.Specification_Part))
-    if spec is None:
-        return []
-    class_names = {n.lower() for _, ns in _class_locals(spec, base) for n in ns}
+def _ptr_assoc_slot_sites(scope: f03.Base, base: str, slot_names: set[str] | None = None) -> list[SlotAssociation]:
+    """``(assignment, slot, dummy)`` for each ``<prefix>%<slot> => <CLASS(base) dummy>`` in ``scope``.
+    ``slot_names`` None takes any slot, which also works after the component has been expanded away."""
+    class_names = _class_names(scope, base)
     if not class_names:
         return []
     out = []
     for pa in walk(scope, f03.Pointer_Assignment_Stmt):
         lhs, _, rhs = pa.children
         pt = _member_prefix_and_tail(lhs)
-        if pt is None or pt[1].lower() not in slot_names:
+        if pt is None or (slot_names is not None and pt[1].lower() not in slot_names):
             continue
         if isinstance(rhs, f03.Name) and str(rhs).lower() in class_names:
             out.append(SlotAssociation(pa, pt[1], str(rhs)))
@@ -1638,13 +1418,8 @@ def _has_concrete_arm_actual(program: f03.Program, plan: MonomorphizationPlan) -
 
 
 def _has_pointer_assoc_construction(program: f03.Program, plan: MonomorphizationPlan) -> bool:
-    """True if ``plan``'s arms are constructed by *pointer association* -- a
-    ``<prefix>%<slot> => <class-dummy>`` inside a constructor, seeded by a
-    concrete-arm typed actual somewhere in the unit.  This is the tag source for
-    the pointer-association ladder, the interprocedural analogue of
-    :func:`_has_inunit_construction`'s ``ALLOCATE(arm :: slot)``.  Requires BOTH
-    an association site AND a concrete-arm actual so the ladder is guaranteed a
-    resolvable, non-zero tag rather than a silent no-op."""
+    """Whether arms are constructed by ``slot => dummy`` association. Needs both an association site and a
+    concrete-arm actual, so that the ladder gets a non-zero tag."""
     base = plan.abstract_base
     slot_names = _slot_component_names(program, base)
     if not slot_names:
@@ -1655,47 +1430,18 @@ def _has_pointer_assoc_construction(program: f03.Program, plan: Monomorphization
 
 
 def discover_axes(program: f03.Program) -> list[AxisSpec]:
-    """Find every single-level abstract dispatch axis in ``program`` that the
-    pass can soundly collapse, and pick a strategy for each.
+    """Every abstract dispatch axis that can soundly be collapsed, with its strategy.
 
-    An axis is considered only when it has *live dispatch* (a deferred binding
-    of the abstract base is actually invoked as ``obj%binding(...)``) AND its
-    concrete arm(s) are present in the unit.  The arm-present requirement is the
-    key gate: a kernel that externalises its halo (or whose concrete arm is
-    built by an externalised factory and so is absent from the closure) has no
-    arm to retype to, :func:`analyze` rejects the base, and the pass is a
-    precise no-op -- it never perturbs such a kernel.
-
-    Strategy selection (sound by construction):
-
-      * exactly one concrete arm -> :data:`RETYPE` to it (every ``CLASS(base)``
-        becomes ``TYPE(arm)``; trivially correct -- only one runtime type
-        exists).  This is ICON's standard-build halo: ``t_comm_pattern`` with
-        ``t_comm_pattern_yaxt`` cpp'd out, leaving ``t_comm_pattern_orig``.
-      * two or more arms with a tag source -> :data:`LADDER`.  The tag is set
-        either at an ``ALLOCATE(arm :: slot)`` site (:func:`_has_inunit_construction`)
-        or, one interprocedural hop away, at a ``slot => dummy`` pointer
-        association whose dummy receives a concrete-arm actual
-        (:func:`_has_pointer_assoc_construction` -- ICON's ``t_lhs%trans`` /
-        ``%agen``, bound in ``lhs_construct`` from a typed local).
-      * two or more arms, no tag source -> *skipped* (logged): the runtime arm
-        cannot be inferred, so neither retype (which one?) nor a ladder (no tag)
-        is sound.  An explicit :class:`MonomorphizationSpec` must pin it.
-
-    A dispatch root outside the soundly-monomorphisable class (multi-level,
-    ``CLASS(*)`` in its own definition, a missing override) is skipped too --
-    :func:`analyze` rejects it and the rejection is swallowed per axis, leaving
-    it for downstream externalisation / the bridge's polymorphism reject."""
+    An axis needs live dispatch AND a concrete arm in the unit: a kernel with an externalised halo is left
+    untouched. One arm: :data:`RETYPE`. Several with a tag source (``ALLOCATE`` or pointer association):
+    :data:`LADDER`. Several without: skipped (logged), only an explicit spec can pin it. Hierarchies
+    :func:`analyze` rejects are skipped too, for externalisation or the bridge's polymorphism reject."""
     live = _dispatch_binding_names(program)
     if not live:
         return []
 
-    # A generic dispatch (``obj%apply(...)``) invokes the generic's underlying
-    # specific binding (``GENERIC :: apply => lhs_wp``), so a live generic name
-    # makes its specific(s) live too.  Without this an abstract base dispatched
-    # ONLY through generics -- ICON's ``t_lhs_agen``, whose deferred ``lhs_wp`` /
-    # ``lhs_matrix_shortcut`` are reached solely as ``apply`` / ``matrix_shortcut``
-    # -- would never be discovered (its deferred names never appear in a dispatch).
+    # ``GENERIC :: apply => lhs_wp``: a live generic keeps its specifics live. ICON's ``t_lhs_agen`` is
+    # dispatched only through generics.
     for gb in walk(program, f03.Generic_Binding):
         _, gname, plist = gb.children
         if str(gname).lower() in live and plist is not None:
@@ -1793,10 +1539,7 @@ def _toposort_type_defs(spec: f03.Specification_Part) -> None:
 
     if [id(d) for d in ordered] == [id(d) for d in dtds]:
         return  # already in dependency order
-    # Re-thread the spec: keep the non-type-def items in place and splice the
-    # topo-ordered type defs back in right after the USE / IMPLICIT prologue
-    # (derived-type defs must follow IMPLICIT, and precede the declarations that
-    # use them).
+    # Derived-type defs must follow USE / IMPLICIT and precede their users.
     non_dtd = [c for c in spec.children if c not in dtds]
     ins = 0
     for i, c in enumerate(non_dtd):
@@ -1860,23 +1603,16 @@ def _rename_module_scope_entity(mod: f03.Module, old: str, new: str) -> None:
     for nm in list(walk(mod, f03.Name)):
         if str(nm).lower() != old_l:
             continue
-        enc = _enclosing_of_type(nm, SCOPES)
+        enc = find_ancestor(nm, SCOPES)
         if enc is not None and id(enc) in shadow:
             continue
         replace_node(nm, f03.Name(new))
 
 
 def consolidate_arm_module(program: f03.Program, base_type: str, arm_type: str) -> bool:
-    """Merge the module that defines ``arm_type`` into the module that defines
-    ``base_type``, so a retyped container in the base module no longer creates a
-    circular module dependency on the (formerly downstream) arm.
-
-    Moves the arm module's type definitions + declarations into the base
-    module's specification part, its procedures into the base module's
-    ``CONTAINS``, redirects every ``USE`` of the arm module to the base module,
-    drops the now-empty arm module, and topologically re-orders the merged type
-    defs.  A no-op (returns ``False``) when the two types already share a module.
-    """
+    """Move the types, declarations and procedures of ``arm_type``'s module into ``base_type``'s and redirect
+    every ``USE``, so that a retyped container creates no circular dependency. False if they already share
+    a module."""
     base_mod = _module_of(program, base_type)
     arm_mod = _module_of(program, arm_type)
     if base_mod is None or arm_mod is None or base_mod is arm_mod:
@@ -1886,24 +1622,13 @@ def consolidate_arm_module(program: f03.Program, base_type: str, arm_type: str) 
     base_spec = ast_utils.singular(ast_utils.children_of_type(base_mod, f03.Specification_Part))
     arm_spec = ast_utils.atmost_one(ast_utils.children_of_type(arm_mod, f03.Specification_Part))
 
-    # 0. Rename arm module-scope entities that collide with a base module-scope
-    #    name before merging -- else the merge creates two definitions of one
-    #    identifier in the base module.  A multi-arm ladder consolidates several
-    #    near-identical sibling modules (ICON's Krylov backends), each carrying the
-    #    same private ``this_mod_name`` PARAMETER; without this the base ends up
-    #    with N ``this_mod_name`` definitions.
+    # 0. Rename colliding arm entities first: sibling arm modules (ICON's Krylov backends) each carry a
+    # private ``this_mod_name``.
     for nm in sorted(_module_scope_declared_names(arm_mod) & _module_scope_declared_names(base_mod)):
         _rename_module_scope_entity(arm_mod, nm, f"{nm}__{arm_name}")
 
-    # 1. Move the arm spec's declarations into the base spec.  A ``USE`` must
-    #    precede every declaration in a specification part, so imported symbols
-    #    are PREPENDED (ahead of the base's already-present type defs) while
-    #    everything else is appended.  Appending a moved ``USE`` after the base's
-    #    type definitions is illegal Fortran and -- worse -- makes ``alias_specs``
-    #    miss the import: the arm's host-associated types (ICON's
-    #    ``t_subset_range``, re-exported through ``mo_grid_subset``) then fail to
-    #    resolve in the moved subprograms and get dropped from their ``USE``s, so
-    #    the emitted TU references a type it never imports ("used before defined").
+    # 1. Move the declarations, ``USE``s PREPENDED: a ``USE`` after a type definition is illegal and
+    # ``alias_specs`` misses it, dropping host-associated types (ICON's ``t_subset_range``).
     if arm_spec is not None:
         for child in list(arm_spec.children):
             if isinstance(child, f03.Implicit_Part):
@@ -1918,10 +1643,7 @@ def consolidate_arm_module(program: f03.Program, base_type: str, arm_type: str) 
             remove_self(child)
             append_children(base_spec, child)
 
-    # 2. Move the arm module's procedures into the base module's CONTAINS.  A
-    #    new ``Module_Subprogram_Part`` must be inserted BEFORE the module's
-    #    ``END MODULE`` (appending to the module would orphan it after the end
-    #    statement).
+    # 2. Move the procedures: a new ``Module_Subprogram_Part`` goes BEFORE ``END MODULE``.
     arm_sub = ast_utils.atmost_one(ast_utils.children_of_type(arm_mod, f03.Module_Subprogram_Part))
     if arm_sub is not None:
         base_sub = ast_utils.atmost_one(ast_utils.children_of_type(base_mod, f03.Module_Subprogram_Part))
@@ -1943,23 +1665,15 @@ def consolidate_arm_module(program: f03.Program, base_type: str, arm_type: str) 
     # 3. Redirect USEs, drop the emptied arm module, order the merged types.
     remove_self(arm_mod)
     _redirect_uses(program, arm_name, base_name)
-    # A ``USE base`` now sitting *inside* the base module -- e.g. an ``_ensure_use``
-    # that imported a clone's callee from the base while the caller still lived in
-    # a (now-merged) arm module -- is a self-use once both are in the base, which
-    # a compiler rejects ("cannot USE a module currently being built").  Drop every
-    # such self-use (at module scope and in the contained procedures).
+    # A self-``USE`` of the base module, left from before the merge, is rejected by compilers.
     for use in list(walk(base_mod, f03.Use_Stmt)):
         use_name = ast_utils.atmost_one(ast_utils.children_of_type(use, f03.Name))
         if use_name is not None and str(use_name).lower() == base_name:
             remove_self(use)
     _toposort_type_defs(base_spec)
 
-    # 4. The retype may have rewritten ``CLASS(base)`` -> ``TYPE(arm)`` anywhere in
-    #    OTHER modules: in a halo wrapper's dummy (a third module's subprogram) AND
-    #    in a type COMPONENT (ICON's ``t_patch%comm_pat_*`` in ``mo_model_domain``).
-    #    Those now name the arm type but may not import it -- it lives in the base
-    #    module post-merge.  Import it at the MODULE level (host association then
-    #    covers the module's subprograms too).
+    # 4. Retyped dummies and components elsewhere (ICON's ``t_patch%comm_pat_*``) may not import the
+    # arm type, so import it at module level.
     arm_l = arm_type.lower()
     for mod in walk(program, f03.Module):
         if _module_name(mod) == base_name:
@@ -1983,14 +1697,8 @@ def monomorphize_auto(program: f03.Program, stack_slots: bool = False) -> Monomo
     logger.debug(
         "monomorphize: auto-collapsing %d axis(es): %s", len(axes), ", ".join(f"{a.base}->{a.strategy}" for a in axes)
     )
-    # Capture each ladder axis's concrete arm types from the pristine hierarchy,
-    # before the rewrite expands the component slot and drops the abstract
-    # bindings.  A ladder emits per-arm interposer clones AND direct per-arm
-    # binding calls into the base module (the dispatch site), so every arm's
-    # module must be consolidated into the base's the same way a retype's single
-    # arm is -- otherwise the base module names concrete arm types / procedures
-    # that live in formerly-downstream modules ("used before defined" + a
-    # circular USE, since each arm module already USEs the base to EXTEND it).
+    # Arm types per ladder axis, read before the rewrite drops the bindings. Ladders call per-arm
+    # procedures from the base module, so every arm module must be consolidated like a retype's.
     ladder_arms = {}
     for axis in axes:
         if axis.strategy == LADDER:
@@ -1998,10 +1706,7 @@ def monomorphize_auto(program: f03.Program, stack_slots: bool = False) -> Monomo
             if plans:
                 ladder_arms[axis.base] = [arm.type_name for arm in plans[0].arms]
     stats = monomorphize(program, MonomorphizationSpec(axes), stack_slots=stack_slots)
-    # Co-locate each arm's definition with its base module so a retyped container
-    # (RETYPE) or a per-arm interposer clone / direct binding call (LADDER) placed
-    # in the base module doesn't depend circularly on the (formerly downstream)
-    # arm module.
+    # Co-locate arms with their base module to avoid a circular ``USE``.
     merged = False
     for axis in axes:
         arms = (
@@ -2012,14 +1717,7 @@ def monomorphize_auto(program: f03.Program, stack_slots: bool = False) -> Monomo
                 logger.debug("monomorphize: consolidated arm `%s` into base `%s`'s module", arm, axis.base)
                 merged = True
     if merged:
-        # A merge folds the arm module's USE dependencies into the base module,
-        # so the base may now precede a module it newly depends on (e.g. the arm's
-        # ``USE mo_grid_subset`` for a host-associated type).  ``alias_specs``
-        # resolves USEs in document order and assumes the modules are topologically
-        # sorted; an out-of-order base leaves its inherited imports unresolved, so
-        # a re-exported host type (ICON's ``t_subset_range``, defined in
-        # ``mo_model_domain`` and re-exported via ``mo_grid_subset``) is dropped
-        # from the moved subprograms' ``USE``s ("used before defined").  Restore the
-        # topological module order the downstream resolution passes rely on.
+        # The base may now precede a module it gained from the arm, and ``alias_specs`` needs topological
+        # order, else re-exported host types are dropped ("used before defined").
         keep_sorted_used_modules(program)
     return stats

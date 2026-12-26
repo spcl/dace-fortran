@@ -33,14 +33,7 @@ def is_interface_member(spec: types.SPEC) -> bool:
 
 
 def ident_spec(node: utils.NAMED_STMTS_OF_INTEREST_TYPES) -> types.SPEC:
-    """
-    Constructs a unique specifier (a tuple of strings) for a named statement node.
-    The spec is built by traversing up the AST and collecting the names of parent scopes,
-    creating a fully qualified name for the node.
-
-    :param node: The named statement node to generate a spec for.
-    :return: A tuple of strings representing the unique specifier.
-    """
+    """Fully qualified spec of a named statement: its name under the names of its parent scopes."""
 
     def _ident_spec(_node: utils.NAMED_STMTS_OF_INTEREST_TYPES) -> tuple[str | None, ...]:
         """
@@ -126,13 +119,7 @@ def find_scope_spec(node: Base) -> types.SPEC:
 
 
 def search_local_alias_spec(node: f03.Name) -> types.SPEC | None:
-    """
-    Constructs a potential alias spec for a name node in its local scope.
-    This spec represents how the name would be identified if it were defined in the current scope.
-
-    :param node: The Name node.
-    :return: The potential local alias spec, or None if it cannot be formed.
-    """
+    """Alias spec ``node`` would have if defined in its local scope, or None."""
     name, par = node.string, node.parent
     scope_spec = search_scope_spec(node)
     if scope_spec is None:
@@ -166,14 +153,7 @@ def search_local_alias_spec(node: f03.Name) -> types.SPEC | None:
 
 
 def search_real_local_alias_spec_from_spec(loc: types.SPEC, alias_map: types.SPEC_TABLE) -> types.SPEC | None:
-    """
-    Given a potential local spec, this function finds the actual spec it maps to in the alias table.
-    It searches the current scope and parent scopes.
-
-    :param loc: The local spec to resolve.
-    :param alias_map: The table mapping alias specs to their canonical defining nodes.
-    :return: The resolved spec from the alias map, or None if not found.
-    """
+    """Resolve a local spec in ``alias_map``, searching the current and parent scopes."""
     while len(loc) > 1 and loc not in alias_map:
         # The name is not immediately available in the current scope, but may be it is in the parent's scope.
         iface_loc = (*loc[:-2], INTERFACE_NAMESPACE, loc[-1])
@@ -184,14 +164,7 @@ def search_real_local_alias_spec_from_spec(loc: types.SPEC, alias_map: types.SPE
 
 
 def search_real_local_alias_spec(node: f03.Name, alias_map: types.SPEC_TABLE) -> types.SPEC | None:
-    """
-    Finds the canonical spec for a Name node by first finding its local alias spec
-    and then resolving it using the alias map.
-
-    :param node: The Name node to resolve.
-    :param alias_map: The alias map.
-    :return: The resolved canonical spec, or None if not found.
-    """
+    """Canonical spec of a Name through the alias map, or None."""
     loc = search_local_alias_spec(node)
     if not loc:
         return None
@@ -199,13 +172,7 @@ def search_real_local_alias_spec(node: f03.Name, alias_map: types.SPEC_TABLE) ->
 
 
 def identifier_specs(ast: f03.Program) -> types.SPEC_TABLE:
-    """
-    Walks the AST and creates an initial mapping from a unique specifier (SPEC) to the
-    node that defines it for all named entities of interest.
-
-    :param ast: The root of the fparser AST.
-    :return: A dictionary mapping canonical specs to their defining fparser nodes.
-    """
+    """``{spec: defining node}`` for every named entity of ``ast``."""
     ident_map: types.SPEC_TABLE = {}
     for stmt in walk(ast, utils.NAMED_STMTS_OF_INTEREST_CLASSES):
         assert isinstance(stmt, utils.NAMED_STMTS_OF_INTEREST_CLASSES)
@@ -229,16 +196,8 @@ class AnalysisOptions:
 
     __slots__ = ("tolerate_external_uses",)
 
-    #: When True, :func:`alias_specs` does not assert on a ``USE`` of a module
-    #: (or of a name from a module) that is absent from the parsed sources --
-    #: it skips aliasing that import and leaves the name unresolved.  This lets
-    #: the inliner ingest a kernel whose enclosing module ``USE``s an external
-    #: library that has no Fortran source on the search path (ICON: ``netcdf``,
-    #: ``mpi``, ``cdi`` ...): the import is left dangling and the reachability
-    #: pruning then drops the (unused) procedures that referenced it.  Enabled
-    #: only around the inliner pipeline (see
-    #: :func:`dace_fortran.fparser_inliner.inline_to_ast`); default-off keeps the
-    #: strict resolution the upstream desugaring tests rely on.
+    # Skip, not assert, a ``USE`` of a module absent from the sources (``netcdf``, ``mpi``, ``cdi``):
+    # pruning drops the users. Off by default so resolution stays strict.
     tolerate_external_uses: bool
 
     def __init__(self) -> None:
@@ -260,14 +219,7 @@ def tolerate_external_uses(enabled: bool = True) -> Iterator[None]:
 
 
 def alias_specs(ast: f03.Program) -> types.SPEC_TABLE:
-    """
-    Builds a comprehensive map of all identifiers, resolving `USE` statements, `ONLY` clauses,
-    renames, and derived type inheritance (`EXTENDS`). This allows any name in any scope to be
-    resolved to its original declaration.
-
-    :param ast: The root of the fparser AST.
-    :return: A complete alias map from any accessible name spec to its canonical declaration node.
-    """
+    """Map every accessible name spec to its declaration, resolving ``USE``/``ONLY``/renames and ``EXTENDS``."""
     ident_map = identifier_specs(ast)
     alias_map: types.SPEC_TABLE = dict(ident_map.items())
 
@@ -347,11 +299,8 @@ def alias_specs(ast: f03.Program) -> types.SPEC_TABLE:
             # Parent-component access: ``derived % base_type_name % comp`` keeps
             # the base type name as an explicit selector.
             updates[dtspec + k[len(base_dtspec) - 1 :]] = v
-            # Direct inherited access: Fortran flattens an extended type's
-            # inherited components and type-bound procedures into the derived
-            # type's own namespace, so ``derived % comp`` must resolve too.  A
-            # member the derived type redefines (override) already owns its key
-            # and must NOT be shadowed by the inherited one.
+            # Inherited components and bindings live in the extended type's namespace too. A redefinition
+            # (override) owns its key and is not shadowed.
             rel = k[len(base_dtspec) :]
             if rel and dtspec + rel not in alias_map:
                 updates[dtspec + rel] = v
@@ -367,16 +316,9 @@ def search_real_ident_spec(
     alias_map: types.SPEC_TABLE,
     node_types: Union[type, tuple[type, ...]] | None = None,
 ) -> types.SPEC | None:
-    """
-    Searches for the canonical (real) specifier for an identifier string within a given scope.
-    It traverses up the scope hierarchy until the identifier is found in the alias map.
+    """Canonical spec of ``ident`` seen from scope ``in_spec``, searching up the scopes. None if not found.
 
-    :param ident: The identifier string to search for.
-    :param in_spec: The spec of the scope to start the search from.
-    :param alias_map: The complete alias map.
-    :param node_type: (Optional) A node type or a tuple of node types to which identifier should map.
-    :return: The canonical spec of the identifier, or None if not found.
-    """
+    :param node_types: node types the identifier must map to."""
     k = (*in_spec, ident)
     if k in alias_map and (
         (node_types is None) or isinstance(alias_map[k], node_types)
@@ -398,15 +340,7 @@ def find_real_ident_spec(
     alias_map: types.SPEC_TABLE,
     node_types: Union[type, tuple[type, ...]] | None = None,
 ) -> types.SPEC:
-    """
-    A wrapper around `search_real_ident_spec` that asserts an identifier is always found.
-
-    :param ident: The identifier string to search for.
-    :param in_spec: The spec of the scope to start the search from.
-    :param alias_map: The complete alias map.
-    :param node_type: (Optional) A node type or a tuple of node types to which identifier should map.
-    :return: The canonical spec of the identifier.
-    """
+    """:func:`search_real_ident_spec` asserting that the identifier is found."""
     spec = search_real_ident_spec(ident, in_spec, alias_map, node_types)
     assert spec, f"cannot find {ident} / {in_spec}"
     return spec
@@ -574,14 +508,7 @@ def _eval_int_literal(
 def _eval_real_literal(
     x: Union[f03.Signed_Real_Literal_Constant, f03.Real_Literal_Constant], alias_map: types.SPEC_TABLE
 ) -> types.NUMPY_REALS_TYPES | None:
-    """Evaluate a real literal constant, resolving its kind if specified.
-
-    Returns ``None`` when the kind cannot be reduced to a supported single/double
-    width (an unresolvable kind name, a kind chain the evaluator can't fold, or a
-    non-{4,8} kind such as FP16).  Const-evaluation is best-effort: a literal that
-    can't be folded is left for flang to resolve, so callers treat ``None`` as
-    "not a compile-time constant" rather than an error.
-    """
+    """Value of a real literal, or None when its kind is not 4 or 8 or cannot be folded: flang resolves those."""
     num, kind = x.children
     if isinstance(kind, f03.Name):
         kind = kind.string
@@ -613,13 +540,7 @@ def _eval_real_literal(
 
 
 def const_eval_basic_type(expr: Base, alias_map: types.SPEC_TABLE) -> types.NUMPY_TYPES | None:
-    """
-    Recursively evaluates a constant expression tree.
-
-    :param expr: The fparser expression node.
-    :param alias_map: The alias map for resolving symbols.
-    :return: The evaluated value as a numpy scalar, or None if the expression is not constant.
-    """
+    """Value of a constant expression as a numpy scalar, or None if not constant."""
     if isinstance(expr, f03.Data_Ref):
         return None
     if isinstance(expr, (f03.Name, f03.Part_Ref)):
@@ -656,12 +577,8 @@ def const_eval_basic_type(expr: Base, alias_map: types.SPEC_TABLE) -> types.NUMP
                 return None
         val = const_eval_basic_type(iexpr, alias_map)
         if val is None:
-            # A self-contained program's PARAMETER always has a constant
-            # initializer (the assert is a real invariant); in a large
-            # tolerate-externals closure the initializer can reference an
-            # unresolved external entity, so the entity is simply not a
-            # compile-time constant here -- return None per this evaluator's
-            # contract instead of asserting.
+            # Under tolerated externals a PARAMETER initializer may reference an unresolved entity: not a
+            # compile-time constant.
             assert OPTIONS.tolerate_external_uses
             return None
         return optimizations.val_2_np_lit(val, typ.spec)
@@ -757,13 +674,7 @@ def const_eval_basic_type(expr: Base, alias_map: types.SPEC_TABLE) -> types.NUMP
 def find_type_of_entity(
     node: Union[f03.Entity_Decl, f03.Component_Decl], alias_map: types.SPEC_TABLE
 ) -> types.TYPE_SPEC | None:
-    """
-    Determines the type (as a TYPE_SPEC object) of a declared entity or component.
-
-    :param node: The entity or component declaration node.
-    :param alias_map: The alias map for resolving type names and kinds.
-    :return: A TYPE_SPEC object representing the entity's type, or None if it cannot be determined.
-    """
+    """TYPE_SPEC of a declared entity or component, or None."""
     anc = _find_type_decl_node(node)
     if not anc:
         return None
@@ -804,10 +715,8 @@ def find_type_of_entity(
         _, typ_name_node = typ.children
         typ_name = typ_name_node.string if isinstance(typ_name_node, f03.Name) else str(typ_name_node)
         resolved_spec = find_real_ident_spec_tolerant(typ_name, ident_spec(node), alias_map)
-        # An unresolvable declared type under tolerance -- a ``CLASS(*)`` unlimited polymorphic component
-        # (``typ_name == '*'``) or a type whose definition has no source (external) -- gets the match-anything
-        # spec but KEEPS the entity's real shape/attributes (built below) so downstream subscript/component
-        # tracing does not crash on it.
+        # Unresolvable type under tolerance (``CLASS(*)``, external): match anything, but keep the real
+        # shape and attributes for subscript/component tracing.
         spec = resolved_spec if resolved_spec is not None else ("*",)
 
     is_arg = False
@@ -838,15 +747,7 @@ class DataRefRoot(NamedTuple):
 def dataref_root(
     dref: Union[f03.Name, f03.Data_Ref, f03.Data_Pointer_Object], scope_spec: types.SPEC, alias_map: types.SPEC_TABLE
 ) -> DataRefRoot:
-    """
-    Helper function to deconstruct a data reference (e.g., `a % b % c`) into its root variable
-    and the list of subsequent component accesses.
-
-    :param dref: The data reference node.
-    :param scope_spec: The scope in which the reference appears.
-    :param alias_map: The alias map for resolving the root variable.
-    :return: A tuple of (root_node, root_type, list_of_component_nodes).
-    """
+    """Split ``a % b % c`` into root node, root type and component nodes."""
     if isinstance(dref, f03.Name):
         root, rest = dref, []
     else:
@@ -868,15 +769,7 @@ def dataref_root(
 def find_dataref_component_spec(
     dref: Union[f03.Name, f03.Data_Ref], scope_spec: types.SPEC, alias_map: types.SPEC_TABLE
 ) -> types.SPEC:
-    """
-    Finds the canonical spec for the final component in a data reference.
-    For `a % b % c`, this would return the spec for `c`.
-
-    :param dref: The data reference node.
-    :param scope_spec: The scope of the reference.
-    :param alias_map: The alias map.
-    :return: The canonical spec of the final component.
-    """
+    """Canonical spec of the last component of a data reference."""
     _, root_type, rest = dataref_root(dref, scope_spec, alias_map)
     cur_type = root_type
     for comp in rest[:-1]:
@@ -908,15 +801,7 @@ def find_type_dataref(
     scope_spec: types.SPEC,
     alias_map: types.SPEC_TABLE,
 ) -> types.TYPE_SPEC:
-    """
-    Determines the type of a data reference by traversing its components.
-    Handles array slicing by adjusting the shape of the returned type.
-
-    :param dref: The data reference node.
-    :param scope_spec: The scope of the reference.
-    :param alias_map: The alias map.
-    :return: A TYPE_SPEC object for the final component in the data reference.
-    """
+    """Type of a data reference, with the shape adjusted for array slicing."""
     _, root_type, rest = dataref_root(dref, scope_spec, alias_map)
     cur_type = root_type
 
@@ -956,13 +841,7 @@ def find_type_dataref(
 
 
 def procedure_specs(ast: f03.Program) -> dict[types.SPEC, types.SPEC]:
-    """
-    Creates a map from a type-bound procedure's spec to the spec of the subroutine/function
-    that implements it.
-
-    :param ast: The root of the fparser AST.
-    :return: A dictionary mapping binding specs to implementation specs.
-    """
+    """``{type-bound procedure spec: implementing subprogram spec}``."""
     proc_map: dict[types.SPEC, types.SPEC] = {}
     for pb in walk(ast, f03.Specific_Binding):
         _, _, _, bname, pname = pb.children
@@ -1002,14 +881,7 @@ def generic_specs(ast: f03.Program) -> dict[types.SPEC, tuple[types.SPEC, ...]]:
 
 
 def interface_specs(ast: f03.Program, alias_map: types.SPEC_TABLE) -> dict[types.SPEC, tuple[types.SPEC, ...]]:
-    """
-    Creates a map from an interface spec to the list of procedures it exposes.
-    Handles both named interfaces and anonymous interfaces for individual procedures.
-
-    :param ast: The root of the fparser AST.
-    :param alias_map: The alias map for resolving procedure names.
-    :return: A dictionary mapping interface specs to a tuple of procedure specs.
-    """
+    """``{interface spec: procedure specs}``, for named and anonymous interfaces."""
     iface_map: dict[types.SPEC, tuple[types.SPEC, ...]] = {}
     for ifs in walk(ast, f03.Interface_Stmt):
         name = utils.find_name_of_stmt(ifs)
@@ -1026,11 +898,7 @@ def interface_specs(ast: f03.Program, alias_map: types.SPEC_TABLE) -> dict[types
                 fns.append(stmt_name)
             elif isinstance(fn, f03.Procedure_Stmt):
                 fns.extend(nm.string for nm in walk(fn, f03.Name))
-        # A generic interface in a large tolerate-externals closure can name a
-        # specific procedure that lives in an externalized/stubbed module
-        # (ICON's `init => init_zero_1d_dp` from a not-on-path `mo_fortran_tools`).
-        # Such a member resolves to None and is simply dropped -- it is not in
-        # the parsed AST, so the pruner has nothing to keep for it.
+        # A generic may name a specific from an externalised module (ICON's ``init_zero_1d_dp``): drop it.
         fn_specs = tuple(
             s
             for s in (
@@ -1079,10 +947,7 @@ def compute_argument_signature(
             if isinstance(x, f03.Name):
                 x_spec = find_real_ident_spec_tolerant(x.string, scope_spec, alias_map)
                 if x_spec is None:
-                    # An unresolved external symbol used as a call argument --
-                    # e.g. an MPI constant (``mpi_max`` / ``mpi_sum``) inside a
-                    # stubbed/unreachable wrapper.  Treat its type as
-                    # match-anything so signature computation proceeds.
+                    # Unresolved external argument (``mpi_max``): matches any type.
                     return MATCH_ALL
                 t = find_type_of_entity(alias_map[x_spec], alias_map)
                 if t is None:
@@ -1173,12 +1038,6 @@ def compute_candidate_argument_signature(
     return tuple(cand_args_sig)
 
 
-def _find_real_ident_spec(node: f03.Name, alias_map: types.SPEC_TABLE) -> types.SPEC:
-    loc = search_real_local_alias_spec(node, alias_map)
-    assert loc
-    return ident_spec(alias_map[loc])
-
-
 def lookup_dataref(
     dr: Union[f03.Data_Ref, f03.Data_Pointer_Object], alias_map: types.SPEC_TABLE
 ) -> tuple[f03.Name, tuple[Base, ...]]:
@@ -1202,10 +1061,8 @@ class NumType(NamedTuple):
 
 def _does_part_matches(g: types.TYPE_SPEC, c: types.TYPE_SPEC) -> bool:
     if c.spec == ("*",) or (OPTIONS.tolerate_external_uses and g.spec == ("*",)):
-        # A match-anything candidate parameter matches any argument; under
-        # tolerance an unresolved external argument matches any parameter.  Use
-        # a value check on the spec (TYPE_SPEC has no value ``__eq__``, so an
-        # identity check against the MATCH_ALL singleton would miss copies).
+        # Match anything. Compare the spec by value: TYPE_SPEC has no ``__eq__``, so an identity check against
+        # MATCH_ALL would miss copies.
         return True
     if len(g.shape) != len(c.shape):
         # Both's ranks must match
@@ -1214,32 +1071,17 @@ def _does_part_matches(g: types.TYPE_SPEC, c: types.TYPE_SPEC) -> bool:
     def _real_num_type(t: str) -> NumType:
         if t == "DOUBLE PRECISION":
             return NumType("REAL", 8)
-        if t == "REAL":
-            return NumType("REAL", 4)
-        if t.startswith("REAL"):
-            w = int(t.removeprefix("REAL"))
-            return NumType("REAL", w)
-        if t == "INTEGER":
-            return NumType("INTEGER", 4)
-        if t.startswith("INTEGER"):
-            w = int(t.removeprefix("INTEGER"))
-            return NumType("INTEGER", w)
-        if t == "COMPLEX":
-            return NumType("COMPLEX", 4)
-        if t.startswith("COMPLEX"):
-            # Suffix is the component kind (COMPLEX8 -> 2xFP64), mirroring REAL.
-            w = int(t.removeprefix("COMPLEX"))
-            return NumType("COMPLEX", w)
+        for family in ("REAL", "INTEGER", "COMPLEX"):
+            if t == family:
+                return NumType(family, 4)
+            # The suffix is the component kind (COMPLEX8 -> 2xFP64).
+            if t.startswith(family):
+                return NumType(family, int(t.removeprefix(family)))
         return NumType(t, 1)
 
     def _subsumes(b: types.SPEC, s: types.SPEC) -> bool:
-        """If `b` subsumes `s` -- for generic resolution this is type-kind-rank
-        equality (Fortran requires an EXACT kind match to select a specific from a
-        generic interface).  ``DOUBLE PRECISION`` and ``REAL(8)`` are the same kind,
-        so the spelling is normalised before comparing widths; the widths must be
-        EQUAL, not merely ``>=`` -- otherwise a ``REAL(8)`` dummy would also match a
-        ``REAL(4)`` actual and, with first-match resolution over a generic's
-        specifics, an sp argument would wrongly bind the dp specific."""
+        """Type-kind equality, as Fortran requires to select a specific from a generic. Widths must be EQUAL:
+        with ``>=`` a single precision actual would bind the double specific."""
         if b == s:
             return True
         if len(b) != 1 or len(s) != 1:
@@ -1321,18 +1163,11 @@ def _const_eval_int(expr: Base, alias_map: types.SPEC_TABLE) -> int | None:
 
 
 class RootComponent(NamedTuple):
-    """A whole component of a local structure, named by the access path that reaches it.
+    """A whole component of a local structure: ``quux % baz % scalar`` is
+    ``RootComponent(quux_spec, ('baz', 'scalar'))``.
 
-    ``quux % baz % scalar`` is ``RootComponent(quux_spec, ('baz', 'scalar'))``.
-
-    ``path`` holds component *names*, not the specs they resolve to. Two
-    components of the same declared type -- ``type(bar) :: baz, qux`` -- have
-    distinct paths (``('baz', 'scalar')`` vs ``('qux', 'scalar')``) but a single
-    shared member spec, so keying on the spec would make them one variable and
-    fold a write to one into a read of the other. The name path is also what
-    makes a prefix test possible: writing ``quux % baz`` covers every path
-    starting with ``'baz'``.
-    """
+    ``path`` holds component names, not specs: two components of one type share their member specs, and
+    keying on those would fold a write to one into a read of the other. Names also allow prefix tests."""
 
     root: types.SPEC
     path: tuple[str, ...]
@@ -1362,28 +1197,12 @@ PathStep = Union[str, tuple[int, ...], _AnyStep]
 
 @dataclass(frozen=True)
 class IndexedKey:
-    """An element of a local array, or of an array component of a local struct.
+    """An element of a local array or array component: ``quux % baz(2) % iarr(4)`` is
+    ``IndexedKey(quux_spec, ('baz', (2,), 'iarr', (4,)))``.
 
-    ``arr(2)`` is ``IndexedKey(arr_spec, ('arr', (2,)))`` and
-    ``quux % baz(2) % iarr(4)`` is ``IndexedKey(quux_spec, ('baz', (2,), 'iarr', (4,)))``.
-    A bare ``Part_Ref`` repeats its own name in the path, a ``Data_Ref`` starts
-    at its first component; only the former ever meets a whole-root write,
-    which the invalidation in ``_integrate_subresults`` handles by root rather
-    than by path.
-
-    ``path`` is kept flat rather than nested per component, so that one key's
-    path being a prefix of another's means exactly "writes to the first reach
-    the second": writing ``quux % baz(2)`` invalidates ``quux % baz(2) % iarr(4)``.
-
-    ``root`` plays the role it does in :class:`RootComponent`, so a write to the
-    whole root invalidates every element key rooted in it.
-
-    This is a dataclass rather than a ``NamedTuple`` on purpose: a tuple would
-    compare equal to a :class:`RootComponent` (and to any other 2-tuple) with
-    matching fields, but the two keys mean different things.
-
-    A tracked key always has constant subscripts; only the write-side keys built
-    for invalidation carry :data:`_ANY_STEP`."""
+    ``path`` is flat so that a prefix means "a write to the first reaches the second". A write to
+    ``root`` invalidates every key in it. Not a NamedTuple: it must not compare equal to a
+    :class:`RootComponent`. Tracked keys have constant subscripts, only write keys carry :data:`_ANY_STEP`."""
 
     root: types.SPEC
     path: tuple[PathStep, ...]
@@ -1406,14 +1225,8 @@ def _step_covers(written: PathStep, tracked: PathStep) -> bool:
 
 
 def _written_step_covers(written: ConstKey, tracked: ConstKey) -> bool:
-    """Whether the write ``written`` may reach what ``tracked`` holds.
-
-    Both key kinds carry a rooted path, and writing a path replaces everything
-    below it, so the write covers the tracked key exactly when its path is a
-    prefix of the tracked path -- ``quux % baz`` covers ``quux % baz % scalar``
-    and ``quux % baz % iarr(2)``, but ``quux % qux`` covers neither. A
-    subscript step covers only the same element, except for :data:`_ANY_STEP`,
-    which stands for a section or a non-constant subscript and may name any."""
+    """Whether ``written`` may reach what ``tracked`` holds: its path is a prefix of the tracked path, where
+    :data:`_ANY_STEP` (a section or non-constant subscript) matches any subscript."""
     if not isinstance(written, (RootComponent, IndexedKey)) or not isinstance(tracked, (RootComponent, IndexedKey)):
         return False
     if written.root != tracked.root or len(written.path) > len(tracked.path):
@@ -1424,15 +1237,9 @@ def _written_step_covers(written: ConstKey, tracked: ConstKey) -> bool:
 def _write_path(
     dref: Union[f03.Part_Ref, f03.Data_Ref], scope_spec: types.SPEC, alias_map: types.SPEC_TABLE
 ) -> tuple[types.SPEC, tuple[PathStep, ...]] | None:
-    """The rooted path the LHS ``dref`` names, as a write key, with a wildcard
-    subscript for every array component it does not subscript.
-
-    The wildcard is what makes a broadcast reachable: ``quux % bazs % scalar``
-    writes the ``scalar`` of every element of ``bazs``, so it must cover the
-    element key ``quux % bazs(2) % scalar`` -- and, being a whole-array write,
-    ``quux % bazs(2) % iarr = 0`` must cover ``quux % bazs(2) % iarr(4)``.
-    ``None`` when the root is not a local or a component type cannot be
-    resolved -- the caller then invalidates nothing, as before."""
+    """Write key of the LHS ``dref``, with a wildcard per unsubscripted array component, so that a broadcast
+    (``quux % bazs % scalar``) covers the element keys. None if the root is not local or a type does not
+    resolve: the caller then invalidates nothing."""
     try:
         if isinstance(dref, f03.Part_Ref):
             # ``arr(2)``: the root is a bare name carrying its own subscripts.
@@ -1520,11 +1327,7 @@ def track_local_consts(
         root, _, rest = dataref_root(dref, scope_spec, alias_map)
         loc = search_real_local_alias_spec(root, alias_map)
         if not loc:
-            # A data-ref rooted in a module global or an externalized/stubbed
-            # scope (large tolerate-externals closure) has no local alias to
-            # anchor a component spec -- take the pessimistic path, same as the
-            # array-subscript case above. Every caller treats a None return as
-            # "not a tracked local constant".
+            # No local alias to anchor the spec (module global, stubbed scope): not a tracked constant.
             return None
         # The component *names*, not the specs they resolve to: sibling components
         # of one declared type share a spec, so a spec-keyed component would make
@@ -1540,13 +1343,8 @@ def track_local_consts(
         return RootComponent(ident_spec(alias_map[loc]), tuple(names))
 
     def _indexed_key(ref: Union[f03.Part_Ref, f03.Data_Ref]) -> IndexedKey | None:
-        """Key for an element or subscripted component of the local ``ref`` names.
-
-        ``None`` unless every subscript is a constant: an element chosen by a
-        variable holds whatever that variable selects, so it has no single
-        value. ``None`` too when no subscript appears at all -- a plain
-        ``root % comp`` is a :class:`RootComponent`, which carries the component
-        spec that this key trades for the element path."""
+        """Key of an element or subscripted component of a local. None unless every subscript is constant, and
+        when there is none (that is a :class:`RootComponent`)."""
         key = _written_path(ref)
         if key is None or not any(_is_subscript_step(step) for step in key.path):
             return None
@@ -1566,15 +1364,8 @@ def track_local_consts(
         path: list[PathStep] = []
 
         def _part_step(pr: f03.Part_Ref) -> bool:
-            """Append ``name(subscripts)`` to ``path``: its name, then one step
-            per subscript dimension.
-
-            One step per dimension -- ``('marr', (3,), (4,))`` for
-            ``marr(3, 4)`` -- not one tuple holding them all: this path is
-            matched step-wise against the one ``_write_path`` builds for a
-            broadcast, which fans the dimensions out the same way. Keeping the
-            two in one form is what lets a whole-array write cover the element
-            keys below it in any rank."""
+            """Append the name, then one step per subscript dimension: ``_write_path`` fans dimensions out the same
+            way, which lets a whole-array write cover element keys of any rank."""
             name, subs = pr.children
             if not isinstance(name, f03.Name) or subs is None:
                 return False
@@ -1642,16 +1433,8 @@ def track_local_consts(
             plus[k] = v
 
     def _subst_and_renorm(target: Base, value: Base) -> None:
-        """Replace ``target`` with a copy of ``value`` and renormalize the
-        enclosing data/part-ref by reparsing its text.
-
-        When the substitution yields a form fparser cannot represent -- e.g. an
-        array-section value indexed by the use site (a pointer ``p =>
-        a(:,:,k)`` used as ``p(i,j)`` substitutes to ``a(:,:,k)(i,j)``, which
-        is not valid Fortran) -- revert and leave the reference symbolic. The
-        locally-constant-variable substitution is a best-effort optimization,
-        so skipping a non-representable case only forfeits a folding
-        opportunity; it never changes semantics."""
+        """Replace ``target`` with a copy of ``value`` and reparse the enclosing ref. Revert if the result is not
+        representable (``p(i,j)`` with ``p => a(:,:,k)``): folding is best effort."""
         par = target.parent
         injected = utils.copy_fparser_node(value)
         saved = utils.copy_fparser_node(target)
@@ -1792,10 +1575,7 @@ def track_local_consts(
         lspec: ConstKey | None = None
         ltyp: types.TYPE_SPEC | None = None
         if isinstance(lv, f03.Name):
-            # An LHS name that does not resolve to a local declaration (a module
-            # global, or a name from an externalized/stubbed scope in a large
-            # closure) is simply not a tracked local constant -- leave
-            # lspec/ltyp None so the `if lspec and ltyp` guard below skips it.
+            # A non-local LHS is not tracked: leave lspec/ltyp None.
             loc = search_real_local_alias_spec(lv, alias_map)
             if loc:
                 lspec = ident_spec(alias_map[loc])
@@ -1817,12 +1597,8 @@ def track_local_consts(
         if lspec and ltyp:
             rval = const_eval_basic_type(rv, alias_map)
             value = types.numpy_type_to_literal(rval) if rval is not None else None
-            # A tracked key must name one scalar: ``quux % baz % scalar`` does
-            # and so does ``quux % baz(2) % iarr(4)``, but ``quux % bazs % scalar``
-            # broadcasts over every element of ``bazs`` and ``quux % baz % iarr``
-            # names a whole array. Those write several values, so they are
-            # recorded as a write (with a wildcard for each unsubscripted array
-            # dimension, which reaches element keys) and never folded.
+            # Only a key naming one scalar is tracked and folded. A broadcast or whole array is recorded as a
+            # write with wildcards.
             write = (
                 _write_path(lv, find_scope_spec(lv), alias_map)
                 if isinstance(lv, (f03.Part_Ref, f03.Data_Ref))
@@ -1931,8 +1707,9 @@ def track_local_consts(
         _, cntexpr, _, _ = loop_control.children
         if cntexpr:
             loopvar, _ = cntexpr
-            loopvar_spec = _find_real_ident_spec(loopvar, alias_map)
-            net_tpm.add(loopvar_spec)
+            loopvar_loc = search_real_local_alias_spec(loopvar, alias_map)
+            assert loopvar_loc
+            net_tpm.add(ident_spec(alias_map[loopvar_loc]))
         for op in do_ops:
             # Inside the do-block don't assume anything is known (a pessimistic, but safe view).
             # TODO: One exception that we make is to resolve the pointers if there is no assignment inside the block.
@@ -1961,7 +1738,6 @@ def track_local_consts(
             f08.Error_Stop_Stmt,
             f03.Exit_Stmt,
             f03.Actual_Arg_Spec,
-            f03.Write_Stmt,
             f03.Close_Stmt,
             f03.Goto_Stmt,
             f03.Continue_Stmt,
@@ -1976,10 +1752,7 @@ def track_local_consts(
         allocs = allocs.children if allocs else tuple()
         shape_bounds: list[Base] = []
         for al in allocs:
-            # ``ALLOCATE(a(n))`` parses to an ``Allocation`` node (object,
-            # shape-spec list); a scalar ``ALLOCATE(b)`` parses to a bare
-            # ``Name`` with no shape to unpack.  Only the former carries shape
-            # bounds to inject (cf. monomorphize_rewrite's Name/Allocation split).
+            # ``ALLOCATE(a(n))`` is an ``Allocation``, a scalar ``ALLOCATE(b)`` a bare ``Name`` with no bounds.
             if not isinstance(al, f03.Allocation):
                 continue
             _, shape = al.children
@@ -2016,13 +1789,8 @@ def track_local_consts(
             # TODO: For now, we assume that all arguments are writable -- they may
             # be INTENT OUT/INOUT and the callee may store into them.
             if not isinstance(a, f03.Name):
-                # ``value=False`` is what makes this safe for an actual the callee
-                # may write (INTENT OUT/INOUT): a Name actual is left entirely
-                # symbolic, and inside a Part_Ref/Data_Ref actual only the
-                # subscripts fold -- ``call f(v(1))`` must not become ``call
-                # f(1.0)``, which writes a literal instead of storage. Pointer
-                # substitution stays on: ``p(:,:,k)`` as an actual is resolved to
-                # its target, as the committed ICON TU expects.
+                # ``value=False``: the callee may write the actual, so a Name stays symbolic and only subscripts fold
+                # (``f(v(1))`` must not become ``f(1.0)``). Pointer substitution stays on, as the ICON TU expects.
                 _inject_knowns(a, value=False, pointer=True)
         _, args = node.children
         args = args.children if args else tuple()
@@ -2032,16 +1800,9 @@ def track_local_consts(
             if loc and not isinstance(node, f03.Intrinsic_Function_Reference):
                 tm.add(ident_spec(alias_map[loc]))  # The callee may write its actual
             elif isinstance(a, (f03.Part_Ref, f03.Data_Ref)) and not isinstance(node, f03.Intrinsic_Function_Reference):
-                # A subscripted actual (``CALL f(in_stride(1))``) hands the callee
-                # that element, so the callee reaches it through the element
-                # key -- not the whole root. Dropping the root spec instead would
-                # leave a constant folded for ``in_stride(1)`` alive across the
-                # call, and an INTENT(OUT) dummy (``util_stride_1d``) overwrites
-                # it unconditionally.
-                # ``_write_path``, not ``_written_path``: the dummy may be declared
-                # without the actual's subscripts (``a(:)`` for ``marrs(2)``) and
-                # write any element of a dimension the actual left open, so the
-                # key needs a wildcard per such dimension to cover them all.
+                # A subscripted actual is reached by the callee through the element key, so invalidate that and not the
+                # root, or a constant for ``in_stride(1)`` survives an INTENT(OUT) call. ``_write_path``, not
+                # ``_written_path``: the dummy may write any element of a dimension the actual leaves open.
                 actual_scope = search_scope_spec(a)
                 write = _write_path(a, actual_scope, alias_map) if actual_scope else None
                 if write is not None:

@@ -2,14 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Hoist branch-computed transient sizing out of the conditional that allocates the array.
 
-DaCe allocates a transient without a requested lifetime at the block that dominates all of its accesses.  When a Fortran
-``IF`` computes a transient's extent (for example, QE ``qvan_init`` summing ``nij`` inside ``IF (okvan)`` before
-``ALLOCATE(qgm(ngms, nij))``, or an ``IF/ELSE`` assigning ``a_d0`` and filling ``a`` in each arm before post-``IF``
-reads), that dominating ``ConditionalBlock`` runs BEFORE the extent assignment, so DaCe would allocate with the
-initial ``0`` extent.
-
-Splitting the sizing prefix of each arm into a preceding ``ConditionalBlock`` with the same branch conditions ensures
-every shape symbol is assigned before the allocating ``ConditionalBlock`` is entered.
+DaCe allocates a transient at the block dominating all its accesses. If an ``IF`` computes the extent and that block
+is the ``IF`` itself, the array is allocated with the initial extent 0 (QE ``qvan_init``). Splitting each arm's
+sizing prefix into a preceding ``ConditionalBlock`` with the same conditions assigns every shape symbol first.
 """
 
 from __future__ import annotations
@@ -290,22 +285,20 @@ def hoist_conditional_sizing(sdfg: SDFG) -> None:
             continue
 
         # Single linear pass over states to index accessing states for candidate arrays only.
-        cand_names = set(candidates)
-        cand_descs = {n: sd.arrays[n] for n in cand_names}
-        array_to_states: dict[str, set[SDFGState]] = {n: set() for n in cand_names}
+        cand_descs = {n: sd.arrays[n] for n in candidates}
+        array_to_states: dict[str, set[SDFGState]] = {n: set() for n in candidates}
         for st in sd.states():
             for node in st.nodes():
-                if isinstance(node, nd.AccessNode) and node.data in cand_names:
+                if isinstance(node, nd.AccessNode) and node.data in candidates:
                     array_to_states[node.data].add(st)
             parent = st.parent_graph
             if parent is not None:
                 for e in parent.out_edges(st):
                     for used in e.data.used_arrays(cand_descs):
-                        if used in cand_names:
+                        if used in candidates:
                             array_to_states[used].add(st)
 
-        # Split qualifying (cond_block, array) pairs; track tried pairs so work is bounded even on large SDFGs.
-        tried: set[tuple[int, str]] = set()
+        # Split qualifying (cond_block, array) pairs.
         for blk, blk_syms in list(cond_assigned.items()):
             parent = blk.parent_graph
             if not isinstance(parent, ControlFlowRegion):
@@ -315,10 +308,6 @@ def hoist_conditional_sizing(sdfg: SDFG) -> None:
             for name, sizes in candidates.items():
                 if not (sizes & blk_syms):
                     continue
-                key = (id(blk), name)
-                if key in tried:
-                    continue
-                tried.add(key)
                 access_states = array_to_states[name]
                 if not access_states:
                     continue

@@ -1,44 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// DropStubCalls.cpp  --  erase calls to ``do_not_emit`` (stub) procedures.
-// ============================================================================
-//
-// Motivation:
-//     ``apply_external_functions(do_not_emit=[...])`` registers a procedure as
-//     an IGNORED external: the bridge drops its call at SDFG emission and emits
-//     no node.  ``externalize_symbols`` strips the body to a declaration, but
-//     the ``fir.call`` itself survives the whole MLIR pipeline.
-//
-//     A call op that is going to be dropped anyway is not inert while it sits
-//     there -- it is an opaque USE of whatever it was passed.  ICON-O
-//     ``solve_free_sfc`` hit exactly that: a dropped ``dbg_print_3d(...)``
-//     holding a copy-in temp made ``hlfir-fold-copy-in-out`` bail (it must not
-//     reparent element accesses while some call still reads the old temp), so
-//     the copy_in / copy_out pair survived, became a zero-filled phantom SDFG
-//     argument, and every write to ``p_diag%veloc_adv_vert`` was dropped.  A
-//     debug print with no numerical meaning silently corrupted the result.
-//
-//     ``builder/__init__.py`` already states the contract -- "a do_not_emit
-//     (stub) callee ... its call never survives" -- so this pass just makes the
-//     IR match it early, instead of leaving every later pass to reason around a
-//     call that is already known to be dead.
-//
-// What the pass does:
-//     Erases every ``fir.call`` whose callee matches a name in the module's
-//     ``hlfir.stub_symbols`` attribute (set by ``set_stub_symbols``).  Runs
-//     first in the pipeline so nothing downstream sees the dead calls.
-//
-// A stub call whose RESULT is consumed is skipped anyway, not rejected:
-//     the call is still dropped, but each live result is replaced with a typed
-//     zero so no consumer reads an undefined value.  This is the ``new_timer``
-//     shape -- ``h = new_timer(...)`` feeding a no-op ``timer_start(h)``, where
-//     the handle is inert and zero is as good as any id.  Because a zeroed
-//     result COULD instead have fed live arithmetic, every drop emits a warning
-//     (deduped per procedure), loudest where a result was zeroed, so a genuine
-//     policy mistake is visible rather than silent.  Prefer an ExternalFunction
-//     (emitted, callable) when the value is real.
-// ============================================================================
+// Erases calls to do_not_emit procedures, so later passes do not treat them as uses of their arguments.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallVector.h"

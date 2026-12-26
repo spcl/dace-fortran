@@ -1,12 +1,7 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Auto-resolve the bridge's synthetic Fortran extent symbols at call time.
-
-Bindings-emitted callers always pass correct values; direct ``sdfg(...)``
-calls (test suite) need ``<arr>_d<i>``/``offset_<arr>_d<i>`` filled in -- from
-the passed array's shape; an extent no argument supplies raises when the SDFG accesses that array (never silently
-defaulted).  SDFG
-signature itself is unchanged.
+"""Fill the bridge's synthetic ``<arr>_d<i>`` / ``offset_<arr>_d<i>`` symbols at call time, for direct ``sdfg(...)``
+calls. Bindings-emitted callers pass them. The SDFG signature is unchanged.
 """
 
 from __future__ import annotations
@@ -31,11 +26,11 @@ _DIM_SYMBOL_RE = re.compile(r"^(?P<off>offset_)?(?P<arr>.+)_d(?P<idx>\d+)$")
 
 
 class AutoDimSDFG(dace.SDFG):
-    """``SDFG`` that fills missing synthetic Fortran extent symbols from
-    the passed array arguments before the real call.  An extent that no argument supplies raises when the
-    array is accessed by the SDFG (its size would be observed); for an array no state touches it is irrelevant.
+    """``SDFG`` that fills missing synthetic extent symbols from the passed arrays. An extent no argument supplies
+    raises if the SDFG accesses that array.
 
-    The annotated attributes are the sidecars ``SDFGBuilder.build`` stashes for the binding emitter."""
+    The annotated attributes are the sidecars ``SDFGBuilder.build`` stashes for the binding emitter.
+    """
 
     _fortran_offset_values: dict[str, int | str | None]
     _fortran_interface_raw: Any
@@ -49,20 +44,16 @@ class AutoDimSDFG(dace.SDFG):
             if m is None:
                 continue
             is_offset = m.group("off") is not None
-            actual = kwargs.get(m.group("arr"))
+            arr = m.group("arr")
+            actual = kwargs.get(arr)
             shape = actual.shape if isinstance(actual, HasShape) else None
             idx = int(m.group("idx"))
             if not is_offset and shape is not None and idx < len(shape):
                 kwargs[sym] = int(shape[idx])  # always the correct extent
             elif is_offset:
-                # A free offset (unknown caller bound, e.g. ICON's
-                # ``end_block(min_rl:)``) must be bound explicitly via the
-                # bindings emitter (``lbound``) or an ``offset_=`` argument.
-                # Silently defaulting to 1 reads every such array off by
-                # (true_lb - 1) -- wrong at any rank count whose allocation
-                # bound differs (issue #26). Refuse loudly instead; only an
-                # offset whose array no state touches keeps the harmless default.
-                arr = m.group("arr")
+                # A free offset (ICON's ``end_block(min_rl:)``) must come from the bindings (``lbound``) or
+                # ``offset_=``. Defaulting to 1 would silently shift every read (issue #26). Only an array no state
+                # touches gets 1.
                 if arr in self._touched_arrays():
                     raise ValueError(
                         f"offset symbol {sym!r} is unbound: pass {sym}=<lower bound> explicitly "
@@ -70,7 +61,6 @@ class AutoDimSDFG(dace.SDFG):
                     )
                 kwargs[sym] = 1
             else:
-                arr = m.group("arr")
                 if arr in self._touched_arrays():
                     raise ValueError(
                         f"extent symbol {sym!r} is unbound: no argument {arr!r} supplies its extent "
@@ -84,10 +74,8 @@ class AutoDimSDFG(dace.SDFG):
         return {node.data for state in self.states() for node in state.data_nodes()}
 
     def to_json(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """Serialise as plain ``SDFG`` so strict-type ``from_json`` (e.g.
-        ``distributed_compile`` reloading a gzipped ``program.sdfgz`` per rank)
-        accepts the dump; the auto-fill ``__call__`` wrapper isn't persisted
-        state, so nothing is lost."""
+        """Serialise as a plain ``SDFG`` so strict-type ``from_json`` (e.g. ``distributed_compile``) accepts the
+        dump."""
         d = super().to_json(*args, **kwargs)
         d["type"] = dace.SDFG.__name__
         return d

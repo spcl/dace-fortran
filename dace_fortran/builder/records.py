@@ -1,15 +1,12 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Typed stand-ins for the bridge's ``VarInfo`` / ``AccessInfo`` / ``ASTNode`` records.
-
-The emitter synthesises a few records the bridge never produced (phantom pointer-component views, bridge
-scratch scalars, spliced section-alias accesses, rewritten libcalls).  Each stand-in carries the *full* field
-set of the bridge type with neutral defaults, so emitter code reads ``v.role`` / ``n.options`` directly on
-either kind instead of probing with ``getattr(..., default)``.
+"""Typed stand-ins for the bridge's ``VarInfo`` / ``AccessInfo`` / ``ASTNode`` records, for records the emitter
+synthesises. Each carries the full field set, so emitter code never needs ``getattr(..., default)``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from dace_fortran.bridge_types import AccessRecord, NodeRecord, VarRecord
@@ -110,44 +107,24 @@ type AccessLike = AccessRecord
 type NodeLike = NodeRecord
 
 
+def walk_ast(nodes: Sequence[NodeLike]) -> Iterator[NodeLike]:
+    """Every node of the statement trees ``nodes``, in source (pre-)order."""
+    for node in nodes:
+        yield node
+        yield from walk_ast(node.children)
+        yield from walk_ast(node.else_children)
+
+
 def global_is_baked_constant(v: VarLike) -> bool:
-    """Mirror of the ``hlfir-preserve-mutable-globals`` rule on the
-    Python side.  A module-level Fortran global is "baked" (becomes a
-    compile-time constant in the SDFG) iff the caller has no symbol to
-    bind it -- which is exactly two cases:
-
-    * PARAMETER constants -- flang marks them with the ``EC`` separator
-      before the variable name (``_QM<mod>EC<var>`` / ``_QM<mod>F<func>EC<var>``).
-    * Function-scope locals declared with a source-level initialiser
-      (``real :: bob = 1`` inside a subroutine) -- flang marks the
-      enclosing scope with an uppercase ``F`` segment after the
-      leading ``_Q`` (``_QF<func>E<var>`` / ``_QM<mod>F<func>E<var>``).
-
-    Every other module-level initialised global is a caller-overridable
-    default (LU ``dt``, a config lookup table the caller may override)
-    and surfaces as a kwarg on the SDFG signature.
-
-    Flang lowercases every Fortran identifier; an uppercase ``F`` or
-    ``EC`` after ``_Q`` is therefore always a scope / attribute marker
-    and never coincides with a module / function / variable name.
+    """Python mirror of ``hlfir-preserve-mutable-globals``: a module global is baked into the SDFG iff the caller cannot
+    bind it, i.e. it is a PARAMETER (flang's ``EC`` marker) or a function-scope local with an initialiser (``F`` scope
+    after ``_Q``). Other initialised globals are caller-overridable kwargs. Flang lowercases identifiers, so an
+    uppercase marker never collides with a name.
     """
     mangled = v.mangled_name or ""
     if not mangled.startswith("_Q"):
         return False
-    # Flang's synthetic literal-pool globals back every array / string
-    # literal in the source.  Two prefixes:
-    #
-    #   _QQro.<shape>x<dtype>.<counter>     -- array literal read-only data
-    #                                          (see ``_register_constants``
-    #                                          docstring and
-    #                                          ``bridge/extract_vars.h``
-    #                                          line 45 / 118)
-    #   _QQclX<hex>                         -- character literal decoded
-    #                                          inline in ``bridge/ast/
-    #                                          dispatch.cpp`` line 835
-    #
-    # Neither carries a Fortran-source symbol the caller could bind --
-    # always bake.
+    # Flang's literal-pool globals (``_QQro.`` array data, ``_QQclX`` character literals) have no source symbol to bind.
     if mangled.startswith(("_QQro", "_QQcl")):
         return True
     tail = mangled[2:]

@@ -21,12 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .llvm_toolchain import intrinsic_modules_path, require_flang
-from .preprocess import merge_used_modules
-
-# ---------------------------------------------------------------------------
-# 1. Library stubs.
-# ---------------------------------------------------------------------------
+from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
+from dace_fortran.preprocess import merge_used_modules
 
 # MODULE mpi wrapping OpenMPI's mpif-*.h. Skips mpif-sizeof.h (flang
 # rejects its COMPLEX(KIND=-1)). Adds an interface for mpi_get_library_version
@@ -62,13 +58,6 @@ END MODULE mpi
 #: Seconds a wrapper's ``--showme`` query may take before it is treated as absent.
 _MPI_PROBE_TIMEOUT_S = 10
 
-#: Wrapper invocations that print an OpenMPI install's include dirs.
-_MPI_INCDIR_PROBES = (
-    ("mpicc", "--showme:incdirs"),
-    ("mpifort", "--showme:incdirs"),
-    ("mpif90", "--showme:incdirs"),
-)
-
 
 def openmpi_include_candidates() -> tuple[str, ...]:
     """Every directory that might hold OpenMPI's ``mpif-*.h``, best guess first.
@@ -77,12 +66,12 @@ def openmpi_include_candidates() -> tuple[str, ...]:
     module-loaded or site-local OpenMPI is found rather than whichever one the distro happens to ship.
     """
     found: list[str] = []
-    for exe, flag in _MPI_INCDIR_PROBES:
+    for exe in ("mpicc", "mpifort", "mpif90"):
         if shutil.which(exe) is None:
             continue
         try:
             out = subprocess.run(
-                [exe, flag], capture_output=True, text=True, timeout=_MPI_PROBE_TIMEOUT_S, check=True
+                [exe, "--showme:incdirs"], capture_output=True, text=True, timeout=_MPI_PROBE_TIMEOUT_S, check=True
             ).stdout
         except (subprocess.SubprocessError, OSError):
             continue
@@ -173,9 +162,6 @@ def netcdf_stub_source(fortran_dir: Path) -> str:
     return (fortran_dir / "module_typesizes.F90").read_text() + "\n" + (fortran_dir / "netcdf4.F90").read_text()
 
 
-# Registry: name -> (stub source provider, include-path provider).  The
-# stub source goes into the merged TU; the include-path provider
-# returns a list of ``-I<dir>`` flags to append to flang's command line.
 @dataclass(frozen=True, slots=True)
 class LibraryStub:
     """A pluggable wrapper for an upstream Fortran library that ships
@@ -223,10 +209,6 @@ LIBRARY_STUBS: dict[str, LibraryStub] = {
     "netcdf": LibraryStub(name="netcdf", source=_netcdf_source, flags=_netcdf_flags),
 }
 
-# ---------------------------------------------------------------------------
-# 2. Flang bug patches (Fortran-text rewrites).
-# ---------------------------------------------------------------------------
-
 # ``CALL MPI_SIZEOF(arg, sz, err)`` -- flang's generic resolution
 # can't disambiguate the overload set in OpenMPI's ``mpif-sizeof.h``.
 # Real callers use this only to learn the byte size of a built-in
@@ -260,10 +242,6 @@ FLANG_BUG_PATCHES: dict[str, Callable[[str], str]] = {
     "mpi_sizeof": patch_mpi_sizeof,
 }
 
-# ---------------------------------------------------------------------------
-# 3. Compile-arg extraction from a make / cmake build.
-# ---------------------------------------------------------------------------
-
 # A ``-Dfoo`` or ``-Dfoo=bar`` argument inside a compile line.
 _DEFINE_RE = re.compile(r"(?<!\S)-D([A-Za-z_][\w]*(?:=\S+)?)")
 # An ``-I<dir>`` or ``-I <dir>`` argument inside a compile line.
@@ -273,7 +251,7 @@ _FORTRAN_SOURCE_RE = re.compile(r"(\S+\.[fF]9?0)(?:\s|$)")
 
 
 def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str = "make") -> dict:
-    """Run ``make -n -B <target>`` in ``makefile_dir`` and parse the
+    """Run ``make -n <target>`` in ``makefile_dir`` and parse the
     compile command for the source's ``-D`` defines, ``-I`` include
     dirs, and source path.
 
@@ -292,10 +270,7 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
         compile line).
     :raises RuntimeError: if no Fortran compile line is found.
     """
-    # ``make -n -B`` would also re-emit recipes for the target's
-    # prerequisites and can fail on out-of-tree external builds.
-    # Force a re-emit only for ``target`` by deleting its product
-    # first; ``make -n`` then prints the recipe and exits 0.
+    # Delete the product so ``make -n`` prints its recipe. ``-B`` would also rebuild every prerequisite
     artefact = makefile_dir / target
     if artefact.is_file():
         artefact.unlink()
@@ -309,9 +284,7 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
         None,
     )
     if compile_line is None:
-        raise RuntimeError(
-            f"could not find a Fortran compile line for {target!r} in the output of `{make_program} -n -B`"
-        )
+        raise RuntimeError(f"could not find a Fortran compile line for {target!r} in the output of `{make_program} -n`")
     defines = sorted(set(_DEFINE_RE.findall(compile_line)))
     include_dirs = [Path(p) for p in _INCLUDE_RE.findall(compile_line)]
     src_match = _FORTRAN_SOURCE_RE.search(compile_line)
@@ -323,11 +296,6 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
         "source": Path(src_match.group(1)),
         "command": compile_line.strip(),
     }
-
-
-# ---------------------------------------------------------------------------
-# 4. The composer.
-# ---------------------------------------------------------------------------
 
 
 class TranslationUnit(NamedTuple):
@@ -408,11 +376,6 @@ def prepare_flang_translation_unit(
     return TranslationUnit(source, flags)
 
 
-# ---------------------------------------------------------------------------
-# 5. Driving flang directly with the composed TU.
-# ---------------------------------------------------------------------------
-
-
 def emit_hlfir_from_codebase(
     entry_source: str,
     out_path: Path,
@@ -442,7 +405,8 @@ def emit_hlfir_from_codebase(
     :raises subprocess.CalledProcessError: if flang's exit code is
         non-zero (its stderr is forwarded so the failure is visible).
     """
-    out_path = Path(out_path)
+    # flang runs with ``cwd=out_path.parent``, so a relative path would nest under itself
+    out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tu_source, flang_flags = prepare_flang_translation_unit(
         entry_source,
@@ -456,23 +420,10 @@ def emit_hlfir_from_codebase(
     )
     tu_path = out_path.with_suffix(".F90")
     tu_path.write_text(tu_source)
-    # Run flang with ``cwd = out_path.parent`` so its default module
-    # search (which includes ".") doesn't pick up stale gfortran-format
-    # ``.mod`` files left in the caller's working directory from prior
-    # test runs.  Flang's ``.mod`` format is incompatible with
-    # gfortran's; a chance collision surfaces as ``Cannot use module
-    # file for module X``.
-    flang = flang_program or require_flang()
+    # cwd is searched for ``.mod`` files first: run next to the output, away from stale gfortran ones
     subprocess.check_call(
         [
-            flang,
-            "-fc1",
-            "-cpp",
-            "-U_OPENMP",
-            "-U_OPENACC",
-            # -fc1 searches only <bin>/../include/flang, which LLVM 23 no longer ships.
-            "-fintrinsic-modules-path",
-            str(intrinsic_modules_path(flang)),
+            *flang_fc1_command(flang_program or require_flang()),
             *flang_flags,
             *extra_flang_flags,
             "-emit-hlfir",

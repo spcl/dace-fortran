@@ -1,15 +1,8 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LowerArithMinMax.cpp  --  Rewrite arith.max/min{si,ui} to arith.cmpi + arith.select (LLVM 23 only).
-// ============================================================================
-// Flang 23 emits some of its extent clamps ``select(n > 0, n, 0)`` as ``arith.maxsi(n, 0)`` (section extents)
-// and MLIR 23's canonicalizer folds the rest; LLVM 22 leaves the cmpi + select pair.  The bridge's
-// extent, shape and bound tracing (clampedExtent, traceConstInt, the declared-shape readers) match the
-// select shape, so this pass turns the ops back into it at the start of the pipeline and again after the
-// last canonicalize.  A no-op before LLVM 23, where
-// an ``arith.maxsi`` is Fortran's own MAX/MIN and the bridge reads it as such.
-// ============================================================================
+// Turns arith.max/min{si,ui} back into arith.cmpi + arith.select, the shape the bridge's extent and bound tracing
+// match.  Flang/MLIR 23 emit or fold extent clamps into maxsi.  A no-op before LLVM 23, where arith.maxsi is
+// Fortran's own MAX/MIN.  Runs at the start of the pipeline and again after the last canonicalize.
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Config/llvm-config.h"

@@ -1,37 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LowerFirSelectCase.cpp  --  Lower fir.select_case to arith.cmp + cf.cond_br.
-// ============================================================================
-// Problem:
-//     ``fir.select_case`` is a multi-successor terminator that the upstream
-//     ``mlir::inlineCall`` API mishandles when cloning a callee with one
-//     into the caller  --  the inliner segfaults during block-operand remap.
-//     This blocks the bridge's ``hlfir-inline-all`` pass on any module
-//     where a ``contains``-nested subroutine uses ``SELECT CASE`` (e.g.
-//     ``module/contains/subroutine foo: select case (v) case(a) ... end``).
-//
-// Fix:
-//     Lower every ``fir.select_case`` into a chain of plain ``arith.cmpi``
-//     comparisons with ``cf.cond_br`` between intermediate check blocks
-//     before ``hlfir-inline-all`` runs.  Once the IR is in plain CFG
-//     form, the inliner has no special-cased multi-successor op left to
-//     trip on, and ``lift-cf-to-scf`` later reconstitutes the ``scf.if``
-//     chain that the bridge's AST emitter consumes via the existing
-//     ``scf.IfOp`` handler.
-//
-// Per-tag lowering (matches the bridge's existing ``buildSelectCaseChain``
-// in extract_ast.cpp so the resulting SDFG is identical):
-//     #fir.point %v          -> ``selector == v``
-//     #fir.interval %lo %hi  -> ``(selector >= lo) and (selector <= hi)``
-//     #fir.lower %lo         -> ``selector >= lo``
-//     #fir.upper %hi         -> ``selector <= hi``
-//     unit                   -> fall-through (default arm)
-//
-// Float selectors fall back to ``arith.cmpf oeq`` / ``oge`` / ``ole``.
-// String selectors are not handled  --  Fortran ``CHARACTER`` selectors
-// reach this pass as runtime-call compares, never as ``fir.select_case``.
-// ============================================================================
+// Lowers fir.select_case to arith.cmpi and cf.cond_br: mlir::inlineCall crashes on the original op.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallVector.h"
@@ -47,29 +16,23 @@ namespace hlfir_bridge {
 
 namespace {
 
-/// Build the boolean condition for one non-``unit`` case attribute.
-/// Returns nullptr if the tag shape isn't recognised  --  callers should
-/// then leave the original ``fir.select_case`` in place.
+/// The condition of one non-``unit`` case, null for an unknown tag shape.
 mlir::Value buildCaseCondition(mlir::OpBuilder& b, mlir::Location loc, mlir::Value selector, mlir::Attribute tag,
                                mlir::ValueRange cmpOps) {
   bool isFloat = mlir::isa<mlir::FloatType>(selector.getType());
 
-  auto cmpEq = [&](mlir::Value v) {
-    return isFloat ? b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OEQ, selector, v).getResult()
-                   : b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, selector, v).getResult();
+  auto cmp = [&](mlir::arith::CmpIPredicate intPred, mlir::arith::CmpFPredicate floatPred, mlir::Value v) {
+    return isFloat ? b.create<mlir::arith::CmpFOp>(loc, floatPred, selector, v).getResult()
+                   : b.create<mlir::arith::CmpIOp>(loc, intPred, selector, v).getResult();
   };
-  auto cmpGe = [&](mlir::Value v) {
-    return isFloat ? b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGE, selector, v).getResult()
-                   : b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, selector, v).getResult();
-  };
-  auto cmpLe = [&](mlir::Value v) {
-    return isFloat ? b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLE, selector, v).getResult()
-                   : b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sle, selector, v).getResult();
-  };
+  using I = mlir::arith::CmpIPredicate;
+  using F = mlir::arith::CmpFPredicate;
+  auto cmpEq = [&](mlir::Value v) { return cmp(I::eq, F::OEQ, v); };
+  auto cmpGe = [&](mlir::Value v) { return cmp(I::sge, F::OGE, v); };
+  auto cmpLe = [&](mlir::Value v) { return cmp(I::sle, F::OLE, v); };
 
   if (mlir::isa<fir::PointIntervalAttr>(tag) && cmpOps.size() == 1) return cmpEq(cmpOps[0]);
   if (mlir::isa<fir::ClosedIntervalAttr>(tag) && cmpOps.size() == 2) {
-    // ``case(b:c)`` lowers as ``(selector >= b) AND (selector <= c)``.
     mlir::Value const ge = cmpGe(cmpOps[0]);
     mlir::Value const le = cmpLe(cmpOps[1]);
     return b.create<mlir::arith::AndIOp>(loc, ge, le);
@@ -79,19 +42,14 @@ mlir::Value buildCaseCondition(mlir::OpBuilder& b, mlir::Location loc, mlir::Val
   return mlir::Value();
 }
 
-/// Rewrite one ``fir.select_case`` into ``cmp + cf.cond_br`` blocks.
-/// Returns ``failure()`` if any case shape is unrecognised  --  leaves the
-/// op untouched so the existing in-bridge ``buildSelectCaseChain``
-/// fallback can still handle it (or the next pipeline stage can fail
-/// loudly with a useful error rather than silent miscompilation).
+/// Rewrite one ``fir.select_case`` into a chain of compare + cond_br blocks.  ``failure()`` on a shape it does not
+/// recognise.
 mlir::LogicalResult rewriteSelectCase(fir::SelectCaseOp sel) {
   mlir::Location const loc = sel.getLoc();
   auto operands = sel.getOperands();
   mlir::Value const selector = sel.getSelector(operands);
   auto cases = sel.getCases();
 
-  // Find the default destination (``unit`` case) and pre-compute the
-  // list of non-default case indices.
   mlir::Block* defaultDest = nullptr;
   llvm::SmallVector<unsigned, 4> nonDefault;
   for (unsigned i = 0; i < cases.size(); ++i) {
@@ -100,19 +58,13 @@ mlir::LogicalResult rewriteSelectCase(fir::SelectCaseOp sel) {
     else
       nonDefault.push_back(i);
   }
-  // Fall-through target when no default is present.  The select_case
-  // op was the block's terminator, so "after" it is whatever comes
-  // next in the parent function's CFG; if the user wrote no default,
-  // Fortran semantics is "no-op when nothing matches".  Use the
-  // default (which Flang always emits)  --  bail otherwise.
+  // flang always emits a default.
   if (!defaultDest) return mlir::failure();
 
   mlir::Block* parentBlock = sel->getBlock();
   mlir::Region* region = parentBlock->getParent();
 
-  // First non-default case: build the cmp + cond_br BEFORE ``sel``,
-  // then erase ``sel``.  Subsequent cases live in fresh blocks chained
-  // via cond_br fall-throughs.
+  // The first check precedes ``sel`` in its block, the later ones get fresh blocks.
   mlir::OpBuilder b(sel);
   mlir::Block* currentCheck = parentBlock;
 
@@ -128,15 +80,9 @@ mlir::LogicalResult rewriteSelectCase(fir::SelectCaseOp sel) {
     mlir::Value const cond = buildCaseCondition(b, loc, selector, tag, *cmpOps);
     if (!cond) return mlir::failure();
 
-    bool const isLast = (k == nonDefault.size() - 1);
-    mlir::Block* failDest;
-    if (isLast) {
-      failDest = defaultDest;
-    } else {
-      failDest = b.createBlock(region, std::next(currentCheck->getIterator()));
-      // ``createBlock`` sets the insertion point inside the new
-      // block; reset to the current check's terminator slot.
-    }
+    mlir::Block* failDest = defaultDest;
+    // createBlock moves the insertion point, which is reset below.
+    if (k != nonDefault.size() - 1) failDest = b.createBlock(region, std::next(currentCheck->getIterator()));
 
     b.setInsertionPoint(currentCheck, currentCheck == parentBlock ? sel->getIterator() : currentCheck->end());
     b.create<mlir::cf::CondBranchOp>(loc, cond, succ, failDest);
@@ -144,8 +90,6 @@ mlir::LogicalResult rewriteSelectCase(fir::SelectCaseOp sel) {
     currentCheck = failDest;
   }
 
-  // If the original op had ONLY a default case (degenerate), wire the
-  // parent block to it directly.
   if (nonDefault.empty()) {
     mlir::OpBuilder bb(sel);
     bb.create<mlir::cf::BranchOp>(loc, defaultDest);
@@ -171,13 +115,8 @@ struct LowerFirSelectCasePass : public mlir::PassWrapper<LowerFirSelectCasePass,
     // Collect first; rewriting mutates the parent block list.
     llvm::SmallVector<fir::SelectCaseOp, 8> ops;
     getOperation().walk([&](fir::SelectCaseOp op) { ops.push_back(op); });
-    for (auto sel : ops) {
-      if (mlir::failed(rewriteSelectCase(sel))) {
-        // Leave it for a later pass (or the bridge's
-        // ``buildSelectCaseChain`` fallback) to handle.
-        continue;
-      }
-    }
+    // A select_case left in place is handled later.
+    for (auto sel : ops) (void)rewriteSelectCase(sel);
   }
 };
 

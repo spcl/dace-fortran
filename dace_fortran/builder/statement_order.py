@@ -2,24 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Make intra-state Fortran statement order explicit.
 
-A run of consecutive Fortran statements is lowered into ONE ``SDFGState``.  Two statements that
-touch the same container land in disjoint dataflow components whenever the second one does not
-consume the first one's value (``x = x - c`` / ``d = x - o`` / ``x = o``): nothing in the graph
-orders them, so the emitted order is a scheduler tie-break and any later transformation may flip
-it.  This pass adds empty (ordering-only) memlets that pin the source order into the graph.
+Consecutive statements share one ``SDFGState``. Two that touch a container without a data dependence (``d = x - o``
+/ ``x = o``) are unordered in the graph, so this adds empty memlets pinning source order. As in
+``StateFusionExtended``, the edge targets the reader's CONSUMER: the read is only done once that has run.
 
-The rule mirrors DaCe's ``StateFusionExtended``: an ordering edge never targets the reader itself,
-it targets the reader's CONSUMER -- the read is only done once the node that consumes it has run,
-so a later write must be sequenced after that consumer, not after the access node.
-
-This runs on the realised graph, so it needs no per-emitter cooperation and no name matching.  Both
-matter: ``emit_cfg``'s emit-time guards split states only on the paths that reach them (a scalar
-assign flushed from ``Ctx.flush`` never does), and they compare Fortran names while ``access.acc``
-has already resolved every alias onto the source container's access node.
-
-Source order is recovered from ``state.node_id``: access nodes are created while their statement is
-emitted, so increasing node id is increasing Fortran statement order.  The pass therefore has to run
-on the freshly emitted graph, before anything renumbers nodes.
+It works on the realised graph, after access nodes have resolved aliases. Source order is ``state.node_id``
+(access nodes are created as their statement is emitted), so it must run before anything renumbers nodes.
 """
 
 from __future__ import annotations
@@ -84,26 +72,6 @@ def walk_through(
     return anchors or [node]
 
 
-def store_anchors(state: SDFGState, node: nodes.Node, seen: set[int] | None = None) -> list[nodes.Node]:
-    """Nodes that perform the store into ``node``.
-
-    Walks back through intervening AccessNodes so an aliased write (``p(i) = c(i)`` with
-    ``p => a``, lowered as ``tasklet -> p -> a``) anchors on the tasklet, not on the view: an
-    edge into the view would leave the tasklet itself free to float above the earlier access.
-    """
-    return walk_through(state, node, forward=False, seen=seen)
-
-
-def load_anchors(state: SDFGState, node: nodes.Node, seen: set[int] | None = None) -> list[nodes.Node]:
-    """Nodes whose completion implies every read of ``node`` has happened.
-
-    The consumer rule: a later write is sequenced after the reader's CONSUMER, never after the
-    reader.  Intervening AccessNodes (a source -> view link) are walked through for the same
-    reason ``store_anchors`` walks back through them.
-    """
-    return walk_through(state, node, forward=True, seen=seen)
-
-
 class SkippedEdge(NamedTuple):
     container: str
     src: nodes.Node
@@ -129,6 +97,12 @@ def order_state(state: SDFGState) -> list[SkippedEdge]:
         ordered = sorted(access_nodes, key=state.node_id)
         reach = {id(n): descendants(state, n) for n in ordered}
 
+        def reach_of(node: nodes.Node) -> set[nodes.Node]:
+            known = reach.get(id(node))
+            if known is None:
+                known = reach[id(node)] = descendants(state, node)
+            return known
+
         for index, earlier in enumerate(ordered):
             for later in ordered[index + 1 :]:
                 if later in reach[id(earlier)] or earlier in reach[id(later)]:
@@ -138,8 +112,10 @@ def order_state(state: SDFGState) -> list[SkippedEdge]:
                 if not earlier_writes and not later_writes:
                     continue
                 if later_writes:
-                    sources = load_anchors(state, earlier)
-                    targets = store_anchors(state, later)
+                    # Order after the earlier node's CONSUMERS, and on the node performing the store: an edge into an
+                    # aliasing view would leave the tasklet free to float above the earlier access.
+                    sources = walk_through(state, earlier, forward=True)
+                    targets = walk_through(state, later, forward=False)
                 else:
                     sources = [earlier]
                     targets = [later]
@@ -147,16 +123,9 @@ def order_state(state: SDFGState) -> list[SkippedEdge]:
                     for dst in targets:
                         if src is dst:
                             continue
-                        src_reach = reach.get(id(src))
-                        if src_reach is None:
-                            src_reach = descendants(state, src)
-                            reach[id(src)] = src_reach
-                        if dst in src_reach:
+                        if dst in reach_of(src):
                             continue
-                        dst_reach = reach.get(id(dst))
-                        if dst_reach is None:
-                            dst_reach = descendants(state, dst)
-                            reach[id(dst)] = dst_reach
+                        dst_reach = reach_of(dst)
                         if src in dst_reach:
                             skipped.append(SkippedEdge(container, src, dst))
                             continue

@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Clone the ICON source we build at its PINNED sha, submodules included, into
 # $ICON_SRC.  LOGIN-NODE ONLY -- compute nodes have no internet; the sbatch
 # jobs merely assert the clone exists at the pin (same contract as
@@ -10,7 +12,7 @@
 #
 # ICON source is never vendored into this repo: the reproducible tree is
 # upstream@pin + scripts/icon_patches/*.patch, applied by the lane configure
-# scripts (scripts/configure_icon_{gcc,nvhpc}_daint.sh).  The clone lands in
+# script (scripts/configure_icon_nvhpc_daint.sh).  The clone lands in
 # the gitignored samples/_work root, so nothing of ICON is ever tracked.
 #
 #   bash scripts/fetch_icon_source.sh

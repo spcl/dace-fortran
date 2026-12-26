@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """``NamelistRead`` library node: read named members from a Fortran namelist.
 
-A fixed ``NAMELIST`` read needs its group declared at compile time, so this
-node expands to a C++ tasklet calling the generic ``dace_nml_*`` wrappers
-instead: open ``(file, group)``, fetch each member by name, close.
+A ``NAMELIST`` read needs its group declared at compile time, so this calls the generic ``dace_nml_*`` wrappers.
 """
 
 from __future__ import annotations

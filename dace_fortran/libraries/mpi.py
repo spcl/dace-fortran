@@ -31,7 +31,7 @@ from dace.libraries.comm.nodes.node import (
     mpi_request_connector,
     mpi_vector_datatype,
 )
-from dace.libraries.comm.nodes.recv import ExpandRecvMPI, Recv
+from dace.libraries.comm.nodes.recv import Recv
 from dace.libraries.comm.nodes.reduce import ExpandReduceMPI, Reduce
 from dace.libraries.comm.nodes.send import ExpandSendMPI, Send
 from dace.libraries.comm.nodes.wait import Wait, Waitall
@@ -41,23 +41,26 @@ from dace.sdfg.state import SDFGState
 from dace.transformation.transformation import ExpandTransformation
 
 
-def _capture_return_code(tasklet: Tasklet, operation: str) -> Tasklet:
-    """Assign one generated C MPI call's return code to the ``_ierr`` output."""
-    code = tasklet.code.as_string
+def _call_start(code: str, operation: str) -> int:
+    """Where the one call of ``operation`` starts in the generated ``code``."""
     call = operation + "("
     if code.count(call) != 1:
         raise RuntimeError(f"Fortran {operation}: expected exactly one generated C call")
-    tasklet.code = CodeBlock(code.replace(call, f"_ierr = {call}", 1), tasklet.language)
+    return code.index(call)
+
+
+def _capture_return_code(tasklet: Tasklet, operation: str) -> Tasklet:
+    """Assign one generated C MPI call's return code to the ``_ierr`` output."""
+    code = tasklet.code.as_string
+    start = _call_start(code, operation)
+    tasklet.code = CodeBlock(f"{code[:start]}_ierr = {code[start:]}", tasklet.language)
     return tasklet
 
 
 def _replace_count_argument(tasklet: Tasklet, operation: str, position: int) -> Tasklet:
     """Replace a stock expansion's descriptor-derived count with the explicit ``_count`` connector value."""
     code = tasklet.code.as_string
-    call = operation + "("
-    if code.count(call) != 1:
-        raise RuntimeError(f"Fortran {operation}: expected exactly one generated C call")
-    begin = code.index(call) + len(call)
+    begin = _call_start(code, operation) + len(operation) + 1
     while position:
         begin = code.index(",", begin) + 1
         position -= 1
@@ -70,6 +73,15 @@ def _with_return_code(expand: Callable[..., Tasklet], operation: str, *args: Any
     return _capture_return_code(expand(*args, **kwargs), operation)
 
 
+def _with_request_pointer(tasklet: Tasklet) -> Tasklet:
+    """Type the ``_request`` input of ``tasklet`` as ``MPI_Request *``."""
+    tasklet.in_connectors = {
+        c: (dace.pointer(dace.dtypes.opaque("MPI_Request")) if c == "_request" else t)
+        for c, t in tasklet.in_connectors.items()
+    }
+    return tasklet
+
+
 def _reject_noncontiguous_buffers(node: Any, parent_sdfg: SDFG, parent_state: SDFGState) -> None:
     """Stock copy-back cannot preserve outputs that MPI leaves wholly or partially unwritten."""
     for edge in parent_state.all_edges(node):
@@ -80,6 +92,17 @@ def _reject_noncontiguous_buffers(node: Any, parent_sdfg: SDFG, parent_state: SD
                 f"MPI {type(node).__name__}: non-contiguous collective buffers are unsupported; "
                 "copy them to an explicit contiguous section"
             )
+
+
+#: Node type -> (stock expansion, C call, argument position of the count).
+_STOCK_CALLS: dict[type[Any], tuple[Any, str, int | None]] = {
+    Isend: (ExpandIsendMPI, "MPI_Isend", 1),
+    Irecv: (ExpandIrecvMPI, "MPI_Irecv", 1),
+    Allreduce: (ExpandAllreduceMPI, "MPI_Allreduce", 2),
+    Reduce: (ExpandReduceMPI, "MPI_Reduce", 2),
+    Bcast: (ExpandBcastMPI, "MPI_Bcast", 1),
+    Barrier: (ExpandBarrierMPI, "MPI_Barrier", None),
+}
 
 
 @dace.library.expansion
@@ -100,36 +123,12 @@ class ExpandFortranStockMPI(ExpandTransformation):
         args = (node, parent_state, parent_sdfg)
         options = {"n": n, **kwargs}
 
-        def stock(expand: Callable[..., Tasklet], operation: str, count_position: int) -> Tasklet:
-            tasklet = _with_return_code(expand, operation, *args, **options)
-            if "_count" in node.in_connectors:
-                return _replace_count_argument(tasklet, operation, count_position)
-            return tasklet
-
-        if isinstance(node, Send):
-            return stock(ExpandSendMPI.expansion, "MPI_Send", 1)
-        if isinstance(node, Recv):
-            return stock(ExpandRecvMPI.expansion, "MPI_Recv", 1)
-        if isinstance(node, Isend):
-            return stock(ExpandIsendMPI.expansion, "MPI_Isend", 1)
-        if isinstance(node, Irecv):
-            return stock(ExpandIrecvMPI.expansion, "MPI_Irecv", 1)
-        if isinstance(node, Allreduce):
-            return stock(ExpandAllreduceMPI.expansion, "MPI_Allreduce", 2)
-        if isinstance(node, Reduce):
-            return stock(ExpandReduceMPI.expansion, "MPI_Reduce", 2)
-        if isinstance(node, Bcast):
-            return stock(ExpandBcastMPI.expansion, "MPI_Bcast", 1)
-        if isinstance(node, Barrier):
-            return _with_return_code(ExpandBarrierMPI.expansion, "MPI_Barrier", *args, **options)
-        if isinstance(node, CommRank):
-            return _with_return_code(ExpandCommRankMPI.expansion, "MPI_Comm_rank", *args, **options)
-        if isinstance(node, CommSize):
-            return _with_return_code(ExpandCommSizeMPI.expansion, "MPI_Comm_size", *args, **options)
-        if isinstance(node, CommSplit):
-            return _with_return_code(ExpandCommSplitMPI.expansion, "MPI_Comm_split", *args, **options)
-        if isinstance(node, Abort):
-            return _with_return_code(ExpandAbortMPI.expansion, "MPI_Abort", *args, **options)
+        for node_type, (expansion, operation, count_position) in _STOCK_CALLS.items():
+            if isinstance(node, node_type):
+                tasklet = _capture_return_code(expansion.expansion(*args, **options), operation)
+                if "_count" in node.in_connectors and count_position is not None:
+                    return _replace_count_argument(tasklet, operation, count_position)
+                return tasklet
         raise NotImplementedError(f"No stock Fortran MPI expansion for {type(node).__name__}")
 
 
@@ -435,12 +434,7 @@ class ExpandFortranWaitMPI(ExpandTransformation):
             _ierr = MPI_Wait(_request, &_s);
             {_status_assignments(node, parent_sdfg, parent_state)}
             """
-        tasklet = comm_tasklet(node, parent_state, code)
-        tasklet.in_connectors = {
-            c: (dace.pointer(dace.dtypes.opaque("MPI_Request")) if c == "_request" else t)
-            for c, t in tasklet.in_connectors.items()
-        }
-        return tasklet
+        return _with_request_pointer(comm_tasklet(node, parent_state, code))
 
 
 @dace.library.node
@@ -469,12 +463,7 @@ class ExpandFortranWaitallMPI(ExpandTransformation):
             _ierr = MPI_Waitall(__n, _request, _s.data());
             {_status_assignments(node, parent_sdfg, parent_state, count)}
             """
-        tasklet = comm_tasklet(node, parent_state, code)
-        tasklet.in_connectors = {
-            c: (dace.pointer(dace.dtypes.opaque("MPI_Request")) if c == "_request" else t)
-            for c, t in tasklet.in_connectors.items()
-        }
-        return tasklet
+        return _with_request_pointer(comm_tasklet(node, parent_state, code))
 
 
 @dace.library.node

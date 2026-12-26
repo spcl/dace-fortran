@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Shared machinery for the Daint/Alps (aarch64 GH200) ICON configure scripts.
 # Sourced by configure_icon_nvhpc_daint.sh (the only ICON lane script).
 # Lives in one place because the netcdf-c-before-netcdf-fortran ordering, the
@@ -72,7 +74,7 @@ icon_daint_build_dir_name() {
 }
 
 # $1 = compiler lane (nvhpc), $2 = GPU flag (0|1).  BUILD_DIR still wins so
-# a caller can build elsewhere, but an override off the canonical four is
+# a caller can build elsewhere, but an override off the canonical two is
 # announced rather than silently accepted.
 icon_daint_enter_build_dir() {
   local canonical

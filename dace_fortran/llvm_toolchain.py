@@ -125,3 +125,16 @@ def intrinsic_modules_path(flang_binary: str) -> Path:
         f"no iso_c_binding.mod for {flang_binary}, looked in {', '.join(map(str, probed))}. "
         "Install the flang development package that matches it."
     )
+
+
+def flang_fc1_command(flang_binary: str) -> list[str]:
+    """``flang -fc1`` with cpp on, OpenMP / OpenACC macros undefined and the intrinsic modules on the search path."""
+    return [
+        flang_binary,
+        "-fc1",
+        "-cpp",
+        "-U_OPENMP",
+        "-U_OPENACC",
+        "-fintrinsic-modules-path",
+        str(intrinsic_modules_path(flang_binary)),
+    ]

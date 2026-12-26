@@ -1,82 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// StripErrorHelpers.cpp  --  Delete calls to abort-style error helpers.
-// ============================================================================
-// Problem:
-//     Climate / NWP / quantum-chemistry Fortran codebases route invariant
-//     violations through a single "fatal error" helper:
-//
-//       SUBROUTINE errore(routine, message, ierr)        ! QE
-//         IF (ierr <= 0) RETURN
-//         WRITE(*, ...) routine, message
-//         STOP 1
-//       END SUBROUTINE
-//
-//     ICON calls ``finish``, ECRAD calls ``radiation_abort`` /
-//     ``dwarning``, NPB calls ``timer_stop`` -- the shape is the same:
-//     early ``RETURN`` on the no-error branch, ``STOP`` / unreachable
-//     terminator on the error branch.  Every kernel call site looks like
-//
-//       CALL errore("routine_name", "human message", ierr)
-//
-//     two of these typically guarding allocation results or MPI status.
-//
-//     The bridge's SDFG is a numerical-equivalence model: it compares
-//     output arrays for inputs that don't trigger error paths.  When the
-//     test harness supplies valid inputs the error branch is dead code;
-//     ``STOP 1`` semantics cannot round-trip through DaCe anyway (there
-//     is no clean "panic from inside the SDFG and propagate to Python"
-//     primitive).  Faithfully inlining the helper buys nothing.
-//
-//     Worse, ``lift-cf-to-scf`` cannot structurize these callees because
-//     ``STOP`` is a noreturn terminator the ``scf`` dialect doesn't
-//     model, so the callee stays multi-block.  Splicing a multi-block
-//     CFG into the caller's ``scf.if`` / ``scf.for`` region violates
-//     ``scf``'s single-block invariant; flang's ``mlir::inlineCall``
-//     walks the broken IR and crashes (observed: SIGSEGV inside
-//     ``Region::cloneInto`` on QE's ``vexx_bp_k_gpu``).
-//
-// Approach:
-//     Match callees by name against a known-error-helper list, then
-//     delete every ``fir.call`` to them.  The orphan callee is left for
-//     ``symbol-dce`` to clean up.  Default match list covers the names
-//     observed in the climate / NWP / QE ecosystems (lowercase, mangled
-//     and unmangled forms): ``errore``, ``error``, ``finish``,
-//     ``abor1``, ``upf_error``, ``radiation_abort``, ``dwarning``.
-//
-//     A name in the list that isn't present in the module is a silent no-op.
-//
-// Safety:
-//     - The pass deletes ONLY the call op, not the callee body itself.
-//       ``symbol-dce`` removes the body if every caller was stripped;
-//       any remaining caller keeps the body alive.
-//     - Stripping a no-result call ("CALL errore(...)") is unambiguous;
-//       the call has no SSA result to thread through downstream uses.
-//       Defensively, the pass refuses to strip ``fir.call`` ops with
-//       non-empty results -- a function-style error helper (``ierr =
-//       check_err(...)``) needs a more surgical rewrite.
-//     - Operands the call op consumed but never produced (the routine
-//       name string, the message string) become dead arguments; they
-//       were already dead in the source's no-error path and will be
-//       DCE'd by ``canonicalize`` later in the pipeline.
-//
-// Pre-requisites:
-//     Runs BEFORE ``hlfir-inline-all`` so the inliner never sees the
-//     multi-block error helpers.  Pre-pipeline (``hlfir-prune-
-//     unreachable`` / ``lift-cf-to-scf``) doesn't matter -- the
-//     name-based match works on any IR.
-//
-// What this pass does NOT do:
-//     - Reroute error semantics: there is no early-return-on-error
-//       rewrite, no SDFG-level abort tasklet.  If you need the SDFG to
-//       fail loudly on invariant violations, this pass is the wrong
-//       tool (and DaCe is the wrong runtime).
-//     - Match by signature shape: a project-specific helper that isn't
-//       in the list is dropped with ``apply_external_functions(do_not_emit=...)``.
-// ============================================================================
-
-#include <string>
+// Deletes calls to abort-style error helpers (errore, finish, ...): error paths are not modeled.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallVector.h"
@@ -95,21 +19,13 @@ namespace hlfir_bridge {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Default error-helper names.
-// ---------------------------------------------------------------------------
-//
-// Covers names observed in CLOUDSC / ECRAD / ICON / QE / NPB.  Each entry is
-// the *Fortran* name (lowercase); the symbol-name matcher below compares the
-// last ``P``-delimited segment of the mangled name (``_QMfooPerrore`` ->
-// ``errore``, ``_QPerrore`` -> ``errore``) so a single entry catches both
-// module-procedure and free-subroutine forms.
-const char* const kDefaultErrorHelpers[] = {
+/// Fortran names (lowercase) from CLOUDSC / ECRAD / ICON / QE / NPB.
+const llvm::StringSet<> kStripped = {
     "errore",                // Quantum ESPRESSO
-    "error",                 // generic; many codes
+    "error",                 // generic
     "finish",                // ICON
-    "abort_mpi",             // ICON -- wraps MPI_Abort; noreturn error-abort path
-    "mpi_abort",             // bare MPI_Abort (if the abort_mpi wrapper was inlined first)
+    "abort_mpi",             // ICON, wraps MPI_Abort
+    "mpi_abort",             // bare MPI_Abort (abort_mpi inlined first)
     "abor1",                 // ECMWF IFS
     "abor1_sfx",             // ECMWF IFS SURFEX
     "upf_error",             // Quantum ESPRESSO UPF
@@ -117,55 +33,12 @@ const char* const kDefaultErrorHelpers[] = {
     "fftx_error_uniform__",  // Quantum ESPRESSO FFTXlib
     "radiation_abort",       // ECRAD
     "dwarning",              // ECRAD
-    // ---- Diagnostic timing / annotation subroutines.  These are not
-    // error abort paths but they're equally orthogonal to the bridge's
-    // numerical-equivalence contract: they wrap timing instrumentation
-    // and NVTX range markers that the SDFG does not model.  Stripping
-    // the CALL keeps their inlined bodies (which would otherwise drag
-    // in unresolvable runtime functions like ``f_tcpu`` / ``f_wall``)
-    // out of ``hlfir-inline-all``.  Same trailing-``P``-segment
-    // demangling as the error helpers, so module-procedure forms
-    // (``_QMtiming_modPstart_clock``) match the same entries.
-    "start_clock",     // Quantum ESPRESSO timing
-    "stop_clock",      // Quantum ESPRESSO timing
-    "nvtxstartrange",  // NVIDIA NVTX range marker (QE GPU port)
-    "nvtxendrange",    // NVIDIA NVTX range marker (QE GPU port)
+    // Timing and NVTX markers, not modeled either.  Inlining them would drag in unresolvable runtime functions.
+    "start_clock",     // Quantum ESPRESSO
+    "stop_clock",      // Quantum ESPRESSO
+    "nvtxstartrange",  // NVIDIA NVTX (QE GPU port)
+    "nvtxendrange",    // NVIDIA NVTX (QE GPU port)
 };
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Return the trailing ``P``-delimited segment of a flang-mangled name.
-///
-///   ``_QMmodPname`` -> ``name``
-///   ``_QPname``     -> ``name``
-///   ``name``        -> ``name``
-///
-/// Lowercased so the comparison against the default name table is
-/// case-insensitive.
-std::string demangleTail(llvm::StringRef sym) {
-  auto last_p = sym.rfind('P');
-  llvm::StringRef const tail = last_p == llvm::StringRef::npos ? sym : sym.substr(last_p + 1);
-  // ``_QQ`` / numeric mangled suffixes never carry a tail ``P`` in the
-  // function-name segment, so the rfind('P') is safe for the cases we
-  // care about.  Lowercase manually (StringRef has no .lower()).
-  std::string out;
-  out.reserve(tail.size());
-  for (char const c : tail) out.push_back(static_cast<char>(std::tolower(c)));
-  return out;
-}
-
-/// The match set.
-llvm::StringSet<> buildMatchSet() {
-  llvm::StringSet<> names;
-  for (const char* d : kDefaultErrorHelpers) names.insert(d);
-  return names;
-}
-
-// ---------------------------------------------------------------------------
-// The pass.
-// ---------------------------------------------------------------------------
 
 struct StripErrorHelpersPass : public mlir::PassWrapper<StripErrorHelpersPass, mlir::OperationPass<mlir::ModuleOp>> {
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
@@ -181,19 +54,17 @@ struct StripErrorHelpersPass : public mlir::PassWrapper<StripErrorHelpersPass, m
 
   void runOnOperation() override {
     auto module = getOperation();
-    llvm::StringSet<> names = buildMatchSet();
 
     llvm::SmallVector<fir::CallOp, 16> toErase;
     module.walk([&](fir::CallOp call) {
       auto sym = call.getCallee();
       if (!sym) return;  // indirect call
-      std::string const tail = demangleTail(sym->getLeafReference());
-      if (!names.contains(tail)) return;
+      // The last ``P`` segment of the mangled name (``_QMmodPerrore``).  A name without ``P`` is taken whole
+      // (npos + 1 == 0).
+      llvm::StringRef const name = sym->getLeafReference();
+      if (!kStripped.contains(name.substr(name.rfind('P') + 1).lower())) return;
 
-      // Defensive: only strip CALL-style (no SSA result) sites.
-      // A function-style error helper that returns a status code would
-      // need a more surgical rewrite (replace the call with a constant
-      // zero / success value) -- we don't speculate on the return type.
+      // A function-style helper would need its result replaced, so leave it.
       if (call->getNumResults() != 0) {
         LLVM_DEBUG(llvm::dbgs() << "StripErrorHelpers: refusing to strip " << *sym << " -- call has "
                                 << call->getNumResults() << " result(s); needs explicit rewrite\n");

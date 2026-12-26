@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Move View reads off interstate edges into dataflow.
 
-A View exists in generated code only where an access node and its source link define it, in that node's scope.
-An interstate assignment that reads one (``iind = ind(l)`` where ``ind`` is a dummy aliasing an actual of another
-rank) therefore reads an undeclared or out-of-scope pointer. Each such read is staged by a tasklet in a state of its
-own, from an access node linked to the View's source, into a scalar the assignment then reads.
+A View is defined only in the scope of an access node linked to its source, so an interstate assignment reading one
+reads an undeclared pointer. Each such read is staged into a scalar by a tasklet in its own state.
 """
 
 from __future__ import annotations

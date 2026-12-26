@@ -1,13 +1,7 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Recipe renderers -- the ONLY code that knows how to turn a
-``FlattenRecipe`` into Fortran.
-
-Three renderers: ``render_alias_calls`` (zero-copy ``c_f_pointer``
-alias), ``render_copy_in_loop`` (allocate + forward do-loop copy),
-``render_copy_out_loop`` (reverse do-loop copy + deallocate).  All
-return ``List[str]`` of lines pre-indented to wrapper-body level.
-"""
+"""Recipe renderers -- the ONLY code that knows how to turn a ``FlattenRecipe`` into Fortran.  All return lines
+pre-indented to wrapper-body level."""
 
 from dace_fortran.bindings.flatten_plan import (
     FlattenRecipe,
@@ -21,9 +15,11 @@ def _loop_index_names(rank: int) -> tuple[str, ...]:
     return tuple(f"i{d + 1}" for d in range(rank))
 
 
-# ----------------------------------------------------------------------------
-# Alias path
-# ----------------------------------------------------------------------------
+def _loop_nest(recipe: FlattenRecipe, idx_names: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """The ``do`` and ``end do`` lines of the copy nest, outermost rank first (column-major)."""
+    indents = [" " * ((recipe.rank - 1 - d) * 2) for d in range(recipe.rank)]
+    opens = [f"    {indents[d]}do {idx_names[d]} = 1, {recipe.shape_exprs[d]}" for d in reversed(range(recipe.rank))]
+    return opens, [f"    {indent}end do" for indent in indents]
 
 
 def render_alias_calls(recipe: FlattenRecipe) -> list[str]:
@@ -47,11 +43,6 @@ def render_alias_calls(recipe: FlattenRecipe) -> list[str]:
     return out
 
 
-# ----------------------------------------------------------------------------
-# Forward copy (outer -> flats)
-# ----------------------------------------------------------------------------
-
-
 def render_copy_in_loop(recipe: FlattenRecipe) -> list[str]:
     """Generic forward copy: allocate flats, nested do-loops assign each
     flat from its ``read_expr`` with loop-index placeholders substituted.
@@ -65,14 +56,12 @@ def render_copy_in_loop(recipe: FlattenRecipe) -> list[str]:
     for flat in recipe.flat_names:
         out.append(f"    allocate({flat}({', '.join(recipe.shape_exprs)}))")
 
-    # Loop nest: outermost rank first (column-major).
     idx_names = _loop_index_names(recipe.rank)
     # Substituted indices so placeholders don't leak into the generated comment.
     summary = substitute_indices(recipe.read_exprs[0], idx_names)
     out.append(f"    ! Copy-in: {', '.join(recipe.flat_names)} <- {summary}")
-    for d in reversed(range(recipe.rank)):
-        indent = " " * ((recipe.rank - 1 - d) * 2)
-        out.append(f"    {indent}do {idx_names[d]} = 1, {recipe.shape_exprs[d]}")
+    opens, closes = _loop_nest(recipe, idx_names)
+    out.extend(opens)
 
     body_indent = " " * (recipe.rank * 2)
     idx_tuple = ", ".join(idx_names)
@@ -80,33 +69,22 @@ def render_copy_in_loop(recipe: FlattenRecipe) -> list[str]:
         rhs = substitute_indices(read_expr, idx_names)
         out.append(f"    {body_indent}{flat}({idx_tuple}) = {rhs}")
 
-    # Closing markers, innermost-first.
-    for d in range(recipe.rank):
-        indent = " " * ((recipe.rank - 1 - d) * 2)
-        out.append(f"    {indent}end do")
+    out.extend(closes)
     return out
 
 
-# ----------------------------------------------------------------------------
-# Reverse copy (flats -> outer) + dealloc
-# ----------------------------------------------------------------------------
-
-
 def render_copy_out_loop(recipe: FlattenRecipe, outer_expr: str) -> list[str]:
-    """Inverse of ``render_copy_in_loop``: pack flat buffers back into
-    the outer storage at each position, then deallocate.
+    """Inverse of ``render_copy_in_loop``: pack flat buffers back into the outer storage ``outer_expr``
+    (``FlattenEntry.outer_expr``), then deallocate.
 
-    ``outer_expr`` is passed separately (same as
-    ``FlattenEntry.outer_expr``) so the renderer doesn't reach back up
-    to the entry.
+    :raises ValueError: no ``write_expr`` and not exactly one flat with a read expr.
     """
     out: list[str] = [f"    ! Copy-out: {outer_expr} <- {', '.join(recipe.flat_names)}"]
 
     idx_names = _loop_index_names(recipe.rank)
     idx_tuple = ", ".join(idx_names)
-    for d in reversed(range(recipe.rank)):
-        indent = " " * ((recipe.rank - 1 - d) * 2)
-        out.append(f"    {indent}do {idx_names[d]} = 1, {recipe.shape_exprs[d]}")
+    opens, closes = _loop_nest(recipe, idx_names)
+    out.extend(opens)
 
     body_indent = " " * (recipe.rank * 2)
     # write_expr set: reconstruction recipe, outer_expr(idx) = write_expr.
@@ -123,28 +101,15 @@ def render_copy_out_loop(recipe: FlattenRecipe, outer_expr: str) -> list[str]:
         rhs = f"{recipe.flat_names[0]}({idx_tuple})"
     out.append(f"    {body_indent}{lhs} = {rhs}")
 
-    for d in range(recipe.rank):
-        indent = " " * ((recipe.rank - 1 - d) * 2)
-        out.append(f"    {indent}end do")
+    out.extend(closes)
 
     for flat in recipe.flat_names:
         out.append(f"    deallocate({flat})")
     return out
 
 
-# ----------------------------------------------------------------------------
-# AoS + allocatable pack/unpack (Phase 5c-B boundary)
-# ----------------------------------------------------------------------------
-#
-# Padding-to-max contract for an AoS dummy whose elements own
-# allocatable/pointer array members.  Full design lives on
-# ``FlattenRecipe.aos_alloc`` in ``flatten_plan.py``; this module
-# implements the two emitters that read those fields.
-#
-# Helpers below extract `A($i1)%w` from recipe.read_exprs[0] by splitting
-# on "($i2)" -- safe because the bridge always emits aos_alloc recipes as
-# `<outer>($i1)%<member>($i2)`.  i1 is the iterator build_wrapper_head
-# declares for any non-aliasable rank>=1 recipe.
+# Padding-to-max emitters for ``FlattenRecipe.aos_alloc`` (contract on that field).  The bridge always emits those
+# recipes as ``<outer>($i1)%<member>($i2)``, and build_wrapper_head declares ``i1`` for any non-aliasable rank>=1 recipe.
 
 
 def _aos_alloc_member_at_i(recipe: FlattenRecipe) -> str:
@@ -156,6 +121,11 @@ def _aos_alloc_member_at_i(recipe: FlattenRecipe) -> str:
     return base.replace("$i1", "i1")
 
 
+def _aos_alloc_extent(recipe: FlattenRecipe, outer_expr: str) -> str:
+    """The number of records of an aos_alloc recipe."""
+    return recipe.shape_exprs[0] if recipe.shape_exprs else "size(" + outer_expr + ")"
+
+
 def render_aos_alloc_pack_in(recipe: FlattenRecipe, outer_expr: str) -> list[str]:
     """Compute ``cap``, allocate the 2D buffer, pack each allocated row's
     live region.  ``recipe.aos_alloc`` must be True."""
@@ -163,7 +133,7 @@ def render_aos_alloc_pack_in(recipe: FlattenRecipe, outer_expr: str) -> list[str
         raise ValueError("render_aos_alloc_pack_in called on non-aos_alloc recipe")
     flat = recipe.flat_names[0]
     cap = recipe.cap_symbol
-    n_extent = recipe.shape_exprs[0] if recipe.shape_exprs else "size(" + outer_expr + ")"
+    n_extent = _aos_alloc_extent(recipe, outer_expr)
     member_at_i = _aos_alloc_member_at_i(recipe)
     return [
         f"    ! ----- AoS+allocatable pack-in: {outer_expr} -> {flat} (cap = {cap}) -----",
@@ -186,13 +156,12 @@ def render_aos_alloc_pack_in(recipe: FlattenRecipe, outer_expr: str) -> list[str
 
 
 def render_aos_alloc_pack_out(recipe: FlattenRecipe, outer_expr: str) -> list[str]:
-    """Copy each allocated row's live region back from the buffer, free
-    the scratch.  No reallocation -- 5c-B kernels don't change
-    per-instance sizes (reserved for 5c-C)."""
+    """Copy each allocated row's live region back from the buffer and free the scratch.  No reallocation: the
+    kernels don't change per-instance sizes."""
     if not recipe.aos_alloc:
         raise ValueError("render_aos_alloc_pack_out called on non-aos_alloc recipe")
     flat = recipe.flat_names[0]
-    n_extent = recipe.shape_exprs[0] if recipe.shape_exprs else "size(" + outer_expr + ")"
+    n_extent = _aos_alloc_extent(recipe, outer_expr)
     member_at_i = _aos_alloc_member_at_i(recipe)
     return [
         f"    ! ----- AoS+allocatable pack-out: {flat} -> {outer_expr} -----",

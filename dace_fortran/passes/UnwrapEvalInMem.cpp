@@ -1,69 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// UnwrapEvalInMem.cpp  --  lower hlfir.eval_in_mem to alloca + body + reads.
-// ============================================================================
-//
-// Motivation:
-//     Flang's HLFIR wraps any array-valued expression that has to be
-//     evaluated into pre-allocated memory in an ``hlfir.eval_in_mem``
-//     op.  The op's body takes a single block argument -- a
-//     ``fir.ref<array<...>>`` "result buffer" -- and writes the value
-//     into it; the op then yields an SSA ``!hlfir.expr<...>`` token
-//     that downstream code consumes via ``hlfir.assign`` (or other
-//     HLFIR consumers).  The canonical caller shape after
-//     ``hlfir-inline-all`` for ``tmp = make3(x)`` is:
-//
-//         %38 = hlfir.eval_in_mem shape %37 : (!fir.shape<1>)
-//                 -> !hlfir.expr<3xf64> {
-//         ^bb0(%buf: !fir.ref<!fir.array<3xf64>>):
-//            %47 = fir.call @make3(%x) ...
-//            fir.save_result %47 to %buf(%37) ...
-//         }
-//         hlfir.assign %38 to %target : !hlfir.expr<3xf64>, ...
-//
-//     The bridge's expression resolver cannot read an ``!hlfir.expr``
-//     value -- it has no concrete memref behind it -- and gives up
-//     with the ``?`` placeholder for the assignment's RHS.  Flang's
-//     own ``bufferize-hlfir`` lowers eval_in_mem (along with EVERY
-//     other hlfir.expr-typed value), but its scope is too broad: it
-//     reshapes IR that other tests depend on at the HLFIR level and
-//     regresses them.
-//
-// What the pass does:
-//     A targeted, eval_in_mem-only rewrite.  For each op:
-//
-//       1. Insert a ``fir.alloca`` of the eval_in_mem's result
-//          element type and shape immediately before the op.
-//       2. Wrap the alloca in a fresh ``hlfir.declare`` so downstream
-//          designate / box ops route through it cleanly.
-//       3. Splice every op from the eval_in_mem body into the
-//          caller's block right before the eval_in_mem, remapping the
-//          body's block argument (the result buffer) to the new
-//          declare's reference result.
-//       4. Replace every use of the eval_in_mem's SSA result (the
-//          ``!hlfir.expr`` token) with the declare's box result;
-//          callers reading the expression are now reading the
-//          allocated buffer directly.
-//       5. Erase the eval_in_mem.
-//
-//     The result IR has the same shape a stack-local Fortran array
-//     would have (``fir.alloca`` + ``hlfir.declare`` + writes +
-//     reads), so the bridge's existing extract_vars + AST emitter
-//     paths handle it without any ``.tmp.*`` filter widening, no
-//     synthetic ``_allocated`` companions, no convert-walker hacks.
-//
-// Naming:
-//     The fresh declare gets a unique ``uniq_name`` derived from a
-//     counter so multiple eval_in_mem unwraps in the same function
-//     do not collide.  The name lives in the bridge's namespace (no
-//     dotted ``.tmp.`` prefix) so extract_vars surfaces it as a
-//     normal local transient.
-//
-// Idempotent:
-//     A second invocation finds no eval_in_mem ops to rewrite and is
-//     a no-op.
-// ============================================================================
+// Lowers hlfir.eval_in_mem to an alloca, the inlined body and reads of the buffer.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
@@ -81,6 +18,12 @@ namespace hlfir_bridge {
 
 namespace {
 
+/// Erase the ``hlfir.destroy`` users of an expression that is being replaced by a variable.
+void eraseDestroys(mlir::Value expr) {
+  for (auto* user : llvm::make_early_inc_range(expr.getUsers()))
+    if (auto d = mlir::dyn_cast<hlfir::DestroyOp>(user)) d.erase();
+}
+
 struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir::OperationPass<mlir::ModuleOp>> {
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UnwrapEvalInMemPass)
@@ -92,9 +35,7 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
            "results without going through flang's broader bufferize-hlfir.";
   }
 
-  /// Trace back through ``fir.convert`` to find a memref source declare.
-  /// Returns the declare's first result (the box result), or a null Value
-  /// if the chain doesn't end at a declare we can use.
+  /// Result #0 of the declare behind ``v`` (through converts), null when there is none.
   static mlir::Value traceToDeclareResult(mlir::Value v) {
     for (int i = 0; i < 4 && v; ++i) {
       auto* def = v.getDefiningOp();
@@ -109,43 +50,21 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
     return {};
   }
 
-  /// Rewrite a single ``hlfir.eval_in_mem`` op.  Returns true on success.
-  ///
-  /// Strategy: look for the canonical post-``hlfir-inline-all`` body shape
-  ///
-  ///     ... callee body assigns to its own ``r`` declare ...
-  ///     %loaded = fir.load %r#0 : !fir.ref<!fir.array<NxT>>
-  ///     fir.save_result %loaded to %buf(%shape) : ...
-  ///
-  /// and bypass the intermediate buffer entirely: replace uses of the
-  /// eval_in_mem's ``!hlfir.expr`` result with the inlined ``r`` declare's
-  /// box result, splice the body's writes-into-``r`` into the caller, and
-  /// erase the eval_in_mem + the load + save_result chain.  The bridge's
-  /// AST emitter then sees ``hlfir.assign %r#0 to %target`` as a regular
-  /// whole-array copy from a stack-local array -- the same shape any
-  /// Fortran local would have.
-  ///
-  /// When the body doesn't end in the load+save_result canonical shape
-  /// (i.e. the result is computed in-place into the buffer, not into a
-  /// separate ``r``), fall back to a fresh alloca + body splice; the
-  /// bridge's ``fir.save_result`` support is needed for that path and
-  /// remains a separate item.
-  static bool rewriteOne(hlfir::EvaluateInMemoryOp op, unsigned& counter) {
+  /// When the body ends in ``load(r); save_result to buf`` (the inlined callee's result declare), use ``r`` in place
+  /// of the buffer.  Otherwise splice the body into a fresh alloca, which still needs bridge ``fir.save_result``
+  /// support.
+  static void rewriteOne(hlfir::EvaluateInMemoryOp op, unsigned& counter) {
     auto& body = op.getBody();
-    if (body.empty()) return false;
+    if (body.empty()) return;
     auto* entry = &body.front();
-    if (entry->getNumArguments() != 1) return false;
+    if (entry->getNumArguments() != 1) return;
 
-    // The block-arg is the result buffer: ``fir.ref<array<...>>``.
     auto bufArg = entry->getArgument(0);
     auto bufRefTy = mlir::dyn_cast<fir::ReferenceType>(bufArg.getType());
-    if (!bufRefTy) return false;
+    if (!bufRefTy) return;
     auto arrTy = mlir::dyn_cast<fir::SequenceType>(bufRefTy.getEleTy());
-    if (!arrTy) return false;
+    if (!arrTy) return;
 
-    // Look for the canonical ``fir.save_result %loaded to %bufArg`` at the
-    // end of the body, where ``%loaded`` came from a ``fir.load`` of a
-    // declare.  If found, we can bypass creating a new buffer.
     fir::SaveResultOp finalSave;
     for (auto& innerOp : *entry) {
       if (auto sr = mlir::dyn_cast<fir::SaveResultOp>(innerOp)) {
@@ -166,45 +85,20 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
 
     mlir::OpBuilder builder(op);
     mlir::IRMapping mapper;
-    auto* parentBlock = op->getBlock();
-    auto insertPoint = mlir::Block::iterator(op);
 
     if (srcDeclareBox) {
-      // Bypass path: splice every op EXCEPT the load + save_result.  Map
-      // the buffer block-arg to the source declare's box result so any
-      // op that happened to reference the block-arg gets routed through
-      // the source declare (defensive -- the canonical body shape doesn't
-      // reference the block-arg outside the save_result).
+      // Splice everything but the load and save_result.
       mapper.map(bufArg, srcDeclareBox);
-      for (auto& innerOp : llvm::make_early_inc_range(*entry)) {
+      for (auto& innerOp : *entry) {
         if (innerOp.hasTrait<mlir::OpTrait::IsTerminator>()) continue;
         if (&innerOp == finalSave.getOperation()) continue;
         if (srcLoad && &innerOp == srcLoad.getOperation()) continue;
-        auto* clone = innerOp.clone(mapper);
-        parentBlock->getOperations().insert(insertPoint, clone);
-        for (auto pair : llvm::zip(innerOp.getResults(), clone->getResults()))
-          mapper.map(std::get<0>(pair), std::get<1>(pair));
+        builder.clone(innerOp, mapper);
       }
-      // Find the cloned source declare's result (whatever the original
-      // ``srcDeclareBox`` mapped to inside the spliced body).
       auto cloned = mapper.lookupOrDefault(srcDeclareBox);
-      // Drop any ``hlfir.destroy`` of the eval_in_mem's result -- those
-      // expect an ``!hlfir.expr``, which the unwrapped form does not produce.
-      llvm::SmallVector<hlfir::DestroyOp, 2> destroys;
-      for (auto* user : op.getResult().getUsers())
-        if (auto d = mlir::dyn_cast<hlfir::DestroyOp>(user)) destroys.push_back(d);
-      for (auto d : destroys) d.erase();
+      eraseDestroys(op.getResult());
 
-      // Rewrite ``hlfir.apply %expr (%i)`` users to
-      // ``fir.load (hlfir.designate %src_decl (%i))``.  The bypass
-      // replaces the ``!hlfir.expr<NxT>`` result with the source's
-      // ``!fir.ref<!fir.array<NxT>>``, which the apply op's verifier
-      // would reject (its operand must be expr-typed).  Designate +
-      // load on the source memref reads the same element value.
-      // Production case: ``c(:, i) = a + make3(src(i))`` where the
-      // fn return is the operand of an ``arith.addf`` inside an
-      // ``hlfir.elemental`` block -- the elemental's body uses
-      // ``hlfir.apply`` to extract each element.
+      // ``hlfir.apply`` requires an expr operand, so read the element from the source array instead.
       llvm::SmallVector<hlfir::ApplyOp, 4> applies;
       for (auto* user : op.getResult().getUsers())
         if (auto a = mlir::dyn_cast<hlfir::ApplyOp>(user)) applies.push_back(a);
@@ -223,15 +117,10 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
 
       op.getResult().replaceAllUsesWith(cloned);
       op.erase();
-      ++counter;  // keep counter consistent across paths even though no
-                  // fresh name was minted on this path
-      return true;
+      ++counter;  // keeps the fallback path's names stable
+      return;
     }
 
-    // Fallback path: introduce a fresh ``fir.alloca`` + ``hlfir.declare``
-    // and splice the body verbatim with the buffer block-arg mapped to
-    // the declare's first result.  Needs bridge ``fir.save_result``
-    // support to lower correctly -- pinned as a follow-up.
     auto loc = op.getLoc();
     auto alloca = builder.create<fir::AllocaOp>(loc, arrTy);
     std::string const name = "_eval_in_mem_" + std::to_string(counter++);
@@ -245,59 +134,24 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
                                                /*uniqName=*/builder.getStringAttr(name));
 
     mapper.map(bufArg, declare.getResult(0));
-    for (auto& innerOp : llvm::make_early_inc_range(*entry)) {
-      if (innerOp.hasTrait<mlir::OpTrait::IsTerminator>()) continue;
-      auto* clone = innerOp.clone(mapper);
-      parentBlock->getOperations().insert(insertPoint, clone);
-      for (auto pair : llvm::zip(innerOp.getResults(), clone->getResults()))
-        mapper.map(std::get<0>(pair), std::get<1>(pair));
-    }
-    llvm::SmallVector<hlfir::DestroyOp, 2> destroys;
-    for (auto* user : op.getResult().getUsers())
-      if (auto d = mlir::dyn_cast<hlfir::DestroyOp>(user)) destroys.push_back(d);
-    for (auto d : destroys) d.erase();
+    for (auto& innerOp : *entry)
+      if (!innerOp.hasTrait<mlir::OpTrait::IsTerminator>()) builder.clone(innerOp, mapper);
+    eraseDestroys(op.getResult());
     op.getResult().replaceAllUsesWith(declare.getResult(0));
     op.erase();
-    return true;
   }
 
-  /// Bypass the ``.result``-buffer pattern flang emits for a
-  /// derived-type (or any by-value scalar/aggregate) function return:
-  ///
-  ///   %result_buf = fir.alloca !fir.type<vec3> {bindc_name = ".result"}
-  ///   ... callee inlined: writes to its own ``%r`` declare ...
-  ///   %loaded = fir.load %r#0 : !fir.ref<!fir.type<vec3>>
-  ///   fir.save_result %loaded to %result_buf
-  ///   %result_decl = hlfir.declare %result_buf
-  ///   %expr        = hlfir.as_expr %result_decl#0 move %false
-  ///   hlfir.assign %expr to %p_decl
-  ///
-  /// flang does not wrap this in ``hlfir.eval_in_mem`` (that wrapper is
-  /// reserved for array-by-value returns) -- it goes directly through a
-  /// ``.result`` buffer + ``hlfir.as_expr``.  After
-  /// ``hlfir-inline-all`` splices the callee, the ``.result`` buffer
-  /// becomes redundant: the inlined ``r`` declare already holds the
-  /// value.  We replace uses of the ``.result``-backed declare with
-  /// the inlined source declare, then erase the intermediate
-  /// (save_result + load + as_expr + the .result alloca's declare).
-  ///
-  /// The end IR has ``hlfir.assign %r_decl#0 to %p_decl#0`` (whole-DT
-  /// copy from a stack-local), which ``hlfir-flatten-structs``
-  /// rewrites into per-member companions just like any user-declared
-  /// struct assignment.
+  /// flang returns a derived type by value through a ``.result`` alloca + ``hlfir.as_expr`` (no eval_in_mem).  After
+  /// inlining, use the callee's result declare instead and drop the buffer, so that the assignment is a plain
+  /// whole-struct copy that flatten-structs splits per member.
   static void rewriteResultBuffers(mlir::ModuleOp module) {
-    // Collect all ``.result``-named allocas in one walk so we can
-    // mutate without invalidating the walker.
     llvm::SmallVector<fir::AllocaOp, 8> bufs;
     module.walk([&](fir::AllocaOp op) {
       auto bn = op.getBindcName();
       if (bn && bn.value() == ".result") bufs.push_back(op);
     });
     for (auto buf : bufs) {
-      // Find a ``hlfir.declare`` wrapping the buf and a
-      // ``fir.save_result`` writing to it.  The save_result may sit
-      // before or after the declare in source order; both shapes
-      // appear in practice.
+      // The save_result may target the alloca or either declare result.
       hlfir::DeclareOp bufDecl;
       fir::SaveResultOp save;
       for (auto* u : buf.getResult().getUsers()) {
@@ -305,8 +159,6 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
         if (auto sr = mlir::dyn_cast<fir::SaveResultOp>(u)) save = sr;
       }
       if (!save && bufDecl) {
-        // save_result may write to the declare's result rather than the
-        // bare alloca; check both result#0 and result#1.
         for (auto* u : bufDecl.getResult(0).getUsers())
           if (auto sr = mlir::dyn_cast<fir::SaveResultOp>(u)) save = sr;
         if (!save)
@@ -315,54 +167,29 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
       }
       if (!save) continue;
 
-      // The value being saved must be a ``fir.load`` of a declare.
       auto load = mlir::dyn_cast_or_null<fir::LoadOp>(save.getValue().getDefiningOp());
       if (!load) continue;
       auto srcDecl = traceToDeclareResult(load.getMemref());
       if (!srcDecl) continue;
 
-      // Replace uses of the ``.result``-backed declare (both results)
-      // with the source declare.  Then walk the chain forward and
-      // erase the intermediate ``hlfir.as_expr`` that wraps the
-      // ``.result`` declare for an expr-typed ``hlfir.assign`` source
-      // -- the bridge handles ref-typed assign sources directly, no
-      // expr wrapper needed.
       if (bufDecl) {
-        // Snapshot ``hlfir.as_expr`` users.  We splice them OUT entirely
-        // (not re-issue) so the downstream ``hlfir.assign %expr to %p``
-        // sees a plain ref-typed source -- the bridge handles
-        // ``hlfir.assign`` between two memrefs via the existing whole-
-        // DT copy path that ``hlfir-flatten-structs`` then expands into
-        // per-member copies.  Keeping the as_expr wrapper would force
-        // the bridge through its expr-typed assign path, which does
-        // not yet flatten through to per-member access.
+        // Drop the as_expr wrappers: the bridge's expr-typed assign does not flatten to members.
         llvm::SmallVector<hlfir::AsExprOp, 2> asExprs;
         for (auto* u : bufDecl.getResult(0).getUsers())
           if (auto ae = mlir::dyn_cast<hlfir::AsExprOp>(u)) asExprs.push_back(ae);
         for (auto ae : asExprs) {
-          // Drop any ``hlfir.destroy`` users of the expr (no expr to
-          // destroy once we splice the wrapper out).
-          llvm::SmallVector<hlfir::DestroyOp, 2> destroys;
-          for (auto* eu : ae.getResult().getUsers())
-            if (auto d = mlir::dyn_cast<hlfir::DestroyOp>(eu)) destroys.push_back(d);
-          for (auto d : destroys) d.erase();
+          eraseDestroys(ae.getResult());
           ae.getResult().replaceAllUsesWith(srcDecl);
           ae.erase();
         }
-        // Any remaining ref-typed users of the declare get
-        // re-pointed at the source declare directly.
         bufDecl.getResult(0).replaceAllUsesWith(srcDecl);
         if (!bufDecl.getResult(1).use_empty()) bufDecl.getResult(1).replaceAllUsesWith(srcDecl);
         bufDecl.erase();
       }
 
-      // Erase the save_result + the load (if it has no other uses).
       save.erase();
       if (load.getResult().use_empty()) load.erase();
 
-      // Erase the ``.result`` alloca if it's now dead.  DCE would
-      // catch this later, but eagerly erasing keeps the IR cleaner
-      // for downstream passes that walk allocas.
       if (buf.getResult().use_empty()) buf.erase();
     }
   }
@@ -370,21 +197,15 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
   void runOnOperation() override {
     auto module = getOperation();
 
-    // Walk every function and unwrap its eval_in_mem ops.  Done
-    // per-function so the counter scope is clear and we never collide
-    // names across functions.
+    // The counter is per function, names are function-local.
     for (auto func : module.getOps<mlir::func::FuncOp>()) {
       unsigned counter = 0;
       llvm::SmallVector<hlfir::EvaluateInMemoryOp, 4> ops;
       func.walk([&](hlfir::EvaluateInMemoryOp op) { ops.push_back(op); });
-      for (auto op : ops) (void)rewriteOne(op, counter);
+      for (auto op : ops) rewriteOne(op, counter);
     }
 
-    // Second walk: bypass the ``.result``-buffer pattern flang uses
-    // for derived-type-by-value function returns (no eval_in_mem
-    // involved).  This runs AFTER the eval_in_mem rewrites so any
-    // save_result that the eval_in_mem unwrap exposed gets a
-    // consistent treatment.
+    // After the above, which may expose a save_result.
     rewriteResultBuffers(module);
   }
 };

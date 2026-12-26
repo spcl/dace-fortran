@@ -47,9 +47,8 @@ class FlattenRecipe:
         c_f_pointer.  Mutually exclusive with aos_alloc.
     scratch_dtype: SDFG element dtype for flat scratch buffers; all
         flats of one recipe share a dtype.
-    aos_alloc: Phase 5c-B (AoS + allocatable/pointer array member at
-        the SDFG boundary).  True switches to the padding-to-max
-        pack/unpack path::
+    aos_alloc: AoS dummy with an allocatable/pointer array member at
+        the SDFG boundary, padded to the largest element::
 
             cap = max_i(merge(size(A(i)%w), 0, allocated(A(i)%w)))
             allocate(A_w(N, cap)); A_w = 0
@@ -58,14 +57,11 @@ class FlattenRecipe:
             do i = 1, N; if (allocated(A(i)%w)) A(i)%w = A_w(i, 1:size(A(i)%w))   ! intent(out)/(inout)
             deallocate(A_w)
 
-        Companion buffer is always ``A_<member>(N, cap)``, one flat
-        per recipe (complex-split doesn't combine with aos_alloc).
-        Mixed structs (one allocatable + one plain member) split
-        across two recipes: aos_alloc=True for the allocatable one,
-        aliasable=True for the rest.
-    cap_symbol: SDFG runtime symbol carrying the cap.  Empty unless
-        aos_alloc=True, else ``cap_<base>_<member>``.
-        ``_build_symbol_assigns`` skips it (pack-in computes it directly).
+        One flat ``A_<member>(N, cap)`` per recipe (no complex split);
+        a struct's plain members ride separate recipes.
+    cap_symbol: SDFG runtime symbol carrying the cap, ``cap_<base>_<member>``
+        when aos_alloc, else empty.  Pack-in computes it, so
+        ``_build_symbol_assigns`` skips it.
     """
 
     flat_names: tuple[str, ...]
@@ -77,8 +73,6 @@ class FlattenRecipe:
     scratch_dtype: str = "float64"
     aos_alloc: bool = False
     cap_symbol: str = ""
-
-    # ----- JSON I/O ---------------------------------------------------
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (tuple fields become lists)."""
@@ -214,10 +208,6 @@ class FlattenPlan:
         """Load a plan previously written by :meth:`to_json`."""
         return cls.from_dict(load_json(path))
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 _INDEX_RE = re.compile(r"\$i(\d+)")
 

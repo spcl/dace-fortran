@@ -384,7 +384,6 @@ add_compile_definitions(${LLVM_DEFINITIONS_LIST})
 add_library(hlfir_bridge_core STATIC
     bridge/trace_utils.cpp
     bridge/extract_vars.cpp
-    bridge/extract_ast.cpp
     bridge/ast/expressions.cpp
     bridge/ast/assigns.cpp
     bridge/ast/elementals.cpp

@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build the DaCe-backed ``libvelocity_inner_wrap.so`` (bindings, bind(c) shim, SDFG) that ICON links against.
 
 The build steps of the ``test_dycore_velocity_external_e2e`` fixture, runnable outside ``pytest``; see
@@ -41,6 +43,7 @@ from dace_fortran.bindings.bind_c_shim import scalar_pointer_members
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.external import Arg, ArgKind, CAbi, Intent, clear_external_registry, keep_external
 from dace_fortran.llvm_toolchain import find_flang
+from scripts.icon_dirs import icon_mod_dirs, icon_search_dirs
 from tests._util import build_sdfg
 
 # Re-use the iface + module-symbol-forward constants already pinned by
@@ -89,26 +92,7 @@ if _FP_CONTRACT == "fast":
     _O0_FFLAGS = _swap(_O0_FFLAGS)
     _O0_CXX_FLAGS = _swap(_O0_CXX_FLAGS)
 
-# Free-standing wrapper subroutine ICON's patched ``mo_velocity_advection``
-# calls into.  Exports the link-time symbol ``velocity_tendencies_dace_icon_``
-# (trailing underscore, NO module prefix) so the call site can declare it
-# via an ``INTERFACE`` block instead of ``USE``-ing the bindings module
-# (which would re-import stub copies of ICON's ``t_patch`` / ``t_nh_prog``
-# and conflict with ``mo_model_domain`` / ``mo_nonhydro_types``).
-#
-# The ICON module variables the ``bind_c_shim``'s
-# ``module_symbol_forward`` references (``i_am_accel_node``,
-# ``nproma``, ``nrdmax``, ``timer_*``, ...) are NOT stubbed here:
-# ``velocity_full.f90`` (the canonical ``prelude_sources`` input)
-# already defines each as a ``PUBLIC`` module variable, so the
-# emitted ``__mo_mpi_MOD_i_am_accel_node`` symbol etc. land in
-# ``libvelocity_inner_wrap.so`` as a side effect of compiling the
-# prelude.  ICON's CPU build keeps its own copies in its own
-# objects; under the default ``--as-needed`` linker the .so's copies
-# stay live without colliding.
-#: Dummy-argument order of ``velocity_tendencies_dace_icon``.  Fixes the
-#: order of every emitted OpenACC directive, so the same sidecar + SDFG
-#: always render byte-identical Fortran.
+#: Dummy-argument order of ``velocity_tendencies_dace_icon``: fixes the order of the emitted OpenACC directives.
 _VELOCITY_WRAPPER_ARGS = (
     "p_prog",
     "p_patch",
@@ -188,23 +172,9 @@ END SUBROUTINE velocity_tendencies_dace_icon
 
 
 def render_icon_wrapper(plan: AccTransferPlan = None) -> str:
-    """Render ``icon_wrapper.f90``, optionally staging ICON's device data.
+    """Render ``icon_wrapper.f90``; with ``plan`` it stages ICON's device data with ``!$ACC`` comment lines.
 
-    Without ``plan`` this reproduces the CPU-only wrapper verbatim.  With
-    one, the OpenACC directives land in the sync slots
-    ``d570f0a8`` opened up: each ``SYSTEM_CLOCK`` read stays the last
-    statement of its boundary, so both timer reads sit AFTER their sync
-    and the staging traffic is inside the measured window rather than
-    straddling it.
-
-    The entry-side sync deliberately drains ICON's in-flight kernels so
-    they are not charged to the velocity timer; ``WAIT(1)`` suffices
-    because both ICON's kernels and our staging copies run on queue 1
-    (``ACC_QUEUE``).
-
-    Every emitted line is a sentinel ``!$ACC`` comment, so a build
-    without ``-acc`` / ``-fopenacc`` sees plain Fortran comments and the
-    same wrapper compiles under gfortran and flang unchanged.
+    Each ``SYSTEM_CLOCK`` read follows its sync, so staging is timed and ICON's in-flight kernels are not.
     """
     lines = _ICON_WRAPPER_HEAD.splitlines()
     if plan is not None:
@@ -225,7 +195,7 @@ def render_icon_wrapper(plan: AccTransferPlan = None) -> str:
 
 def acc_residency_sidecar(sdfg_dir: Path) -> Path:
     """Where the ``DACE_FORTRAN_ACC_RESIDENCY`` hook drops its sidecar."""
-    return Path(sdfg_dir) / f"{_VELOCITY_ENTRY_QUALIFIED.split('::')[-1]}.acc_residency.json"
+    return Path(sdfg_dir) / f"{_VELOCITY_PROC}.acc_residency.json"
 
 
 def acc_transfer_plan(sdfg, residency_path) -> AccTransferPlan:
@@ -241,11 +211,12 @@ def acc_transfer_plan(sdfg, residency_path) -> AccTransferPlan:
     return plan
 
 
+_VELOCITY_PROC = "velocity_tendencies"
 #: The ICON object whose ``make -n`` line supplies the real ``-D`` / ``-I`` set.
 _VELOCITY_TARGET = "src/atm_dyn_iconam/mo_velocity_advection.o"
 #: ``module::procedure`` entry form ``build_sdfg_from_hlfir`` takes (the legacy
 #: pre-merged route uses the flang-mangled ``_QM...P...`` name instead).
-_VELOCITY_ENTRY_QUALIFIED = "mo_velocity_advection::velocity_tendencies"
+_VELOCITY_ENTRY_QUALIFIED = f"mo_velocity_advection::{_VELOCITY_PROC}"
 
 #: ICON utility procedures ``velocity_tendencies`` calls structurally (error
 #: reporting, timer hooks) but whose bodies the bridge does not need to lower.
@@ -267,45 +238,12 @@ _ICON_EXTERNAL_STUBS = (
 )
 
 
-def _icon_search_dirs(icon_src: Path) -> list:
-    """The USE-graph closure of ``mo_velocity_advection``: ICON's ``src`` plus
-    the external library trees ICON bundles.  Same set the real-source build
-    test bisected down to."""
-    return [
-        icon_src / "src",
-        icon_src / "externals/fortran-support/src",
-        icon_src / "externals/mtime/src",
-        icon_src / "externals/iconmath/src",
-        icon_src / "externals/cdi/src",
-        icon_src / "externals/memman/src/bindings/fortran",
-        icon_src / "support",
-    ]
-
-
-def _icon_mod_dirs(icon_build: Path) -> list:
-    """Every directory under the ICON build holding a compiled ``.mod``.  ICON
-    scatters them across its own ``mod/`` plus each bundled external's build tree
-    (fortran-support, mtime, iconmath, cdi, memman), so a single ``-I .../mod``
-    misses e.g. ``mo_fortran_tools.mod``.  Absolute -- the gfortran link runs with
-    ``cwd`` set to the output dir, so a relative ``-I`` would not resolve."""
-    return sorted({p.parent.resolve() for p in icon_build.rglob("*.mod")})
-
-
 def build_velocity_sdfg_from_icon_source(icon_src: Path, icon_build: Path, sdfg_dir: Path):
-    """Lower ICON's REAL ``mo_velocity_advection.f90`` to an SDFG.
+    """Lower ICON's real ``mo_velocity_advection.f90`` to an SDFG.
 
-    The pre-merged ``velocity_full.f90`` route below builds a STUB-TYPED kernel:
-    its ``t_patch`` / ``t_nh_prog`` are self-contained stand-ins, NOT ICON's real
-    layout, so a lib built from it SEGVs inside the first ``velocity_tendencies``
-    call in a real ICON run.  This route instead resolves the real source's USE
-    closure across the ICON tree and lowers THAT, so the marshalling matches the
-    struct layout ICON actually passes.
-
-    ``icon_build`` must be the build of the SAME ICON CONFIGURATION the lib will
-    be linked into: its ``-D`` set decides conditional type layouts
-    (``__NO_ICON_OCEAN__``, ``__NO_JSBACH__``, ...), so defines from a
-    differently-configured build would reintroduce the very layout mismatch this
-    route exists to remove."""
+    The pre-merged ``velocity_full.f90`` has stub derived types, so a library built from it segfaults inside ICON.
+    ``icon_build`` must be the build of the same ICON configuration: its ``-D`` set decides type layouts.
+    """
     args = dace_fortran.extract_make_compile_args(makefile_dir=icon_build, target=_VELOCITY_TARGET)
     print(
         f"[build_icon_dace_libs] ICON defines from {icon_build}: {len(args['defines'])} -D, "
@@ -320,15 +258,13 @@ def build_velocity_sdfg_from_icon_source(icon_src: Path, icon_build: Path, sdfg_
     print(f"[build_icon_dace_libs] real ICON velocity source: {entry_src}", flush=True)
 
     if os.environ.get("DACE_FORTRAN_ACC_RESIDENCY"):
-        sidecar = dace_fortran.write_acc_residency_sidecar(
-            entry_src, _VELOCITY_ENTRY_QUALIFIED.split("::")[-1], sdfg_dir
-        )
+        sidecar = dace_fortran.write_acc_residency_sidecar(entry_src, _VELOCITY_PROC, sdfg_dir)
         print(f"[build_icon_dace_libs] ACC residency sidecar: {sidecar}", flush=True)
 
     hlfir = dace_fortran.emit_hlfir_from_codebase(
         entry_source=entry_src.read_text(),
         out_path=sdfg_dir / "velocity.hlfir",
-        search_dirs=_icon_search_dirs(icon_src),
+        search_dirs=icon_search_dirs(icon_src),
         library_stubs=["mpi", "netcdf"],
         defines=args["defines"] + ["NO_MPI_CHOICE_ARG"],
         include_dirs=args["include_dirs"],
@@ -350,25 +286,11 @@ def build_velocity_inner_wrap(
     icon_build: Path | None = None,
     acc_residency: Path | None = None,
 ):
-    """Build ``libvelocity_inner_wrap.so`` from
-    ``mo_velocity_advection.f90``.  The output dir gets the .so + the
-    .mod (``velocity_tendencies_dace_bindings.mod``) ICON needs at
-    Fortran-compile time + the .f90 sources kept around for
-    inspection.
+    """Build ``libvelocity_inner_wrap.so`` and the ``.mod`` ICON compiles against into ``out_dir``.
 
-    With ``icon_src`` + ``icon_build`` the SDFG is lowered from ICON's REAL
-    velocity source (see :func:`build_velocity_sdfg_from_icon_source`) and the
-    bind_c shim's ``USE``s resolve against that build's real ``.mod`` via ``-I``
-    instead of against a self-contained prelude -- ICON's modules ARE the
-    prelude.  Without them, the legacy pre-merged (stub-typed) route is used.
-
-    ``acc_residency`` points at the ``<routine>.acc_residency.json``
-    sidecar :mod:`dace_fortran.acc_residency` writes at parse time.  Given
-    one -- explicitly, or via the ``DACE_FORTRAN_ACC_RESIDENCY`` hook
-    that writes it into ``_sdfg_build/`` during the real-source lowering
-    -- the ICON wrapper stages ICON's device-resident arguments across
-    the boundary before and after the SDFG call; without one the wrapper
-    is the unchanged CPU-only form."""
+    With ``icon_src`` and ``icon_build`` the SDFG is lowered from ICON's real source, else from ``velocity_source``.
+    ``acc_residency`` is the sidecar of :mod:`dace_fortran.acc_residency`; without one the wrapper is CPU-only.
+    """
     velocity_source = velocity_source.resolve()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -386,7 +308,6 @@ def build_velocity_inner_wrap(
 
     icon_wrapper_f90 = out_dir / "icon_wrapper.f90"
 
-    # Pin DaCe's C++ codegen flags before any SDFG build.
     orig_cxx_args = dace.Config.get("compiler", "cpu", "args")
     dace.Config.set("compiler", "cpu", "args", value=" ".join(cxx_flags))
 
@@ -403,39 +324,19 @@ def build_velocity_inner_wrap(
             ).build()
         sdfg.name = "velocity_tendencies"
         sdfg.build_folder = str(sdfg_dir / "dacecache")
-        # Drop the ICON-side wrapper next to the binding source.  Written
-        # only now: its OpenACC staging is decided by the SDFG's own
-        # per-array storage, which does not exist before the build.
-        # ``extra_sources`` is compiled AFTER the binding module so the
-        # wrapper's ``USE velocity_tendencies_dace_bindings`` and
-        # ``USE mo_model_domain`` (resolved against the stub .mod files
-        # the binding emits as a side effect of ``prelude_sources``)
-        # both succeed.
+        # written only now: the wrapper's OpenACC staging depends on the SDFG's per-array storage
         sidecar = acc_residency
         if sidecar is None and acc_residency_sidecar(sdfg_dir).is_file():
             sidecar = acc_residency_sidecar(sdfg_dir)
         acc_plan = acc_transfer_plan(sdfg, sidecar) if sidecar is not None else None
         icon_wrapper_f90.write_text(render_icon_wrapper(acc_plan))
         iface = build_auto_interface(sdfg._fortran_interface_raw, "velocity_tendencies")
-        # Grid-dim scalar members the shim takes as ``type(c_ptr), value`` -- the
-        # OUTER dycore SDFG's velocity ``keep_external`` must pass their ADDRESS
-        # (``callee_ptr_scalar_members``), else its by-value marshal segfaults the
-        # inner ``c_f_pointer``.  Derived from the real callee iface here (the
-        # hand-authored ``_velocity_iface`` carries no ``struct_types``).
+        # The shim takes grid-dim scalar members by address, so the outer ``keep_external`` must pass addresses too.
         callee_ptr_members = scalar_pointer_members(iface)
         plan = FlattenPlan.from_dict(sdfg._flatten_plan_raw or {})
-        # Real-source route: ICON's own compiled modules ARE the prelude, so the
-        # Fortran-ABI bindings' ``USE mo_model_domain`` / ``mo_nonhydro_types``
-        # resolve via -I against ICON's real .mod (scattered across its own
-        # ``mod/`` plus each bundled external's build tree), not a stub prelude.
-        # NO C-ABI shim on this route: ICON calls the Fortran-ABI
-        # ``velocity_tendencies_dace`` (whole structs, via icon_wrapper), never
-        # the flat ``velocity_tendencies_c``.  The bindings truncate-and-hash deep
-        # member names to Fortran's 63-char limit; the C shim does not, so the
-        # real t_patch's ``..._decomp_info_glb2loc_index_..._lb0`` (66 chars) would
-        # only break a shim ICON does not link.  Dropping it also moots the
-        # module-symbol-forward table (a C-shim-only detail).
-        icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build)) if real_source else ()
+        # Real source: ICON's own ``.mod`` files are the prelude. No C-ABI shim, since ICON calls the Fortran ABI
+        # and the shim's untruncated member names exceed Fortran's 63 characters.
+        icon_incs = tuple(f"-I{d}" for d in icon_mod_dirs(icon_build)) if real_source else ()
         lib = build_fortran_library(
             sdfg,
             iface=iface,
@@ -473,20 +374,13 @@ def build_dycore_wrapper(
     release: bool,
     callee_ptr_scalar_members: frozenset = frozenset(),
 ):
-    """Build ``libdycore_wrapper.so`` -- the outer SDFG that calls
-    ``velocity_tendencies`` (resolved at runtime from
-    ``libvelocity_inner_wrap.so``) and a Fortran/C++ pair of
-    ``sync_patch_*`` helpers.  Mirrors the
-    ``test_dycore_outer_calls_velocity_sdfg_via_c_abi`` flow.
+    """Build ``libdycore_wrapper.so``, the outer SDFG calling ``velocity_tendencies`` and the sync helpers.
 
-    :param velocity_source: pre-merged ``velocity_full.f90`` driving
-        both inner and outer kernels.
-    :param inner_lib_so: path to the already-built
-        ``libvelocity_inner_wrap.so`` (its ``velocity_tendencies_c``
-        symbol is what the outer SDFG dispatches to).
-    :param out_dir: scratch directory for the dycore lib + its sync
-        helpers.
-    :param release: ``True`` for ``-O3``, ``False`` for ``-O0``.
+    :param velocity_source: pre-merged ``velocity_full.f90`` driving both kernels.
+    :param inner_lib_so: the built ``libvelocity_inner_wrap.so``.
+    :param out_dir: output directory.
+    :param release: ``-O3`` instead of ``-O0``.
+    :param callee_ptr_scalar_members: scalar members the inner shim takes by address.
     """
     velocity_source = velocity_source.resolve()
     inner_lib_so = inner_lib_so.resolve()

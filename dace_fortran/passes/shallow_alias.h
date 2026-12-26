@@ -1,14 +1,7 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// shallow_alias.h  --  diagnostic report of the shallow-alias layout analysis.
-// ============================================================================
-// ``hlfir-flatten-structs`` decides per derived type whether it is
-// *shallow-aliasable* (one contiguous run of a single scalar type, so an
-// array-of-structs external pointer can alias it with no deep copy).  This
-// header exposes that analysis as a whole-module report so callers can test
-// up front whether every struct a program uses is shallow-copyable.
-// ============================================================================
+// Whole-module report of the shallow-alias analysis of ``hlfir-flatten-structs``: whether a derived type is one
+// contiguous run of a single scalar type, so that an array-of-structs pointer can alias it without a deep copy.
 #pragma once
 
 #include <cstdint>

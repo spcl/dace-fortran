@@ -56,8 +56,63 @@ ASTNode buildSelectCaseChain(fir::SelectCaseOp sel);
 
 std::vector<ASTNode> buildWholeArrayScalarBroadcast(hlfir::AssignOp assign);
 
-// collectReadAccesses/exprDtypeString/exprResultShape/lowerIsPresent/resolveExtent/resolveIndex declared in
-// ast_helpers.h (included above).
+/// Scoped indexStack() bindings, popped on destruction.
+class IndexBindings {
+ public:
+  IndexBindings() : depth_(indexStack().size()) {}
+  IndexBindings(const IndexBindings&) = delete;
+  IndexBindings& operator=(const IndexBindings&) = delete;
+  ~IndexBindings() { indexStack().erase(indexStack().begin() + depth_, indexStack().end()); }
+  void bind(mlir::Value arg, std::string name) { indexStack().emplace_back(arg, std::move(name)); }
+  /// Binds ``body``'s block args to the names of ``apply``'s indices.
+  void bindApply(hlfir::ApplyOp apply, mlir::Block& body);
+  /// Binds ``body``'s block args to ``<prefix>0``, ``<prefix>1``, ... and returns those names.
+  std::vector<std::string> bindIterators(mlir::Block& body, const std::string& prefix);
+
+ private:
+  size_t depth_;
+};
+
+/// The value ``body``'s hlfir.yield_element yields, or null.
+mlir::Value yieldedElement(mlir::Block& body);
+
+struct ReductionSpec {
+  llvm::StringRef op;
+  llvm::StringRef wcr;       // DaCe wcr lambda
+  llvm::StringRef identity;  // float-typed default
+  llvm::StringRef pyOp;      // operator of the loop form
+  bool logical;              // ANY / ALL
+};
+/// The reduction an hlfir op performs, or null.
+const ReductionSpec* reductionSpec(llvm::StringRef opName);
+
+/// ``a <pyOp> b``: call form for min/max, infix otherwise.
+inline std::string applyPyOp(llvm::StringRef pyOp, const std::string& a, const std::string& b) {
+  if (pyOp == "min" || pyOp == "max") return pyOp.str() + "(" + a + ", " + b + ")";
+  return "(" + a + " " + pyOp.str() + " " + b + ")";
+}
+
+/// ``expr`` shifted by the constant ``offset``.
+inline std::string offsetExpr(const std::string& expr, int64_t offset) {
+  if (offset > 0) return "(" + expr + " + " + std::to_string(offset) + ")";
+  if (offset < 0) return "(" + expr + " - " + std::to_string(-offset) + ")";
+  return expr;
+}
+
+ASTNode declareTransient(const std::string& name, std::string dtype, std::vector<std::string> shape,
+                         bool isArray = false);
+/// ``array[iters] = <expr>`` with the write access filled in; the caller sets ``expr``.
+ASTNode elementAssign(const std::string& array, const std::vector<std::string>& iters);
+/// ``inner`` wrapped in one ``do iter = 1, bound`` loop per bound, the first outermost.
+ASTNode wrapInUnitLoops(ASTNode inner, const std::vector<std::string>& iters, const std::vector<std::string>& bounds);
+/// resolveExtent of every dim of an elemental's shape.
+std::vector<std::string> elementalExtents(mlir::Value shape, unsigned rank);
+
+/// The array an assignment to ``dest`` writes, following the current allocation alias of a declare.
+std::string targetName(mlir::Value dest);
+
+/// The array a ``fir.box_dims`` operand describes: the value under its converts and loads, and its Fortran name.
+std::pair<mlir::Value, std::string> boxDimsArray(mlir::Value box);
 
 std::string scfSynthName(mlir::Value v);
 

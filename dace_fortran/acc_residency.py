@@ -2,38 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Per-argument OpenACC data residency for a Fortran routine.
 
-The HLFIR parse path never sees ``!$ACC``: :func:`dace_fortran.preprocess.
-strip_openmp_directives` deletes the sentinels before flang runs, and flang is
-invoked without ``-fopenacc`` (``build.py``, ``emit_hlfir.py``,
-``flang_codebase.py`` all pass ``-U_OPENACC``), so the directives are plain
-comments and comments never enter a flang parse tree.  Residency is therefore
-recovered by a pre-pass over the ORIGINAL source, before preprocessing.
+The HLFIR path never sees ``!$ACC`` (preprocessing strips it and flang runs without ``-fopenacc``), so residency is
+recovered by a pre-pass over the ORIGINAL source: the routine's span and dummy arguments come from an fparser AST
+(after a line-preserving cpp arm selection with ``_OPENACC`` defined), the directive text from a small clause parser.
 
-The routine structure (span, dummy arguments) comes from a real fparser AST --
-a light line-preserving cpp arm selection (``_OPENACC`` defined, matching the
-GPU build this pass models) makes raw ICON sources parseable -- and the
-directive text itself (a comment even to fparser) is tokenised by a small
-clause/entity parser that understands component refs (``p_diag%vt``), array
-sections (``v(:,:,jb)``), continuation lines and multiple clauses per
-directive.
-
-The pre-pass answers, for every dummy argument of a target routine, whether the
-data is device- or host-resident at call time, and emits the sidecar
-``<routine>.acc_residency.json`` consumed by the ICON binding generator::
+It writes the sidecar ``<routine>.acc_residency.json`` the ICON binding generator consumes::
 
     {"routine": ..., "source": ...,
-     "args": {"<arg>": {"residency": "device"|"host",
-                        "clause": "PRESENT", "evidence": "<file>:<line>",
+     "args": {"<arg>": {"residency": "device"|"host", "clause": "PRESENT", "evidence": "<file>:<line>",
                         "ref": "<full entity ref, e.g. p_diag%vt(:,:,jb)>"}},
      "unclassified": ["<arg>", ...]}
 
-``ref`` is additive over the original schema: entities are normalised to their
-BASE variable name for the ``args`` keys (what the binding interface matches),
-while the full reference string of the deciding clause item is retained.
-
-An argument with no ACC evidence is reported in ``unclassified``; it is never
-defaulted into ``host``, because "no directive mentions it" and "the directives
-say it is on the host" call for different actions on the binding side.
+``args`` is keyed by the base variable name.  An argument with no ACC evidence is ``unclassified``, never defaulted
+to ``host``: the two call for different actions on the binding side.
 """
 
 from __future__ import annotations
@@ -119,18 +100,13 @@ def _strip_comment(line: str) -> str:
     return line
 
 
-# ---------------------------------------------------------------------------
-# cpp arm selection (line-count preserving) + fparser parse
-# ---------------------------------------------------------------------------
-
-
 def _cpp_expr_true(expr: str, defines: frozenset) -> bool:
     """Best-effort truth of a ``#if`` expression: ``defined(X)`` resolves against
     ``defines``, unknown identifiers count as 0, unparseable means False."""
     e = re.sub(r"defined\s*\(\s*(\w+)\s*\)", lambda m: "1" if m.group(1) in defines else "0", expr)
     e = re.sub(r"defined\s+(\w+)", lambda m: "1" if m.group(1) in defines else "0", e)
     e = re.sub(r"\b[A-Za-z_]\w*\b", "0", e)
-    e = e.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    e = re.sub(r"!(?!=)", " not ", e.replace("&&", " and ").replace("||", " or "))
     try:
         return bool(eval(e))  # arithmetic/logic over literals only after the rewrites
     except Exception:
@@ -211,13 +187,8 @@ def _node_span(node: f03.Base) -> LineSpan:
     return LineSpan(min(s[0] for s in spans), max(s[1] for s in spans))
 
 
-# ---------------------------------------------------------------------------
-# Directive extraction (continuation-joined) + clause/entity tokenizer
-# ---------------------------------------------------------------------------
-
-
 class _Logical:
-    """A directive joined across ``&`` continuations, with offset->line map."""
+    """A directive joined across ``&`` continuations, with offset->line map.  ``pieces`` is never empty."""
 
     __slots__ = ("_spans", "line", "text")
 
@@ -229,7 +200,7 @@ class _Logical:
             off += len(piece) + 1
         self.text = " ".join(parts)
         self._spans = spans
-        self.line = pieces[0][0] if pieces else 0
+        self.line = pieces[0][0]
 
     def line_at(self, offset: int) -> int:
         for start, end, lineno in self._spans:
@@ -259,16 +230,15 @@ def _sentinel_body(line: str) -> SentinelBody:
 
 
 def acc_directives(source: str) -> list[_Logical]:
-    """Yield every ``!$ACC`` directive of ``source`` as a :class:`_Logical`."""
+    """Every ``!$ACC`` directive of ``source`` as a :class:`_Logical`."""
     lines = source.splitlines()
     out, i = [], 0
     while i < len(lines):
         if not _ACC_SENTINEL_RE.match(lines[i]):
             i += 1
             continue
-        pieces = []
         body, continued = _sentinel_body(lines[i])
-        pieces.append((i + 1, body))
+        pieces = [(i + 1, body)]
         while continued and i + 1 < len(lines) and _ACC_SENTINEL_RE.match(lines[i + 1]):
             i += 1
             body, continued = _sentinel_body(lines[i])
@@ -344,41 +314,34 @@ def _clauses(logical: _Logical) -> Iterator[Clause]:
         i = j
 
 
-# ---------------------------------------------------------------------------
-# Public API (unchanged signatures + optional cpp ``defines``)
-# ---------------------------------------------------------------------------
-
-
-def dummy_args(source: str, routine: str, defines: Iterable[str] = DEFAULT_CPP_DEFINES) -> list[str]:
-    """Dummy argument names of ``routine``, in declaration order, lowercased."""
-    node = _routine_node(_parse(source, defines), routine)
+def _dummy_names(node: f03.Base) -> list[str]:
+    """Lower-cased dummy argument names of a subprogram node, in declaration order."""
     stmt = next(iter(walk(node, _SCOPE_STMT_CLASSES)))
     args = next(iter(walk(stmt, f03.Dummy_Arg_List)), None)
     if args is None:
         return []
-    out: list[str] = []
-    for name in walk(args, f03.Name):
-        low = name.string.lower()
-        if low not in out:
-            out.append(low)
-    return out
+    return list(dict.fromkeys(name.string.lower() for name in walk(args, f03.Name)))
 
 
-def _collect_evidence_impl(source: str, routine: str, defines: Iterable[str]) -> dict[str, list]:
-    ast = _parse(source, defines)
-    node = _routine_node(ast, routine)
+def dummy_args(source: str, routine: str, defines: Iterable[str] = DEFAULT_CPP_DEFINES) -> list[str]:
+    """Dummy argument names of ``routine``, in declaration order, lowercased."""
+    return _dummy_names(_routine_node(_parse(source, defines), routine))
+
+
+def collect_evidence(source: str, routine: str, defines: Iterable[str] = DEFAULT_CPP_DEFINES) -> dict[str, list]:
+    """Map ``arg -> [(depth, order, clause, line, ref)]`` from the routine's directives.
+
+    ``depth`` counts enclosing structured data regions, and a region's own clauses count at the depth they open, so a
+    nested ``!$ACC DATA`` outranks the outer one while a compute construct inside a region ties with it and loses on
+    ``order``.  ``ref`` is the whitespace-normalised entity the clause named, ``arg`` its base.
+    """
+    node = _routine_node(_parse(source, defines), routine)
     first, last = _node_span(node)
-    stmt = next(iter(walk(node, _SCOPE_STMT_CLASSES)))
-    args = set()
-    arg_list = next(iter(walk(stmt, f03.Dummy_Arg_List)), None)
-    if arg_list is not None:
-        args = {n.string.lower() for n in walk(arg_list, f03.Name)}
-    # Directive scan runs over the cpp-masked text so only live-arm directives
-    # count, matching the parsed structure the spans came from.
-    masked = _mask_cpp(source, frozenset(defines))
+    args = set(_dummy_names(node))
     evidence: dict[str, list] = {}
     depth, order = 0, 0
-    for logical in acc_directives(masked):
+    # Scanned over the cpp-masked text: only live-arm directives count, matching the structure the spans came from.
+    for logical in acc_directives(_mask_cpp(source, frozenset(defines))):
         if not first <= logical.line <= last:
             continue
         head = _head(logical.text)
@@ -395,19 +358,6 @@ def _collect_evidence_impl(source: str, routine: str, defines: Iterable[str]) ->
                     evidence.setdefault(base, []).append((depth, order, clause, logical.line_at(offset), ref))
                     order += 1
     return evidence
-
-
-def collect_evidence(source: str, routine: str, defines: Iterable[str] = DEFAULT_CPP_DEFINES) -> dict[str, list]:
-    """Map ``arg -> [(depth, order, clause, line, ref)]`` from the routine's
-    directives.
-
-    ``depth`` counts enclosing structured data regions; a region's own clauses
-    are recorded at the depth they open, so a nested ``!$ACC DATA`` outranks the
-    outer one while a compute construct directly inside a region ties with it
-    and loses on ``order``.  ``ref`` is the full entity reference the clause
-    named (``p_diag%vt(:,:,jb)``), whitespace-normalised; ``arg`` is its base.
-    """
-    return _collect_evidence_impl(source, routine, defines)
 
 
 def classify(source: str, routine: str, source_name: str, defines: Iterable[str] = DEFAULT_CPP_DEFINES) -> dict:
@@ -439,14 +389,17 @@ def extract_acc_residency(source_path: str | Path, routine: str, defines: Iterab
     return classify(path.read_text(), routine, path.name, defines)
 
 
+def _write_sidecar(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+
+
 def write_acc_residency_sidecar(
     source_path: str | Path, routine: str, out_dir: str | Path, defines: Iterable[str] = DEFAULT_CPP_DEFINES
 ) -> Path:
     """Write ``<routine>.acc_residency.json`` into ``out_dir``; return its path."""
-    payload = extract_acc_residency(source_path, routine, defines)
     out = Path(out_dir) / f"{routine}.acc_residency.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, indent=2) + "\n")
+    _write_sidecar(out, extract_acc_residency(source_path, routine, defines))
     return out
 
 
@@ -484,15 +437,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         for arg in payload["unclassified"]:
             print(f"{arg:<{width}}  {'-':<6}  {'unclassified':<12}  -", file=sys.stderr)
 
-    text = json.dumps(payload, indent=2) + "\n"
     if ns.out_dir is not None:
-        ns.out_dir.mkdir(parents=True, exist_ok=True)
-        (ns.out_dir / f"{ns.routine}.acc_residency.json").write_text(text)
+        _write_sidecar(ns.out_dir / f"{ns.routine}.acc_residency.json", payload)
     if ns.out is not None:
-        ns.out.parent.mkdir(parents=True, exist_ok=True)
-        ns.out.write_text(text)
+        _write_sidecar(ns.out, payload)
     if ns.out is None and ns.out_dir is None:
-        sys.stdout.write(text)
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     return 0
 
 

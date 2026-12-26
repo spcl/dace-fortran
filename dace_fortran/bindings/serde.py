@@ -1,13 +1,7 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Shared serde helpers for the binding-side snapshot types.
-
-Covers the two chores every frozen dataclass here repeats: tuple<->list
-conversion of its fields (JSON has no tuples) and indented-JSON file
-round-trips.  Field lists, nested-object mappings, and enum conversions
-stay explicit at each call site -- these helpers only move the
-mechanical parts.
-"""
+"""Tuple<->list conversion (JSON has no tuples) and indented-JSON file round-trips for the binding snapshot
+dataclasses."""
 
 from __future__ import annotations
 

@@ -1,16 +1,10 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Thin coordinator -- turns ``(FrozenSignature, OriginalInterface,
-FlattenPlan)`` into a ``<entry>_bindings.f90`` file.
-
-Real work lives in sibling modules (``flatten_plan.py`` data model,
-``loop_copy.py`` renderers, ``block_builders.py`` builders +
-``assemble_module``); this file is pure orchestration.
-"""
+"""Turns ``(FrozenSignature, OriginalInterface, FlattenPlan)`` into a ``<entry>_bindings.f90`` file."""
 
 from pathlib import Path
 
-from dace_fortran.bindings.acc_transfers import AccTransferPlan, Directive
+from dace_fortran.bindings.acc_transfers import AccTransferPlan, Directive, plan_frozen_transfers
 from dace_fortran.bindings.block_builders import (
     Downcasts,
     assemble_module,
@@ -41,7 +35,8 @@ def emit_bindings(
     """Emit a Fortran binding module for the built SDFG.
 
     Creates ``out_path``'s parent dir if missing; overwrites any existing
-    file.  ``dace_arglist`` is live codegen output (``CompiledSDFG._sig``),
+    file.  ``frozen``, ``iface`` and ``plan`` are the SDFG's signature, the
+    caller-facing interface and the flatten record.  ``dace_arglist`` is live codegen output (``CompiledSDFG._sig``),
     not snapshotted in ``FrozenSignature`` -- empty falls back to
     ``frozen.args`` order.  ``enum_maps`` (from
     :func:`rewrite_string_enum_to_integer`) makes the binding accept a
@@ -69,11 +64,8 @@ def emit_bindings(
     ``downcasts`` reads members the host declares polymorphic through their concrete type
     (:func:`block_builders.apply_downcasts`).
     """
-    from dace_fortran.bindings.acc_transfers import plan_frozen_transfers
-
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    enum_maps = enum_maps or {}
     if acc_residency is None:
         acc_residency = plan_frozen_transfers(frozen)
 

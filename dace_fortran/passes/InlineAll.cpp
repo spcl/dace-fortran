@@ -1,49 +1,11 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// InlineAll.cpp  --  Aggressive whole-program inlining.
-// ============================================================================
-// Problem:
-//     For deployment-time specialisation (namelist constant injection +
-//     SCCP), we need interprocedural constant propagation across call
-//     boundaries.  Rather than building a full context-sensitive SCCP,
-//     we flatten the call tree: inline every callee into its caller
-//     until only external/intrinsic declarations remain.
-//
-// Approach:
-//     Fixed-point iteration that flattens the call tree into the public
-//     (entry) root functions only.  Each sweep inlines every fir.call that
-//     currently lives inside a root; a call buried in a not-yet-inlined
-//     private helper is pulled in transitively on a later round, once that
-//     helper has itself been inlined into a root.  After each sweep, private
-//     helpers whose last caller was just absorbed are erased.
-//
-//     Restricting the inline targets to the roots and pruning absorbed
-//     helpers each round keeps the working set to (the growing root bodies +
-//     the still-un-duplicated helper library) instead of ballooning every
-//     function in a large merged USE-closure at once -- the difference
-//     between a few hundred MB and tens of GB for the ICON dynamical core,
-//     whose entry pulls in a ~500-function closure.  When the module has no
-//     public function (an ordinary module with no designated entry), the pass
-//     falls back to inlining into every function so behaviour is unchanged.
-//
-// Assumptions:
-//     - No recursive functions.  The pass does not detect cycles; if
-//       recursion exists, it will hit the iteration cap and bail out.
-//     - Code size explosion is acceptable  --  the result is meant for
-//       specialisation, not direct compilation.
-//
-// After this pass, the root function(s) contain the full flattened program
-// body; any remaining dead callees are removed with --symbol-dce.
-// ============================================================================
-
-#include <cstdlib>
+// Inlines every call into the public entry functions, round by round, and erases absorbed private helpers.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
@@ -58,16 +20,8 @@ namespace hlfir_bridge {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Inliner interface  --  accept everything.
-// ---------------------------------------------------------------------------
-
-/// Permissive inliner interface that allows inlining any callable into any
-/// call site.  We override the legality hooks to always return true, and
-/// defer the transformation hooks (``handleTerminator`` / ``handleArgument``
-/// / ``handleResult``) to the per-dialect ``DialectInlinerInterface`` that
-/// Flang registers for FIR and the core dialects  --  overriding them here
-/// would short-circuit the correct per-op behaviour and can corrupt the IR.
+/// Allows every callable into every call site.  The transformation hooks stay with the dialect interfaces Flang
+/// registers: overriding them can corrupt the IR.
 struct AggressiveInlinerInterface : public mlir::InlinerInterface {
   using mlir::InlinerInterface::InlinerInterface;
 
@@ -83,25 +37,12 @@ struct AggressiveInlinerInterface : public mlir::InlinerInterface {
     return true;
   }
 
-  /// Always permit the single-block fast path.  The base
-  /// ``InlinerInterface`` resolves this by querying the
-  /// ``DialectInlinerInterface`` registered for the parent op of the
-  /// inlined block (``getInterfaceFor(...->getParentOp())``).  After
-  /// ``lift-cf-to-scf`` a call can sit inside an ``scf.if`` / ``scf.for``
-  /// body whose dialect has no inliner interface in the bridge context, so
-  /// that lookup returns null and the base method dereferences it (the
-  /// guarding assert is compiled out of release MLIR).  Returning ``true``
-  /// both avoids the crash and is the only correct answer there: an ``scf``
-  /// region body must stay a single block, so the inliner cannot fall back
-  /// to the block-splitting path.
+  /// The base method dereferences the dialect interface of the inlined block's parent, which is null for ``scf``
+  /// bodies (after ``lift-cf-to-scf``).  Those must stay single-block anyway.
   bool allowSingleBlockOptimization(llvm::iterator_range<mlir::Region::iterator> /*inlinedBlocks*/) const final {
     return true;
   }
 };
-
-// ---------------------------------------------------------------------------
-// The pass
-// ---------------------------------------------------------------------------
 
 struct InlineAllPass : public mlir::PassWrapper<InlineAllPass, mlir::OperationPass<mlir::ModuleOp>> {
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
@@ -113,17 +54,12 @@ struct InlineAllPass : public mlir::PassWrapper<InlineAllPass, mlir::OperationPa
            "a flat, single-function representation.";
   }
 
-  /// One sweep over the module.  Returns the number of call sites inlined.
-  ///
-  /// When ``rootsOnly`` is set, only calls whose enclosing function is a
-  /// public root are inlined; calls inside private helpers are left for a
-  /// later round, after the helper is inlined into a root.
+  /// One sweep over the module, returning the number of calls inlined.  With ``rootsOnly`` only calls in public
+  /// functions are inlined; helpers are handled once absorbed into a root.
   static unsigned sweep(mlir::ModuleOp module, mlir::SymbolTable& symTab, bool rootsOnly) {
     unsigned inlined = 0;
     AggressiveInlinerInterface interface(module.getContext());
 
-    // Collect call ops first  --  we'll be mutating the IR during inlining,
-    // so we cannot walk and inline simultaneously.
     llvm::SmallVector<fir::CallOp, 64> calls;
     module.walk([&](fir::CallOp call) {
       if (rootsOnly) {
@@ -143,34 +79,15 @@ struct InlineAllPass : public mlir::PassWrapper<InlineAllPass, mlir::OperationPa
       auto callee = symTab.lookup<mlir::func::FuncOp>(sym->getLeafReference());
       if (!callee || callee.isDeclaration()) continue;  // external
 
-      // Refuse multi-block callees -- splicing their CFG into a
-      // structured ``scf.if`` / ``scf.for`` region around the call
-      // site corrupts the region's single-block invariant and
-      // crashes inside ``mlir::inlineCall`` (observed on QE's
-      // ``errore`` early-return-then-STOP shape, ICON ``finish``,
-      // and similar terminal error helpers that ``lift-cf-to-scf``
-      // can't structurize because of the unreachable / noreturn
-      // tail).  Leaving the call as a plain ``fir.call`` is safe:
-      // the downstream bridge handles it the same way it handles
-      // any external call site, and the multi-block callee stays
-      // as its own (private, externally callable) function in the
-      // module.
+      // Splicing a multi-block callee (``errore``, ``finish``: unstructurizable noreturn tail) into an ``scf`` region
+      // crashes ``mlir::inlineCall``.  It stays a plain call.
       if (callee.getBody().getBlocks().size() > 1) continue;
 
       LLVM_DEBUG(llvm::dbgs() << "InlineAll: inlining " << callee.getSymName() << " into "
                               << call->getParentOfType<mlir::func::FuncOp>().getSymName() << "\n");
 
-      // Perform the inlining.
-      auto callIface = mlir::dyn_cast<mlir::CallOpInterface>(call.getOperation());
-      auto callableIface = mlir::dyn_cast<mlir::CallableOpInterface>(callee.getOperation());
-      if (!callIface || !callableIface) continue;
-
-      // Clone callback for inlineCall: insert cloned blocks BEFORE
-      // ``postInsertBlock`` so the layout becomes
-      //     [inlineBlock (inlined-into), cloned..., postInsertBlock].
-      // Inserting at ``inlineBlock`` instead demotes the caller's
-      // original entry block and drops its block-argument list,
-      // which then trips func.func's signature verifier.
+      // Cloned blocks go BEFORE ``postBlock``.  Inserting at ``inlineBlock`` would demote the caller's entry block and
+      // drop its arguments.
       auto cloneCallback = [](mlir::OpBuilder& /*builder*/, mlir::Region* src, mlir::Block* inlineBlock,
                               mlir::Block* postBlock, mlir::IRMapping& mapper, bool shouldClone) {
         if (shouldClone) {
@@ -180,11 +97,10 @@ struct InlineAllPass : public mlir::PassWrapper<InlineAllPass, mlir::OperationPa
         }
       };
 
-      auto result = mlir::inlineCall(interface, cloneCallback, callIface, callableIface, &callee.getBody(),
+      auto result = mlir::inlineCall(interface, cloneCallback, call, callee, &callee.getBody(),
                                      /*shouldCloneInlinedRegion=*/true);
 
       if (mlir::succeeded(result)) {
-        // The call op is replaced by the inlined body.
         call->erase();
         ++inlined;
       } else {
@@ -195,17 +111,14 @@ struct InlineAllPass : public mlir::PassWrapper<InlineAllPass, mlir::OperationPa
     return inlined;
   }
 
-  /// Erase private functions with no remaining symbol uses.  This is the
-  /// function-level effect of ``--symbol-dce`` run between inlining rounds, so
-  /// a helper body is freed as soon as its last caller has absorbed it rather
-  /// than lingering until the end of the pipeline.  Returns the number erased.
+  /// ``symbol-dce`` for functions between rounds, freeing a helper once its last caller has absorbed it.
   static unsigned pruneDeadPrivateFuncs(mlir::ModuleOp module, mlir::SymbolTable& symTab) {
     mlir::SymbolTableCollection collection;
     mlir::SymbolUserMap const users(collection, module);
     llvm::SmallVector<mlir::func::FuncOp, 64> dead;
     for (auto f : module.getOps<mlir::func::FuncOp>())
       if (f.isPrivate() && users.useEmpty(f)) dead.push_back(f);
-    for (auto f : dead) symTab.erase(f);  // erases the op and the table entry
+    for (auto f : dead) symTab.erase(f);
     return dead.size();
   }
 
@@ -213,20 +126,11 @@ struct InlineAllPass : public mlir::PassWrapper<InlineAllPass, mlir::OperationPa
     auto module = getOperation();
     mlir::SymbolTable symTab(module);
 
-    // Inline into the public (entry) roots when the module designates one;
-    // fall back to inlining into every function when nothing is public so an
-    // ordinary entry-less module behaves as before.
-    bool rootsOnly = false;
-    for (auto f : module.getOps<mlir::func::FuncOp>())
-      if (!f.isPrivate()) {
-        rootsOnly = true;
-        break;
-      }
+    // Without a public entry every function is inlined into.
+    bool const rootsOnly =
+        llvm::any_of(module.getOps<mlir::func::FuncOp>(), [](mlir::func::FuncOp f) { return !f.isPrivate(); });
 
-    // Fixed-point iteration.  Each round inlines one level of calls into the
-    // roots and frees the helpers it just absorbed; repeat until no more
-    // inlining is possible.  Cap at 128 rounds  --  without recursion this is
-    // the max call-tree depth; in practice convergence is much faster.
+    // Fixed point, one call level per round.  The cap bounds the call-tree depth.
     unsigned totalInlined = 0;
     for (int round = 0; round < 128; ++round) {
       unsigned const n = sweep(module, symTab, rootsOnly);

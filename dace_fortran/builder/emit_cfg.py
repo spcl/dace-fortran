@@ -1,12 +1,6 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Control-flow-graph emission: assign, loop, while, conditional.
-
-These produce the SDFG's CFG skeleton  --  LoopRegions, ConditionalBlocks,
-and interstate-edge state-change assignments for symbol writes.  The
-actual per-element compute lives in ``emit_tasklet``; this module only
-stitches states and regions together.
-"""
+"""Control-flow emission: assigns, loops, whiles and conditionals. The compute itself lives in ``emit_tasklet``."""
 
 from __future__ import annotations
 
@@ -20,7 +14,8 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 import dace
 from dace import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.nodes import AccessNode, Tasklet
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 
 from dace_fortran.builder.access import (
     acc,
@@ -33,6 +28,7 @@ from dace_fortran.builder.access import (
     materialize_indirect_view_sources,
     resolve_object_member,
     resolve_object_member_expr,
+    sdfg_is_len1_array,
 )
 from dace_fortran.builder.context import Ctx
 from dace_fortran.builder.descriptors import auto_declare_synth, declare_synth_array, is_character_data
@@ -40,9 +36,6 @@ from dace_fortran.builder.emit_tasklet import assign_reads_array, emit_complex_c
 from dace_fortran.builder.records import AccessLike, NodeLike, SyntheticNode, SyntheticVar
 
 if TYPE_CHECKING:
-    from dace import SDFG
-    from dace.sdfg.state import SDFGState
-
     from dace_fortran.builder import SDFGBuilder
 
 _DACE_CAST_RE = re.compile(r"dace\.(?:int32|int64|float32|float64)\(")
@@ -58,12 +51,10 @@ _PROMOTING_CALLS = frozenset({"abs", "Abs", "min", "max", "Min", "Max", "FtnMod"
 
 
 def truncate_integer_divisions(expr: str, is_integer: Callable[[str], bool | None]) -> str:
-    """``expr`` with every integer ``a / b`` spelled as Fortran's truncating division,
-    ``int_floor(a - FtnMod(a, b), b)``. A symbol assignment's right-hand side comes in tasklet form, where ``/`` is
-    C++'s truncation; DaCe reads ``/`` in a symbolic expression as true division (QE newdxx's
-    ``numblock = (ngms + 255) / 256``). A real ``/`` stays.
+    """Spell every integer ``/`` in ``expr`` as Fortran truncating division, since DaCe reads ``/`` in a symbolic
+    expression as true division. A real ``/`` stays.
 
-    :param is_integer: whether a name holds integers, ``None`` for a name it does not know.
+    :param is_integer: whether a name holds integers, ``None`` for an unknown name.
     :raises NotImplementedError: a ``/`` that is neither provably integer nor provably real.
     """
     if "/" not in expr:
@@ -135,16 +126,8 @@ def _is_integer_name(builder: SDFGBuilder, ctx: Ctx, name: str) -> bool | None:
 
 
 def _strip_dace_casts(expr: str) -> str:
-    """Drop tasklet-style ``dace.<dtype>(...)`` casts from a symbolic
-    interstate-edge expression.
-
-    The bridge renders a Fortran ``fir.convert`` (e.g. a real->int
-    truncation ``it = ap1``) as ``dace.int32(...)`` so a *tasklet* lowers it
-    via ``static_cast``.  On an interstate edge the assignment is parsed by
-    DaCe's symbolic engine, which has no ``dace`` symbol -- it would treat
-    ``dace`` as a free symbol (``KeyError: 'dace'`` in ``arglist``).  The
-    target symbol's own dtype performs the same truncation/widening on
-    assignment, so dropping the wrapper is value-preserving here.
+    """Drop ``dace.<dtype>(...)`` casts from an interstate expression, where ``dace`` would be a free symbol. The target
+    symbol's dtype does the conversion.
     """
     if not isinstance(expr, str) or "dace." not in expr:
         return expr
@@ -168,25 +151,10 @@ def _strip_dace_casts(expr: str) -> str:
 
 
 def _anchor_views_referenced_in_expr(
-    builder: SDFGBuilder, expr: str, region: ControlFlowRegion, pre: SDFGState, sdfg: SDFG
+    builder: SDFGBuilder, expr: str, region: ControlFlowRegion, pre: SDFGState
 ) -> SDFGState:
-    """Ensure every ``view_alias`` array referenced (by name) in ``expr``
-    has at least one real AccessNode in a state upstream of the
-    interstate edge that will carry ``expr``.
-
-    DaCe's framecode scans interstate-edge free_symbols and synthesises
-    a bare ``AccessNode`` if the symbol is an array name with no real
-    node yet  --  which then trips ``allocate_view -> get_view_edge ->
-    state.in_edges`` because the synthetic node isn't in any state.
-    The anchor state's call to ``acc()`` registers the view's
-    ``src -> view`` linking memlet, so framecode finds a real instance
-    first in topological order.
-
-    Section-alias dummies are excluded  --  they have no SDFG descriptor
-    and ``expr`` should have already been rewritten through
-    ``_rewrite_section_aliases_in_expr`` before this runs.
-
-    Returns the (possibly updated) ``pre`` state to chain off.
+    """Give every ``view_alias`` named in ``expr`` an AccessNode upstream of the interstate edge carrying it, else
+    framecode synthesises an unlinked one and ``get_view_edge`` fails. Returns the state to chain from.
     """
     if not isinstance(expr, str):
         return pre
@@ -203,25 +171,12 @@ def _anchor_views_referenced_in_expr(
 
 
 def _rewrite_section_aliases_in_expr(builder: SDFGBuilder, expr: str) -> str:
-    """Rewrite ``dummy[i, j]`` to ``source[i, j, k_const]`` for every
-    section_alias dummy referenced in ``expr``.
-
-    Used by emit_cond / emit_loop when condition / bound expressions
-    get lifted onto interstate-edge assignments  --  the dummy itself has
-    no SDFG descriptor, so a bare ``dummy`` symbol in the edge's free
-    symbols would trip ``sdfg.arglist`` (KeyError) and DaCe's
-    allocation-lifetime tracker.
-
-    The input subscripts are 0-based DaCe-form (built by
-    ``buildExprWithSubscripts`` as ``(idx) - 1``); ``view_dim_map``'s
-    scalar slots are Fortran-form, so we subtract the source's lower
-    bound when splicing them in.
+    """Rewrite ``dummy[i, j]`` of section aliases to ``source[i, j, k]``, since the dummy has no descriptor. Input
+    subscripts are 0-based, the ``view_dim_map`` scalar slots Fortran-based.
     """
     if not isinstance(expr, str):
         return expr
-    # Phantom object-alias scalar members may appear in condition/bound
-    # expressions; rewrite them to real SDFG symbols before section-alias
-    # handling so the downstream interstate edge references a registered name.
+    # Phantom object-alias members must be rewritten before the section aliases.
     expr = resolve_object_member_expr(builder, expr)
     if "[" not in expr:
         return expr
@@ -247,48 +202,28 @@ def _rewrite_section_aliases_in_expr(builder: SDFGBuilder, expr: str) -> str:
     return out
 
 
-def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Scalar or symbol assignment.
+def _tasklet_accesses(state: SDFGState) -> tuple[set[str], set[str]]:
+    """The containers tasklets of ``state`` read, and those they write."""
+    reads: set[str] = set()
+    writes: set[str] = set()
+    for node in state.nodes():
+        if isinstance(node, AccessNode):
+            if any(isinstance(e.src, Tasklet) for e in state.in_edges(node)):
+                writes.add(node.data)
+            if any(isinstance(e.dst, Tasklet) for e in state.out_edges(node)):
+                reads.add(node.data)
+    return reads, writes
 
-    Routes by target kind:
-      * ``symbols``    -> interstate-edge assignment that forces a new state.
-      * ``array``      -> tasklet via ``emit_tasklet`` with per-occurrence
-                         array-read connectors.
-      * ``scalar`` whose RHS reads an array element (``s = d(2,1) + 1.0``)
-                         -> same tasklet path; the subscripted read needs a
-                         real memlet so the codegen sees a connector, not
-                         a bare array-pointer identifier.
-      * plain ``scalar`` (``i = i + 1``, ``c = 0.5``) -> queued on
-                         ``ctx.pending`` for ``emit_scalar_assign`` at
-                         flush time.
+
+def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
+    """Scalar or symbol assignment: a symbol becomes an interstate assignment in a new state, an array target or a RHS
+    reading an array element a tasklet, a plain scalar is queued on ``ctx.pending``.
     """
-    # Synthetic scalars (``__sc_N`` / ``__al_N``) from the faithful
-    # scf.while walker don't come in as ``hlfir.declare`` ops, so
-    # ``add_descriptors`` never saw them.  Register on first assign.
+    # Synthetic scalars have no ``hlfir.declare``, so register them on first assign.
     auto_declare_synth(builder, n.target, ctx)
     if n.target in builder.symbols:
-        # Symbol-target reads of an array (``ci0 = icidx(je, jb, 1)``  --
-        # the scalar-staged indirection load) need the bridge's bare-name
-        # ``n.expr`` (just ``"icidx"``) reconstructed into a full DaCe
-        # subscript expression with Fortran->0-based offsets and
-        # iter_map remap; otherwise the interstate edge would assign the
-        # whole array to a scalar symbol.  Plain symbol writes
-        # (``i = i + 1``) keep ``n.expr`` verbatim.
-        # ``array_read_to_dace_expr`` lifts every builder.arrays read to the
-        # uniform offset-subset form AND derefs length-1 Array scalars to
-        # ``name[0]``.  Scalar I/O convention: ``intent(inout)`` /
-        # ``intent(out)`` scalar dummies (and module globals like ``kunit`` /
-        # ``npool`` the kernel updates) register in the SDFG as length-1
-        # ``Array`` descriptors (writable buffer for the caller's binding);
-        # ``intent(in)`` scalars register as ``Scalar``.  The C ABI binds an
-        # Array as ``T*`` and a Scalar as ``T``, so a bare ``<name>`` on the
-        # RHS of a symbol-target interstate-edge assignment leaks the pointer
-        # (``int* / int*``) unless dereferenced.  The token-walk handles this
-        # uniformly for both single-name (``indices_end = endidx``) and
-        # COMPOUND (``nks = kunit * ifloor(nkbl / npool)``) right-hand sides;
-        # plain ``i = i + 1`` passes through verbatim.
-        # A read an index nests (``stown(i1, i2)`` in ``gr = iproc2(stown(i1, i2))``) indexes data, so it is staged
-        # into a symbol first: an access names only symbols.
+        # The bridge's ``n.expr`` holds bare names, so rebuild the subscripts (and ``name[0]`` for length-1 arrays). A
+        # read nested in an index is staged into a symbol first, since an access names only symbols.
         if indirect_exprs(builder, n):
             ctx.flush(builder, region)
             ctx.ensure(region)
@@ -296,16 +231,8 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         rhs = array_read_to_dace_expr(builder, n, ctx.iter_map, ctx.sdfg, indirect_syms)
         rhs = _strip_dace_casts(rhs)
         rhs = truncate_integer_divisions(rhs, partial(_is_integer_name, builder, ctx))
-        # No-op symbol self-assignment (``x = x``): an inlined callee dummy
-        # bound to an actual that flattens to the SAME symbol name -- e.g. the
-        # nested block-loop inline ``grad_fd_norm_oce_3d_onblock(.., blockno)``
-        # whose ``blockno`` dummy and the enclosing loop var both mangle to
-        # ``grad_fd_norm_oce_3d_blockno``.  It moves no value, but materialising
-        # it as an inter-state edge assignment forces a spurious state AND makes
-        # DaCe codegen declare a local of the same name -- which shadows the
-        # free-symbol parameter of that name (a gfortran/-Werror hard error).
-        # The RHS is the target verbatim only for a genuine self-assign; a
-        # same-named length-1 array read renders ``x[0]`` and is NOT dropped.
+        # Drop a symbol self-assignment (inlined ``blockno`` dummy): the edge would declare a local shadowing the free
+        # symbol, a ``-Werror`` failure.
         if rhs.strip() == n.target:
             return
         ctx.flush(builder, region)
@@ -315,16 +242,10 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         ctx.cur = dst
         return
     if is_character_data(builder, n.target):
-        # CHARACTER target: ``add_descriptors`` registers no container for it, so
-        # emitting the store mints a descriptor-less AccessNode that KeyErrors in
-        # the first ``used_symbols`` walk of any post-gen pass.  See
-        # :func:`is_character_data`.
+        # A CHARACTER target has no container.
         return
     if n.target in builder.complex_component_aliases:
-        # Complex-as-2-reals component alias write (``qg(c, i) = ...``): a
-        # staged read-modify-write on the complex source's element, setting
-        # component ``c`` (re/im).  No descriptor / no View -- handled wholly
-        # in a tasklet with ``.real()`` / ``.imag()``.
+        # Write to a complex-as-2-reals alias: read-modify-write in a tasklet.
         ctx.flush(builder, region)
         ctx.ensure(region)
         emit_complex_component_assign(builder, ctx.cur, n, builder.nid(), ctx.iter_map)
@@ -333,69 +254,24 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         ctx.flush(builder, region)
         ctx.ensure(region)
 
-        # WAR / WAW hazard guard.  When the current state already
-        # contains tasklets that read or write any array this new
-        # assign touches, force a new state so state-edge ordering
-        # enforces Fortran's sequential semantics.  Without this,
-        # the codegen scheduler (which sees only RAW dependencies
-        # on shared AccessNodes) is free to reorder sibling tasklets
-        # that share underlying storage  --  yielding the WAR-violation
-        # diagnosed at commit a9bf02173 (cloudsc Section 4.5).
-        # This is the realised-graph form of the same sequential-
-        # semantics invariant ``_sibling_rw_hazard`` enforces on an
-        # AST-list (``emit_loop``'s flat ``child_assigns`` path): a
-        # correctness change to one must be mirrored in the other.
-        # Here ``has_structured`` / IF-body emission processes children
-        # one at a time and would otherwise share the current state, so
-        # the check runs against ``ctx.cur``'s already-built nodes.
-        from dace.sdfg.nodes import AccessNode, Tasklet
-        from dace.sdfg.state import SDFGState
-
+        # The scheduler only honours RAW edges on shared access nodes, so force a new state if an earlier tasklet read
+        # or wrote what this assign touches (cloudsc WAR violation). Mirror changes in ``_sibling_rw_hazard``, the
+        # AST-list form.
         if isinstance(ctx.cur, SDFGState):
-            prior_writes = set()
-            prior_reads = set()
-            for nd in ctx.cur.nodes():
-                if isinstance(nd, AccessNode):
-                    has_w = any(isinstance(e.src, Tasklet) for e in ctx.cur.in_edges(nd))
-                    has_r = any(isinstance(e.dst, Tasklet) for e in ctx.cur.out_edges(nd))
-                    if has_w:
-                        prior_writes.add(nd.data)
-                    if has_r:
-                        prior_reads.add(nd.data)
+            prior_reads, prior_writes = _tasklet_accesses(ctx.cur)
             new_reads = {ac.array_name for ac in n.accesses if ac.is_read and ac.array_name in builder.arrays}
             new_writes = {n.target} if (n.target_is_array and n.target in builder.arrays) else set()
             new_writes |= {ac.array_name for ac in n.accesses if ac.is_write and ac.array_name in builder.arrays}
-            # A reassigned SCALAR temp has the same WAR/WAW hazard as an array
-            # but is invisible to the array-only sets above.  Fortran reuses a
-            # scalar freely (``tmp = rho_i(i); u = tmp*x; tmp = rho_i(i-1);
-            # v = tmp*y``); the bridge maps every use of ``tmp`` onto one DaCe
-            # scalar, so the second write + its reads share storage with the
-            # first.  DaCe expresses scalar dataflow as values, not ordered
-            # memory, so two writes to one scalar in a state carry no ordering
-            # and the scheduler may hoist the second write before the first
-            # write's reads -- the NPB-LU viscous-flux miscompile (``u21i`` read
-            # ``rho_i(i-1)`` instead of ``rho_i(i)``).  Add the scalar *target*
-            # to ``new_writes`` so a re-store of an already-read/written scalar
-            # forces a new state (each scalar is then written at most once per
-            # state -> no intra-state WAR).  Deliberately NOT adding scalar
-            # *reads* to ``new_reads``: a scalar RAW (``b = a+1`` after
-            # ``a = ...``) is already serialised by the shared AccessNode edge,
-            # and splitting on it would fragment almost every straight-line
-            # block.  ``prior_reads`` / ``prior_writes`` above already see scalar
-            # AccessNodes, so WAR/WAW resolve correctly.
+            # A reused scalar temp has the same hazard (NPB-LU read ``rho_i(i-1)`` for ``rho_i(i)``). Only the scalar
+            # target counts: a scalar RAW is already serialised, and splitting on it would fragment every block.
             if n.target in builder.scalars:
                 new_writes |= {n.target}
-            # RAW: new reads vs prior writes (state-edge would chain through
-            # the shared AccessNode anyway, but be explicit).
-            # WAR: new writes vs prior reads.
-            # WAW: new writes vs prior writes.
+            # RAW, WAR, WAW.
             hazard = (new_reads & prior_writes) or (new_writes & prior_reads) or (new_writes & prior_writes)
             if hazard:
                 ctx.new_state(builder, region, label=f"asn_{n.target}_{builder.nid()}")
 
-        # Inline indirect accesses: ``vn(iqidx(je,jb,1), jk, iqblk(je,jb,1))``
-        # inside an IF body skips ``emit_loop``'s batch path, so the
-        # indirect symbols would otherwise never get minted.
+        # Inside an IF body no batch path mints the indirect symbols.
         indirect_syms = mint_indirect_syms(builder, ctx, region, n)
         emit_tasklet(builder, ctx.cur, n, builder.nid(), ctx.iter_map, indirect_syms or None)
         return
@@ -403,11 +279,8 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
 
 
 def emit_guard(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Runtime capacity guard for a caller-owned allocatable's in-kernel re-ALLOCATE.
-
-    Emits a no-output tasklet that prints the documented message and traps when ``n.condition`` holds -- the
-    kernel asked for more storage than the caller's buffer provides.  Never a silent out-of-bounds: the caller
-    extent is not rebound by the ALLOCATE (see bindAllocSite in the bridge).
+    """Trap with a message when an in-kernel re-ALLOCATE needs more than the caller's buffer holds, instead of writing
+    out of bounds.
     """
     ctx.flush(builder, region)
     ctx.ensure(region)
@@ -419,17 +292,8 @@ def emit_guard(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowR
 
 
 def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Stage a position-array -> SDFG-symbol read at SDFG entry.
-
-    The bridge mints one of these for every ``arr(consts)`` it sees used
-    as an array index, section bound, or shape extent (e.g.
-    ``a(pos(1):pos(2))`` or ``allocate(buf(shp(1,2,1)))``).  ``n.target``
-    is the symbol name (``__sym_pos_1`` / ``__sym_shp_1_2_1``), ``n.expr``
-    the source array name, and ``n.pos_indices`` the per-dim 1-based
-    Fortran indices.  We add the symbol and emit an interstate edge
-    ``__sym_pos_1 = pos[0]`` (``__sym_shp_1_2_1 = shp[0, 1, 0]``) so every
-    memlet / shape referencing the symbol resolves to a closed-form
-    expression rather than a data lookup DaCe can't represent in a subset.
+    """Stage a position-array read ``arr(consts)`` used as index, bound or extent into symbol ``n.target`` on an
+    interstate edge, since a subset cannot hold a data lookup.
     """
     sym = n.target
     # Phantom object-alias member names (``p_pat_fn1_n_pnts``) resolve to
@@ -442,20 +306,9 @@ def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: Contro
     ctx.flush(builder, region)
     ctx.ensure(region)
     dst = region.add_state(f"sym_init_{sym}_{builder.nid()}")
-    # Reference the source without a subscript when it isn't a real
-    # multi-element data array:
-    #   * ``arr`` is already a SYMBOL -- a flattened struct-member scalar
-    #     promoted to a shape symbol (QE ``dfftt%ngm`` -> ``dfftt_ngm``)
-    #     holds the value directly; ``dfftt_ngm[0]`` would subscript a
-    #     symbol and ``sdfg.validate`` raises ``KeyError`` looking it up
-    #     as data.
-    #   * ``arr`` is a Scalar on the SDFG (the bridge folds length-1
-    #     transients to Scalar) -- a Scalar has no subscript.
-    # Otherwise emit the (multi-dim) 0-based subscript.
-    from dace.data import Scalar
-
+    # A symbol (QE ``dfftt_ngm``) or a Scalar takes no subscript.
     src_desc = ctx.sdfg.arrays.get(arr)
-    if arr in ctx.sdfg.symbols or isinstance(src_desc, Scalar):
+    if arr in ctx.sdfg.symbols or isinstance(src_desc, dace.data.Scalar):
         read_expr = arr
     elif not idxs:
         raise ValueError(f"symbol_init {sym!r}: {arr!r} is an array, but the bridge gave no element index")
@@ -468,19 +321,10 @@ def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: Contro
 
 
 def _fortran_subs_to_dace(expr: str, builder: SDFGBuilder) -> str:
-    """Rewrite every ``<arr>[<idx>, ...]`` substring in ``expr`` to
-    DaCe 0-based form ``<arr>[(<idx>) - offset_<arr>_d<i>, ...]`` for
-    each known array.  Used by ``emit_loop`` to convert Fortran-form
-    bound expressions (e.g. ``row_ptr[(i_0+1)]``) into valid DaCe
-    subscripts before they land in a LoopRegion's init / cond.
-    Non-array names (or untracked synthesised arrays) are left
-    unchanged.  Walks brackets balanced via ``find_array_subscripts``
-    so nested subscripts are handled correctly."""
+    """Rewrite ``<arr>[...]`` in ``expr`` to the 0-based offset-symbol form, for loop bounds."""
     if not isinstance(expr, str):
         return expr
-    # Phantom object-alias scalar members (loop bounds, steps, ...) resolve to
-    # real SDFG symbols; rewrite them before the array-subscript pass so the
-    # LoopRegion's init/cond/update expressions reference registered names.
+    # Phantom object-alias members first.
     expr = resolve_object_member_expr(builder, expr)
     if "[" not in expr:
         return expr
@@ -505,16 +349,8 @@ def _fortran_subs_to_dace(expr: str, builder: SDFGBuilder) -> str:
 
 
 def _is_trivial_bound(expr: str, builder: SDFGBuilder | None = None) -> bool:
-    """A bound / condition expression is trivial when it's a bare
-    identifier or a single integer literal -- hoisting it to a symbol
-    would be pure ceremony.  Anything with operators, brackets, or
-    whitespace is non-trivial and gets hoisted.
-
-    A bare identifier naming a DATA ARRAY is NOT trivial: it is a pointer in C, so leaving it in a
-    condition emits ``if (arr)`` -- always true for a non-null pointer -- instead of reading an
-    element (QE ``IF (upf(np) % tpawp)``, whose flattened access renders as the bare
-    ``upf_tpawp``).  Pass ``builder`` to enable that check; the staging path then lifts the read
-    through the per-occurrence connector machinery, which applies the access's own subscript.
+    """True for a bare identifier or integer literal, which needs no hoisting. A data array name is not trivial when
+    ``builder`` is given: it is a pointer in C, so ``if (arr)`` would always be true.
     """
     s = expr.strip()
     if not s:
@@ -529,15 +365,8 @@ def _is_trivial_bound(expr: str, builder: SDFGBuilder | None = None) -> bool:
 
 
 def routine_write_set(builder: SDFGBuilder) -> set:
-    """Every name the routine may STORE INTO, walked once and memoised.
-
-    Deliberately over-approximate: a name is counted as written when it is an
-    assign/reduce/copy target, a non-read access, a loop iterator, or an
-    argument of ANY call (a Fortran callee's ``intent`` is not visible at this
-    level, so an argument is assumed writable).  Over-approximating only costs
-    a missed reuse; under-approximating would license a WRONG reuse.
-
-    A name absent from the result is therefore read-only for the whole routine.
+    """Every name the routine may store into, memoised. Over-approximate (any call argument counts), since
+    under-approximating would license a wrong reuse.
     """
     if builder.write_set is None:
         builder.write_set = written_names(builder.ast)
@@ -562,14 +391,8 @@ def written_names(nodes: Sequence[NodeLike]) -> set:
 
 
 def cond_reuse_key(builder: SDFGBuilder, cond: str) -> str | None:
-    """The cache key under which ``cond`` may be reused, or ``None``.
-
-    Reuse is sound only when re-evaluating the condition later is guaranteed to
-    give the same answer, so every name it reads must be a source-level datum
-    the routine never writes.  Bail on anything else -- an unknown identifier
-    could be a builder-minted symbol (``<arr>_at7``, ``if_cond_3``) that IS
-    reassigned per statement, and reusing across one of those rotates the read
-    exactly like the bug this file's hoisting rules already guard against.
+    """The cache key under which ``cond`` may be reused, or ``None``. Every name it reads must be a source datum the
+    routine never writes, since builder-minted symbols are reassigned per statement.
     """
     names = set(re.findall(r"\b([A-Za-z_]\w*)\b", cond))
     # Drop the literals ``buildBoolExpr`` emits; everything else must resolve.
@@ -586,49 +409,14 @@ def cond_reuse_key(builder: SDFGBuilder, cond: str) -> str | None:
 
 
 def _deref_scalar_arrays_for_interstate(expr_str: str, ctx: Ctx) -> str:
-    """Rewrite bare references to scalar ``(1,)``-shape SDFG data
-    descriptors as ``name[0]``.
+    """Rewrite bare references to ``(1,)`` arrays as ``name[0]``: interstate edges do not dereference, so the generated
+    C++ would do pointer arithmetic.
 
-    Interstate-edge assignments do not auto-dereference scalar-array
-    data on the LHS / RHS the way tasklet codegen does (``int _in_x =
-    x[0];``).  Any module-level scalar exposed on the SDFG as a
-    ``(1,)``-Array (the bridge's default for module variables that
-    are not promoted to symbols) must therefore be referenced as
-    ``name[0]`` in interstate expressions or the C++ unparser emits
-    ``int64_t loopend_N = (x - 1);`` -- pointer arithmetic against a
-    ``int*`` parameter -- and the build fails.
-
-    :param expr_str: a rendered expression string headed for an
-        ``InterstateEdge.assignments`` value or condition.
-    :param ctx: the build context (carries ``ctx.sdfg`` whose
-        ``.arrays`` map is the source of truth for shapes).
-    :returns: ``expr_str`` with bare names of scalar arrays substituted
-        for ``name[0]``; identifiers that are not scalar arrays, are
-        already subscripted, or aren't known to the SDFG are left
-        untouched.
+    :param expr_str: expression headed for an interstate assignment or condition.
+    :param ctx: the build context.
     """
-    import re
-
     if not isinstance(expr_str, str) or not expr_str:
         return expr_str
-
-    sdfg_arrays = ctx.sdfg.arrays
-
-    def _is_scalar_array(name: str) -> bool:
-        # Only ``(1,)``-shape ``dace.data.Array`` entries need
-        # dereferencing -- ``dace.data.Scalar`` is passed by value in
-        # the C++ signature, so subscripting one ('``n[0]``' where ``n``
-        # is a plain ``int``) is a hard compile error.
-        desc = sdfg_arrays.get(name)
-        if not isinstance(desc, dace.data.Array):
-            return False
-        shape = tuple(desc.shape)
-        if len(shape) != 1:
-            return False
-        try:
-            return int(shape[0]) == 1
-        except (TypeError, ValueError):
-            return False
 
     out = []
     pos = 0
@@ -638,7 +426,7 @@ def _deref_scalar_arrays_for_interstate(expr_str: str, ctx: Ctx) -> str:
         # Skip when already subscripted (next non-space char is ``[``).
         tail = expr_str[m.end() :]
         already_subscripted = tail.lstrip().startswith("[")
-        if _is_scalar_array(name) and not already_subscripted:
+        if not already_subscripted and sdfg_is_len1_array(ctx.sdfg, name):
             out.append(f"{name}[0]")
         else:
             out.append(name)
@@ -655,16 +443,12 @@ def _hoist_bound_to_symbol(
     prefix: str,
     body_writes: Collection[str] = (),
 ) -> str | None:
-    """Stage a non-trivial loop-bound expression onto a fresh
-    ``<prefix>_<nid>`` ``int64`` symbol via a pre-LoopRegion interstate
-    edge, so the LoopRegion's init / cond carry only a symbol name.
+    """Stage a non-trivial loop bound onto a new ``<prefix>_<nid>`` symbol before the LoopRegion.
 
-    :param expr_str: the rendered bound expression.
-    :param prefix: symbol-name prefix (``loopend`` / ``loopbegin``).
-    :param body_writes: names the loop body may store into. Fortran fixes the trip count at entry, so
-                        a bare name among them is hoisted too; the loop condition re-reads it otherwise.
-    :returns: the new symbol name, or ``None`` when ``expr_str`` is a
-              trivial bound (the caller keeps its original value).
+    :param expr_str: the rendered bound.
+    :param prefix: symbol-name prefix.
+    :param body_writes: names the body may store into. Fortran fixes the trip count at entry, so these are hoisted too.
+    :returns: the symbol name, or ``None`` for a trivial bound.
     """
     if _is_trivial_bound(expr_str, builder) and expr_str.strip() not in body_writes:
         return None
@@ -680,23 +464,10 @@ def _hoist_bound_to_symbol(
 
 
 def _sibling_rw_hazard(assigns: Sequence[NodeLike]) -> bool:
-    """Sequential-semantics hazard test over a list of sibling assign
-    ASTNodes (the AST-list form of the invariant ``emit_assign``'s
-    in-state guard enforces on the realised graph).
-
-    An inlined elemental body like ``f = g*g; g = g/(1+g)`` puts both
-    tasklets in one state with no dataflow edge; since both access
-    nodes back the same non-transient storage, DaCe's scheduler (which
-    honours only RAW edges on shared AccessNodes) may reorder the write
-    ahead of the read and clobber the value.  When this returns true
-    the caller must emit one state per assign so state-edge ordering
-    enforces Fortran order.  Both a forward pass (read after an earlier
-    sibling's write) and a reverse pass (read before a later sibling's
-    write) are checked.
+    """Whether sibling assigns, sharing one state, could be reordered into a clobber (``f = g*g; g = g/(1+g)``). The
+    AST-list form of the guard in ``emit_assign``.
 
     :param assigns: sibling assign ASTNodes in source order.
-    :returns: ``True`` if any name-sharing R/W pair would race in one
-        state.
     """
     write_names_so_far: set[str] = set()
     for a in assigns:
@@ -705,12 +476,6 @@ def _sibling_rw_hazard(assigns: Sequence[NodeLike]) -> bool:
             return True
         for ac in a.accesses:
             if ac.is_write:
-                write_names_so_far.add(ac.array_name)
-            if ac.is_read and ac.array_name in {ac2.array_name for ac2 in a.accesses if ac2.is_write}:
-                # self-update within one assign  --  fine (handled by
-                # the write-sink logic in emit_tasklet), but any later
-                # sibling that reads the same name must be in a new
-                # state so it sees the updated value.
                 write_names_so_far.add(ac.array_name)
     # Also catch later-writer / earlier-reader patterns that would
     # otherwise race within a single state.
@@ -726,22 +491,13 @@ def _sibling_rw_hazard(assigns: Sequence[NodeLike]) -> bool:
 
 
 def _rhs_free_symbols(rhs: str) -> set[str]:
-    """Names an interstate-assignment RHS reads, the array of a subscript included.
-
-    An identifier scan: a symbolic parse sees ``idx[i]`` as a call and loses ``idx``.  It also
-    yields function names, which only ever over-approximates the read set.
-    """
+    """Names an interstate RHS reads. An identifier scan, since a symbolic parse reads ``idx[i]`` as a call."""
     return set(re.findall(r"[A-Za-z_]\w*", str(rhs)))
 
 
 def _hoist_hazard_targets(hoisted_pairs: Sequence[tuple[str, str]], later_targets: set[str]) -> set[str]:
-    """Targets in ``hoisted_pairs`` that MUST NOT be hoisted ahead of ``later_targets``.
-
-    An assignment lifted onto a pre-``body`` interstate edge runs BEFORE everything the hoist
-    skips past, so one reading a name defined there would read the PREVIOUS iteration's (or, first
-    iteration, an uninitialised) value.  QE's ``qvan2``: ``qm = qmod(ig)*dqi`` is a compute (real*8
-    tasklet) and ``i0 = INT(qm) + 1`` a symbol -- hoisting ``i0`` rotates it by one iteration.
-    Closes transitively: an assignment reading a hazardous target is hazardous too (``i1 = i0 + 1``).
+    """Targets that must not be hoisted ahead of ``later_targets``: reading a name defined there would see the previous
+    iteration's value (QE ``i0 = INT(qm) + 1`` before ``qm``). Transitive.
     """
     hazardous: set[str] = set()
     while True:
@@ -755,68 +511,21 @@ def _hoist_hazard_targets(hoisted_pairs: Sequence[tuple[str, str]], later_target
 
 
 def _scalar_reassign_in_state(state: SDFGState, a: NodeLike, builder: SDFGBuilder) -> bool:
-    """True if emitting assign ``a`` would RE-WRITE a scalar whose prior
-    value is still live (already read or written) in ``state``.
-
-    The reused-scalar WAR/WAW that ``_sibling_rw_hazard`` cannot see:
-    Fortran reuses a scalar freely (``tmp = rho_i(i); u = tmp*x;
-    tmp = rho_i(i-1); v = tmp*y``), but ``accesses`` only carries ARRAY
-    AccessInfo -- the scalar target and scalar reads come from a separate
-    token scan in ``emit_tasklet`` -- so the sibling-list test never sees
-    ``tmp``'s two writes.  The bridge maps every use of ``tmp`` onto ONE
-    DaCe scalar; two writes to it in a single state carry no ordering, so
-    DaCe's scheduler may hoist the second write before the first write's
-    reads (the NPB-LU viscous-flux miscompile: ``u21i`` read ``rho_i(i-1)``
-    instead of ``rho_i(i)``).  Splitting a new state at the re-write makes
-    each scalar written at most once per state, so the interstate edge
-    orders the second write after the first write's reads.
-
-    Granular by design: only the WAR/WAW re-write of a scalar already in
-    the state triggers a split -- a benign scalar RAW (``b = a+1`` after
-    ``a = ...``) is already serialised by the shared AccessNode edge and is
-    NOT split on (else nearly every straight-line loop body would shatter
-    into one-state-per-assign).  Mirror of ``emit_assign``'s realised-graph
-    guard for the ``has_structured`` / IF-body path; keep the two in sync.
+    """True if emitting ``a`` would re-write a scalar already live in ``state``. ``_sibling_rw_hazard`` cannot see it,
+    since ``accesses`` lists arrays only. Keep in sync with the guard in ``emit_assign``.
     """
-    tgt = a.target
-    if tgt is None or tgt not in builder.scalars:
+    if a.target not in builder.scalars:
         return False
-    from dace.sdfg.nodes import AccessNode, Tasklet
-
-    for nd in state.nodes():
-        if isinstance(nd, AccessNode) and nd.data == tgt:
-            # tgt already WRITTEN (WAW) or READ (WAR) in this state.
-            if any(isinstance(e.src, Tasklet) for e in state.in_edges(nd)):
-                return True
-            if any(isinstance(e.dst, Tasklet) for e in state.out_edges(nd)):
-                return True
-    return False
+    reads, writes = _tasklet_accesses(state)
+    return a.target in reads or a.target in writes
 
 
-def emit_loop(
-    builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion, iter_map: dict[str, str] | None = None
-) -> None:
+def emit_loop(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     """Fortran DO loop -> LoopRegion with exact Fortran bounds."""
-    # Flush any pending scalar assigns from earlier siblings INTO the
-    # parent region.  Without ``region`` here, ``ctx.flush`` would land
-    # them in ``ctx.sdfg`` (the top-level SDFG)  --  disconnected from the
-    # nested loop and orphaned: e.g. ``acc = 0.0d0`` ahead of an inner
-    # ``do j = ...`` would surface as a duplicate top-level ``s_*``
-    # state with no incoming edge, making the parent CFG's start block
-    # ambiguous.
+    # Flush earlier siblings' scalars into the parent ``region``, else they land in the top-level SDFG as orphan states.
     ctx.flush(builder, region)
-    # The bridge keeps the source loop iterator names -- the
-    # ``UniqueLoopIterators`` post-pass (run from ``SDFGBuilder.build()``
-    # via ``_run_post_gen_passes``) renames every ``LoopRegion.loop_var``
-    # that shares its name to a unique suffixed one and propagates the
-    # rename through the body.  ``emit_loop`` therefore uses the
-    # source-Fortran iter name verbatim, and ``iter_map`` is the
-    # identity map kept here only so the few callers that still pipe
-    # expressions through ``rename_iters`` see a no-op rather than a
-    # missing dict.
-    if iter_map is None:
-        iter_map = dict(ctx.iter_map) if ctx.iter_map else {}
-
+    # The source iterator name is kept (``UniqueLoopIterators`` renames it post-gen), so ``iter_map`` is the
+    # identity over the active iterators.
     uid = n.loop_iter
 
     # ``arr[idx]`` (Fortran 1-based) -> DaCe 0-based form so the
@@ -825,12 +534,7 @@ def emit_loop(
     lower_expr = _fortran_subs_to_dace(n.loop_lower_expr, builder) if n.loop_lower_expr else ""
     lower = lower_expr or (n.loop_lower if n.loop_lower >= 0 else 1)
 
-    # Hoist non-trivial bounds onto pre-LoopRegion symbols so the
-    # LoopRegion's init / cond carry only symbol names -- the bridge
-    # then doesn't need to embed expression-rewrite logic in bound
-    # rendering (the hoisted assignment goes through the same
-    # interstate-edge symbol-staging path indirect-array reads use).
-    # Bare-symbol bounds the body leaves alone are skipped; the staging would be pure noise.
+    # Hoist non-trivial bounds, and any the body writes, onto symbols set before the LoopRegion.
     body_writes = written_names(n.children)
     _b = _hoist_bound_to_symbol(ctx, region, builder, str(bound), "loopend", body_writes)
     if _b is not None:
@@ -839,34 +543,17 @@ def emit_loop(
     if _l is not None:
         lower = _l
 
-    iter_map = {**iter_map, n.loop_iter: uid}
+    iter_map = {**ctx.iter_map, uid: uid}
 
-    # ``DO i = a, b, step`` semantics.  Flang's ``fir.do_loop``
-    # carries (lower, upper, step) literally  --  for forward step the
-    # iter walks lower->upper inclusive; for negative step the
-    # MLIR-level lower is actually the START (e.g. NCLV-1 for ``DO
-    # JN = NCLV-1, 1, -1``) and upper is the END (1).  The bridge
-    # passes them through as ``loop_lower`` and ``loop_bound`` without
-    # reordering, so emit_loop is responsible for picking the right
-    # one as init.
+    # ``loop_lower`` / ``loop_bound`` are Fortran's start and end as written, so a negative step starts at the larger
+    # value.
     step = n.loop_step
     step_expr = n.loop_step_expr or ""
     trip = ""
 
     if step_expr:
-        # Symbolic step  --  ``DO jbnd = jstart, jend, many_fft``
-        # where ``many_fft`` is a runtime config integer, or
-        # ``DO j = 1, n, stride_arr(idx)`` where the step reads an
-        # array element.  Apply the same hoist-to-symbol path the
-        # bounds use so the update_expr stays a bare symbol -- this
-        # keeps the bridge's "loop iterator / array access / loop
-        # bounds are symbols" design consistent, and the Fortran
-        # 1-based -> DaCe 0-based conversion of ``arr(idx)`` to
-        # ``arr[(idx) - offset_arr_d0]`` happens once on the
-        # hoisted interstate-edge assignment instead of being
-        # embedded in the loop body.  The sign is a runtime value and
-        # DaCe reads a loop end only off ``iter < end``, so the loop counts
-        # Fortran's trip count and derives the iterator from it.
+        # A step of unknown sign: DaCe reads a loop end only off ``iter < end``, so count Fortran's trip count and
+        # derive the iterator from it.
         step_expr = _fortran_subs_to_dace(step_expr, builder)
         _s = _hoist_bound_to_symbol(ctx, region, builder, str(step_expr), "loopstep", body_writes)
         if _s is not None:
@@ -893,9 +580,7 @@ def emit_loop(
             update_expr=(f"{uid} = {uid} + 1" if step == 1 else f"{uid} = {uid} + {step}"),
         )
     else:
-        # Reverse: ``loop_lower`` is the START (the larger value),
-        # ``loop_bound`` is the END (the smaller value).  Iter walks
-        # from lower DOWN to bound, inclusive.
+        # Reverse: from ``loop_lower`` down to ``loop_bound``, inclusive.
         loop = LoopRegion(
             label=f"loop_{uid}_{builder.nid()}",
             condition_expr=f"{uid} >= {bound}",
@@ -923,14 +608,9 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
     children = n.children
 
     child_loops = [c for c in children if c.kind == "loop"]
-    # CHARACTER-target stores are dropped here as they are in ``emit_assign``:
-    # this flat batch path calls ``emit_tasklet`` directly, so it needs its own
-    # copy of the guard.
+    # This batch path calls ``emit_tasklet`` directly, so it repeats the CHARACTER guard.
     child_assigns = [c for c in children if c.kind == "assign" and not is_character_data(builder, c.target)]
-    # Anything beyond nested DO loops and plain assignments (IF/ELSE,
-    # WHILE, reductions, library-node calls, ...) forces the generic
-    # state-machine walk  --  the flat ``body`` tasklet path can't host
-    # interstate edges.
+    # Anything but nested DOs and plain assigns needs the state-machine walk.
     has_structured = any(c.kind not in ("loop", "assign") for c in children)
 
     if has_structured:
@@ -945,25 +625,15 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
         inner_ctx.iter_map = iter_map
         for c in children:
             if c.kind == "loop":
-                emit_loop(builder, inner_ctx, c, loop, iter_map)
+                emit_loop(builder, inner_ctx, c, loop)
             elif c.kind == "assign":
                 emit_assign(builder, inner_ctx, c, loop)
         inner_ctx.flush(builder, loop)
     elif child_assigns:
-        # Inline indirect accesses (``z_kin(edge_idx(jc,k), jk)``) mint a
-        # fresh ``<arr>_at<gid>`` SDFG symbol per occurrence; the value is
-        # assigned on an interstate edge so a new state is forced before
-        # the compute tasklet runs.
+        # Indirect-access symbols are assigned on an interstate edge, ahead of the compute state.
         indirect_syms = collect_indirect(builder, child_assigns)
 
-        # Scalar-staged indirection (``ci0 = icidx(je, jb, 1); w(ci0,...)``):
-        # the bridge classifies ``ci0`` as a symbol (it feeds an
-        # ``hlfir.designate`` index downstream), so the assign cannot land
-        # as a tasklet  --  DaCe has no array named ``ci0``.  Lift each such
-        # assign onto the same pre->body interstate edge that hosts the
-        # inline indirect symbols; the consuming tasklet then reads the
-        # symbol value uniformly.  The compute tasklets run on the
-        # remaining (array-target) child assigns.
+        # Scalar-staged indirection (``ci0 = icidx(je,jb,1)``) has a symbol target, so it goes on the same edges.
         symbol_assigns = [a for a in child_assigns if a.target in builder.symbols]
         compute_assigns = [a for a in child_assigns if a.target not in builder.symbols]
 
@@ -971,15 +641,7 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
         # ``_sibling_rw_hazard``): one state per assign when hazardous.
         serialise = _sibling_rw_hazard(compute_assigns)
 
-        # For each indirect symbol, emit an ``InterstateEdge`` carrying
-        # its assignment.  Nested indirection (``idx1[idx2[idx3[i]]]``)
-        # mints one symbol per level, innermost-first; placing each one
-        # on its OWN interstate edge in that order lets the outer levels
-        # read the inner symbol's value through DaCe's normal symbol
-        # propagation -- a single edge with all assignments triggers the
-        # race-condition validator because edge-side assignments are
-        # treated as parallel.  Empty intermediate states are fine; DaCe
-        # collapses the chain at codegen time.
+        # One interstate edge per symbol, innermost first: assignments on one edge count as parallel.
         per_sym_assigns: list[tuple[str, str]] = []
         for expr, sym in indirect_syms.items():
             # Scalar-index promotion (bare scalar name) reads straight into the
@@ -1002,9 +664,7 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
                 emit_tasklet(builder, st, a, i, iter_map, indirect_syms)
 
         compute_targets = {a.target for a in compute_assigns}
-        # Two hoists to check, in the order the fast path below emits them.  Group 1 (the inline
-        # indirect symbols) clears BOTH the group-2 symbol assignments and the computes; group 2
-        # clears only the computes.
+        # Hoist hazards: the indirect symbols skip past symbol assignments and computes, the latter past computes only.
         hazardous = _hoist_hazard_targets(symbol_assign_pairs, compute_targets)
         hazardous |= _hoist_hazard_targets(per_sym_assigns, compute_targets | {t for t, _ in symbol_assign_pairs})
 
@@ -1012,12 +672,7 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
         if hazardous or any(
             a.target not in builder.symbols and b.target in builder.symbols for a, b in pairwise(child_assigns)
         ):
-            # At least one hoisted assignment reads a value something it skips past defines, so the
-            # hoist would rotate it by an iteration (see ``_hoist_hazard_targets``).  Emit the batch
-            # statement by statement in SOURCE order instead: computes land in the current state,
-            # each symbol assignment rides the interstate edge that opens the next one, and each
-            # statement's indirect symbols are defined immediately before it.  Costs extra states --
-            # DaCe fuses them back -- and buys the def-before-use the hoist broke.
+            # A hoist would rotate a value by one iteration, so emit statement by statement in source order.
             sym_rhs = dict(per_sym_assigns)
             pre = loop.add_state(f"pre_{builder.nid()}")
             materialize_indirect_view_sources(builder, pre, indirect_syms)
@@ -1027,9 +682,7 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
             emitted_syms: set[str] = set()
             sym_i = compute_i = 0
             for a in child_assigns:
-                # This statement's inline indirect symbols, innermost-first.  NEVER a blanket
-                # prefix as in the fast path: their RHS may read a symbol an earlier statement
-                # assigns (QE ``eigts1(mill(1, iv_d), na)`` right after ``iv_d = igk_exx(ig)``).
+                # Only this statement's indirect symbols: their RHS may read one an earlier statement assigns.
                 for expr, _arr in indirect_exprs(builder, a):
                     sym = indirect_syms.get(expr)
                     if sym is None or sym in emitted_syms:
@@ -1071,29 +724,16 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
 
         if per_sym_assigns or symbol_assign_pairs:
             pre = loop.add_state(f"pre_{builder.nid()}")
-            # A view_alias read ONLY as an inline indirect index is never touched
-            # from a state, so its source->view link would never be installed.
-            # Install it here, in ``pre`` -- ahead of the ``sym_*`` states whose
-            # interstate edges read it.
+            # A view read only as an indirect index gets its link here, ahead of the ``sym_*`` states.
             materialize_indirect_view_sources(builder, pre, indirect_syms)
             cur = pre
-            # Indirect symbols first (innermost -> outermost).  Each
-            # gets a fresh state so its assignment can reference the
-            # symbol set on the previous edge.
+            # Indirect symbols first, one state each.
             for sym, rhs in per_sym_assigns:
                 nxt = loop.add_state(f"sym_{sym}_{builder.nid()}")
                 loop.add_edge(cur, nxt, InterstateEdge(assignments={sym: rhs}))
                 cur = nxt
-            # Stage-staged scalar->symbol writes.  Most are independent
-            # (``ci0 = icidx(je, jb, 1)``) and share one edge, but some
-            # CHAIN (``qvan2_i1 = qvan2_i0 + 1`` right after ``qvan2_i0 =
-            # int32(qm) + 1``).  DaCe forbids an interstate assignment
-            # whose RHS reads a name written on the SAME edge (no defined
-            # order), so a pair whose RHS references a target written
-            # EARLIER in the current batch must open a NEW edge (the prior
-            # batch then sits on the preceding edge).  Dependency detected
-            # via the RHS's SYMBOLIC free-symbols (robust to substrings /
-            # the ``int32(...)`` typecast function, which is not a symbol).
+            # Scalar-to-symbol writes share an edge unless one reads a target written earlier on it, which DaCe forbids.
+            # The RHS names are scanned, so casts like ``int32(...)`` do not count.
             edge = InterstateEdge()
             batch_lhs = set()
             for tgt, rhs in symbol_assign_pairs:
@@ -1108,42 +748,22 @@ def emit_loop_body(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, loop: LoopRegion
         else:
             body = loop.add_state("body")
 
-        if serialise:
-            # Array RW hazard among siblings (``_sibling_rw_hazard``):
-            # one state per assign so state-edge ordering enforces Fortran
-            # order.  (Conservative full serialisation; also subsumes any
-            # scalar reuse in the body.)
-            prev = body
-            for idx, a in enumerate(compute_assigns):
-                if idx == 0:
-                    _emit_one(prev, a, idx)
-                    continue
+        # One state per assign on an array hazard among siblings (``_sibling_rw_hazard``), else only where a
+        # reused scalar temp is re-written.
+        prev = body
+        for idx, a in enumerate(compute_assigns):
+            if idx > 0 and (serialise or _scalar_reassign_in_state(prev, a, builder)):
                 nxt = loop.add_state(f"body_{builder.nid()}")
                 loop.add_edge(prev, nxt, InterstateEdge())
-                _emit_one(nxt, a, idx)
                 prev = nxt
-        else:
-            # No array hazard, but a reused SCALAR temp (``tmp = a; .. ;
-            # tmp = b; ..``) still races in one state -- start a new state
-            # only at the re-write point so each scalar is written at most
-            # once per state.  Granular: most assigns stay fused in ``body``.
-            prev = body
-            for idx, a in enumerate(compute_assigns):
-                if idx > 0 and _scalar_reassign_in_state(prev, a, builder):
-                    nxt = loop.add_state(f"body_{builder.nid()}")
-                    loop.add_edge(prev, nxt, InterstateEdge())
-                    prev = nxt
-                _emit_one(prev, a, idx)
+            _emit_one(prev, a, idx)
 
 
 def mint_indirect_syms(builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion, n: NodeLike) -> dict[str, str]:
-    """Mint one symbol per inline indirect index of ``n`` on interstate edges after ``ctx.cur``.
+    """Mint a symbol for each inline indirect index of ``n`` on interstate edges after ``ctx.cur``. A memlet subset
+    cannot hold the index array itself.
 
-    Without them the memlet subset would carry the bare index array (``ngc[smap_idx[mc] - 1]``, which
-    is no valid subset, or a pointer-vs-int multiply in codegen).  Chained one symbol per state so inner
-    indirects are available to outer ones.
-
-    :returns: the Fortran-style expression -> symbol map for :func:`emit_tasklet`.
+    :returns: the expression to symbol map for :func:`emit_tasklet`.
     """
     return materialize_indirect_syms(builder, ctx, region, collect_indirect(builder, [n]))
 
@@ -1151,8 +771,7 @@ def mint_indirect_syms(builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion
 def materialize_indirect_syms(
     builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion, indirect_syms: dict[str, str]
 ) -> dict[str, str]:
-    """Assign each symbol of ``indirect_syms`` (expression -> symbol, innermost first) on an interstate edge after
-    ``ctx.cur``, one state per symbol, and leave ``ctx.cur`` on the last one.
+    """Assign each symbol of ``indirect_syms`` (innermost first) on its own interstate edge after ``ctx.cur``.
 
     :returns: ``indirect_syms``.
     """
@@ -1162,9 +781,7 @@ def materialize_indirect_syms(
     # ``sym_*`` states minted below, so the view_alias link lands first.
     materialize_indirect_view_sources(builder, ctx.cur, indirect_syms)
     for expr, sym in indirect_syms.items():
-        # Scalar-index promotion: ``expr`` is the bare scalar name (no
-        # ``[``), read straight into the symbol; the array-indirect case
-        # goes through indirect_to_dace.
+        # A bare scalar index is read straight into the symbol.
         rhs = (
             expr if "[" not in expr else _strip_dace_casts(indirect_to_dace(builder, expr, ctx.iter_map, indirect_syms))
         )
@@ -1203,21 +820,13 @@ def _stage_cond_scalar(
     cond: str,
     cond_accesses: list[AccessLike],
 ) -> StagedCondition:
-    """Compute an array-dependent control-flow condition into a SCALAR
-    transient via a tasklet; return ``(new_pre_state, scalar_name)``.
-
-    Per the codeblock rule the LoopRegion / ConditionalBlock then reads the
-    scalar by its BARE name (no ``[0]``).  Internal condition values are
-    never length-1 Arrays -- those are reserved for values returned outside
-    the SDFG.  Registering ``sym`` in ``builder.scalars`` routes
-    ``emit_tasklet``'s scalar-output path (``Memlet(sym, subset='0')``); the
-    array reads still wire through per-occurrence ``_in_<arr>_<n>``
-    connectors + memlets.
+    """Compute an array-dependent condition into a SCALAR transient via a tasklet, returning ``(new_pre_state, name)``.
+    The region reads it by bare name.
     """
     if sym not in ctx.sdfg.arrays:
         ctx.sdfg.add_scalar(sym, dace.int64, transient=True, find_new_name=False)
     builder.scalars.setdefault(sym, SyntheticVar(fortran_name=sym, dtype="int64", role="scalar"))
-    pre = _anchor_views_referenced_in_expr(builder, cond, region, pre, ctx.sdfg)
+    pre = _anchor_views_referenced_in_expr(builder, cond, region, pre)
     synth = SyntheticNode(kind="assign", target=sym, expr=cond, target_is_array=False, accesses=cond_accesses)
     ctx.cur = pre
     indirect_syms = mint_indirect_syms(builder, ctx, region, synth)
@@ -1229,11 +838,7 @@ def _stage_cond_scalar(
 
 
 def _dedupe_cond_accesses(accesses: Sequence[AccessLike] | None) -> list[AccessLike]:
-    """Deduplicated condition accesses, source order preserved.
-
-    Drops repeat ``(array, subscripts, direction)`` entries so one access
-    stages one connector.
-    """
+    """Condition accesses without repeats, in source order, so each gets one connector."""
     deduped: list[AccessLike] = []
     if accesses:
         seen_acc = set()
@@ -1247,11 +852,7 @@ def _dedupe_cond_accesses(accesses: Sequence[AccessLike] | None) -> list[AccessL
 
 
 def _rewrite_out_scalar_refs(builder: SDFGBuilder, cond: str) -> str:
-    """Rewrite ``intent(out/inout)`` scalars as ``name[0]`` in ``cond``.
-
-    Those scalars live in length-1 backing arrays on the SDFG, so the
-    interstate condition must read element 0.
-    """
+    """Rewrite ``intent(out/inout)`` scalars as ``name[0]``, the element of their length-1 array."""
     for nm, v in builder.scalars.items():
         if v.intent in ("out", "inout"):
             cond = re.sub(rf"\b{re.escape(nm)}\b", f"{nm}[0]", cond)
@@ -1259,54 +860,31 @@ def _rewrite_out_scalar_refs(builder: SDFGBuilder, cond: str) -> str:
 
 
 def _cond_access_counts_match(cond: str, cond_array_reads: Sequence[AccessLike], builder: SDFGBuilder) -> bool:
-    """True when every array read in ``cond`` has exactly one access entry.
+    """False when the access list does not cover every array read in ``cond``, which makes the tasklet lift unsafe."""
+    occurrences = Counter(tok for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond) if tok in builder.arrays)
+    return occurrences == Counter(ac.array_name for ac in cond_array_reads)
 
-    Compares textual occurrences of array names against access counts; a
-    mismatch means the access list does not cover the expression, so the
-    tasklet lift is unsafe.
-    """
-    text_occ: Counter[str] = Counter()
-    for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond):
-        if tok in builder.arrays:
-            text_occ[tok] += 1
-    access_count: Counter[str] = Counter()
-    for ac in cond_array_reads:
-        access_count[ac.array_name] += 1
-    return not any(text_occ[k] != access_count[k] for k in set(text_occ) | set(access_count))
+
+def _liftable_reads(builder: SDFGBuilder, cond: str, accesses: Sequence[AccessLike]) -> list[AccessLike]:
+    """The array reads of ``accesses`` a tasklet can compute ``cond`` from, none when they do not cover it."""
+    reads = [ac for ac in accesses if ac.is_read and ac.array_name in builder.arrays]
+    return reads if reads and _cond_access_counts_match(cond, reads, builder) else []
 
 
 def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Fortran ``DO WHILE``  --  lifted by ``lift-cf-to-scf`` into scf.while
-    and extracted as ``kind="while"``.  Emit a DaCe LoopRegion whose
-    condition is ``True`` (the bridge's faithful walker folds any
-    break-on-false into a ``break`` child node inside the body).
-    """
+    """``DO WHILE``: a LoopRegion whose breaks are child nodes of the body."""
     pre = ctx.flush_and_ensure(builder, region)
     cond = rendered_condition(n)
 
-    # Mirror the ``emit_cond`` cond-rewrite pipeline so a real
-    # ``DO WHILE (a(i) > thr)`` doesn't relapse the bugs already
-    # fixed for ``IF``.  Today the bridge folds break-on-false into
-    # ``break`` nodes and sends ``True`` here -- but the day a real
-    # condition lands, every gap below was an emit_cond fix:
+    # Same condition rewrites as ``emit_cond``.
     cond = _rewrite_section_aliases_in_expr(builder, cond)
 
-    # When the condition references arrays, lift it through a
-    # tasklet-into-scalar-transient (same per-occurrence connector
-    # machinery emit_tasklet uses for assigns) so the array reads
-    # get proper memlets instead of bare-pointer interstate-edge
-    # free symbols.  The scalar-``[0]`` rewrite for inout scalars
-    # is skipped on the lift path (would survive past the rewriter
-    # and surface as ``_in_<nm>[0]`` against a scalar connector).
+    # Array reads are lifted through a tasklet. The ``[0]`` rewrite is skipped there, it would survive as
+    # ``_in_<nm>[0]`` on a scalar connector.
     cond_accesses = _dedupe_cond_accesses(n.accesses)
-    cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
-    will_lift = bool(cond_array_reads)
-    if will_lift and not _cond_access_counts_match(cond, cond_array_reads, builder):
-        will_lift = False
+    will_lift = bool(_liftable_reads(builder, cond, cond_accesses))
     if not will_lift:
-        # Legacy path: rewrite intent(out)/inout scalars to ``nm[0]``
-        # so the LoopRegion's condition_expr reads the size-1
-        # backing array's element 0.
+        # Otherwise read element 0 of the length-1 arrays.
         cond = _rewrite_out_scalar_refs(builder, cond)
 
     if will_lift and not _is_trivial_bound(cond, builder):
@@ -1317,8 +895,7 @@ def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowR
 
     loop = LoopRegion(label=f"while_{builder.nid()}", condition_expr=cond)
     region.add_node(loop)
-    if pre is not None:
-        region.add_edge(pre, loop, InterstateEdge())
+    region.add_edge(pre, loop, InterstateEdge())
     ctx.cur = loop
 
     body_start = loop.add_state(f"while_body_{builder.nid()}", is_start_block=True)
@@ -1331,11 +908,7 @@ def emit_while(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowR
 def _prepare_cond_expr(
     builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion, pre: SDFGState, n: NodeLike
 ) -> StagedCondition:
-    """Return ``(pre_state, cond_expr)`` for a single ``conditional`` branch.
-
-    Staging for one branch of ``emit_cond``: section-alias rewriting, scalar-output subscripting, tasklet-lifting for
-    array-reading conditions, and caching of never-written conditions.
-    """
+    """``(pre_state, cond_expr)`` for one ``conditional`` branch."""
     cond = _rewrite_section_aliases_in_expr(builder, rendered_condition(n))
 
     accesses = n.accesses
@@ -1347,10 +920,7 @@ def _prepare_cond_expr(
         return StagedCondition(pre, cond)
 
     cond_accesses = _dedupe_cond_accesses(accesses)
-    cond_array_reads = [ac for ac in cond_accesses if ac.is_read and ac.array_name in builder.arrays]
-    if cond_array_reads and not _cond_access_counts_match(cond, cond_array_reads, builder):
-        cond_array_reads = []
-    if cond_array_reads:
+    if _liftable_reads(builder, cond, cond_accesses):
         sym = f"if_cond_{builder.nid()}"
         pre, cond = _stage_cond_scalar(builder, ctx, region, pre, sym, cond, cond_accesses)
     else:
@@ -1364,7 +934,7 @@ def _prepare_cond_expr(
                 ctx.cond_cache[reuse_key] = sym
             if sym not in ctx.sdfg.symbols:
                 ctx.sdfg.add_symbol(sym, dace.int64)
-            pre = _anchor_views_referenced_in_expr(builder, cond, region, pre, ctx.sdfg)
+            pre = _anchor_views_referenced_in_expr(builder, cond, region, pre)
             nxt = region.add_state(f"pre_{sym}")
             region.add_edge(pre, nxt, InterstateEdge(assignments={sym: cond}))
             pre = nxt
@@ -1374,9 +944,8 @@ def _prepare_cond_expr(
 
 
 def is_total(builder: SDFGBuilder, n: NodeLike) -> bool:
-    """Whether the condition of ``n`` is safe to evaluate ahead of the branches before it, as flattening stages it.
-
-    A branch before it may be what guards a division, an array read or a by-reference (possibly absent) scalar.
+    """Whether the condition of ``n`` may be evaluated before earlier branches. One of them may guard a division, an
+    array read or an absent scalar.
     """
     names = set(re.findall(r"[A-Za-z_]\w*", n.condition))
     return not (
@@ -1388,13 +957,8 @@ def is_total(builder: SDFGBuilder, n: NodeLike) -> bool:
 
 
 def emit_cond(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """``if (cond) then ... else ... end if`` -> ``ConditionalBlock`` with
-    a ``ControlFlowRegion`` per branch.  Subsequent statements land in a
-    fresh successor state wired from the block.
-
-    ``else if`` chains emitted by the bridge as nested ``conditional`` nodes
-    are flattened into a single multi-branch ``ConditionalBlock`` while the
-    next condition :func:`is_total`; the rest stays nested in the else region.
+    """Emit a ``ConditionalBlock``. ``else if`` chains are flattened while the next condition :func:`is_total`, the rest
+    stays nested.
     """
     pre = ctx.flush_and_ensure(builder, region)
 
@@ -1415,8 +979,7 @@ def emit_cond(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
     uid = builder.nid()
     cond_block = ConditionalBlock(f"if_{uid}")
     region.add_node(cond_block, ensure_unique_name=True)
-    if pre is not None:
-        region.add_edge(pre, cond_block, InterstateEdge())
+    region.add_edge(pre, cond_block, InterstateEdge())
 
     def _populate_branch(label: str, children: list) -> ControlFlowRegion:
         branch = ControlFlowRegion(label, sdfg=ctx.sdfg)
@@ -1443,20 +1006,8 @@ def emit_cond(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
 
 
 def emit_declare_transient(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Handler for ASTNode kind=\"declare_transient\".
-
-    Reads ``n.target`` (name), ``n.expr`` (dtype as string), and shape
-    from ``n.accesses[0].index_exprs`` (one string per dim).  Calls
-    ``declare_synth_array`` to register the SDFG descriptor.
-
-    Resolves ``<src>_d<N>`` shape placeholders against the source array's
-    actual SDFG descriptor: the bridge emits these for synthesised
-    transients derived from a known source (e.g. a transpose-of-A
-    transient picked up by ``MATMUL(A, TRANSPOSE(B))``) but doesn't
-    have access to the source's already-registered symbolic shape.
-    Without this rewrite the transient would carry a fresh symbol like
-    ``b_d1`` that is symbolically distinct from ``b.shape[1]`` and the
-    downstream lib node's same-dim validation rejects the mismatch.
+    """Handle ``kind="declare_transient"``. ``<src>_d<N>`` placeholders resolve to the source's actual shape, else a
+    library node sees two distinct symbols for one extent.
     """
     shape = list(n.accesses[0].index_exprs) if n.accesses else []
     resolved = []

@@ -1,25 +1,11 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// ragged_aos.h  --  runtime-sized ALLOCATABLE members of an array of records.
-// ============================================================================
-// ``type(t) :: a(N)`` with ``real, allocatable :: w(:, ...)`` whose elements
-// are allocated in the kernel with RUNTIME extents
-// (``ALLOCATE(a(i) % w(cnt + 1, m))``).  Flattened ELLPACK-style:
-//
-//   * ``<a>_<w>(outer..., cap_1, ..., cap_r)``  --  one padded companion, sized
-//     once before the first ALLOCATE by re-evaluating every site's extents over
-//     its enclosing loops (``cap_d`` = max over all executions);
-//   * ``<a>_<w>_len(outer..., r)``  --  each element's live extents, written at
-//     its ALLOCATE (extent + 1, ``0`` while unallocated); whole-member reads, ``SIZE`` and
-//     ``ALLOCATED`` read it.
-//
-// An extent is boundable when it is side-effect-free arithmetic over values
-// available before the loops (loop indices included), or a counter of the
-// ``x = 0; DO i = lo, hi; [IF (c)] x = x + 1; END DO`` idiom right before the
-// ALLOCATE, which is bounded by the counting loop's trip count.  Anything else
-// is left alone (the bridge then rejects the ALLOCATE).
-// ============================================================================
+// ``type(t) :: a(N)`` with ``real, allocatable :: w(:, ...)`` members allocated with RUNTIME extents is flattened
+// ELLPACK-style into ``<a>_<w>(outer..., cap_1, ..., cap_r)``, padded to the maxima over all ALLOCATE sites, plus
+// ``<a>_<w>_len(outer..., r)``: each element's live extents (extent + 1, 0 while unallocated), which whole-member
+// reads, ``SIZE`` and ``ALLOCATED`` use.  Boundable extents are side-effect-free arithmetic over values available
+// before the loops, or the counter of ``x = 0; DO i = lo, hi; [IF (c)] x = x + 1; END DO`` right before the ALLOCATE
+// (bounded by the trip count).  Anything else is left alone and the bridge rejects the ALLOCATE.
 
 #pragma once
 

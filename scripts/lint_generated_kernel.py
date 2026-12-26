@@ -3,24 +3,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Static-analyze the DaCe-generated kernel C++ -- not the frontend/bridge.
 
-Local-testing policy: the bugs that matter for numerical correctness live in what
-we *emit* (a 1-past-end write, a bad index), not in the C++ of the bridge. So we
-point ``clang-tidy`` and ``cppcheck`` at the generated ``.dacecache/<name>/src/cpu``
-translation units, restricted to ``clang-analyzer-*`` (the path-sensitive overrun /
-use-after-free detector) -- machine-emitted code trips every style/naming rule, and
-even ``bugprone-*`` is ~all false positives on it, so both are noise here.
+Runs ``clang-tidy`` and ``cppcheck`` on the generated ``.dacecache/<name>/src/cpu`` translation units, with
+``clang-analyzer-*`` only: style and ``bugprone-*`` checks are noise on machine-emitted code.
 
-Both analyzers read the CMake ``compile_commands.json`` the kernel was built with,
-so includes resolve without hardcoding any path. DaCe does not export it by default;
-reconfigure the existing build dir once (no rebuild)::
+Both read the kernel's ``compile_commands.json``, which DaCe does not export by default::
 
     cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON .dacecache/<name>/build
 
-Without it, clang-tidy is skipped and cppcheck falls back to best-effort.
-
-The sharpest gate for heap bugs is still an ASan *run* of the kernel: pass
-``--asan`` to print the copy-paste recipe (rebuild the kernel with
-``-fsanitize=address`` and ``LD_PRELOAD`` the matching runtime into Python).
+Without it clang-tidy is skipped and cppcheck runs best-effort. ``--asan`` prints the recipe for an ASan run,
+the sharpest check for heap bugs.
 
 Usage::
 
@@ -96,9 +87,6 @@ def run_clang_tidy(tus: list[Path], build: Path | None) -> int:
     if build is None:
         print("no compile_commands.json (build with CMake first); skipping clang-tidy", file=sys.stderr)
         return 0
-    # clang-analyzer-* only: the path-sensitive overrun / use-after-free / null-deref detector
-    # (the compile-time analogue of the ASan run). bugprone-* is ~all false positives on
-    # machine-generated code (__-internals, swappable params, widening) -- 200+ lines of noise.
     # Findings are advisory (clang-tidy exits 0 on warnings); the ASan run is the hard heap gate.
     cmd = [
         exe,

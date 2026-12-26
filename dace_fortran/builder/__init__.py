@@ -1,41 +1,12 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``SDFGBuilder``  --  walks the HLFIR AST to directly construct a DaCe SDFG.
+"""``SDFGBuilder`` walks the HLFIR AST of the C++ bridge and builds a DaCe SDFG.
 
-Pipeline:
-    flang-20 -fc1 -emit-hlfir code.f90 -o code.hlfir
-    sdfg = SDFGBuilder("code.hlfir").build()   # -> dace.SDFG, validated
+A write to a symbol becomes an interstate assignment, every other write a tasklet in the current state, and loops
+and conditionals open fresh regions with a nested ``Ctx``. The sibling modules hold the emitters.
 
-Architecture:
-    The builder parses the HLFIR via the C++ bridge (``hlfir_bridge.so``),
-    runs the default pass pipeline, then walks the recursive ASTNode tree
-    and emits DaCe constructs:
-
-        kind="assign"      -> Tasklet / interstate-edge assignment
-        kind="loop"        -> LoopRegion (nested for-loop)
-        kind="while"       -> LoopRegion (while form, post lift-cf-to-scf)
-        kind="conditional" -> ConditionalBlock + ControlFlowRegion per branch
-        kind="copy"        -> CopyLibraryNode
-        kind="memset"      -> FillLibraryNode
-        kind="libcall"     -> BLAS / standard library node (MatMul, Dot, ...)
-        kind="reduce"      -> standard.Reduce
-        kind="break"       -> BreakBlock
-        kind="return"      -> ReturnBlock
-
-Per-emitter implementations live in sibling modules under this package.
-``SDFGBuilder`` itself keeps only orchestration  --  ``__init__``, ``build``,
-``nid``, and the ``emit_nodes`` dispatch.
-
-State-change rules:
-    - Write to a symbol -> interstate edge with assignment (emit_assign).
-    - Every other write -> tasklet in the current state.
-    - LoopRegion / ConditionalBlock open a fresh region; their children
-      run in a nested ``Ctx``.
-
-NOTE on nanobind bindings:
-    Every read of a std::vector-typed attribute (e.g. ast_node.children,
-    var.shape_symbols, assign.accesses) returns a FRESH Python list copy.
-    Hot paths cache such attributes into locals.
+Every read of a std::vector attribute (``ast_node.children``, ``var.shape_symbols``) copies it, so hot paths cache
+it in a local.
 """
 
 from __future__ import annotations
@@ -46,13 +17,23 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 
-from dace import SDFG, InterstateEdge, SDFGState, config
+import numpy as np
+from dace import SDFG, InterstateEdge, Memlet, SDFGState, config, data, dtypes
+from dace.data import Array, Scalar
 from dace.frontend.python import astutils
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.sdfg.utils import specialize_symbols
 from dace.subsets import Subset
 
-from dace_fortran.bindings.frozen_signature import FrozenArgKind, ModuleOrigin
+from dace_fortran.bindings.frozen_signature import (
+    HOST_STORAGE,
+    FrozenArg,
+    FrozenArgKind,
+    FrozenSignature,
+    ModuleOrigin,
+    attach_to_sdfg,
+    dtype_string,
+)
 from dace_fortran.bridge_types import HlfirModule
 from dace_fortran.build_bridge import hb
 from dace_fortran.builder.auto_dim_symbols import AutoDimSDFG
@@ -92,48 +73,29 @@ from dace_fortran.builder.emit_library import (
     emit_unsupported_libcall,
 )
 from dace_fortran.builder.emit_tasklet import emit_scalar_assign
+from dace_fortran.builder.hoist_conditional_sizing import hoist_conditional_sizing
+from dace_fortran.builder.loop_local_arrays import place_loop_local_arrays_on_stack
 from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES
 from dace_fortran.builder.post_gen import run_post_gen_passes
-from dace_fortran.builder.records import NodeLike, VarLike, global_is_baked_constant
-from dace_fortran.builder.zero_init import zero_init_unwritten_transients
+from dace_fortran.builder.prune_unused_arrays import prune_unused_arrays
+from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
+from dace_fortran.builder.statement_order import enforce_statement_order
+from dace_fortran.builder.zero_init import written_data, zero_init_unwritten_transients
 from dace_fortran.entry_names import split_qualified_entry
 
 # Default bridge pass pipeline.  Order matters  --  see ``README.md``.
 DEFAULT_PIPELINE = (
-    # Erases calls to do_not_emit (stub) procedures FIRST. Their calls are
-    # dropped at SDFG emission regardless, but until then each one is an opaque
-    # USE of whatever it was passed, which blocks sound rewrites downstream: a
-    # dropped dbg_print_3d holding a copy-in temp made hlfir-fold-copy-in-out
-    # bail, so the pair survived as a zero-filled phantom argument and every
-    # write through it was silently dropped. No-op when nothing is stubbed.
+    # Erase stubbed (do_not_emit) calls FIRST: an opaque use blocks later rewrites (a dbg_print holding a copy-in temp
+    # made hlfir-fold-copy-in-out bail, silently dropping writes).
     "hlfir-drop-stub-calls,"
     # ALLOCATE(x, SOURCE=y) reaches us as Fortran-runtime calls the bridge does not model, which left x
     # unsized and without y's values; rewrite it to the allocmem + ``x = y`` form a plain ALLOCATE takes.
     "hlfir-lower-allocate-source,"
-    # Erase dispatch-table bindings (``fir.dt_entry``) the entry never
-    # dynamically invokes, so the symbol-dce below can drop the unreachable
-    # (often polymorphic, e.g. ``fir.select_type`` over a ``class(*)`` key)
-    # procedure clusters a merged USE-closure drags in only for its types.
-    # Runs before symbol-dce / the structurizing passes; a no-op when there is
-    # no dispatch table.
+    # Erase unused dispatch-table bindings, so symbol-dce can drop the polymorphic procedures behind them.
     "hlfir-prune-unreachable,"
-    # Drop unreachable functions FIRST.  ``set_entry_symbol`` has marked the
-    # entry public and every other function private; symbol-dce then removes
-    # the private functions the entry never (transitively) calls.  This matters
-    # for a merged single-TU build of a large USE-closure (the cross-module
-    # inline-everything path): infrastructure modules pulled in only for their
-    # types carry features the bridge does not lower (e.g. ``fir.select_type``
-    # polymorphic dispatch), and lowering them would fail the pipeline even
-    # though the entry's call tree never reaches them.  Removing the dead code
-    # up front means the structurizing / lowering passes below only ever see
-    # live code.  A no-op for an ordinary single-procedure input.
+    # Drop unreachable functions before any lowering: a merged USE closure carries modules the bridge cannot lower.
     "symbol-dce,"
-    # Lower fir.select_case -> arith.cmp + cf.cond_br BEFORE inline-all.
-    # The upstream ``mlir::inlineCall`` mishandles fir.select_case's
-    # block-operand remap and segfaults when a callee containing one is
-    # inlined.  Pre-lowering side-steps the inliner crash and produces
-    # a plain CFG that lift-cf-to-scf turns back into nested scf.if for
-    # the bridge to consume.
+    # Lower fir.select_case before inline-all, which segfaults inlining it.
     "lower-fir-select-case,"
     # LLVM 23 emits fir.logical_and/or and fir.eqv/neqv; rewrite them to the 21/22 shape the bridge reads.
     "lower-fir-logical-ops,"
@@ -141,263 +103,84 @@ DEFAULT_PIPELINE = (
     "lower-arith-minmax,"
     # LLVM 23 nullifies allocatable/pointer components through fir.coordinate_of stores; erase them (21/22 shape).
     "erase-component-null-init,"
-    # Structurize callees BEFORE inlining: an early ``RETURN`` (``if (c)
-    # return``) or other in-callee CFG makes the callee a multi-block
-    # function, and ``mlir::inlineCall`` then splices those blocks into the
-    # call site -- corrupting any structured ``fir.if`` / ``fir.do_loop``
-    # region the call sits in (``'fir.if' op expects region #0 to have 0 or 1
-    # blocks``).  Lifting cf -> scf first folds the early-return guard into a
-    # single-block ``scf.if`` so every callee is single-block and inlines
-    # cleanly; the trailing lift-cf-to-scf handles whatever inlining exposes.
+    # Structurize callees before inlining: splicing a multi-block callee (early RETURN) into ``fir.if`` /
+    # ``fir.do_loop`` corrupts the region.
     "lift-cf-to-scf,"
-    # Delete every ``CALL errore(...)`` / ``CALL finish(...)`` site
-    # BEFORE the inliner runs.  These helpers are universally
-    # ``IF (ierr <= 0) RETURN`` + ``WRITE`` + ``STOP 1`` -- their error
-    # branch is unreachable under any valid input, and ``STOP`` is a
-    # noreturn terminator the ``scf`` dialect doesn't model, so
-    # ``lift-cf-to-scf`` leaves them multi-block.  Inlining a multi-
-    # block callee into the caller's surrounding ``scf`` region
-    # crashes flang's ``mlir::inlineCall``.  Stripping the call sites
-    # leaves the orphan callee for ``symbol-dce`` to remove.  See
-    # ``passes/StripErrorHelpers.cpp`` for the helper names.
+    # Delete errore / finish calls before inlining: their STOP branch stays multi-block and crashes
+    # ``mlir::inlineCall``. See ``passes/StripErrorHelpers.cpp``.
     "hlfir-strip-error-helpers,"
-    # Delete every ``fir.call @_FortranAio*`` whose cookie chain
-    # does NOT touch a ``SetFile`` call -- stdout / stderr WRITEs,
-    # PRINTs, and the QE stop_clock diagnostic.  File-bound chains
-    # (``OPEN (..., FILE='...') ... READ (u, *) y``) are preserved
-    # for the AST-extraction-time recognizer at
-    # ``bridge/ast/dispatch.cpp::recognizeIoCall``, which maps them
-    # to ``dace.libraries.fortran_io`` library nodes.  Same slot as
-    # strip-error-helpers (pre-inline) so the cookie-threading chains
-    # never reach ``hlfir-inline-all``.  See
+    # Delete stdout / stderr I/O before inlining. File-bound chains stay for ``recognizeIoCall``. See
     # ``passes/StripRuntimeIo.cpp``.
     "hlfir-strip-runtime-io,"
     "hlfir-inline-all,"
-    # Fold every string compare and delete the other
-    # ``fir.call @_FortranACharacter*`` (Trim, Adjust, ...): the bridge
-    # models no character data, and the AST builder's ``leafExpr`` falls
-    # through to ``?`` on these calls.  AFTER inline-all, so a flag compare
-    # in a callee sees the literal its caller passes (QE's
-    # ``addusxx_g(..., 'r', ...)``).  See ``passes/StripCharacterRuntime.cpp``.
+    # Fold string compares and delete character calls, after inline-all so a callee's flag compare sees the literal.
     "hlfir-strip-character-runtime,"
-    # Unwrap ``hlfir.eval_in_mem`` blocks into ``fir.alloca`` + body +
-    # reads.  flang's HLFIR wraps any array-valued expression that
-    # has to be evaluated into pre-allocated memory in eval_in_mem;
-    # after ``hlfir-inline-all`` inlines a callee whose return is an
-    # array-by-value (graupel's ``update = precip1(...)``, NPB-LU's
-    # ``snow_*`` helpers), the inlined body sits inside an
-    # eval_in_mem whose result is an ``!hlfir.expr<NxT>`` value the
-    # bridge's expression resolver cannot read.  This pass rewrites
-    # each eval_in_mem to a plain alloca + body + plain reads so the
-    # bridge's existing extract_vars + AST emitter handle it the
-    # same way they handle a stack-local Fortran array.  No-op when
-    # there are no eval_in_mem ops left.
+    # Unwrap ``hlfir.eval_in_mem``, which inlined array-valued returns leave behind and the bridge cannot read.
     "hlfir-unwrap-eval-in-mem,"
-    # Erase element-scoped alias declares left by inlining scalar-arg
-    # procedures (elemental subroutines, most commonly)  --  runs before
-    # flatten-structs so the rewrite's designate chains are already
-    # single-declare rooted.
+    # Erase element alias declares of inlined elementals before flatten-structs.
     "hlfir-fold-element-aliases,"
-    # Replace ``hlfir.associate`` of an ``hlfir.elemental`` (Flang's
-    # copy-in temp for noncontiguous slice arguments) with an explicit
-    # ``fir.alloca`` + gather DO loop.  After inline-all so the
-    # surrounding callee dummy declare aliasing the temp resolves
-    # through the materialised hlfir.declare.
+    # Materialise copy-in temps of noncontiguous slice arguments, after inline-all.
     "hlfir-expand-vector-subscript-gather,"
-    # Scatter sibling: rewrites ``hlfir.region_assign`` whose lhs region
-    # carries an ``hlfir.elemental_addr`` (Fortran ``d(cols) = source``)
-    # into an explicit DO loop of per-element scalar assigns.
+    # Its scatter sibling: ``d(cols) = source`` becomes an explicit DO loop.
     "hlfir-expand-vector-subscript-scatter,"
     # Drop private callee bodies once inlined  --  otherwise their
     # declares leak into extract_vars as stray scalars.
     "symbol-dce,"
-    # Statically devirtualise resolvable ``fir.dispatch`` /
-    # ``fir.select_type`` ops.  The bridge supports CLASS-as-
-    # monomorphic-box only  --  surviving polymorphic ops are caught
-    # by ``hlfir-reject-polymorphism`` immediately after.
+    # Devirtualise ``fir.dispatch`` / ``fir.select_type``, the rest is rejected next.
     "fir-polymorphic-op,"
     "hlfir-reject-polymorphism,"
-    # Collapse Fortran sequence-association adapters (caller passing a
-    # scalar element of an array where the formal expects an
-    # explicit-shape array) into an explicit section designate of the
-    # parent.  Runs AFTER inline-all (so the inlined callee body's
-    # declare-of-converted-ref is visible) and BEFORE flatten-structs
-    # (so the section view feeds into the usual designate-rewrite).
+    # Turn sequence-association adapters into section designates, after inline-all and before flatten-structs.
     "hlfir-rewrite-sequence-association,"
-    # Fold ``hlfir.copy_in`` / ``hlfir.copy_out`` around an inlined-callee
-    # dummy bound to a POINTER / bounds-remap VIEW actual (``call
-    # scale(p, n)`` with ``p`` a flatten view).  The copy round-trip is
-    # element-wise-equivalent to the view under strict-no-aliasing, so the
-    # pass drops it and leaves the callee dummy declaring over the source
-    # view's data (``box_addr(load(p_box))``); ``asAssumedShapeAlias``
-    # resolves the dummy to ``p`` and p's view folds the writes back to the
-    # parent.  Runs AFTER sequence-association (so plain-section copy-ins
-    # are already handled there) and before ``mark-bounds-remap-views``.
+    # Fold copy_in / copy_out around a dummy bound to a view actual, after sequence association and before
+    # mark-bounds-remap-views.
     "hlfir-fold-copy-in-out,"
-    # Lift ``type(t), allocatable :: f(:)`` struct members (alloc-array
-    # of records  --  ICON's ``p_patch%pprog(jg)`` shape) into top-level
-    # companions with a leading runtime-extent dim.  Runs BEFORE
-    # flatten-structs so the outer struct sees clean top-level arrays
-    # after the lift.  Bails silently when no such member is present;
-    # FlattenStructs's opaque-skip for alloc-array-of-records members
-    # provides the safety net for un-handled patterns.
+    # Lift allocatable array-of-records members to top-level companions, before flatten-structs.
     "hlfir-lift-alloc-array-of-records,"
-    # Lift an AoS-of-records-with-pointer-only-members (Graupel's
-    # ``TYPE(t_qx_ptr) :: q(N)`` with ``REAL, POINTER :: p(:), x(:,:)``)
-    # to flat per-member concat transients with copy-in / copy-out.
-    # Without this, ``flatten-structs`` rejects the shape (its docstring
-    # says ``Pointer members and AoS-with-allocatable members are still
-    # out of scope``) and the bridge emits a 2-D subscript against a
-    # scalar-shape descriptor that Python's interstate-edge parser then
-    # chokes on.  Runs BEFORE flatten-structs so flatten sees only
-    # ordinary flat arrays.
+    # Lift arrays of pointer-only records (Graupel ``q(N)``) to flat transients, which flatten-structs would reject.
     "hlfir-lift-aos-pointer-records,"
-    # Pre-stage the alloc-array-of-records dummy splits BEFORE
-    # marshal-external-structs.  ``splitDoubleBufferMembers`` rewrites
-    # ``s%prog(nnow)`` element designates to a fresh scalar-struct
-    # dummy ``s_prog_nnow``; ``splitMultiDimAoRScalarMembers`` does the
-    # same for ``s%X(i,j,k)%v1`` with scalar inner members.  Marshal
-    # then sees the call's struct args under the NEW dummy names so
-    # the per-member designates it generates land on ``s_prog_nnow%w``
-    # (not ``s%prog(nnow)%w``) -- a chain that the scalar-struct
-    # flatten below resolves cleanly to the flat leaf.  The full
-    # ``hlfir-flatten-structs`` re-runs the splits (idempotent no-op)
-    # and adds ``planAndReplaceStructArgs`` on top.
-    # Unroll the constant-trip loop that reassigns a double-buffer time-level
-    # toggle (ICON solve_nh's ``nvar = nnow`` predictor / ``nvar = nnew``
-    # corrector) and substitute the toggle away, so only the stable time-level
-    # symbols (``nnow`` / ``nnew``) index the ``prog`` double buffer.  Without
-    # this, ``hlfir-split-aor-dummies`` rejects the reassigned toggle (a static
-    # per-symbol lane cannot be re-pointed mid-kernel).  Runs BEFORE the split;
-    # a no-op on any function that does not assign a double-buffer toggle.
+    # Split alloc-array-of-records dummies before marshal-external-structs, so its member designates land on the new
+    # dummies. Unroll the double-buffer time-level toggle (ICON ``nvar``) before the split, which rejects a reassigned
+    # toggle.
     "hlfir-eliminate-double-buffer-toggle,"
     "hlfir-split-aor-dummies,"
-    # Expand the struct argument of a registered external (``keep_external``)
-    # call into its individual members, so flatten-structs turns each into the
-    # SoA flat the SDFG dataflow uses; the binding emitter re-packs the SoA
-    # flats into a local AoS buffer inside the generated C tasklet.  Runs BEFORE
-    # flatten-structs so the member designates feed the usual designate-rewrite;
-    # a no-op when no external takes a struct.
+    # Expand struct arguments of ``keep_external`` calls to members, before flatten-structs.
     "hlfir-marshal-external-structs,"
-    # Erase a result-less ``fir.if`` guard whose entry block unconditionally
-    # dereferences an ALLOCATABLE / POINTER record member the module never
-    # allocates and never lets escape (ICON ocean's ``IF (createsolvermatrix)
-    # CALL ocean_solve_dump_matrix(...)`` reads ``free_sfc_solver % act``, a
-    # never-constructed ``CLASS(...), ALLOCATABLE`` backend).  Referencing an
-    # unallocated allocatable is Fortran-standard UB, so under the well-defined-
-    # input assumption any execution entering the guard is already source-UB and
-    # the branch may be deleted -- keyed on the provable non-allocation +
-    # non-escape invariant, never on the branch condition or a member name.
-    # Runs BEFORE flatten-structs so the flatten never mints companions for the
-    # dead chain (which would otherwise leak free symbols the bindings cannot
-    # bind).  See ``passes/PruneNeverAllocatedMemberDeref.cpp``.
+    # Erase guards that dereference a never-allocated record member (already UB in Fortran), before flatten-structs
+    # mints unbindable companions.
     "hlfir-prune-never-allocated-member-deref,"
     "hlfir-flatten-structs,"
-    # Must sit AFTER flatten-structs (the struct rewrites it depends on are done)
-    # and BEFORE hlfir-preserve-mutable-globals, whose INPUT/MUTABLE
-    # classification has to see the synthetic per-member globals this mints.
+    # After flatten-structs and before preserve-mutable-globals, which must see the globals minted here.
     "hlfir-flatten-global-scalar-reads,"
-    # Tag Fortran 2003 bounds-remapping pointer assignments
-    # (``ptr(1:N*K) => target(:, slice)``) with
-    # ``hlfir_bridge.bounds_remap_view`` on the LHS pointer declare.
-    # Runs BEFORE ``hlfir-rewrite-pointer-assigns`` so the
-    # rewriter skips the marked declares (its index-rewriting model
-    # can't express a rank reshape).  The actual SDFG-side View
-    # emission lives in ``descriptors.py``: it reads the tag, traces
-    # the rebox chain to the parent array, and emits
-    # ``sdfg.add_view(shape=[total_extent], strides=[1])`` with a
-    # fresh ``offset_<ptr>_d0`` symbol bound per surrounding loop
-    # iteration via interstate assignment.  See
-    # ``passes/MarkBoundsRemapViews.cpp`` and
-    # ``tests/bounds_remap_view/`` for the detection contract.
+    # Mark bounds-remap pointer assignments before rewrite-pointer-assigns, which cannot express a rank reshape.
+    # ``descriptors.py`` emits the View.
     "hlfir-mark-bounds-remap-views,"
-    # Collapse Fortran ``ptr => target`` rebinds under the strict-no-
-    # aliasing assumption: every read or write of the pointer becomes
-    # an access to the rebind target's storage.  Runs AFTER
-    # flatten-structs so a target like ``s%a`` has already been
-    # rewritten to a flat ``s_a`` declare; we trace the rebind through
-    # the resulting box+embox chain to that flat declare and rewrite
-    # all pointer reads accordingly.  Emits a warning per rewrite to
-    # surface the no-alias assumption (Fortran allows aliased pointer
-    # access; relying on alias semantics is unsafe under this pass).
+    # Rewrite ``ptr => target`` to the target's storage (strict no aliasing, warns), after flatten-structs.
     "hlfir-rewrite-pointer-assigns,"
     "hlfir-propagate-shapes,"
-    # SSA-version a straight-line reassigned scalar used as an array shape
-    # (``m=base*2; ALLOCATE(x(m)); m=m+3; ALLOCATE(y(m))`` -> x sizes from ``m``,
-    # y from ``m_2``, both immutable).  Without this both bind to the mutable
-    # ``m`` and a later whole-array op over x's shape runs off the end.  Refuses
-    # (clear error) when the reassignment is in a loop / branch.  Runs after
-    # inlining so all ALLOCATEs are straight-line in the entry function.
+    # SSA-version a reassigned scalar used as an array extent, else both allocations bind the mutable one. After
+    # inlining.
     "hlfir-version-shape-scalars,"
-    # Lift array-reducing intrinsics (sum/maxval/minval/product/any/all)
-    # that appear as INLINE expression operands into a preceding
-    # scalar-temp assign.  ``buildExpr`` can't render reductions in a
-    # tasklet expression  --  ``out = max(x, MAXVAL(slice))`` would otherwise
-    # surface as ``_out = max(_in_x, ?)`` and crash Python ast.parse.
-    # After this pass, the lifted ``temp = MAXVAL(slice)`` is a top-
-    # level assign the existing reduce-emit dispatch handles, and the
-    # outer expression sees a clean scalar load.
+    # Lift inline reductions (``max(x, MAXVAL(s))``) into temps, which a tasklet expression cannot render.
     "hlfir-lift-reduction-operands,"
     "hlfir-default-intent,"
     # Lift cf.br / cf.cond_br loops into scf.while so extract_ast can walk them.
     "lift-cf-to-scf,"
-    # Classify ``fir.global`` ops as INPUT vs MUTABLE based on whether
-    # the IR writes them.  INPUT globals (no in-IR writes -- the caller
-    # mutates them from OUTSIDE via the bindings layer) have their
-    # init body cleared so ``sccp`` cannot fold their loads to the
-    # BSS initializer.  Without this, a Fortran module-level scalar
-    # the caller pre-sets (LU's ``dt``, QE's per-call config scalars,
-    # ...) gets baked to its in-source initial value and the SDFG
-    # silently ignores the runtime kwarg.  Must run AFTER
-    # ``hlfir-inline-all`` (so we see inlined writes) and BEFORE
-    # ``sccp,canonicalize,cse``.  See
-    # ``passes/PreserveMutableGlobals.cpp``.
+    # Clear the initialiser of globals the IR never writes, else sccp bakes it over the caller's value. After
+    # inline-all, before sccp.
     "hlfir-preserve-mutable-globals,"
-    # Fold ``fir.box_rank`` / ``fir.is_assumed_size`` to constants
-    # when the rank-erased dummy traces back to a concrete-rank
-    # caller declare.  Without this every ``SELECT RANK`` dispatch
-    # in an assumed-rank ``DIMENSION(..)`` callee reaches AST
-    # extraction with all branches live (the bridge would see
-    # multiple ``hlfir.declare`` ops with the same uniq_name but
-    # different ranks).  Must run AFTER ``hlfir-inline-all`` (so
-    # the callee body is inlined and the convert chain is visible)
-    # and BEFORE ``canonicalize`` (so the cmpi / scf.if / select
-    # chain reduces to just the matching branch).
+    # Fold ``fir.box_rank`` so ``SELECT RANK`` keeps one branch. After inline-all, before canonicalize.
     "hlfir-fold-assumed-rank-queries,"
-    # Promote scalar stack variables with a single constant store to SSA
-    # constants.  Flang leaves assignments like ``IWARMRAIN = 2`` as
-    # alloca + store + load, which SCCP (SSA-only) cannot fold.  Doing it
-    # here lets the final SCCP/Canonicalize pass fold the branch conditions
-    # and remove dead code before AST extraction.
+    # Promote single-constant-store scalars to SSA so SCCP can fold the branches they control.
     "hlfir-fold-constant-scalars,"
-    # Constant propagation + fold + CSE after every HLFIR rewrite has
-    # exposed as many constants as it will.  LLVM 23's canonicalize folds the
-    # extent clamp select(n>0, n, 0) into arith.maxsi; lower-arith-minmax undoes
-    # that (a no-op before LLVM 23).
+    # Final fold. LLVM 23's canonicalize forms ``arith.maxsi``, which lower-arith-minmax undoes.
     "sccp,canonicalize,cse,lower-arith-minmax"
 )
 
-# Multi-file pipeline: flatten cross-file calls into the entry, drop
-# the now-dead sibling definitions, fail fast on anything left
-# unresolved, then run the usual HLFIR rewrite chain.  The
-# ``hlfir-inline-all`` pass needs the per-dialect
-# DialectInlinerInterface to be attached to the MLIRContext, which
-# the bridge's constructor now does via ``mlir::func::
-# registerInlinerExtension`` + ``fir::addFIRInlinerExtension``.
+# Multi-file pipeline: inline cross-file calls, drop dead siblings, fail on unresolved ones, then the usual rewrite
+# chain.
 MULTI_FILE_PIPELINE = (
-    # Structurize callees BEFORE inlining (mirrors ``DEFAULT_PIPELINE``):
-    # an early ``RETURN`` makes a callee multi-block, and ``mlir::
-    # inlineCall`` skips multi-block callees per
-    # ``passes/InlineAll.cpp`` line 162.  For LU's contained subroutines
-    # (``domain`` / ``setcoeff`` / ``ssor`` / etc.), every one was
-    # multi-block until ``lift-cf-to-scf`` ran, so the inliner left
-    # them all as separate functions and the AST extractor saw only
-    # 9 opaque call nodes -- the entire LU body invisible to the
-    # SDFG builder.  Lifting first folds each callee into a single
-    # scf-wrapped block; the inliner then absorbs every level of the
-    # call tree in its existing fixed-point loop.  This is the
-    # ``WP-2`` fix; the LU numerical correctness test passes
-    # element-wise against the gfortran reference after this lands.
+    # Structurize callees before inlining, which skips multi-block ones (``passes/InlineAll.cpp``) and left LU's whole
+    # body as opaque calls.
     "lift-cf-to-scf,"
     # LLVM 23 shapes, rewritten to the 21/22 ones (see DEFAULT_PIPELINE).
     "lower-fir-logical-ops,"
@@ -419,16 +202,8 @@ MULTI_FILE_PIPELINE = (
 
 
 def reject_unlowered_expressions(sdfg: SDFG) -> None:
-    """Refuse an SDFG carrying the bridge's ``?`` placeholder in any expression.
-
-    ``?`` is what the C++ side returns for "I could not lower this operand".  Call sites that can legitimately
-    drop such a piece check for it explicitly and do so long before here, so a ``?`` still present once the graph
-    is fully built is always a leak -- a subset or assignment the bridge silently gave up on.
-
-    Letting one through is worse than failing: ``(((? + a_d0) - 1) - ?) + 1`` happens to be a syntax error and
-    surfaces as an opaque ``SyntaxError: invalid syntax (<unknown>, line 1)`` from deep inside DaCe's symbol
-    replacement, but a ``?`` in a position where it parses would instead ship a silently wrong subset.  Fail here,
-    naming the edge, while the location is still recoverable.
+    """Refuse an SDFG still carrying the bridge's ``?`` placeholder, naming the edge: it would otherwise surface as an
+    opaque ``SyntaxError`` or ship a wrong subset.
     """
     leaks = []
     for sd in sdfg.all_sdfgs_recursive():
@@ -453,11 +228,7 @@ def reject_unlowered_expressions(sdfg: SDFG) -> None:
 
 
 def reject_loop_iterator_assignments(sdfg: SDFG) -> None:
-    """Refuse an interstate assignment to a ``LoopRegion``'s iterator anywhere inside that region.
-
-    The region owns its iterator through ``init_expr`` / ``update_expr``; a body edge writing it as well races with
-    that update. The builder never emits one, so one present here is a builder bug.
-    """
+    """Refuse an interstate assignment to a ``LoopRegion``'s own iterator inside it, which races with its update."""
     sites = []
     for sd in sdfg.all_sdfgs_recursive():
         for loop in sd.all_control_flow_regions():
@@ -485,16 +256,11 @@ def _resolve_alias(target: str, aliases: dict[str, str]) -> str:
 
 
 def collapse_symbol_aliases(sdfg: SDFG, aliases: dict[str, str], *, keep_target_dtype: bool) -> None:
-    """Rename every alias onto its target and drop the alias from ``sdfg.symbols``.
+    """Rename every alias onto its target in one walk (a walk per alias dominated large builds) and drop the alias from
+    ``sdfg.symbols``. Targets resolve through other aliases first.
 
-    The aliases are equalities, so each target is resolved through the others first: a target that names another
-    alias (``vout_d0 -> psi1_d0`` with ``psi1_d0 -> n``) ends at ``n`` even when only ``vout_d0`` occurs in the SDFG.
-    One walk of the SDFG renames them all: a whole-SDFG walk per alias dominated large builds (QE ``h_psi`` collapses
-    thousands of extent aliases).  An alias the SDFG does not reference is a no-op.
-
-    :param keep_target_dtype: restore each target symbol's existing dtype afterwards.  ``replace`` re-declares
-        the target with the alias's dtype, which silently widens a scalar argument used as a bound (an int32
-        ``n`` becomes int64) and desyncs the generated interface from the wrapper's variable.
+    :param keep_target_dtype: restore each target's dtype, which ``replace`` widens to the alias's and so desyncs the
+    generated interface.
     """
     present = set(sdfg.symbols) | set(sdfg.arrays) | {str(s) for s in sdfg.free_symbols}
     composed: dict[str, str] = {}
@@ -514,8 +280,6 @@ def collapse_symbol_aliases(sdfg: SDFG, aliases: dict[str, str], *, keep_target_
 
 def initial_values(v: VarLike) -> Any:
     """The initial data of ``v`` per element, as a flat array; the bridge sends a complex element as (re, im)."""
-    import numpy as np
-
     if v.const_ints:  # integer(8): a double cannot hold every value
         return np.asarray(v.const_ints, dtype=np.int64)
     data = np.asarray(v.const_data, dtype=np.float64)
@@ -528,12 +292,8 @@ def initial_value_text(value: Any) -> str:
 
 
 def _rename_reserved_collisions(sdfg: SDFG) -> dict:
-    """Walk ``sdfg.arrays`` / ``sdfg.symbols`` for entries whose name
-    collides with a reserved sympy attribute and apply a deterministic
-    ``program_<name>`` rename via ``sdfg.replace`` (which sweeps every
-    memlet, code string, interstate-edge expression, and access node
-    in lockstep).  Returns ``{user_fortran_name: dace_name}`` for the
-    binding emitter; empty dict when nothing collided.
+    """Rename arrays and symbols colliding with reserved names to ``program_<name>``. Returns ``{fortran_name:
+    dace_name}`` for the binding emitter.
     """
     renames = {}
     for name in list(sdfg.arrays.keys()) + list(sdfg.symbols.keys()):
@@ -563,14 +323,8 @@ def _position_symbol_element(name: str, sdfg: SDFG) -> PositionElement | None:
 
 
 def demangle_fortran_proc(sym: str) -> str:
-    """Plain Fortran procedure name from a flang-mangled func symbol.
-
-    ``_QP<name>`` (free procedure) and ``_QM<mod>P<name>`` (module
-    procedure) both demangle to ``<name>``.  flang lower-cases every
-    Fortran identifier, so the structural markers (``M`` / ``P`` / ``F``)
-    are the only upper-case letters and the procedure name is everything
-    after the last ``P`` separator.  A symbol without the ``_Q`` prefix is
-    returned unchanged.
+    """Procedure name from a flang-mangled func symbol, the part after the last ``P``. Identifiers are lowercase, so the
+    upper-case markers are unambiguous.
     """
     if not sym.startswith("_Q"):
         return sym
@@ -579,11 +333,7 @@ def demangle_fortran_proc(sym: str) -> str:
 
 
 def module_of_fortran_sym(sym: str) -> str | None:
-    """Module name from a flang module-procedure symbol
-    ``_QM<mod>[P|F]<proc>``, or ``None`` for a free procedure / non-mangled
-    name.  flang lower-cases identifiers, so the first ``P`` / ``F`` in the
-    post-``_QM`` body is the module/proc separator (the module is all
-    lower-case)."""
+    """Module name of a ``_QM<mod>[P|F]<proc>`` symbol, else ``None``."""
     if not sym.startswith("_QM"):
         return None
     body = sym[3:]
@@ -594,15 +344,7 @@ def module_of_fortran_sym(sym: str) -> str | None:
 
 
 def _resolve_entry_symbol(module: HlfirModule, entry: str) -> str:
-    """Resolve a user-supplied ``entry`` to the flang-mangled func symbol
-    the bridge keys on.
-
-    The user-facing contract is the PLAIN Fortran procedure name
-    (``main``, ``vexx_bp_k_gpu``), optionally qualified as ``module::proc``
-    (``exx_bp::vexx_bp_k_gpu``) to disambiguate -- the bridge resolves it
-    against the module's actual function symbols (``_QP<name>`` for a free
-    procedure, ``_QM<mod>P<name>`` for a module procedure).
-    """
+    """Resolve ``entry`` (``proc`` or ``module::proc``) to the flang-mangled func symbol."""
     # ``module::proc`` -> (module, proc); a bare name leaves the module
     # unconstrained.  flang lower-cases Fortran identifiers.
     want_mod_opt, want_proc = split_qualified_entry(entry)
@@ -625,18 +367,10 @@ def _resolve_entry_symbol(module: HlfirModule, entry: str) -> str:
 
 
 class SDFGBuilder:
-    """Walks the HLFIR ASTNode tree and emits a DaCe SDFG.
+    """Walks the HLFIR AST and emits a DaCe SDFG: ``SDFGBuilder("code.hlfir").build()``.
 
-    Public surface:
-        builder = SDFGBuilder("code.hlfir")
-        sdfg    = builder.build()
-
-    After construction:
-        self.variables   --  full VarInfo list from the bridge.
-        self.arrays      --  {name: VarInfo} for rank>0 variables.
-        self.symbols     --  {name: VarInfo} for scalars used in shapes / bounds /
-                          control-flow conditions (pass 2b-2d of extract_vars).
-        self.scalars     --  {name: VarInfo} for remaining scalars.
+    ``variables`` is the bridge's full list, split into ``arrays`` (rank > 0), ``symbols`` (scalars used in shapes,
+    bounds or conditions) and ``scalars`` (the rest).
     """
 
     __slots__ = (
@@ -711,16 +445,13 @@ class SDFGBuilder:
         entry: str | None = None,
         character_values: Mapping[str, str] | None = None,
     ) -> None:
-        """Parse HLFIR, run the pass pipeline, and classify variables.
+        """Parse HLFIR, run the pipeline and classify variables.
 
-        If ``entry`` is set, every other ``func.func`` in the module is
-        made private before the pipeline runs so ``symbol-dce`` drops
-        them after ``hlfir-inline-all`` has flattened their bodies in.
-        Needed when the source contains a module-scope callee that would
-        otherwise leak dummy-arg declares into ``extract_vars``.
+        With ``entry`` set, other functions become private so symbol-dce drops them after inlining, else their dummy
+        declares leak into ``extract_vars``.
 
-        ``character_values`` states the ``CHARACTER`` dummies the entry tests, e.g. ``{"flag": "c"}``: the SDFG models no
-        character data, so it computes the arms of these values only.
+        ``character_values`` states the ``CHARACTER`` dummies the entry tests, e.g. ``{"flag": "c"}``: character data is
+        not modelled, so only those arms are computed.
         """
         self.module = hb.HLFIRModule()
         if not self.module.parse_file(hlfir_path):
@@ -734,46 +465,26 @@ class SDFGBuilder:
         # procedure.
         self.entry = entry
 
-        # Snapshot the caller-facing dummy list BEFORE any pass runs --
-        # ``hlfir-flatten-structs`` destroys the AoS view of struct dummies,
-        # so the only place to read the original interface is here.  Used to
-        # auto-derive an ``OriginalInterface`` for the binding emitter.
+        # Snapshot the dummy list before flatten-structs destroys it, for ``OriginalInterface``.
         self._fortran_interface_raw = self.module.get_fortran_interface(entry or "")
 
-        # Keep every registered external callee (``dace_fortran.external``) as a
-        # declaration through ``hlfir-inline-all``: a ``keep_external`` procedure
-        # whose Fortran body is present in a merged translation unit would
-        # otherwise be inlined into the entry, dragging its implementation (and
-        # everything only it reaches) into the lowered code.  No-op when the
-        # registry is empty, so ordinary single-procedure builds are unaffected.
+        # Keep registered externals as declarations, so inline-all does not pull their bodies in.
         from dace_fortran.external import registered_names, require_external
 
         ext_names = registered_names()
         if ext_names:
             self.module.externalize_symbols(ext_names)
-            # Record the EMITTED externals so hlfir-marshal-external-structs
-            # knows which calls take their struct args as array-of-structs and
-            # must be expanded to per-member arguments (deep-copy marshalling).
-            # A do_not_emit (stub) callee is DROPPED -- its call never survives
-            # to need an ABI -- so it is excluded here: marshalling its struct
-            # args is pointless, and it would hard-fail the pass on an
-            # unmarshallable member (e.g. a debug routine's pointer-to-record
-            # ``patch``) for a call that will not exist.
+            # Tell the marshal pass which externals need struct args expanded. Stubs are excluded: their calls are
+            # dropped, and an unmarshallable member would fail the pass.
             emit_names = [n for n in ext_names if not require_external(n).stub]
             self.module.set_external_symbols(emit_names)
-            # And the stub half, so hlfir-drop-stub-calls can erase their calls
-            # before any other pass sees them.  The call is dropped at emission
-            # either way; left in the IR it is an opaque USE that blocks sound
-            # rewrites (a dropped dbg_print holding a copy-in temp defeated
-            # hlfir-fold-copy-in-out and silently dropped writes to the temp).
+            # Stub names, so hlfir-drop-stub-calls erases those calls first.
             self.module.set_stub_symbols([n for n in ext_names if require_external(n).stub])
 
         if character_values:
             self.module.set_character_values({name.lower(): value for name, value in character_values.items()})
 
-        # Run bridge passes BEFORE extracting variables so assumed-shape
-        # dummies pick up real names and the rest of the rewrites have
-        # settled.
+        # Passes run before extraction so assumed-shape dummies get real names.
         if pipeline:
             self.module.run_passes(pipeline)
 
@@ -781,21 +492,12 @@ class SDFGBuilder:
 
     @classmethod
     def from_files(cls, hlfir_paths: Sequence[str], *, entry: str, pipeline: str = MULTI_FILE_PIPELINE) -> SDFGBuilder:
-        """Parse and merge several HLFIR files, keep ``entry`` as the only
-        public function, verify every remaining call resolves, then run
-        the rewrite chain.
+        """Parse and merge several HLFIR files, keep ``entry`` as the only public function, check that every call
+        resolves, then run the pipeline.
 
-        Use this when the entry subroutine and its dependencies live in
-        separate ``.hlfir`` files  --  e.g. the ICON multi-module flow where
-        each module compiles to its own HLFIR.  ``parse_files`` dedups
-        by symbol name so shared external declarations don't conflict.
-
-        Arguments:
-            hlfir_paths: list of paths to HLFIR files.  The first file
-                         becomes the base; the rest are merged in.
-            entry:       Fortran name (``kernel`` / ``mod::sub``) of the
-                         subroutine the SDFG should represent.
-            pipeline:    pass pipeline to run before extraction.
+        :param hlfir_paths: HLFIR files. The first is the base, the rest are merged in (``parse_files`` dedups symbols).
+        :param entry: Fortran name (``kernel`` / ``mod::sub``) of the subroutine to build.
+        :param pipeline: pass pipeline to run before extraction.
         """
         obj = cls.__new__(cls)
         # Multi-file builds name the SDFG from the variables' mangled names, not from ``entry``.
@@ -817,63 +519,25 @@ class SDFGBuilder:
 
     def _classify(self) -> None:
         """Shared post-parse extraction: variables + AST + role split."""
-        # Extraction mints tens of thousands of nanobind objects (a fully-inlined
-        # entry -- QE's h_psi -- yields ~40k VarInfo/AST nodes).  Python's cyclic
-        # GC then rescans the ever-growing set on each automatic trigger: O(n^2)
-        # that dominated get_variables (793s -> 318s with GC off).  Suspend it for
-        # the burst; the objects are acyclic, so nothing leaks.
+        # Suspend the cyclic GC while extraction mints tens of thousands of acyclic objects: its rescans are O(n^2) (QE
+        # ``h_psi`` 793 s to 318 s).
         self.init_emit_state()
         gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
             self.variables = self.module.get_variables()
-            # Array-element values promoted to symbols while resolving extents
-            # (e.g. ``z_raylfac(nrdmax(jg))`` -> ``__sym_nrdmax_jg``).  Must be read
-            # right after ``get_variables`` (which populates them).  ``build`` seeds
-            # each from its element read and asserts the element stays constant.
+            # Element values promoted to symbols while resolving extents. Read right after ``get_variables``, which
+            # fills them.
             self.value_symbols = self.module.get_value_symbols()
             self.ast = self.module.get_ast()
         finally:
             if gc_was_enabled:
                 gc.enable()
-        # ``view_alias`` participates in the array dictionary so the
-        # emitter routes accesses to it normally; ``add_descriptors``
-        # registers it via ``sdfg.add_view`` (pointer alias of its
-        # source array, no separate storage) and the ``acc`` factory
-        # adds a per-state linking memlet so DaCe codegen knows
-        # ``dd``'s reads/writes propagate to ``d``.
-        # Role-keyed lookups -- ``builder.arrays`` is the canonical
-        # ARRAY (rank>0) dict, ``builder.scalars`` is rank-0, etc.
-        #
-        # Collision resolution: when multiple VarInfos share the same
-        # short ``fortran_name`` -- typically a kernel-entry block-arg
-        # ARRAY whose Fortran name happens to match a SCALAR dummy of
-        # an inlined helper subroutine (graupel's
-        # ``qr(ivec, k_v)`` 2D arg vs an inlined-callee scalar
-        # ``qr``) -- the extract_vars Pass-0 disambiguation skips
-        # entry-scope block args by design (renaming one would mint
-        # a phantom flat-scalar SDFG kwarg).  The colliding callee
-        # SCALAR then leaked into ``builder.scalars`` AND the
-        # ``builder.arrays`` array, causing emit_tasklet's
-        # ``r_arr | r_scl`` token classifier to fire BOTH paths --
-        # adding a spurious ``qr[0]`` 1D memlet that failed validation
-        # against the 2D ``qr`` shape.
-        #
-        # Fix: when a name appears in both ARRAY and SCALAR roles,
-        # ARRAY wins (the array IS the user-visible top-level entity;
-        # the colliding scalar is an inlined-callee remnant whose
-        # accesses route to the array via the same designate
-        # rewriting that produces the 2D AccessInfo for the
-        # surrounding statement).  Detected at builder-init time so
-        # downstream code (emit_tasklet, access.py, descriptors.py)
-        # never sees the inconsistency.
+        # ``view_alias`` arrays go in ``arrays`` too. A name in both an array and a scalar role (an inlined helper's
+        # scalar dummy matching an entry array) goes to ARRAY, else ``emit_tasklet`` wires both.
         array_names = {v.fortran_name for v in self.variables if v.role in ("array", "view_alias", "section_alias")}
         symbol_names = {v.fortran_name for v in self.variables if v.role == "symbol"}
-        # Name collision between an inlined-optional's PRESENT copy (a view/section alias bound to the real
-        # storage) and its genuinely-ABSENT sibling (a plain leaked array): the alias wins -- it carries the
-        # real data wiring; the absent copy is dead (guarded reads fold away).  Plain last-wins would let the
-        # dead array shadow the alias and re-leak a degenerate program arg (solve_free_sfc's k_h).  Same-class
-        # collisions keep last-wins.
+        # Present and absent copies of an inlined optional share a name: the alias carries the data and wins.
         self.arrays = {}
         for v in self.variables:
             if v.role not in ("array", "view_alias", "section_alias"):
@@ -890,12 +554,7 @@ class SDFGBuilder:
             for v in self.variables
             if v.role == "scalar" and v.fortran_name not in array_names and v.fortran_name not in symbol_names
         }
-        # Post-condition: the three role-keyed dicts are disjoint.
-        # A name in two of them is a Pass-0 disambiguation gap and
-        # surfaces downstream as the spurious-edge / wrong-rank shape
-        # described above.  Loud-fail here so the gap is caught at
-        # extract time, not at SDFG validation 200 states later
-        # with an opaque ``InvalidSDFGEdgeError``.
+        # The role dicts must be disjoint, else validation fails much later with an opaque edge error.
         _array_keys = set(self.arrays)
         _symbol_keys = set(self.symbols)
         _scalar_keys = set(self.scalars)
@@ -914,17 +573,8 @@ class SDFGBuilder:
                 "array).  Fix in the disambiguation pass; downstream code "
                 "assumes the three dicts are disjoint."
             )
-        # Complex-as-2-reals sequence association: a ``REAL(2, N)`` dummy
-        # aliasing a ``COMPLEX`` array element (QE ``qvan2``'s ``qg(2, ngy)``
-        # bound to ``qgm(1, ijh)``).  DaCe cannot express a ``float`` View of a
-        # ``complex`` array (Views alias same-dtype memory; no dtype
-        # reinterpret), so the bridge's ``view_alias`` for it is invalid.
-        # Detect it -- a float-dtype ``view_alias`` whose source is COMPLEX
-        # with exactly one extra (leading, component) dim -- and route it to
-        # the descriptor-less component-access path: NO descriptor, and every
-        # ``qg(c, i...)`` access rewrites to component ``c`` (``re``/``im``) of
-        # the complex source ``z[i...]``.  (``VarInfo.role`` is read-only, so
-        # track these in a side dict instead of re-marking the role.)
+        # A ``REAL(2, N)`` view of COMPLEX storage (QE ``qg``) is no valid DaCe View. It goes in a side dict
+        # (``VarInfo.role`` is read-only) and accesses become ``re`` / ``im`` of the source.
         _by_name = {v.fortran_name: v for v in self.variables}
         for _nm, _v in self.arrays.items():
             if _v.role != "view_alias":
@@ -932,12 +582,8 @@ class SDFGBuilder:
             _src = _by_name.get(_v.view_source or "")
             if _src is None:
                 continue
-            # The dummy is a ``REAL`` array whose LEADING dim is the size-2
-            # component axis (re, im) and whose source is COMPLEX.  Its rank
-            # need NOT be source.rank+1: it may alias a SLICE of a higher-rank
-            # source (QE ``qg(2,ngy)`` aliases the column ``qgm(1:ngy, ijh)`` of
-            # a rank-2 ``qgm``).  Key signal: float dtype + complex source +
-            # leading shape symbol ``'2'``.
+            # Float view of a complex source with a leading ``2`` dim. Its rank need not be the source's plus one, it
+            # may alias a slice.
             _shp = [str(s) for s in _v.shape_symbols]
             if (
                 str(_v.dtype).startswith(("float", "real"))
@@ -946,98 +592,39 @@ class SDFGBuilder:
                 and _shp[0] == "2"
             ):
                 self.complex_component_aliases[_nm] = _v
-        # Per-axis offset symbols: ``offset_<arr>_d<i>`` is the SDFG
-        # symbol every memlet of array ``<arr>`` subtracts on dim ``i``.
-        # Populated by ``add_descriptors`` from each VarInfo's
-        # ``lower_bounds``.  Values are int (constant-folded by
-        # ``sdfg.specialize``), str (substituted with another symbol
-        # name), or ``None`` (unknown  --  symbol stays free, caller
-        # passes it).
-        # Extent aliases: a ``fir.box_dims`` synthetic ``<arr>_d<i>`` (minted by
-        # an inlined ``SIZE(arr, i+1)``) equals the array's declared extent
-        # ``shape_symbols[i]`` for a concrete-shape array -- the runtime extent
-        # of a concrete dim IS its declared extent (bit-exact).  Populated by
-        # ``add_descriptors``; renamed post-emit exactly like the alias offsets.
-        # Whole-derived-type-OBJECT pointer rebinds (``params_oce => v_params``),
-        # populated by ``descriptors.scan_object_aliases`` during ``build()``.
-        # ``object_aliases``: {tgt_obj: src_obj} redirect edges (transitive);
-        # ``object_alias_defs``: rebind-store targets dropped at emit (no data);
-        # ``object_alias_flat_members``: {member_suffix: real_flat_name} unique.
+        # Per-axis offsets for ``offset_<arr>_d<i>``: int, symbol name, or ``None`` (stays free).
+        # Extent aliases: ``<arr>_d<i>`` symbols equal to a declared extent, renamed after emission.
+        # Whole-object pointer rebinds, filled by ``descriptors.scan_object_aliases``.
 
     def build(self) -> AutoDimSDFG:
-        """Construct the SDFG, run the unconditional offset-symbol
-        specialisation pass, and attach a frozen-signature snapshot.
-
-        The snapshot is later verified by ``codegen.generate_code``
-        before any C++ header gets emitted  --  any downstream
-        transformation that drifts the argument list will then raise
-        rather than silently invalidate a generated Fortran binding.
+        """Build the SDFG, specialise the offset symbols and attach a frozen signature, which ``codegen.generate_code``
+        checks against later drift.
         """
-        # DaCe's default ``lineinfo = inspect`` walks the Python stack on every node added without a DebugInfo, to
-        # record the CALLER's file and line -- a line of this builder, not of the Fortran source. That walk was a
-        # sixth of a large build (QE h_psi), for debuginfo nothing reads.
+        # DaCe's default lineinfo walks the Python stack on every node, a sixth of a large build, for nothing useful.
         with config.set_temporary("compiler", "lineinfo", value="none"):
             return self._emit_sdfg()
 
     def _emit_sdfg(self) -> AutoDimSDFG:
         """:meth:`build` with DaCe's line-info inspection off."""
         self._id_counter = 0
-        # Every Fortran extent stays a required SDFG input; ``AutoDimSDFG`` resolves the synthetic
-        # ``<arr>_d<i>`` symbols a direct caller omits from the passed arrays (correct extent) or a
-        # don't-care default.
+        # Every extent stays a required input, and ``AutoDimSDFG`` fills what a direct caller omits.
         sdfg = AutoDimSDFG(sdfg_name(self))
         add_descriptors(self, sdfg)
-        # Constant-pool (Flang's ``_QQro.<...>`` globals): for every
-        # ``parameter``-attributed declare whose backing global carries
-        # a dense init, register the data via ``sdfg.add_constant``.
-        # That bakes the values into codegen so the kernel's reads land
-        # on the right data instead of an uninitialised transient.  The
-        # array descriptor stays in ``sdfg.arrays`` (created by
-        # ``add_descriptors``); the constant table just attaches the
-        # initial-value tuple to it.
+        # Attach PARAMETER / literal data as constants, else the reads hit uninitialised transients.
         self._register_constants(sdfg)
-        # View aliases need no copy staging here: ``add_descriptors``
-        # registers each as an ``sdfg.add_view`` (a typed pointer into
-        # the source buffer) and the ``acc`` factory adds the per-state
-        # linking memlets lazily on first access, so reads/writes hit
-        # the source storage directly.
+        # Views need no copy staging, ``acc`` links them on first access.
         ctx = Ctx(sdfg, self)
-        # Stamp array-element value-symbols (``__sym_<arr>_<idx>``, minted when
-        # a runtime-indexed element like ``nrdmax(jg)`` is used as a symbol --
-        # e.g. it sizes an array) FIRST, on the first interstate edge out of an
-        # empty start state.  Anything downstream -- the written-init seeds
-        # below, every transient allocation, every shape/memlet -- may
-        # reference these symbols, so they must be defined at program entry
-        # before any state that allocates or uses them.  Value-symbols only
-        # read input / constant arrays (the constancy check refuses any written
-        # backing array), so they never depend on the written-init seeds and
-        # are safe to stamp before them.
+        # Stamp element value-symbols first, at program entry: later seeds, allocations and shapes use them.
         self._seed_value_symbols(ctx, sdfg)
-        # Seed writable-init transients (module globals the kernel WRITES that
-        # carry an init value -- "not really constant") at SDFG entry, before
-        # the body runs.  Read-only module data / PARAMETERs stay in the
-        # constant pool (see _register_constants).
+        # Seed initialised globals the kernel writes.
         self._seed_written_inits(ctx, sdfg)
         self.emit_nodes(ctx, self.ast, sdfg)
         ctx.flush(self)
-        # User-source identifiers that collide with sympy module-level
-        # names (``test`` / ``doctest`` are ``LazyFunction`` attributes
-        # that crash sympify; bare letters like ``I`` resolve to
-        # ``ImaginaryUnit``).  Rewrite to ``program_<name>`` so DaCe's
-        # symbolic parsers stop reaching for the sympy attribute.  The
-        # binding emitter consults ``self.dace_name_map`` to expose the
-        # original Fortran name on the Python wrapper, so user-side
-        # calls (``sdfg(test=arr)``) keep working.
+        # Rename identifiers colliding with sympy attributes. ``dace_name_map`` keeps the Fortran names on the Python
+        # side.
         self.dace_name_map = _rename_reserved_collisions(sdfg)
-        # Always-on post-emit substitution.  ``offset_values`` carries
-        # two flavours of mapping: int constants (``offset_d_d0 = 50``
-        # for ``dimension(50:54)``) and symbol aliases (``offset_d_d0 =
-        # "arrsize"`` for ``dimension(arrsize:arrsize+4)``).  Both are
-        # erased from ``sdfg.symbols``: constants bake into every
-        # subset / memlet / shape as a literal ``sympy.Integer`` (which
-        # downstream transformations require -- they pattern-match on
-        # integer constants, not on a free symbol bound to a constant),
-        # aliases get renamed to the source symbol.
+        # Substitute the offsets: constants become literals (transformations match integer constants), aliases are
+        # renamed to their source symbol.
         const_offsets: dict[str, int] = {}
         alias_offsets: dict[str, str] = {}
         for k, v in self.offset_values.items():
@@ -1047,50 +634,24 @@ class SDFGBuilder:
                 alias_offsets[k] = self.dace_name_map.get(v, v)
             else:
                 const_offsets[k] = v
-        # Snapshot the inferred per-axis offsets onto the SDFG before the
-        # specialise pass zeroes their symbols out, so tests / diagnostics
-        # can still inspect the inferred values without grepping memlet
-        # subsets.  ``sdfg.constants`` does not carry these entries:
-        # ``specialize_symbols`` substitutes them as literal integers in
-        # every subset.
+        # Keep the inferred offsets inspectable after their symbols are gone.
         sdfg._fortran_offset_values = dict(const_offsets)
-        # Before any symbol substitution: ``specialize_symbols`` parses every subset it rewrites, so a leaked ``?``
-        # surfaces there as a bare ``SyntaxError: invalid syntax (<unknown>, line 1)`` with no indication of which
-        # edge or which Fortran construct produced it.  Check first and name the site.
+        # Check for ``?`` before ``specialize_symbols``, which would fail on it with a bare ``SyntaxError``.
         reject_unlowered_expressions(sdfg)
-        # Constant offsets: ``specialize_symbols`` walks every nested
-        # SDFG and strips the symbol from each NestedSDFG node's
-        # ``symbol_mapping``, so the symbol leaves the signature
-        # entirely.  This was the gap behind the older ``replace_dict``
-        # attempt that broke ``type_array`` /
-        # ``type_array2`` tests for non-default lower bounds.  Batched:
-        # one recursive walk for the whole set, not one per offset.
+        # ``specialize_symbols`` also strips nested ``symbol_mapping`` entries, which ``replace_dict`` does not.
         specialize_args: dict[str, float | int | str] = dict(const_offsets)
         specialize_symbols(sdfg, specialize_args)
-        # Symbol-to-symbol aliasing (``offset_d_d0 = arrsize``): rename
-        # every reference and drop the now-redundant offset symbol from
-        # the SDFG so its signature only carries ``arrsize`` as a free
-        # symbol.
+        # Symbol aliases of offsets.
         collapse_symbol_aliases(sdfg, alias_offsets, keep_target_dtype=False)
-        # Extent aliases (``<arr>_d<i>`` == the array's declared extent
-        # ``shape_symbols[i]``): same symbol-to-symbol rename as the offset
-        # aliases above.  A ``box_dims`` synthetic from an inlined ``SIZE`` leaks
-        # as a free symbol when the descriptor is already concrete; collapse it
-        # onto the real extent so the signature carries only the declared extent.
+        # Extent aliases.
         collapse_symbol_aliases(sdfg, self.extent_aliases, keep_target_dtype=True)
-        # The offset/extent-alias collapses above rename an assignment KEY onto
-        # its own value: a descriptor-dim stage ``buffer_cml_d0 = klon`` becomes
-        # ``klon = klon`` once ``buffer_cml_d0`` collapses to the grid dim it
-        # aliases. Such identity assignments define no symbol (``new_symbols``
-        # skips them) and move no value, yet a later ``replace_dict`` turns the
-        # str key into a Symbol -- validation then rejects the Symbol-keyed
-        # assignment. Drop them at the source.
+        # The collapses can leave ``klon = klon`` assignments, which a later ``replace_dict`` turns into rejected
+        # Symbol keys.
         for e in sdfg.all_interstate_edges():
             for k in [k for k, v in e.data.assignments.items() if str(k) == str(v)]:
                 del e.data.assignments[k]
-        # An extent the kernel's own ALLOCATE assigns starts at 0, Fortran's unallocated array: a path that skips the
-        # ALLOCATE would otherwise read it unset. The binding hands such an array in unallocated (no copy-in), so 0 is
-        # its host extent too.
+        # An extent the kernel's ALLOCATE assigns starts at 0, Fortran's unallocated array, so a path skipping it does
+        # not read it unset.
         assigned = {str(k) for e in sdfg.all_interstate_edges() for k in e.data.assignments}
         # Not ``arglist()``: it raises on a free symbol nobody declared, which validation must reject by name below.
         incoming = {str(s) for s in sdfg.free_symbols} | {k for k, v in sdfg.arrays.items() if not v.transient}
@@ -1109,36 +670,16 @@ class SDFGBuilder:
                 is_start_block=True,
                 assignments=dict.fromkeys(allocated_extents, "0"),
             )
-        # Pin Fortran statement order into the dataflow while node ids still ARE the emission
-        # order: consecutive statements share one state, so a same-container pair in disjoint
-        # components (``x = x - c`` / ``d = x - o`` / ``x = o``) is otherwise ordered only by a
-        # scheduler tie-break that any later transformation may flip.
-        from dace_fortran.builder.statement_order import enforce_statement_order
-
+        # Pin statement order while node ids still are the emission order.
         enforce_statement_order(sdfg)
-        # Post-gen cleanups (``builder/post_gen.py``).
-        # Run BEFORE the FrozenSignature snapshot so the snapshot
-        # captures the post-cleanup signature (matters for the
-        # downstream codegen drift check).
+        # Before the signature snapshot, which must see the cleaned-up signature.
         run_post_gen_passes(self, sdfg)
-        # Prune SoA companions left orphaned by a marshal-expansion
-        # refusal (Phase 2.3.E v2 boundary): with no AccessNode and no
-        # memlet referring to them they bloat the signature with kernel
-        # parameters the kernel never reads.  Bindings emission stays
-        # safe -- the :class:`FlattenPlan` recipes' ``flat_names`` are
-        # forwarded as ``binding_names`` keepers, so a member the
-        # bridge generated for the bindings ``c_loc`` aliasing path
-        # survives even if the SDFG dataflow itself never reads it.
-        from dace_fortran.builder.prune_unused_arrays import prune_unused_arrays
-
+        # Prune unreferenced SoA companions, keeping the FlattenPlan's ``flat_names``.
         _plan_raw = self.module.get_flatten_plan() or {}
         _binding_keep = {
             f for e in (_plan_raw.get("entries") or []) for f in (e.get("recipe", {}).get("flat_names") or [])
         }
-        # The entry's own dummies are the caller ABI, and a module global's storage is
-        # imported by the binding: both stay arguments even when no dataflow node names
-        # them.  Everything else with no reference is dead (an inlined callee's OPTIONAL
-        # left absent by every call folds its PRESENT guard to 0).
+        # Entry dummies are the caller ABI and module globals are imported by the binding: both stay. The rest is dead.
         _binding_keep |= {
             self.dace_name_map.get(a["name"], a["name"]) for a in (self._fortran_interface_raw or {}).get("args") or []
         }
@@ -1148,87 +689,37 @@ class SDFGBuilder:
             if v.module_origin_mod or v.aos_origin_mod
         }
         prune_unused_arrays(sdfg, binding_names=_binding_keep)
-        # Hoist branch-computed extent sizing before conditionals that dominate a transient's accesses
-        # (QE ``qgm`` summed in ``IF (okvan)`` and ``tg_v`` sized per arm of ``IF/ELSE``).  Run before
-        # ``_define_local_symbols_at_entry`` / ``_attach_frozen_signature`` so the frozen signature
-        # captures the final CFG.
-        from dace_fortran.builder.hoist_conditional_sizing import hoist_conditional_sizing
-
+        # Before the two passes below, so the frozen signature sees the final CFG.
         hoist_conditional_sizing(sdfg)
         self._define_local_symbols_at_entry(sdfg)
         self._attach_frozen_signature(sdfg)
-        # Stash the pre-flatten caller interface + the post-flatten plan so
-        # the binding emitter can auto-derive both an ``OriginalInterface``
-        # and a ``FlattenPlan`` (built on demand against the final
-        # ``sdfg.name``, so a post-build rename is honoured).
+        # For the binding emitter, which builds the plan against the final ``sdfg.name``.
         sdfg._fortran_interface_raw = self._fortran_interface_raw
         sdfg._flatten_plan_raw = self.module.get_flatten_plan()
-        # Soundness check for array-element value-symbols: the backing array of
-        # every ``__sym_<arr>_<idx>`` must be constant in the symbol's scope
-        # (no write would change the value it froze).  Run on the final graph.
-        # (Mutable data-access indices don't reach here -- they take the per-site
-        # ``<arr>_at<gid>`` path in assigns.cpp, which already re-snapshots.)
+        # Check on the final graph that no write changes what a value-symbol froze.
         self._check_value_symbols_constant(sdfg)
-        # Zero-init producer-less read-only transients (e.g. the ``g_<name>``
-        # companions FlattenStructs mints for module-level struct globals,
-        # and unbindable section-alias transients): they are READ but never
-        # written anywhere in the SDFG, so the validator flags them as
-        # "uninitialized transient".  They model Fortran module-global
-        # default state, so a deterministic zero allocation is the correct
-        # (and warning-silencing) semantics.  See :func:`dace_fortran.builder.zero_init.zero_init_unwritten_transients`.
+        # Zero-init transients that are read but never written (module-global default state).
         zero_init_unwritten_transients(sdfg, self._value_symbol_provenance)
         reject_unlowered_expressions(sdfg)
         # Arrays private to one loop live on the stack (a VLA when their size is symbolic).
-        from dace_fortran.builder.loop_local_arrays import place_loop_local_arrays_on_stack
-
         place_loop_local_arrays_on_stack(sdfg)
         reject_loop_iterator_assignments(sdfg)
-        # Validate the SDFG exactly as returned -- after every mutation
-        # (post-gen passes, frozen-signature snapshot, auto-dim retype) --
-        # so a caller never receives an unvalidated graph.
+        # Validate exactly what is returned.
         sdfg.validate()
         return sdfg
 
     def _register_constants(self, sdfg: SDFG) -> None:
-        """Attach Flang's constant-pool data to the SDFG.
-
-        Every ``VarInfo`` with non-empty ``const_data`` represents a
-        ``_QQro.<shape>x<dtype>.<counter>`` global  --  the read-only
-        backing for an array or scalar literal in the source.  The
-        bridge has already added a transient descriptor for it via
-        ``add_descriptors``; this hook attaches the dense values so
-        DaCe's codegen materialises them into the binary.
-
-        The data widens to ``double`` on the bridge side for
-        transport; we narrow to the descriptor's actual dtype here
-        and reshape back to the rank-N companion shape.  Scalar
-        constants (rank 0, single value) are uncommon  --  Fortran
-        ``parameter`` scalars typically inline as ``arith.constant``
-         --  but the path supports them with a trivial 1-element array.
+        """Attach the constant-pool data (``const_data``) to the SDFG. The bridge ships it as double, narrowed here to
+        the descriptor's dtype.
         """
-        import numpy as np
-        from dace.data import Scalar
-
         for v in self.variables:
             if not v.const_data:
                 continue
-            # A module global the kernel WRITES is not a read-only constant:
-            # it's a writable transient seeded with its init value at SDFG
-            # entry (see ``_seed_written_inits``).  A ``constexpr`` here would
-            # make the kernel's store to it fail to compile.
+            # A global the kernel writes cannot be ``constexpr``, ``_seed_written_inits`` seeds it instead.
             if v.is_written:
                 continue
-            # Mirror the MLIR-side ``hlfir-preserve-mutable-globals`` rule
-            # on the Python side: only globals that the caller can NOT
-            # bind get baked into the SDFG constant pool.  Two such
-            # shapes -- PARAMETERs (true compile-time constants;
-            # flang's mangled marker is the ``EC`` separator before
-            # the var name) and routine-local ``SAVE``-init globals
-            # (function-scope, flang marks scope with an uppercase
-            # ``F`` segment).  Every other module-level initialised
-            # global is a caller-overridable default (LU ``dt``, a
-            # module lookup table the caller may override) and must
-            # surface as a kwarg, not as a baked constant.
+            # Bake only what the caller cannot bind, as ``hlfir-preserve-mutable-globals`` does (PARAMETERs and
+            # function-scope SAVE initialisers). Other initialised globals are kwargs.
             if not global_is_baked_constant(v):
                 continue
             if v.fortran_name not in sdfg.arrays:
@@ -1236,21 +727,11 @@ class SDFGBuilder:
             desc = sdfg.arrays[v.fortran_name]
             np_dtype = desc.dtype.as_numpy_dtype()
             arr = initial_values(v).astype(np_dtype)
-            # Scalar (rank 0) globals  --  e.g. ``real :: bob = 1`` at
-            # module scope  --  pass through as a Python scalar so DaCe's
-            # ``framecode.generate_constants`` writes a
-            # ``constexpr <T> name = <val>`` (not the array form which
-            # tries to ``sym2cpp`` a numpy array and chokes with
-            # ``unhashable type: 'numpy.ndarray'``).
+            # A rank-0 constant must be a Python scalar, DaCe cannot emit an array for it.
             if isinstance(desc, Scalar) or v.rank == 0:
                 if arr.size != 1:
                     continue
-                # Keep a float constant as its typed numpy scalar (e.g.
-                # ``np.float32`` for a ``real(4)`` parameter) so the SDFG
-                # constant carries its true precision rather than a
-                # dtype-erased Python ``float`` widened to double; integers /
-                # booleans pass through as Python scalars (round-trip- and
-                # ``isinstance(..., int)``-friendly).
+                # Floats stay numpy scalars to keep their precision.
                 val = arr.reshape(())[()]
                 is_real = np.issubdtype(arr.dtype, np.inexact)
                 sdfg.add_constant(v.fortran_name, val if is_real else val.item(), desc)
@@ -1265,26 +746,9 @@ class SDFGBuilder:
             sdfg.add_constant(v.fortran_name, arr, desc)
 
     def _seed_written_inits(self, ctx: Ctx, sdfg: SDFG) -> None:
-        """Seed globals the kernel WRITES that carry an init value
-        (``is_written`` + ``const_data``) with that value at SDFG entry.
-
-        These are "not really constant": a read-only ``constexpr`` would make
-        the kernel's store fail to compile, so they become writable transients
-        seeded once up front.  Three shapes:
-
-          * scalar  -- a tasklet in the entry state (a lazy-init flag like
-            ``tables_are_initialized = .false.``);
-          * symbol  -- an interstate-edge assignment;
-          * array (an "array of constants" the kernel also mutates, e.g. a
-            DATA-statement array later assigned to) -- a writable transient
-            whose initial values are unfolded into per-element init tasklets
-            in the entry state.  (A read-only array of constants instead bakes
-            into a DaCe ``constexpr`` array via ``_register_constants``.)
+        """Seed written globals that carry an initialiser: a tasklet for a scalar, an interstate assignment for a
+        symbol, per-element tasklets for an array.
         """
-        import numpy as np
-        from dace import Memlet
-        from dace.data import Scalar
-
         scalar_inits, symbol_inits, array_inits = [], [], []
         seeded: set[str] = set()
         for v in self.variables:
@@ -1304,8 +768,7 @@ class SDFGBuilder:
                 array_inits.append(v)
         if not scalar_inits and not symbol_inits and not array_inits:
             return
-        for tgt, expr in scalar_inits:
-            ctx.pending.append((tgt, expr))
+        ctx.pending.extend(scalar_inits)
         ctx.flush_and_ensure(self, sdfg)  # emit scalar seeds into the entry state
         for v in array_inits:
             desc = sdfg.arrays[v.fortran_name]
@@ -1313,11 +776,7 @@ class SDFGBuilder:
             arr = initial_values(v)
             if arr.size != int(np.prod(shape)):
                 continue
-            # Make it a writable transient (a kwarg would force the caller to
-            # supply it) and unfold the dense init into one tasklet per
-            # element.  Reshape column-major (``order='F'``), as
-            # ``_register_constants`` does, so each logical ``a[i, j]`` write
-            # picks its Fortran-storage value.
+            # A writable transient, not a kwarg. Column-major, like ``_register_constants``.
             desc.transient = True
             arr = arr.reshape(shape, order="F")
             is_int = v.dtype.startswith(("int", "uint")) or v.dtype == "bool"
@@ -1325,33 +784,19 @@ class SDFGBuilder:
             for idx in np.ndindex(*shape):
                 val = arr[idx]
                 expr = str(round(val)) if is_int else initial_value_text(val)
-                tname = "init_{}_{}".format(v.fortran_name, "_".join(str(i) for i in idx))
-                t = ctx.cur.add_tasklet(tname, {}, {"_o": None}, f"_o = {expr}")
-                ctx.cur.add_edge(
-                    t, "_o", acc, None, Memlet("{}[{}]".format(v.fortran_name, ", ".join(str(i) for i in idx)))
+                t = ctx.cur.add_tasklet(
+                    f"init_{v.fortran_name}_{'_'.join(map(str, idx))}", {}, {"_o": None}, f"_o = {expr}"
                 )
+                ctx.cur.add_edge(t, "_o", acc, None, Memlet(f"{v.fortran_name}[{', '.join(map(str, idx))}]"))
         nxt = sdfg.add_state(f"s_{self.nid()}")
         edge = InterstateEdge(assignments=dict(symbol_inits)) if symbol_inits else InterstateEdge()
         sdfg.add_edge(ctx.cur, nxt, edge)
         ctx.cur = nxt
 
     def _seed_value_symbols(self, ctx: Ctx, sdfg: SDFG) -> None:
-        """Stamp each array-element value-symbol (``__sym_<arr>_<idx>``, minted
-        when a runtime-indexed element like ``nrdmax(jg)`` is used as a symbol)
-        from its element read, so shapes and memlets referencing the symbol
-        resolve to a value rather than a data lookup DaCe cannot place in a
-        subset.
-
-        Design: the start state is left **empty** and the symbol-generation
-        assignments ride the **first interstate edge** out of it
-        (``s_start --{__sym = arr[idx-1]}--> value_symbol_seed``).  Called
-        before any other entry seeding, so ``ctx.cur is None`` and ``ensure``
-        mints that empty start block; the symbols are therefore defined at
-        program entry, ahead of every transient allocation / shape / memlet
-        that may use them.  Records provenance for the constancy check
-        (:meth:`_check_value_symbols_constant`)."""
-        import dace
-
+        """Assign each element value-symbol (``__sym_<arr>_<idx>``) from its element read on the first interstate edge
+        out of an empty start state, ahead of every allocation that may use it.
+        """
         self._value_symbol_provenance = {}
         seeds: dict[str, str | ast.AST] = {}
         for vs in self.value_symbols:
@@ -1359,7 +804,7 @@ class SDFGBuilder:
             if arr not in sdfg.arrays:
                 continue  # array not on the SDFG surface (trimmed)
             if sym not in sdfg.symbols:
-                sdfg.add_symbol(sym, dace.int64)
+                sdfg.add_symbol(sym, dtypes.int64)
             # Fortran element read.  A multi-index element (``mat(i, j)`` -> ``idx = "i,j"``) is
             # split per dimension: ``mat[(i) - offset_mat_d0, (j) - offset_mat_d1]``.
             dims = ", ".join(f"({p.strip()}) - offset_{arr}_d{d}" for d, p in enumerate(idx.split(",")))
@@ -1373,7 +818,7 @@ class SDFGBuilder:
                 if element is None or sym in seeds:
                     continue
                 if sym not in sdfg.symbols:
-                    sdfg.add_symbol(sym, dace.int64)
+                    sdfg.add_symbol(sym, dtypes.int64)
                 subscript = ", ".join(f"{i} - offset_{element.array}_d{d}" for d, i in enumerate(element.indices))
                 seeds[sym] = f"{element.array}[{subscript}]"
                 self._value_symbol_provenance[sym] = (element.array, ",".join(map(str, element.indices)))
@@ -1381,9 +826,7 @@ class SDFGBuilder:
             return
         ctx.flush(self, sdfg)
         ctx.ensure(sdfg)
-        # Invariant: this is the program entry, so ``ctx.cur`` is the freshly
-        # minted (empty) start state -- the symbol-generation assignments are
-        # the first thing that happens, before any allocation can read them.
+        # ``ctx.cur`` is the new start state.
         assert ctx.cur.is_empty(), (
             "value-symbol seeding must own the first interstate edge from an "
             "empty start state; found a non-empty start block"
@@ -1393,39 +836,18 @@ class SDFGBuilder:
         ctx.cur = dst
 
     def _check_value_symbols_constant(self, sdfg: SDFG) -> None:
-        """Soundness guard for array-element value-symbols (``__sym_<arr>_<idx>``).
+        """Guard element value-symbols against going stale.
 
-        These are minted by ``resolveShapeSyms`` (extract_vars.cpp) ONLY from a
-        declare's shape operand -- i.e. an AUTOMATIC-array extent
-        (``real :: work(sizes(sel))``).  Fortran evaluates an automatic-array
-        bound once at procedure ENTRY and freezes it, so a later write to the
-        source array cannot change the extent; the entry snapshot the builder
-        seeds is therefore exact regardless of writes (verified: ``size(work)``
-        keeps its entry value even after the source is overwritten).  An earlier
-        version refused ANY write to the source -- that was over-conservative and
-        rejected well-defined programs.
-
-        The one way such a symbol could go stale is if it leaked into a
-        DATA-ACCESS position (a memlet subset), where Fortran re-reads the
-        current element.  ``resolveShapeSyms`` only ever mints extents, and a
-        mutable data-access index takes the per-site ``<arr>_at<gid>`` path
-        instead -- except a section bound such as ``orbital(1 : ngk(1), :)`` passed to an inlined assumed-shape dummy,
-        whose view is sized and linked by the symbol.  Fortran reads that element where the section is taken, so
-        each state indexing with the symbol re-reads the element on its incoming edge.  A symbol that also sizes
-        storage (an automatic or allocated array, frozen when created) would then disagree with it: refused.
+        A symbol of an automatic-array extent is frozen at entry, as Fortran does. One that also indexes data (a section
+        bound, ``orbital(1 : ngk(1), :)``) re-reads its element on the incoming edge of each such state. If it sizes
+        storage too and its source is written, the two would disagree.
 
         :raises ValueError: a value-symbol indexes data, sizes storage, AND its backing array is written.
         """
-        import dace
-
         prov = self._value_symbol_provenance
         if not prov:
             return
-        written = set()
-        for state in sdfg.states():
-            for node in state.data_nodes():
-                if state.in_degree(node) > 0:
-                    written.add(node.data)
+        written = written_data(sdfg.states())
         # Value-symbols that appear in a memlet subset -- a live data-access index,
         # not a frozen extent.  (Extents ride descriptor shapes, checked nowhere here.)
         subset_syms: dict[str, list] = {}
@@ -1436,7 +858,7 @@ class SDFGBuilder:
                         for s in sub.free_symbols:
                             subset_syms.setdefault(str(s), []).append(state)
         storage_syms = {
-            str(s) for desc in sdfg.arrays.values() if not isinstance(desc, dace.data.View) for s in desc.free_symbols
+            str(s) for desc in sdfg.arrays.values() if not isinstance(desc, data.View) for s in desc.free_symbols
         }
         for sym, (arr, idx) in prov.items():
             if arr not in written or sym not in subset_syms:
@@ -1462,14 +884,8 @@ class SDFGBuilder:
             )
 
     def _define_local_symbols_at_entry(self, sdfg: SDFG) -> None:
-        """Assign 0 at entry to every kernel-internal symbol that is still free.
-
-        A local the kernel assigns only on a conditional path (QE's ``qvan_init``'s ``nij``, under
-        ``IF (okvan)``) is not defined on every path to its uses, so DaCe keeps it free and the SDFG takes
-        it as an argument the caller cannot know. A local the kernel never assigns (ICON-O's ``n_it_sp``,
-        the INTENT(OUT) actual of a callee stubbed empty) is free the same way. A Fortran local has no
-        value before its first assignment, so defining it as 0 at entry keeps the semantics and drops it
-        from the signature.
+        """Assign 0 at entry to local symbols that are still free (assigned on some paths only, QE ``nij``), else the
+        SDFG takes them as arguments the caller cannot know.
         """
         assigned = {k for e in sdfg.all_interstate_edges() for k in e.data.assignments}
 
@@ -1504,37 +920,10 @@ class SDFGBuilder:
             )
 
     def _attach_frozen_signature(self, sdfg: SDFG) -> None:
-        """Snapshot ``sdfg.arglist()`` + free symbols into a
-        ``FrozenSignature`` and pin it on the SDFG.
-
-        ``kind`` is read off the live SDFG descriptor, not the builder's
-        role split: a scalar OUTPUT (``intent(out)`` / ``intent(inout)``)
-        registers in ``self.scalars`` but lives on the SDFG as a length-1
-        ``Array`` -- the bindings emitter must see ``kind='array'`` so it
-        emits ``type(c_ptr), value`` (pointer) instead of a pass-by-value
-        scalar binding.  A scalar INPUT (``intent(in)`` / ``VALUE``) lives
-        as a true ``Scalar`` and gets ``kind='scalar'``.
+        """Pin a ``FrozenSignature`` of ``sdfg.arglist()`` and free symbols on the SDFG. ``kind`` follows the SDFG
+        descriptor: a scalar output is a length-1 ``Array`` there.
         """
-        # Local import keeps the binding machinery optional -- plain
-        # ``import dace_fortran`` doesn't drag it in.
-        from dace import dtypes
-        from dace.data import Array, Scalar
-
-        from dace_fortran.bindings.frozen_signature import (
-            HOST_STORAGE,
-            FrozenArg,
-            FrozenSignature,
-            attach_to_sdfg,
-            dtype_string,
-        )
-
-        # Auto-detected Fortran module-global provenance, keyed by the
-        # bridge's short Fortran name.  Populated from every VarInfo
-        # the bridge tagged with a ``_QM<mod>E<entity>`` origin (see
-        # ``extract_vars.cpp``); consumed both for module-global args
-        # below and for free symbols (a scalar module global lifted
-        # into a shape / bound).  The binding generator merges this
-        # with any hand-authored override map.
+        # Module-global provenance by Fortran name, merged by the binding generator with hand-written overrides.
         origin_by_name = {
             v.fortran_name: ModuleOrigin(v.module_origin_mod, v.module_origin_name)
             for v in self.variables
@@ -1543,42 +932,21 @@ class SDFGBuilder:
         module_symbol_origins: dict[str, ModuleOrigin] = {}
 
         args_list = []
-        # Reverse the rename map so we can recover the user-source
-        # Fortran name from the SDFG-internal name.  Empty dict when no
-        # reserved-name collision fired, so the lookup becomes a no-op.
+        # SDFG name back to Fortran name.
         dace_to_user = {v: k for k, v in self.dace_name_map.items()}
-        # USE-SITE-DERIVED symbol set.  Robust against the core-dace change
-        # that lifts an unused transient's shape symbols into
-        # ``sdfg.free_symbols`` even when no tasklet, memlet, NSDFG
-        # mapping, or interstate edge references them: such symbols
-        # appear in ``free_symbols`` but never in ``needed`` here, so
-        # downstream consumers (the diagnostic, the frozen-signature
-        # snapshot, the ``arglist`` consumer) can filter them out.
-        # Pre-flight: an AccessNode whose ``data`` field isn't registered
-        # in ``sdfg.arrays`` -- e.g. the bare struct base name surfacing
-        # from an unflattened ``s%X(...)%Y`` chain that landed as an
-        # access node -- KeyErrors inside ``state.used_symbols`` when
-        # ``n.desc(sdfg)`` looks the name up.  Surface it directly so
-        # ``collect_needed_symbols`` doesn't trip on the same lookup.
+        # ``needed`` lists symbols used at some site, unlike ``free_symbols`` with its unused-transient shapes.
+        # Unregistered access nodes are diagnosed first, else collecting it raises ``KeyError``.
         diagnose_unresolved_access_nodes(sdfg)
         needed_syms = collect_needed_symbols(sdfg)
         diagnose_unresolved_free_symbols(sdfg, needed_syms)
-        # Pre-add placeholder entries for any leaked-but-unused free
-        # symbol so ``sdfg.arglist()`` doesn't ``KeyError`` on
-        # ``self.symbols[k]``.  Restored after the loop; the leaked
-        # entries never enter ``args_list`` because the filter below
-        # drops them.
-        from dace import dtypes as _dtypes
-
+        # Placeholders keep ``arglist()`` from raising on unused free symbols. Removed below.
         leaked_syms = [
             k
             for k in sdfg.free_symbols
             if k not in sdfg.symbols and k not in sdfg.arrays and not k.startswith("__dace") and k not in needed_syms
         ]
         for k in leaked_syms:
-            if k in sdfg.symbols:
-                sdfg.remove_symbol(k)
-            sdfg.add_symbol(k, _dtypes.int64)
+            sdfg.add_symbol(k, dtypes.int64)
         try:
             arglist_items = list(sdfg.arglist().items())
         finally:
@@ -1590,24 +958,11 @@ class SDFGBuilder:
                 continue  # leaked-but-unused; not a real argument
             user_key = dace_to_user.get(sdfg_name_, sdfg_name_)
             v = self.arrays.get(user_key) or self.symbols.get(user_key) or self.scalars.get(user_key)
-            _dt = desc.dtype
             if sdfg_name_ in ("dace_user_comm", "dace_user_comm_size"):
-                # SDFG free symbols seeded for the user process grid
-                # -- the bindings wrapper sources their values by calling
-                # ``MPI_Comm_f2c`` + ``MPI_Comm_size`` on the original
-                # Fortran integer communicator dummy (recorded on
-                # ``FrozenSignature.user_comm_source``) and threads them
-                # through ``dace_init_<entry>`` so the pgrid's
-                # ``MPI_Cart_create`` runs with the user's comm as
-                # parent.  Skip from ``args_list`` -- they belong in the
-                # init-only path the bindings handle via
-                # ``free_symbols``.
+                # Process-grid symbols are sourced by the bindings' init path from the communicator.
                 continue
-            if isinstance(_dt, dtypes.opaque) and _dt.ctype == "MPI_Comm":
-                # A Fortran ``integer`` communicator dummy whose SDFG
-                # descriptor ``emit_mpi`` retyped to ``opaque(MPI_Comm)``;
-                # the binding wrapper does ``MPI_Comm_f2c`` on the
-                # integer handle.
+            if isinstance(desc.dtype, dtypes.opaque) and desc.dtype.ctype == "MPI_Comm":
+                # A communicator ``emit_mpi`` retyped to ``opaque(MPI_Comm)``: the binding applies ``MPI_Comm_f2c``.
                 kind = FrozenArgKind.MPI_COMM
             elif user_key in self.symbols:
                 kind = FrozenArgKind.SYMBOL
@@ -1619,44 +974,36 @@ class SDFGBuilder:
                 kind = FrozenArgKind.SCALAR
             dtype_str = dtype_string(desc)
             shape = tuple(str(s) for s in desc.shape)
-            # Caller-side location, pinned here so a later offload pass can be told
-            # apart from where the Fortran dummy actually lives.  The frontend leaves
-            # arguments on ``Default``, which for a non-transient IS the host memory
-            # the caller passes -- record that rather than dace's placeholder.
+            # A non-transient on ``Default`` is the caller's host memory: record that.
             storage_obj = desc.storage
             storage_str = HOST_STORAGE if storage_obj == dtypes.StorageType.Default else storage_obj.name
             origin = origin_by_name.get(user_key)
             if origin is not None:
                 module_symbol_origins[sdfg_name_] = origin
+            record = v if v is not None else SyntheticVar(fortran_name=user_key)
             args_list.append(
                 FrozenArg(
-                    fortran_name=v.fortran_name if v is not None else user_key,
+                    fortran_name=record.fortran_name,
                     sdfg_name=sdfg_name_,
                     kind=kind,
                     dtype=dtype_str,
                     rank=len(shape) if kind is FrozenArgKind.ARRAY else 0,
                     shape=shape,
-                    intent=(v.intent if v is not None else ""),
-                    is_written=bool(v.is_written) if v is not None else False,
+                    intent=record.intent,
+                    is_written=bool(record.is_written),
                     storage=storage_str,
-                    aos_origin_mod=v.aos_origin_mod if v is not None else "",
-                    aos_origin_struct=v.aos_origin_struct if v is not None else "",
-                    aos_member_path=v.aos_member_path if v is not None else "",
-                    aos_outer_rank=int(v.aos_outer_rank) if v is not None else 0,
-                    global_alloc_inside=bool(v.global_alloc_inside) if v is not None else False,
-                    aos_struct_pointer=bool(v.aos_struct_pointer) if v is not None else False,
-                    aos_member_pointer=bool(v.aos_member_pointer) if v is not None else False,
-                    module_origin_allocatable=bool(v.module_origin_allocatable) if v is not None else False,
-                    module_origin_pointer=bool(v.module_origin_pointer) if v is not None else False,
+                    aos_origin_mod=record.aos_origin_mod,
+                    aos_origin_struct=record.aos_origin_struct,
+                    aos_member_path=record.aos_member_path,
+                    aos_outer_rank=int(record.aos_outer_rank),
+                    global_alloc_inside=bool(record.global_alloc_inside),
+                    aos_struct_pointer=bool(record.aos_struct_pointer),
+                    aos_member_pointer=bool(record.aos_member_pointer),
+                    module_origin_allocatable=bool(record.module_origin_allocatable),
+                    module_origin_pointer=bool(record.module_origin_pointer),
                 )
             )
-        # Free symbols carrying module-global provenance: a scalar
-        # module global the bridge lifted into a shape / bound symbol
-        # (no SDFG arg, so the loop above never saw it).  The SDFG
-        # symbol name is the bridge's short Fortran name.  Source the
-        # set from ``sdfg.free_symbols`` filtered against the
-        # use-site-derived ``needed_syms`` so leaked unused-transient
-        # shape symbols don't bloat the signature.
+        # Module scalars lifted to symbols have no SDFG argument, so the loop above missed them.
         free_syms = tuple(sorted(str(s) for s in sdfg.free_symbols if s not in leaked_syms))
         # A scalar member of a scalar module record used only as a bound or extent (QE ``v(dffts%nnr)``) is
         # read off the host record.
@@ -1673,13 +1020,8 @@ class SDFGBuilder:
                 v = record_members[s]
                 module_symbol_origins[s] = ModuleOrigin(v.aos_origin_mod, v.aos_origin_struct)
                 module_symbol_members[s] = v.aos_member_path
-        # Module globals that survived as baked constants / seeded
-        # transients rather than kwargs: a read-only module datum WITH an
-        # initialiser (e.g. ICON's ``i_am_accel_node = .FALSE.``) takes the
-        # ``const_data`` path, so it is neither an arglist arg nor a free
-        # symbol and the loops above miss it.  Record its provenance too --
-        # the binding ``USE``-imports the host value; the baked initialiser
-        # is the default when no host override is supplied.
+        # Globals baked or seeded from an initialiser are neither arguments nor free symbols. The binding may still
+        # override them with the host value.
         name_map = self.dace_name_map
         for name, origin in origin_by_name.items():
             module_symbol_origins.setdefault(name_map.get(name) or name, origin)
@@ -1694,10 +1036,7 @@ class SDFGBuilder:
         attach_to_sdfg(sdfg, fs)
 
     def nid(self) -> int:
-        """Globally unique integer.  Shared across ``Ctx`` instances so
-        loop variable names (``jk_0``, ``jc_1``, ``jk_2``, ...) never
-        collide.
-        """
+        """Unique integer across all ``Ctx``, for loop variable names."""
         i = self._id_counter
         self._id_counter += 1
         return i
@@ -1732,9 +1071,7 @@ class SDFGBuilder:
             fn = self._EMIT_DISPATCH.get(n.kind)
             if fn is not None:
                 fn(self, ctx, n, region)
-            # ``kind="call"`` dispatches to ``emit_call``: a no-op for
-            # an unregistered callee, a CPP tasklet for one registered
-            # via ``dace_fortran.external``.
+            # ``call``: only a callee registered via ``dace_fortran.external`` is accepted.
 
     # Scalar-assign is called from Ctx.flush; keep it as a method on the
     # builder for that caller's convenience.
