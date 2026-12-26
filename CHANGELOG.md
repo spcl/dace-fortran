@@ -15,7 +15,7 @@ whose CI is green).
   instead of always. The option and `declare_small_dimensions` need DaCe extended and raise an error naming the extra.
 - `dace_fortran.specialize` holds `specialize_symbols` and `specialize_scalars`, as on the 1.x line.
 
-## 2.0.0a8 (2026-12-16)
+## 2.0.0a8 (2026-12-26)
 
 ### Character flags
 - **Wrong results:** a character flag passed as a literal (`call addusxx_g(..., 'r', ...)`) now selects the arm Fortran
@@ -51,6 +51,7 @@ whose CI is green).
 - Remove the environment variable `HLFIR_ERROR_HELPERS`. Use `apply_external_functions(do_not_emit=[...])`.
 
 ### Packaging and cleanup
+- Requires dace-extended 1.2.0, which 2.0.0a7 cannot import.
 - **Breaking:** the extra is named `dace-fortran[dace-extended]`, after the package it installs. `[extended]` is gone.
 - `optimize` uses `VersionUnderConstraintPremises`, the name dace-extended 1.2.0 keeps for `ParallelizeUnderConstraint`.
 - Require Python `>=3.12`, add `sympy` to the `testing` dependency group, declare the `ordered-set` dependency,

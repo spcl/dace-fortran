@@ -47,7 +47,7 @@ dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 [project.optional-dependencies]
 # The floor becomes the first DaCe release with the symbol registry (spcl/dace#2673) before this is released.
 dace = ["dace>=2.0.0b4"]
-dace-extended = ["dace-extended>=1.1.2"]
+dace-extended = ["dace-extended>=1.2.0"]
 
 [dependency-groups]
 testing = [
@@ -64,7 +64,7 @@ testing = [
     "ninja",
 ]
 # The DaCe a checkout runs on, one of the two; CI tests both. Groups are never published.
-extended = ["dace-extended>=1.1.2"]
+extended = ["dace-extended>=1.2.0"]
 upstream = ["dace>=2.0.0b4"]
 # mpi4py builds against the system MPI: ``MPICC=mpicc uv sync --group mpi``.
 mpi = ["mpi4py"]
@@ -95,12 +95,8 @@ conflicts = [
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
 config-settings = { editable_mode = "compat" }
 
-# Temporary CI/checkout pin to the extended branch (the dace-extended v1.2.0 release line) until v1.2.0 hits PyPI;
-# drop it then. The extended line stamps its 1.x version at release-tag time, so uv records 2.0.0b2 here for now.
-# Sources are never published.
+# The symbol registry (spcl/dace#2673), until a DaCe release has it. Sources are never published.
 [tool.uv.sources]
-dace-extended = { git = "https://github.com/spcl/dace.git", branch = "extended" }
-# The symbol registry (spcl/dace#2673), until a DaCe release has it.
 dace = { git = "https://github.com/spcl/dace.git", branch = "symbol-registry" }
 
 [project.urls]
