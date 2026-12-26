@@ -505,9 +505,14 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
         return;
       }
     }
+    // Flattening renames a record box to its leaves, so the bridge cannot name the record box's run-time lower bound.
+    // Such a member keeps the dummy's indices.
+    bool const deferred =
+        mlir::isa<fir::PointerType, fir::HeapType>(mlir::cast<fir::BaseBoxType>(memberBox.getType()).getEleTy());
+    bool const keepIndices = deferred && isRecordElement(memberBox.getType());
     for (auto [useDg, use] : llvm::zip(uses, useDims)) {
       mlir::OpBuilder b(useDg);
-      for (unsigned d = 0; d < use.size(); ++d)
+      for (unsigned d = 0; !keepIndices && d < use.size(); ++d)
         use[d] = rebaseDim(b, useDg.getLoc(), use[d], useDg.getMemref(), d,
                            sourceLowerBound(b, useDg.getLoc(), memberBox, d));
       retarget(useDg, memberBox, use);

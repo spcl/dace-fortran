@@ -862,12 +862,6 @@ struct RewritePointerAssignsPass
     };
 
     for (auto ld : loads) rewriteLoadUsers(ld);
-    for (auto alias : aliasDecls) {
-      llvm::SmallVector<fir::LoadOp, 4> aliasLoads;
-      for (auto* u : alias.getResult(0).getUsers())
-        if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) aliasLoads.push_back(ld);
-      for (auto ld : aliasLoads) rewriteLoadUsers(ld);
-    }
 
     // Queue order puts users before their load.
     for (auto* op : deadReaders)
