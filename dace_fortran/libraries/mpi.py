@@ -198,6 +198,16 @@ class FortranBarrier(Barrier):
     implementations = {"MPI": ExpandFortranStockMPI}
 
 
+def _write_through(node: LibraryNode, state: SDFGState, sdfg: SDFG, connector: str) -> None:
+    """Make ``connector`` a pointer, so an expansion that writes it only on success leaves the old value otherwise: DaCe
+    copies a value connector back even when the code did not write it."""
+    (edge,) = [e for e in state.out_edges(node) if e.src_conn == connector]
+    name = edge.data.data
+    if name is None:
+        raise ValueError(f"MPI output {connector} has no Fortran data container")
+    node.out_connectors = {**node.out_connectors, connector: dace.pointer(sdfg.arrays[name].dtype)}
+
+
 @dace.library.expansion
 class ExpandFortranCommRankMPI(ExpandCommRankMPI):
     @staticmethod
@@ -206,8 +216,9 @@ class ExpandFortranCommRankMPI(ExpandCommRankMPI):
         code = f"""
             int __rank;
             _ierr = MPI_Comm_rank({mpi_communicator(node, parent_state)}, &__rank);
-            if (_ierr == MPI_SUCCESS) _rank = __rank;
+            if (_ierr == MPI_SUCCESS) _rank[0] = __rank;
             """
+        _write_through(node, parent_state, parent_sdfg, "_rank")
         return comm_tasklet(node, parent_state, code)
 
 
@@ -224,8 +235,9 @@ class ExpandFortranCommSizeMPI(ExpandCommSizeMPI):
         code = f"""
             int __size;
             _ierr = MPI_Comm_size({mpi_communicator(node, parent_state)}, &__size);
-            if (_ierr == MPI_SUCCESS) _size = __size;
+            if (_ierr == MPI_SUCCESS) _size[0] = __size;
             """
+        _write_through(node, parent_state, parent_sdfg, "_size")
         return comm_tasklet(node, parent_state, code)
 
 
@@ -242,8 +254,9 @@ class ExpandFortranCommSplitMPI(ExpandCommSplitMPI):
         code = f"""
             MPI_Comm __newcomm;
             _ierr = MPI_Comm_split({mpi_communicator(node, parent_state)}, int(_color), int(_key), &__newcomm);
-            if (_ierr == MPI_SUCCESS) _newcomm = (long long)(__newcomm);
+            if (_ierr == MPI_SUCCESS) _newcomm[0] = (long long)(__newcomm);
             """
+        _write_through(node, parent_state, parent_sdfg, "_newcomm")
         return comm_tasklet(node, parent_state, code)
 
 

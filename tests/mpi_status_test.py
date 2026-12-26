@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Non-ignored MPI receive statuses and completed request handles retain their Fortran semantics."""
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -427,7 +428,8 @@ def test_failed_nonblocking_post_converts_request_only_on_success(tmp_path: Path
     sdfg = build_source(BAD_ISEND, tmp_path, "bad_isend")
     sdfg.expand_library_nodes()
     code = "\n".join(c.clean_code for c in sdfg.generate_code())
-    assert "== MPI_SUCCESS) reqs[reqs_idx(0)] = MPI_Request_c2f" in code
+    # DaCe extended writes the array in the statement, DaCe through the connector pointing into it
+    assert re.search(r"== MPI_SUCCESS\) (_f|reqs|\([^;=]*\breqs\b[^;=]*\))\[0\] = MPI_Request_c2f", code)
 
 
 @pytest.mark.mpi

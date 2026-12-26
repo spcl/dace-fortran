@@ -35,6 +35,15 @@ def allocated_automatically(desc: data.Data) -> bool:
     return desc.lifetime.is_automatic if available() else desc.lifetime == dtypes.AllocationLifetime.Scope
 
 
+def reduce_connectors() -> tuple[str | None, str | None]:
+    """Input and output connector of a ``Reduce`` node: named in DaCe extended, unnamed in DaCe."""
+    if not available():
+        return None, None
+    from dace.libraries.standard.nodes import reduce
+
+    return cast(Any, reduce).INPUT_CONNECTOR_NAME, cast(Any, reduce).OUTPUT_CONNECTOR_NAME
+
+
 def read_constant_tables(sdfg: SDFG) -> None:
     """Write each integer constant read at a known index as its value.
 
