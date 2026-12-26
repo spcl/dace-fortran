@@ -42,16 +42,15 @@ dependencies = [
 [project.scripts]
 dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 
-# The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
-# users stay on dace-fortran<2.
+# DaCe comes with exactly one of these: both provide the package ``dace``. The frontend runs on either; what needs
+# DaCe extended is in dace_fortran/extended.py.
 [project.optional-dependencies]
+# The floor becomes the first DaCe release with the symbol registry (spcl/dace#2673) before this is released.
+dace = ["dace>=2.0.0b4"]
 dace-extended = ["dace-extended>=1.2.0"]
 
 [dependency-groups]
 testing = [
-    # CI and a checkout test against DaCe extended, which carries the DaCe-core pieces the frontend needs
-    # (specialize_symbols, SDFG.set_symbol_scale). Groups are never published.
-    "dace-extended>=1.2.0",
     "pytest",
     # tests/cshift imports sympy directly.
     "sympy",
@@ -64,6 +63,9 @@ testing = [
     "meson",
     "ninja",
 ]
+# The DaCe a checkout runs on, one of the two; CI tests both. Groups are never published.
+extended = ["dace-extended>=1.2.0"]
+upstream = ["dace>=2.0.0b4"]
 # mpi4py builds against the system MPI: ``MPICC=mpicc uv sync --group mpi``.
 mpi = ["mpi4py"]
 # The ICON end-to-end runs read and compare ICON NetCDF output (scripts/run_icon_solve_nh_atmosphere_e2e.py,
@@ -84,10 +86,18 @@ dev = [
 ]
 
 [tool.uv]
-default-groups = ["dev"]
+default-groups = ["dev", "extended"]
+conflicts = [
+    [{ extra = "dace" }, { extra = "dace-extended" }],
+    [{ group = "extended" }, { group = "upstream" }],
+]
 # Editable installs as a plain path entry: mypy and pyright cannot follow setuptools' import-hook finders, so an
 # editable dace (``uv pip install -e <dace checkout>``) resolves for them only in compat mode.
 config-settings = { editable_mode = "compat" }
+
+# The symbol registry (spcl/dace#2673), until a DaCe release has it. Sources are never published.
+[tool.uv.sources]
+dace = { git = "https://github.com/spcl/dace.git", branch = "symbol-registry" }
 
 [project.urls]
 Homepage = "https://github.com/spcl/dace-fortran"

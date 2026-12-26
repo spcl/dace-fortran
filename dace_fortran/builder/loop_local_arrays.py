@@ -15,6 +15,7 @@ from dace import data, dtypes
 from dace.sdfg import SDFG
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 
+from dace_fortran import extended
 from dace_fortran.demote_symbols import enclosing_loops
 
 
@@ -48,7 +49,7 @@ def place_loop_local_arrays_on_stack(sdfg: SDFG) -> None:
             if (
                 type(desc) is data.Array
                 and desc.transient
-                and desc.lifetime.is_automatic
+                and extended.allocated_automatically(desc)
                 and desc.storage in (dtypes.StorageType.Default, dtypes.StorageType.Register)
                 and len(loops) == 1
                 and None not in loops

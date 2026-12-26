@@ -20,6 +20,7 @@ import dace
 import numpy as np
 import pytest
 
+from dace_fortran import extended
 from tests._util import build_on_root, build_sdfg
 
 # Row 1 of ``a`` goes to the right neighbour and row 2 of ``b`` comes from the left one. Even ranks send first and
@@ -369,7 +370,11 @@ def test_count_limits_packed_buffers_and_copies(tmp_path: Path):
     sdfg.expand_library_nodes()
     code = "\n".join(c.clean_code for c in sdfg.generate_code())
     assert code.count("explicit count exceeds the buffer section extent") == 2
-    assert code.count("int(k)") == 2
+    # DaCe extended writes ``k`` in the call, DaCe copies it to the connector's local first
+    if extended.available():
+        assert code.count("int(k)") == 2
+    else:
+        assert code.count("int _count = k;") == code.count("int(_count)") == 2
 
 
 def test_zero_count_moves_no_row_elements(tmp_path: Path):
@@ -382,9 +387,12 @@ def test_zero_count_moves_no_row_elements(tmp_path: Path):
     assert all(m.data.startswith("__mpi_pack_") for m in memlets)
     sdfg.expand_library_nodes()
     code = "\n".join(c.clean_code for c in sdfg.generate_code())
-    assert code.count("constexpr int _mpi_count_") == 2
     assert code.count(" = 0;") >= 2
-    assert code.count("int(_mpi_count_") == 2
+    if extended.available():
+        assert code.count("constexpr int _mpi_count_") == 2
+        assert code.count("int(_mpi_count_") == 2
+    else:
+        assert code.count("int _count = _mpi_count_") == code.count("int(_count)") == 2
     assert "MPI_Get_count" in code
 
 

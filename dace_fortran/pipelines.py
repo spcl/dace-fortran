@@ -7,7 +7,7 @@
 
     specialize -> len1-to-scalar -> short-loop-unroll -> constant-tables -> unique-loop-iterators -> scalar-fission
       -> simplify -> state-fusion-extended -> demote-non-structural-symbols -> scalar-fission
-      -> order-free-reductions -> loop2map -> parallelize-under-constraint -> state-fusion-extended
+      -> order-free-reductions -> loop2map -> version-loops (on request) -> state-fusion-extended
       -> move-if-into-map -> inline-sdfg -> propagate-memlets -> mapfusion -> prune-connectors
       -> inline-sdfg -> map-collapse -> mapfusion -> bind-omp-thread-count -> make-transients-persistent
 
@@ -30,32 +30,30 @@ from collections.abc import Collection, Iterator, Mapping
 from typing import Any, NamedTuple, Union, cast
 
 import numpy as np
-from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, subsets
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
-from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
-from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap
+from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.annotate_loop_kinds import refusal_reason
-from dace.transformation.passes.constant_tables import read_constant_tables
 from dace.transformation.passes.full_map_fusion import FullMapFusion
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
 from dace.transformation.passes.scalar_fission import ScalarFission
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
+from dace_fortran import extended
 from dace_fortran.demote_symbols import DemoteNonStructuralSymbols, enclosing_loops
 from dace_fortran.loop_unroll import ShortLoopUnroll
 from dace_fortran.omp_threads import BindOmpThreadCount
 from dace_fortran.persistent_transients import MakeTransientsPersistent
+from dace_fortran.specialize import specialize_scalars, specialize_symbols
 
 #: Labels of the states ``ConvertLengthOneArraysToScalars`` adds to copy staged signature arrays in and out.
 STAGING_STATE_PREFIXES = ("stage_copyin", "stage_copyout")
@@ -119,7 +117,8 @@ def declare_small_dimensions(sdfg: SDFG, dims: Mapping[str, Collection[int]]) ->
 
     An assumed-shape argument carries its own extents, so nothing in the SDFG ties ICON's block dimension
     (``p_prog_w(nproma, nlevp1, nblks_c)``) to the block count: the caller names it. DaCe's GPU offload then keeps a map
-    whose parameter indexes such a dimension on the host, around kernels over the columns and levels.
+    whose parameter indexes such a dimension on the host, around kernels over the columns and levels. Needs DaCe
+    extended.
 
     :param sdfg: the SDFG built from Fortran, in place.
     :param dims: array name to the 0-based dimensions that index blocks.
@@ -131,7 +130,7 @@ def declare_small_dimensions(sdfg: SDFG, dims: Mapping[str, Collection[int]]) ->
         shape = sdfg.arrays[array].shape
         for position in positions:
             name = str(shape[position])
-            sdfg.set_symbol_scale(name, symbolic.Scale.SMALL)
+            extended.declare_small(sdfg, name)
             declared.add(name)
     return declared
 
@@ -375,32 +374,6 @@ def order_free_reductions(sdfg: SDFG) -> int:
     return rewritten
 
 
-def loops_to_maps(sdfg: SDFG) -> int:
-    """Apply ``LoopToMap`` until no loop accepts it, asking each loop once per round, outer loops first.
-
-    ``apply_transformations_repeated`` asks every refused loop again after each application. With dace-extended 1.2.0 one
-    refusal of CloudSC's block loop takes over a minute, and the pipeline test did not finish in 74 minutes.
-
-    shortcut: drop for ``apply_transformations_repeated`` once dace-extended 1.2.1 makes a refusal cheap.
-
-    :return: the number of loops that became maps.
-    """
-    lifted, changed = 0, True
-    while changed:
-        changed = False
-        loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-        present = set(loops)
-        for loop in loops:
-            # Lifting an outer loop can replace the loops inside it: the next round asks the new ones
-            if loop not in present or not LoopToMap.can_be_applied_to(loop.sdfg, loop=cast(Any, loop)):
-                continue
-            with symbolic.serialization_symbol_dtypes(dict(loop.sdfg.symbols), inherit=True):
-                LoopToMap.apply_to(loop.sdfg, loop=cast(Any, loop), verify=False, annotate=False, save=False)
-            present = {r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
-            lifted, changed = lifted + 1, True
-    return lifted
-
-
 def verify_numerics(reference: SDFG, optimized: SDFG, inputs: dict[str, Any]) -> None:
     """Run both SDFGs on the same inputs and require BIT-IDENTICAL results.
 
@@ -459,6 +432,7 @@ def optimize(
     scalars: dict[str, Const] | None = None,
     fixed_symbols: Collection[str] = (),
     unroll_limit: int = 8,
+    version_loops: bool = False,
     validate: bool = True,
     verify_inputs: dict[str, Any] | None = None,
 ) -> SDFG:
@@ -470,6 +444,8 @@ def optimize(
     :param fixed_symbols: free symbols with one value for every call of the compiled SDFG, so transients sized by
                           them may be allocated once in ``__dace_init``. Any other free symbol keeps a per-call size.
     :param unroll_limit: fully unroll constant-trip loops at or below this many iterations.
+    :param version_loops: split each loop that only a condition known at run time keeps from being a map into a map and
+                          an in-order loop, chosen by that condition. Needs DaCe extended.
     :param validate: validate the SDFG after each structural stage. STRUCTURAL only -- it says
                      nothing about whether the transformations preserved values.
     :param verify_inputs: call arguments to check numerics with once the pipeline is done. The
@@ -479,6 +455,8 @@ def optimize(
                           be supplied by the caller rather than generated here: these kernels index
                           through connectivity arrays, so random integers read out of bounds.
     """
+    if version_loops:
+        extended.require("optimize(version_loops=True)")
     reference = copy.deepcopy(sdfg) if verify_inputs is not None else None
 
     if symbols:
@@ -491,7 +469,8 @@ def optimize(
     ShortLoopUnroll(unroll_limit).apply_pass(sdfg, {})
     # An unrolled copy reads its element of a PARAMETER table (graupel: iqx = qx_ind(ix)). As a number, simplify writes
     # it into the subsets, and LoopToMap matches the reads of sink(iqx) with its stores instead of trying proofs.
-    read_constant_tables(sdfg)
+    if extended.available():
+        extended.read_constant_tables(sdfg)
     # Keeps Fortran counted-DO exit values where read after the loop;
     # shared iterator names otherwise make LoopToMap refuse merged siblings.
     UniqueLoopIterators().apply_pass(sdfg, {})
@@ -507,12 +486,16 @@ def optimize(
     # was private to each iteration, or LoopToMap sees one container shared by all those loops.
     fission_scalars(sdfg)
     order_free_reductions(sdfg)
-    loops_to_maps(sdfg)
+    if extended.available():
+        extended.loops_to_maps(sdfg)
+    else:
+        sdfg.apply_transformations_repeated(LoopToMap, validate=False)
     if validate:
         sdfg.validate()
-    # A loop LoopToMap refused only for a branch on a loop-invariant condition (CloudSC: IF (LAERICESED .AND.
-    # JM == NCLDQI) around the jl loop) becomes two versions: a map when the condition is false, the loop otherwise.
-    VersionUnderConstraintPremises().apply_pass(sdfg, {})
+    if version_loops:
+        # A loop LoopToMap refused only for a branch on a loop-invariant condition (CloudSC: IF (LAERICESED .AND.
+        # JM == NCLDQI) around the jl loop) becomes two versions: a map when the condition is false, the loop otherwise.
+        extended.version_loops(sdfg)
     sdfg.apply_transformations_repeated(StateFusionExtended, validate=validate)
     # LoopToMap nests every loop body; pushing guards into the inner maps and inlining the bodies leaves map nests
     # that MapCollapse below turns into one multi-dimensional map (VT: nproma x nlev kernels).
@@ -588,9 +571,11 @@ def sequential_loops(sdfg: SDFG) -> int:
 
 
 def describe_loop(loop: LoopRegion) -> str:
-    """``loop`` with its condition and why ``LoopToMap`` refuses it, on one line."""
-    refusal = refusal_reason(loop)
-    why = refusal.message if isinstance(refusal, LoopRefusal) else refusal or "LoopToMap accepts it now"
+    """``loop`` with its condition and, on DaCe extended, why ``LoopToMap`` refuses it, on one line."""
+    if extended.available():
+        why = extended.loop_refusal(loop) or "LoopToMap accepts it now"
+    else:
+        why = "DaCe extended names the reason"
     return f"{loop.sdfg.name}/{loop.label} (while {loop.loop_condition.as_string}): {why}"
 
 

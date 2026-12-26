@@ -20,6 +20,7 @@ import numpy as np
 from dace.sdfg import nodes
 
 import dace_fortran
+from dace_fortran import extended
 from dace_fortran.pipelines import assert_parallelized, num_loops, num_maps, optimize
 from tests._util import BITEXACT_CPU_ARGS
 from tests.icon.graupel._graupel_harness import (
@@ -53,7 +54,7 @@ def run(work_dir: Path) -> None:
     verify = physical_columns(LEVELS)
     zero_outputs(verify)
     loops_before = num_loops(sdfg)
-    optimize(sdfg, verify_inputs=sdfg_args(verify, full))
+    optimize(sdfg, verify_inputs=sdfg_args(verify, full), version_loops=extended.available())
     assert_parallelized(sdfg, loops_before=loops_before, max_maps=MAX_MAPS, sequential=SEQUENTIAL_LOOPS)
     assert any(
         isinstance(n, nodes.MapEntry) and str(n.map.range.ranges[0][0]) == "ivstart"

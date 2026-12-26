@@ -2,10 +2,39 @@ version = 1
 revision = 3
 requires-python = ">=3.12, <3.15"
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version < '3.13'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra != 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra == 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream'",
+    "python_full_version >= '3.14' and extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version == '3.13.*' and extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "python_full_version < '3.13' and extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra == 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
+    "extra != 'extra-12-dace-fortran-dace' and extra != 'extra-12-dace-fortran-dace-extended' and extra != 'group-12-dace-fortran-extended' and extra != 'group-12-dace-fortran-upstream'",
 ]
+conflicts = [[
+    { package = "dace-fortran", extra = "dace" },
+    { package = "dace-fortran", extra = "dace-extended" },
+], [
+    { package = "dace-fortran", group = "extended" },
+    { package = "dace-fortran", group = "upstream" },
+]]
 
 [[package]]
 name = "astunparse"
@@ -84,6 +113,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/53/e1/74f2000d44e4904472e5685afb98d19566c515026214733f02bbdc73d6d8/clang_format-21.1.8-py2.py3-none-win32.whl", hash = "sha256:2f5883ca83f718d8c2272e98b3cbda422fec520824b5a1e335c631dc6d812da7", size = 1271310, upload-time = "2025-12-16T20:34:28.179Z" },
     { url = "https://files.pythonhosted.org/packages/69/7a/c49c8af9135c6a6dfb9cd103328ba7b6551643dce71b57e58ea940884015/clang_format-21.1.8-py2.py3-none-win_amd64.whl", hash = "sha256:a7606da55e31ebf5b63dd75800392e6cca7c595a74100c2cebcda2d742130732", size = 1426467, upload-time = "2025-12-16T20:34:29.805Z" },
     { url = "https://files.pythonhosted.org/packages/ad/d3/8790b539afb6cb0d4474705d3750e78a1f0847ab6d3ef1b00dd1ae52f364/clang_format-21.1.8-py2.py3-none-win_arm64.whl", hash = "sha256:1aa10b3f647268361d08bf4f17ce70964b8d9c04d5539e7d8acbebd14dc4a49c", size = 1327254, upload-time = "2025-12-16T20:34:31.579Z" },
+]
+
+[[package]]
+name = "click"
+version = "8.5.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/37/edbf1b0707709013c0cf2e8317e03d97ed29bf4cac709fe328904ae92a38/click-8.5.1.tar.gz", hash = "sha256:9bbfada76703fd1d784b83eea012e3e8c6a001a876543ef104fa56aaaeb072b4", size = 399151, upload-time = "2026-11-06T17:37:01.021Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl", hash = "sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37", size = 126163, upload-time = "2026-11-06T17:36:59.287Z" },
 ]
 
 [[package]]
@@ -200,6 +238,29 @@ wheels = [
 ]
 
 [[package]]
+name = "dace"
+version = "2.0.0b4"
+source = { git = "https://github.com/spcl/dace.git?branch=symbol-registry#ae4ca8e70cffe1b6692549616af6f9eb5d6924a3" }
+dependencies = [
+    { name = "astunparse" },
+    { name = "click" },
+    { name = "cmake" },
+    { name = "dill" },
+    { name = "ml-dtypes" },
+    { name = "networkx" },
+    { name = "ninja" },
+    { name = "numpy" },
+    { name = "ordered-set" },
+    { name = "packaging" },
+    { name = "ply" },
+    { name = "pyreadline", marker = "(sys_platform == 'win32' and extra == 'extra-12-dace-fortran-dace') or (sys_platform == 'win32' and extra == 'group-12-dace-fortran-upstream') or (extra == 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended') or (extra == 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream')" },
+    { name = "pyyaml" },
+    { name = "scikit-build" },
+    { name = "sympy" },
+    { name = "typing-extensions" },
+]
+
+[[package]]
 name = "dace-extended"
 version = "1.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -216,7 +277,7 @@ dependencies = [
     { name = "ordered-set" },
     { name = "packaging" },
     { name = "ply" },
-    { name = "pyreadline", marker = "sys_platform == 'win32'" },
+    { name = "pyreadline", marker = "(sys_platform == 'win32' and extra == 'extra-12-dace-fortran-dace-extended') or (sys_platform == 'win32' and extra == 'group-12-dace-fortran-extended') or (sys_platform != 'win32' and extra == 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream') or (extra == 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended') or (extra == 'extra-12-dace-fortran-dace' and extra == 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream')" },
     { name = "pyyaml" },
     { name = "scipy" },
     { name = "sympy" },
@@ -241,6 +302,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+dace = [
+    { name = "dace" },
+]
 dace-extended = [
     { name = "dace-extended" },
 ]
@@ -249,7 +313,6 @@ dace-extended = [
 dev = [
     { name = "clang-format" },
     { name = "coverage" },
-    { name = "dace-extended" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy" },
@@ -262,6 +325,9 @@ dev = [
     { name = "pytest-xdist" },
     { name = "ruff" },
     { name = "sympy" },
+]
+extended = [
+    { name = "dace-extended" },
 ]
 icon = [
     { name = "netcdf4" },
@@ -279,7 +345,6 @@ mpi = [
 ]
 testing = [
     { name = "coverage" },
-    { name = "dace-extended" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
@@ -288,9 +353,13 @@ testing = [
     { name = "pytest-xdist" },
     { name = "sympy" },
 ]
+upstream = [
+    { name = "dace" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "dace", marker = "extra == 'dace'", git = "https://github.com/spcl/dace.git?branch=symbol-registry" },
     { name = "dace-extended", marker = "extra == 'dace-extended'", specifier = ">=1.2.0" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
@@ -298,13 +367,12 @@ requires-dist = [
     { name = "numpy" },
     { name = "ordered-set" },
 ]
-provides-extras = ["dace-extended"]
+provides-extras = ["dace", "dace-extended"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "clang-format", specifier = "~=21.1" },
     { name = "coverage" },
-    { name = "dace-extended", specifier = ">=1.2.0" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy", specifier = "==1.18.2" },
@@ -318,6 +386,7 @@ dev = [
     { name = "ruff", specifier = "==0.14.3" },
     { name = "sympy" },
 ]
+extended = [{ name = "dace-extended", specifier = ">=1.2.0" }]
 icon = [{ name = "netcdf4" }]
 linting = [
     { name = "clang-format", specifier = "~=21.1" },
@@ -330,7 +399,6 @@ linting = [
 mpi = [{ name = "mpi4py" }]
 testing = [
     { name = "coverage" },
-    { name = "dace-extended", specifier = ">=1.2.0" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
@@ -339,6 +407,7 @@ testing = [
     { name = "pytest-xdist" },
     { name = "sympy" },
 ]
+upstream = [{ name = "dace", git = "https://github.com/spcl/dace.git?branch=symbol-registry" }]
 
 [[package]]
 name = "dill"
@@ -814,7 +883,7 @@ name = "pytest"
 version = "9.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-12-dace-fortran-dace' and extra == 'extra-12-dace-fortran-dace-extended') or (extra == 'group-12-dace-fortran-extended' and extra == 'group-12-dace-fortran-upstream')" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -949,6 +1018,36 @@ wheels = [
 ]
 
 [[package]]
+name = "scikit-build"
+version = "1.0.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "scikit-build-core", extra = ["setuptools"], marker = "extra == 'extra-12-dace-fortran-dace' or extra == 'group-12-dace-fortran-upstream'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/7b/d0/dda9a59a5c01258d52830b0012b491fa591b98c9103865c0eab14b57e39c/scikit_build-1.0.1.tar.gz", hash = "sha256:5c89d4ee1ee66af27b4a97b1abc302e773923d2e2ff44287074135d3e617e438", size = 228639, upload-time = "2026-12-15T14:54:50.022Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/82/73/49d81240843e5ec77df1d9ed59111575da85320b199fbfb08c965da3a496/scikit_build-1.0.1-py3-none-any.whl", hash = "sha256:29c0e5a9235b6ec1b5d81d064b640d1d68af08e8a41b275e34b5170bc108540f", size = 41995, upload-time = "2026-12-15T14:54:48.909Z" },
+]
+
+[[package]]
+name = "scikit-build-core"
+version = "1.2.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "packaging" },
+    { name = "pathspec" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/04/59/276828dd7f3628a4df0080838e8f4090c28ae1afaa631a631db525271a19/scikit_build_core-1.2.1.tar.gz", hash = "sha256:551b512ec95dcaf83d9b7cbdbf75f3c48a32f957a0c276a278acbe026c1639d3", size = 538508, upload-time = "2026-12-18T23:30:21.748Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/08/1e/0ac5e3c44ef24524b8baa4935230f1d6b30e664b33ec9bab101fe96539bb/scikit_build_core-1.2.1-py3-none-any.whl", hash = "sha256:e90df8cb74c7e5a8419f3228bc89001a93ec4d51e7f39c7170f2e28e76e2e998", size = 300747, upload-time = "2026-12-18T23:30:20.009Z" },
+]
+
+[package.optional-dependencies]
+setuptools = [
+    { name = "setuptools", marker = "extra == 'extra-12-dace-fortran-dace' or extra == 'group-12-dace-fortran-upstream'" },
+]
+
+[[package]]
 name = "scipy"
 version = "1.18.1"
 source = { registry = "https://pypi.org/simple" }
@@ -997,6 +1096,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/88/2e/f97a666d362fee68b18f41c9c30ed502ca5c98b549749bfcb52a8b74d1eb/scipy-1.18.1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:11c423f1049c5755ad4409af52a9ada1cff96fe9b50795d4af3619f292901239", size = 37525424, upload-time = "2026-08-21T23:26:56.751Z" },
     { url = "https://files.pythonhosted.org/packages/ca/d5/a9e765a84654ebba8479a1fd1b059ced1af72b168a3b2a3a46540ea38d20/scipy-1.18.1-cp314-cp314t-win_amd64.whl", hash = "sha256:c24acac1e18912761c4700239bbc1fd32f615af690f1584d49b35859be51324d", size = 37416961, upload-time = "2026-08-21T23:27:01.546Z" },
     { url = "https://files.pythonhosted.org/packages/ee/16/e79e0d1c63ef698879d85439d37e9fb434e3b804e506a6991038d086ebd9/scipy-1.18.1-cp314-cp314t-win_arm64.whl", hash = "sha256:9f2897bf7737392ad0d5213ea7b6add72a4edf5679b3153106aeb88b6507b3b9", size = 25331848, upload-time = "2026-08-21T23:27:05.884Z" },
+]
+
+[[package]]
+name = "setuptools"
+version = "84.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz", hash = "sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc", size = 1230289, upload-time = "2026-10-20T19:01:37.742Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl", hash = "sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", size = 876263, upload-time = "2026-10-20T19:01:35.678Z" },
 ]
 
 [[package]]

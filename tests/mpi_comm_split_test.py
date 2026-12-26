@@ -122,7 +122,7 @@ def test_split_converts_c_handle_back_to_fortran(tmp_path: Path):
     assert conversion.in_connectors["_c"] == dace.int64
     assert conversion.in_connectors["_ierr"] == dace.int32
     assert "if (_ierr == MPI_SUCCESS)" in conversion.code.as_string
-    assert conversion.out_connectors["_f"] == sdfg.arrays["newcomm"].dtype
+    assert conversion.out_connectors["_f"] == dace.pointer(sdfg.arrays["newcomm"].dtype)
 
     c_inputs = [edge for edge in state.in_edges(conversion) if edge.dst_conn == "_c"]
     f_outputs = [edge for edge in state.out_edges(conversion) if edge.src_conn == "_f"]
@@ -196,7 +196,7 @@ def test_query_outputs_are_stored_only_after_success(tmp_path: Path):
             for node, _ in sdfg.all_nodes_recursive()
             if isinstance(node, Tasklet) and operation in node.code.as_string
         )
-        assert f"if (_ierr == MPI_SUCCESS) {output}" in tasklet.code.as_string
+        assert f"if (_ierr == MPI_SUCCESS) {output}[0] = " in tasklet.code.as_string
 
 
 @pytest.mark.mpi

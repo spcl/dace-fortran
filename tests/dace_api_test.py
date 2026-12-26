@@ -10,6 +10,8 @@ import importlib
 from collections.abc import Iterator
 from pathlib import Path
 
+from dace_fortran import extended
+
 PACKAGE = Path(__file__).resolve().parents[1] / "dace_fortran"
 
 #: The emitters bind the node modules to these local names with ``importlib.import_module``.
@@ -24,6 +26,8 @@ def dace_imports() -> list[tuple[Path, int, str, str]]:
     """``(file, line, module, name)`` for every ``from dace[.x] import name`` in the package."""
     found = []
     for path in python_files():
+        if path == PACKAGE / "extended.py" and not extended.available():
+            continue  # its names are DaCe extended's own
         for node in ast.walk(ast.parse(path.read_text())):
             if (
                 isinstance(node, ast.ImportFrom)

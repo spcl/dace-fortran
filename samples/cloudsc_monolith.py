@@ -19,6 +19,7 @@ import dace
 import numpy as np
 
 import dace_fortran
+from dace_fortran import extended
 from dace_fortran.pipelines import assert_parallelized, num_loops, num_maps, optimize
 from tests._util import BITEXACT_CPU_ARGS
 from tests.cloudsc.full._harness import f2py_reference, run_against_reference
@@ -33,7 +34,7 @@ def run(work_dir: Path) -> None:
     sdfg = dace_fortran.build_sdfg(SOURCE.read_text(), entry="cloudscouter", name="cloudsc_monolith")
     unoptimized = copy.deepcopy(sdfg)
     loops_before = num_loops(sdfg)
-    optimize(sdfg, symbols={"nclv": 5})
+    optimize(sdfg, symbols={"nclv": 5}, version_loops=extended.available())
     assert_parallelized(sdfg, loops_before=loops_before, max_maps=MAX_MAPS, sequential=SEQUENTIAL_LOOPS)
 
     # DaCe's default flags let gcc contract floating-point arithmetic differently in the unoptimized and the optimized

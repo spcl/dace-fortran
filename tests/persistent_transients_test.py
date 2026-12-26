@@ -7,6 +7,7 @@ import numpy as np
 from dace.sdfg import dealias
 from dace.sdfg.state import LoopRegion
 
+from dace_fortran.extended import allocated_automatically
 from dace_fortran.omp_threads import OMP_NUM_THREADS_SYMBOL
 from dace_fortran.persistent_transients import MakeTransientsPersistent
 from dace_fortran.pipelines import optimize
@@ -14,7 +15,7 @@ from dace_fortran.pipelines import optimize
 N = dace.symbol("N")
 
 
-def loop_with_transient(name: str, shape, symbols=(), lifetime=dace.AllocationLifetime.Automatic) -> dace.SDFG:
+def loop_with_transient(name: str, shape, symbols=(), lifetime=dace.AllocationLifetime.Scope) -> dace.SDFG:
     """``for i in 0:N: buf[0:4] = a[i]; out[i] = buf[0]`` with ``buf`` shaped by ``shape``.
 
     The buffer is written and read inside the loop body, so a Scope allocation is a malloc and a
@@ -103,7 +104,7 @@ def test_reassigned_size_symbol_is_not_promoted():
     loop.add_edge(loop.nodes()[0], loop.add_state("bump"), dace.InterstateEdge(assignments={"M": "M + 1"}))
 
     assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-    assert sdfg.arrays["buf"].lifetime.is_automatic
+    assert allocated_automatically(sdfg.arrays["buf"])
     assert not allocates_in_init(sdfg, "buf")
 
 
@@ -134,7 +135,7 @@ def test_loop_variable_sized_nested_transient_is_not_promoted():
     sdfg.validate()
 
     assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-    assert nest.arrays["buf"].lifetime.is_automatic
+    assert allocated_automatically(nest.arrays["buf"])
 
 
 def test_stronger_lifetimes_are_not_demoted():

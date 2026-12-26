@@ -246,7 +246,7 @@ Declare once with `apply_external_functions(EXTERNAL, IGNORE)`: `EXTERNAL` = lis
 
 - **LLVM/Flang 22 or 23** — auto-detected: `dace_fortran/llvm_toolchain.py` (`SUPPORTED_LLVM_VERSIONS`) probes `flang-new-<major>` / `flang-<major>` and then unversioned `flang-new` / `flang` (which must self-identify via `--version`), taking the first installed major; `LLVM_VERSION` pins one, `LLVM_DIR` overrides discovery outright. Validated on LLVM 22.1.8 and 23.1.6. Debian/Ubuntu: `llvm-N-dev libmlir-N-dev mlir-N-tools libflang-N-dev flang-N clang-N` from apt.llvm.org (N = 22 or 23). `libflang-N-dev` provides both the FIR/HLFIR static libs the bridge links and the flang headers it includes. The C++ side keeps both majors' spellings behind `LLVM_VERSION_MAJOR` in `dace_fortran/llvm_compat.h`.
 - **Python** 3.12–3.14 (CI runs 3.12).
-- **DaCe** — DaCe extended 1.2.0 or newer, installed with the `[dace-extended]` extra (below). Plus `fparser > 0.2`, `networkx`, `numpy`.
+- **DaCe** — DaCe, or DaCe extended 1.2.0 or newer, installed with the `[dace]` or `[dace-extended]` extra (below), never both. Plus `fparser > 0.2`, `networkx`, `numpy`.
 - **nanobind** — bridge is a nanobind extension (in the `testing` dependency group).
 - **CMake ≥ 3.18**, C++17 compiler (the detected LLVM's own `clang++`/`clang++-<major>` auto-selected if present), **gfortran** (binding tests + numerical references compile with gfortran; Ubuntu's flang packages ship without `libflang_rt` → flang is emit-HLFIR-only).
 
@@ -254,19 +254,22 @@ Bridge locates LLVM/MLIR by deriving the install prefix from the flang it detect
 
 ## Install & build
 
-From PyPI, the 2.x line builds SDFGs for DaCe extended (Python >= 3.12):
+From PyPI (Python >= 3.12), with one of the two:
 
 ```bash
-pip install --pre "dace-fortran[dace-extended]"
+pip install --pre "dace-fortran[dace]"           # DaCe
+pip install --pre "dace-fortran[dace-extended]"  # DaCe extended: DaCe with more passes
 ```
 
-Upstream DaCe lacks the extended-only API the 2.x frontend calls (`specialize_symbols`), so there is no `[dace]` extra
-on 2.x. With upstream DaCe, install the 1.x line instead: `pip install "dace-fortran<2"`.
+Both provide the package `dace`, so install only one; with both present, `import dace_fortran` raises. The frontend is
+the same on either. `optimize(version_loops=True)` and `declare_small_dimensions` need DaCe extended and raise without
+it (`dace_fortran/extended.py`).
 
 From a checkout, dependencies are managed with [uv](https://docs.astral.sh/uv/) and locked in `uv.lock`:
 
 ```bash
-uv sync                          # editable install + the dev group (testing + linting)
+uv sync                          # editable install + DaCe extended + the dev group (testing + linting)
+uv sync --no-group extended --group upstream  # the same on upstream DaCe
 MPICC=mpicc uv sync --group mpi  # also mpi4py, built against the system MPI (multi-rank tests)
 uv run pytest -n 16 tests        # or: source .venv/bin/activate
 uv run pre-commit run --all-files  # the CI lint gate: ruff check + format, mypy, pyright, clang-format, fprettify

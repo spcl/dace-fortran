@@ -3,12 +3,16 @@
 """Loops become maps in rounds: a refused loop is asked once per round, not after every loop that is lifted."""
 
 import dace
+import pytest
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 
-from dace_fortran.pipelines import loops_to_maps, num_loops, num_maps
+from dace_fortran import extended
+from dace_fortran.pipelines import num_loops, num_maps
 
 INNER = 5
+
+pytestmark = pytest.mark.skipif(not extended.available(), reason="works around the cost of DaCe extended 1.2.0")
 
 
 def recurrence_around_parallel_loops() -> dace.SDFG:
@@ -45,7 +49,7 @@ def test_a_refused_loop_is_asked_once_per_round(monkeypatch):
         return accepts(self, graph, expr_index, sdfg, permissive)
 
     monkeypatch.setattr(LoopToMap, "can_be_applied", counting)
-    assert loops_to_maps(sdfg) == INNER
+    assert extended.loops_to_maps(sdfg) == INNER
     sdfg.validate()
     assert (num_maps(sdfg), num_loops(sdfg)) == (INNER, 1)
     assert asked.count("outer") == 2  # the round that lifts the inner loops, and the last one, which lifts nothing

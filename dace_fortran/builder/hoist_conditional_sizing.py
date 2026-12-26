@@ -28,6 +28,8 @@ from dace.sdfg.state import (
     SDFGState,
 )
 
+from dace_fortran import extended
+
 
 def _block_accesses_array(block: ControlFlowBlock, access_states: set[SDFGState]) -> bool:
     """True iff ``block`` is or contains any state in ``access_states``."""
@@ -266,7 +268,12 @@ def hoist_conditional_sizing(sdfg: SDFG) -> None:
         sym_transients = {
             name: {str(s) for s in desc.free_symbols}
             for name, desc in sd.arrays.items()
-            if (type(desc) is data.Array and desc.transient and desc.lifetime.is_automatic and desc.free_symbols)
+            if (
+                type(desc) is data.Array
+                and desc.transient
+                and extended.allocated_automatically(desc)
+                and desc.free_symbols
+            )
         }
         if not sym_transients:
             continue

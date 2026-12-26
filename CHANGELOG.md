@@ -7,6 +7,14 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+- The 2.x line runs on DaCe again: install `dace-fortran[dace]` or `dace-fortran[dace-extended]`. Both provide the
+  package `dace`, so `import dace_fortran` raises when both are installed, and when neither is.
+- **Breaking:** `optimize` splits loops on conditions known only at run time when asked, `optimize(version_loops=True)`,
+  instead of always. The option and `declare_small_dimensions` need DaCe extended and raise an error naming the extra.
+- `dace_fortran.specialize` holds `specialize_symbols` and `specialize_scalars`, as on the 1.x line.
+
 ## 2.0.0a8 (2026-12-26)
 
 ### Character flags

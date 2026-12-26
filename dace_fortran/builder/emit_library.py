@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import dace.symbolic
 from dace import InterstateEdge, Memlet, dtypes
 
+from dace_fortran import extended
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.records import NodeLike, SyntheticNode
 from dace_fortran.dace_types import MapRanges, connectors, input_connector, output_connector
@@ -162,6 +163,12 @@ def dot_promotion_dtype(operand_dtypes: Sequence[Any]) -> Any:
     if not any(t.is_complex() for t in operand_dtypes):
         return max(operand_dtypes, key=_real_part_kind_bytes)
     return dtypes.complex128 if kind > 4 else dtypes.complex64
+
+
+def element_expr(sdfg: SDFG, name: str, subset: str = "0") -> str:
+    """One element of ``name`` in an interstate edge: DaCe declares a ``Scalar`` as a plain C value, which has no
+    subscript."""
+    return name if isinstance(sdfg.arrays[name], dace.data.Scalar) else f"{name}[{subset}]"
 
 
 def whole_memlet(ctx: Ctx, name: str) -> Memlet:
@@ -464,7 +471,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
                     if sym_name not in ctx.sdfg.symbols:
                         ctx.sdfg.add_symbol(sym_name, dtypes.int64)
                     nxt = region.add_state(f"pre_{spec.name}_{sym_name}")
-                    region.add_edge(ctx.cur, nxt, InterstateEdge(assignments={sym_name: f"{name}[0]"}))
+                    region.add_edge(ctx.cur, nxt, InterstateEdge(assignments={sym_name: element_expr(ctx.sdfg, name)}))
                     ctx.cur = nxt
                     state = ctx.flush_and_ensure(builder, region)
                     node.shift = node.shift.subs(sym, dace.symbolic.symbol(sym_name))
@@ -854,8 +861,8 @@ def emit_mpi_op(
         c2f = state.add_tasklet(
             f"_mpi_req_c2f_{builder.nid()}",
             {"_r": dace.dtypes.opaque("MPI_Request"), "_ierr": dace.int32},
-            {"_f": ctx.sdfg.arrays[req].dtype, "_ierr_out": dace.int32},
-            "_ierr_out = _ierr; if (_ierr == MPI_SUCCESS) _f = MPI_Request_c2f(_r);",
+            {"_f": dace.pointer(ctx.sdfg.arrays[req].dtype), "_ierr_out": dace.int32},
+            "_ierr_out = _ierr; if (_ierr == MPI_SUCCESS) _f[0] = MPI_Request_c2f(_r);",
             language=dace.dtypes.Language.CPP,
         )
         c2f.environments = set(mpi_env)
@@ -1618,7 +1625,12 @@ def emit_mpi_op(
         wire_ierr(node)
         _wire_user_comm(node, _trailing_comm(operands=1))
         bind_query_symbol(
-            builder, ctx, region, rank, rank_sym, f"{_opts['mpi_ierr']}[{_opts.get('mpi_ierr_subset', '0')}]"
+            builder,
+            ctx,
+            region,
+            rank,
+            rank_sym,
+            element_expr(ctx.sdfg, _opts["mpi_ierr"], _opts.get("mpi_ierr_subset", "0")),
         )
         return
 
@@ -1637,7 +1649,12 @@ def emit_mpi_op(
         wire_ierr(node)
         _wire_user_comm(node, _trailing_comm(operands=1))
         bind_query_symbol(
-            builder, ctx, region, size, size_sym, f"{_opts['mpi_ierr']}[{_opts.get('mpi_ierr_subset', '0')}]"
+            builder,
+            ctx,
+            region,
+            size,
+            size_sym,
+            element_expr(ctx.sdfg, _opts["mpi_ierr"], _opts.get("mpi_ierr_subset", "0")),
         )
         return
 
@@ -1663,8 +1680,8 @@ def emit_mpi_op(
         c2f = converted_state.add_tasklet(
             f"_mpi_comm_c2f_{builder.nid()}",
             cast(dict[str, dtypes.typeclass], {"_c": dace.int64, "_ierr": dace.int32}),
-            {"_f": ctx.sdfg.arrays[fortran_comm.data].dtype},
-            "if (_ierr == MPI_SUCCESS) _f = MPI_Comm_c2f((MPI_Comm)_c);",
+            cast(dict[str, dtypes.typeclass], {"_f": dace.pointer(ctx.sdfg.arrays[fortran_comm.data].dtype)}),
+            "if (_ierr == MPI_SUCCESS) _f[0] = MPI_Comm_c2f((MPI_Comm)_c);",
             language=dace.dtypes.Language.CPP,
         )
         c2f.environments = set(mpi_env)
@@ -1691,7 +1708,7 @@ def emit_mpi_op(
             region,
             fortran_comm.data,
             fortran_comm.symbol,
-            f"{_opts['mpi_ierr']}[{_opts.get('mpi_ierr_subset', '0')}]",
+            element_expr(ctx.sdfg, _opts["mpi_ierr"], _opts.get("mpi_ierr_subset", "0")),
         )
         return
 
@@ -1896,7 +1913,7 @@ def emit_mpi_op(
                 inputs["_received"] = Memlet(data=received_count, subset="0")
                 code = (
                     "if ((_ierr == MPI_SUCCESS || _ierr == MPI_ERR_TRUNCATE) && "
-                    f"({linear_index}) < _received) _out = _in;"
+                    f"({linear_index}) < _received) _out[0] = _in;"
                 )
             tasklet = state.add_mapped_tasklet(
                 f"_mpi_{'pack' if into_pack else 'unpack'}",
@@ -1908,6 +1925,8 @@ def emit_mpi_op(
                 external_edges=True,
             )[0]
             if not into_pack:
+                # A conditional write goes through a pointer: DaCe copies a value connector back even when unwritten
+                tasklet.out_connectors = {"_out": dace.pointer(ctx.sdfg.arrays[dest].dtype)}
                 tasklet.environments = set(mpi_env)
 
         copy_packed = copy_packed_elements
@@ -3650,9 +3669,10 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
         state.add_edge(node, output_connector(cls), tgt_access, None, out_memlet)
         return
 
+    reduce_in, reduce_out = extended.reduce_connectors()
     red = pin_sequential(state.add_reduce(n.reduce_wcr, None if src_subset else axes, identity_val))
-    state.add_edge(input_node, None, red, input_connector(type(red)), input_memlet)
-    state.add_edge(red, output_connector(type(red)), tgt_access, None, out_memlet)
+    state.add_edge(input_node, None, red, reduce_in, input_memlet)
+    state.add_edge(red, reduce_out, tgt_access, None, out_memlet)
 
 
 def _emit_terminator_block(
