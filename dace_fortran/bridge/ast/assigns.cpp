@@ -1018,13 +1018,65 @@ ASTNode buildMemsetNode(hlfir::AssignOp assign) {
   return n;
 }
 
+std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, unsigned dim) {
+  if (dg.getComponentAttr()) return "1";
+  mlir::Value v = dg.getMemref();
+  for (int hop = 0; hop < limits::kSsaBackWalkDepth && v; ++hop) {
+    auto* d = v.getDefiningOp();
+    if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(d)) {
+      v = ld.getMemref();
+      continue;
+    }
+    if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
+      std::string lower = rootLowerBound(dg.getMemref(), name, dim);
+      // An assumed-shape dummy has no shape operand and starts at 1. An inlined one has no offset symbol at all.
+      bool const boundLater = decl.getFortranAttrs() &&
+                              bitEnumContainsAny(*decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::allocatable |
+                                                                              fir::FortranVariableFlagsEnum::pointer);
+      if (!decl.getShape() && !boundLater && llvm::StringRef(lower).starts_with("offset_")) return "1";
+      return lower;
+    }
+    auto parent = mlir::dyn_cast_or_null<hlfir::DesignateOp>(d);
+    if (!parent || parent.getComponentAttr()) break;
+    v = parent.getMemref();
+  }
+  return "1";
+}
+
+std::string zeroBasedIndex(const std::string& expr, const std::string& lower) {
+  if (expr == lower) return "0";
+  if (lower == "1") return "(" + expr + " - 1)";
+  return "((" + expr + ") - (" + lower + "))";
+}
+
+// The exclusive end of a triplet whose last Fortran index is ``hi``.
+static std::string exclusiveEnd(const std::string& hi, const std::string& lower) {
+  return lower == "1" ? hi : "((" + hi + ") - (" + lower + ") + 1)";
+}
+
+// The value behind the boxing a runtime call or a library operand wraps around a section.
+static mlir::Value peelBoxing(mlir::Value v) {
+  for (int hop = 0; hop < limits::kConvertChainDepth; ++hop) {
+    auto* d = v.getDefiningOp();
+    if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else if (auto eb = mlir::dyn_cast_or_null<fir::EmboxOp>(d); eb && !eb.getSlice())
+      v = eb.getMemref();
+    else if (auto rb = mlir::dyn_cast_or_null<fir::ReboxOp>(d); rb && !rb.getSlice())
+      v = rb.getBox();
+    else if (auto ba = mlir::dyn_cast_or_null<fir::BoxAddrOp>(d))
+      v = ba.getVal();
+    else
+      break;
+  }
+  return v;
+}
+
 // A libcall operand as DaCe array name plus subset (DaCe 0-based half-open ``lo:hi``); empty for a whole array. A
 // section that cannot be expressed throws: flattening it would include the elements the slice excludes.
 std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value operand, llvm::StringRef calleeName,
                                                                 unsigned argIdx) {
-  auto* def = operand.getDefiningOp();
-  if (!def) return {traceToDecl(operand), std::string{}};
-  auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def);
+  auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(peelBoxing(operand).getDefiningOp());
   if (!dg) return {traceToDecl(operand), std::string{}};
   // A whole array member of an element (``diag % pvd(i) % x``) reads a flattened companion with the outer indices
   // prepended: take the element subset from the memref's designate plus the member's static extents.
@@ -1093,24 +1145,28 @@ std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value oper
                              ": cannot lower sliced designate of \"" + name + "\"");
 
   // A literal index folds (``4`` rather than ``(5 - 1)``).
-  auto zeroBased = [](mlir::Value idx, const std::string& expr) {
-    auto c = traceConstInt(idx);
-    return c ? std::to_string(*c - 1) : "(" + expr + " - 1)";
+  auto zeroBased = [](mlir::Value idx, const std::string& expr, const std::string& lower) {
+    auto const c = traceConstInt(idx);
+    if (!c) return zeroBasedIndex(expr, lower);
+    if (lower == "1") return std::to_string(*c - 1);
+    return zeroBasedIndex(std::to_string(*c), lower);
   };
   std::string sub;
   auto idxs = dg.getIndices();
   unsigned flatCursor = 0;
+  unsigned dimNo = 0;
   for (const auto& dim : dims) {
     if (!sub.empty()) sub += ", ";
+    std::string const lower = sectionLowerBound(dg, name, dimNo++);
     if (dim.isTriplet) {
-      sub += zeroBased(idxs[flatCursor], dim.lo) + ":" + dim.hi;
+      sub += zeroBased(idxs[flatCursor], dim.lo, lower) + ":" + exclusiveEnd(dim.hi, lower);
       // Library nodes read consecutive elements: a stride would walk the wrong ones
       if (!dim.strideExpr.empty() || dim.strideConst != 1)
         throw std::runtime_error("libcall \"" + std::string(calleeName) + "\" arg " + std::to_string(argIdx) +
                                  ": non-unit stride in the section of \"" + name + "\"");
       flatCursor += 3;
     } else {
-      sub += zeroBased(idxs[flatCursor], dim.scalarIdx);
+      sub += zeroBased(idxs[flatCursor], dim.scalarIdx, lower);
       flatCursor += 1;
     }
   }
@@ -1168,18 +1224,21 @@ static std::vector<DesignateDim> composeSectionChainDims(hlfir::DesignateOp dg) 
 }
 
 /// Composed dims in ``resolveDesignateSliceSubset``'s subset spelling.
-static std::string renderSectionDimsSubset(llvm::ArrayRef<DesignateDim> dims, llvm::StringRef calleeName,
-                                           unsigned argIdx) {
+static std::string renderSectionDimsSubset(hlfir::DesignateOp dg, llvm::ArrayRef<DesignateDim> dims,
+                                           llvm::StringRef calleeName, unsigned argIdx) {
+  std::string const name = traceToDecl(dg.getMemref());
   std::string sub;
+  unsigned dimNo = 0;
   for (auto const& dim : dims) {
     if (!sub.empty()) sub += ", ";
+    std::string const lower = sectionLowerBound(dg, name, dimNo++);
     if (dim.isTriplet) {
       if (!dim.strideExpr.empty() || dim.strideConst != 1)
         throw std::runtime_error("libcall \"" + std::string(calleeName) + "\" arg " + std::to_string(argIdx) +
                                  ": non-unit stride in a rank-reduced destination section");
-      sub += "(" + dim.lo + " - 1):" + dim.hi;
+      sub += zeroBasedIndex(dim.lo, lower) + ":" + exclusiveEnd(dim.hi, lower);
     } else {
-      sub += "(" + dim.scalarIdx + " - 1)";
+      sub += zeroBasedIndex(dim.scalarIdx, lower);
     }
   }
   return sub;
@@ -1201,7 +1260,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
       // Fall back to the plain rendering when the chain adds no dims.
       auto const chainDims = composeSectionChainDims(dg);
       bool const rankReduced = !chainDims.empty() && chainDims.size() > dg.getIsTriplet().size();
-      n.target_subset = rankReduced ? renderSectionDimsSubset(chainDims, callee, 0)
+      n.target_subset = rankReduced ? renderSectionDimsSubset(dg, chainDims, callee, 0)
                                     : resolveDesignateSliceSubset(dest, callee, 0).second;
       if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
     }

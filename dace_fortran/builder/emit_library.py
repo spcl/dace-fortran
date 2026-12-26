@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import dace.symbolic
 from dace import InterstateEdge, Memlet, dtypes
+from dace.subsets import Range
 
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.emit_cfg import materialize_indirect_syms
@@ -173,6 +174,79 @@ def section_alias_slab(builder: SDFGBuilder, ctx: Ctx, name: str) -> tuple[str, 
         for src_dim, slot, dummy_dim in iter_view_dim_map(v.view_dim_map)
     ]
     return v.view_source, ", ".join(parts)
+
+
+def _slab_operand(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str) -> tuple[str, str]:
+    """``(array, subset)`` that the operand ``name[subset]`` reads: ``subset`` of a ``section_alias`` dummy is composed
+    with the dummy's slab of its source.
+
+    :raises NotImplementedError: ``subset`` does not have the dummy's rank.
+    """
+    slab = section_alias_slab(builder, ctx, name)
+    if slab is None:
+        return name, subset
+    source, slab_subset = slab
+    if not subset:
+        return source, slab_subset
+    inner = Range.from_string(subset).ranges
+    kept = [d for d in iter_view_dim_map(builder.arrays[name].view_dim_map) if d.dummy_dim is not None]
+    if len(inner) != len(kept):
+        raise NotImplementedError(f"cannot compose {name}[{subset}] with the section {source}[{slab_subset}] it names")
+    ranges = list(Range.from_string(slab_subset).ranges)
+    # The slab starts at 0 in every kept dimension, so a position in the dummy is the same position in the slab.
+    for src_dim, _, dummy_dim in kept:
+        ranges[src_dim] = inner[cast(int, dummy_dim)]
+    return source, str(Range(ranges))
+
+
+def _vector_window(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str, count: str, inc: str) -> str:
+    """The ``count`` elements, ``inc`` apart, that a BLAS routine reads of the vector starting at ``name[subset]``.
+
+    The subset stays as it is when ``count`` is provably all of it.
+
+    :raises NotImplementedError: an increment that is no positive literal, or a vector that visibly runs past the
+        dimension it starts in.
+    """
+    if not inc.isdecimal() or int(inc) == 0:
+        raise NotImplementedError(f"ddot: the increment {inc!r} on {name!r} is not a positive literal")
+    if slab := section_alias_slab(builder, ctx, name):
+        sizes = Range.from_string(slab[1]).size()
+        kept = iter_view_dim_map(builder.arrays[name].view_dim_map)
+        shape = [sizes[d.src_dim] for d in kept if d.dummy_dim is not None]
+    else:
+        shape = list(ctx.sdfg.arrays[name].shape)
+    ranges: list[Any] = list(Range.from_string(subset).ranges) if subset else [(0, e - 1, 1) for e in shape]
+    taken = Range(ranges).size()
+    length: Any = dace.symbolic.pystr_to_symbolic(count)
+    total: Any = dace.symbolic.pystr_to_symbolic(str(math.prod(taken)))
+    element = all(size == 1 for size in taken)
+    if inc == "1" and not element and (total - length).simplify() == 0:
+        return subset
+    axis = next((i for i, size in enumerate(taken) if size != 1), 0)
+    begin, end, stride = ranges[axis]
+    last = begin + (length - 1) * stride * int(inc)
+    limit = shape[axis] - 1 if element else end
+    if (last - limit).is_number and last > limit:
+        raise NotImplementedError(f"ddot: {count} elements of {name!r} run past the dimension they start in")
+    ranges[axis] = (begin, last, stride * int(inc))
+    return str(Range(ranges))
+
+
+def _merge_window(ctx: Ctx, names: Sequence[str]) -> str:
+    """The subset every non-scalar operand and the target of a MERGE are accessed with, or ``""`` for whole arrays.
+
+    ``MergeLibraryNode`` needs extents spelled alike, which a re-ALLOCATEd target (``w_alloc1_d0``) against sources of
+    extent 3 is not. ``Min`` of the spellings is the Fortran extent for conforming shapes and stays in bounds otherwise.
+
+    :raises NotImplementedError: two different literal extents, which only a re-allocating assignment can produce.
+    """
+    shapes = [tuple(ctx.sdfg.arrays[name].shape) for name in names]
+    extents = [dict.fromkeys(axis) for axis in zip(*(s for s in shapes if any(e != 1 for e in s)), strict=True)]
+    if all(len(axis) == 1 for axis in extents):
+        return ""
+    if any(sum(not dace.symbolic.issymbolic(e) for e in axis) > 1 for axis in extents):
+        raise NotImplementedError(f"MERGE into {names[-1]!r} of another shape re-allocates it, which is not lowered")
+    return ", ".join(f"0:{dace.symbolic.pystr_to_symbolic(f'Min({", ".join(map(str, axis))})')}" for axis in extents)
 
 
 def add_copy_node(builder: SDFGBuilder, ctx: Ctx, state: SDFGState, src_name: str, tgt_name: str) -> None:
@@ -360,10 +434,17 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         add_copy_node(builder, ctx, ctx.new_state(builder, region), buffer, n.target)
         return
 
-    *arg_subsets, target_subset = symbolize_subset_indices(
-        builder, ctx, region, [*(n.call_arg_subsets or []), n.target_subset or ""]
+    # ``ddot`` states its length and increments, which ``DOT_PRODUCT`` leaves to its operands.
+    blas = n.options if n.callee == "dot_product" and "blas_n" in (n.options or {}) else None
+    *arg_subsets, target_subset, count = symbolize_subset_indices(
+        builder, ctx, region, [*(n.call_arg_subsets or []), n.target_subset or "", blas["blas_n"] if blas else ""]
     )
     state = ctx.cur
+    if blas:
+        arg_subsets = [
+            _vector_window(builder, ctx, name, sub, count, inc)
+            for name, sub, inc in zip(n.call_args, arg_subsets, (blas["blas_incx"], blas["blas_incy"]), strict=True)
+        ]
 
     spec = libnode_spec(n.callee)
     if spec is None:
@@ -473,8 +554,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             raise NotImplementedError("DOT_PRODUCT expects two operands")
         # Section aliases have no descriptor: resolve them before reading dtypes.
         for arg_i, src in enumerate(effective_args):
-            if slab := section_alias_slab(builder, ctx, src):
-                effective_args[arg_i], arg_subsets[arg_i] = slab
+            effective_args[arg_i], arg_subsets[arg_i] = _slab_operand(builder, ctx, src, arg_subsets[arg_i])
 
         # The sum runs at the operand promotion kind, not the destination's: ``REAL(4) x REAL(8)`` accumulated in
         # float32 loses digits. See ``dot_promotion_dtype``.
@@ -521,9 +601,17 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             effective_args[arg_i] = converted
             arg_subsets[arg_i] = ""
 
+    if (
+        spec.node_cls == "MergeLibraryNode"
+        and not target_subset
+        and all(a in ctx.sdfg.arrays for a in effective_args)
+        and (window := _merge_window(ctx, [*effective_args, n.target]))
+    ):
+        arg_subsets = [window if any(e != 1 for e in ctx.sdfg.arrays[a].shape) else "" for a in effective_args]
+        target_subset = window
+
     for conn, src, sub in zip(effective_in_conns, effective_args, arg_subsets, strict=False):
-        if slab := section_alias_slab(builder, ctx, src):
-            src, sub = slab
+        src, sub = _slab_operand(builder, ctx, src, sub)
         src_desc = ctx.sdfg.arrays[src]
         in_memlet = Memlet(f"{src}[{sub}]") if sub else Memlet.from_array(src, src_desc)
         state.add_edge(acc(builder, state, src), None, node, conn, in_memlet)
@@ -536,8 +624,6 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     if target_subset:
         # ``target_subset`` is composed over the chain root, whose rank can exceed the innermost designate's. Fail here
         # rather than at validation.
-        from dace.subsets import Range
-
         subset_rank = len(Range.from_string(target_subset))
         if subset_rank != len(tgt_desc.shape):
             raise NotImplementedError(

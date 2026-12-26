@@ -20,6 +20,10 @@ Wrong results without an error, now fixed:
 - An array member or section passed to a dummy with another lower bound (`v(0:n)` to `a(n+1)`) keeps its elements.
 - A module variable keeps its initial value when a file that uses it is parsed before its module.
 - A pointer read between two rebinds, or rebound in a branch, is refused instead of read through the later target.
+- `ddot` and `sdot` read `n` elements from where each operand starts, with the increments of the call.
+- `norm2`, `merge`, `spread` and `cshift` of an array section read the section, and sections of an array with another
+  lower bound than 1 are not shifted in `dot_product`, `matmul`, `transpose`, `count`, `minloc`, `maxloc` and `cshift`.
+- An array element used as an index is read again after a called procedure changed it.
 - An actual whose constant shape differs from the dummy's in more than the last dimension is refused. Shapes known only
   at run time are not compared.
 
@@ -36,7 +40,9 @@ Now a clear error:
 
 - BLAS functions without a lowering (`dnrm2`, `dasum`, `idamax`), allocatable or pointer members below an array of derived
   type, rank-2 allocatable members of a struct array, and sources with the same stem in `emit_hlfir`.
-- At run time: a module record's member that the kernel allocates and the caller left unallocated.
+- At run time: a module record's member that the kernel allocates and the caller left unallocated, and an array of
+  records with another lower bound than 1 that goes through the generated bindings.
+- `ddot` and `sdot` with an increment that is not a positive literal.
 
 ## 2.0.0a8 (2026-12-26)
 

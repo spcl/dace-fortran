@@ -129,6 +129,29 @@ bool isRecordElement(mlir::Type t) {
   return mlir::isa<fir::RecordType>(t);
 }
 
+/// True when ``hlfir-split-aor-dummies`` replaces the record box ``memberBox`` by one array per field, which also
+/// gives its run-time lower bounds a name: the box is a member of a dummy and every access reads a whole field.
+bool isSplitIntoLeaves(mlir::Value memberBox, llvm::ArrayRef<hlfir::DesignateOp> uses) {
+  auto ld = memberBox.getDefiningOp<fir::LoadOp>();
+  if (!ld) return false;
+  mlir::Value root = ld.getMemref();
+  while (auto dg = root.getDefiningOp<hlfir::DesignateOp>()) {
+    if (!dg.getComponentAttr()) return false;
+    root = dg.getMemref();
+  }
+  while (auto decl = root.getDefiningOp<hlfir::DeclareOp>()) root = decl.getMemref();
+  if (!mlir::isa<mlir::BlockArgument>(root)) return false;
+  return llvm::all_of(uses, [](hlfir::DesignateOp elem) {
+    auto refTy = mlir::dyn_cast<fir::ReferenceType>(elem.getResult().getType());
+    auto rec = refTy ? mlir::dyn_cast<fir::RecordType>(refTy.getEleTy()) : fir::RecordType();
+    return rec && isStaticFlatRecord(rec) && !elem.getComponentAttr() &&
+           llvm::all_of(elem.getResult().getUsers(), [](mlir::Operation* user) {
+             auto field = mlir::dyn_cast<hlfir::DesignateOp>(user);
+             return field && field.getComponentAttr() && field.getIndices().empty();
+           });
+  });
+}
+
 bool isPtrOrAlloc(std::optional<fir::FortranVariableFlagsEnum> attrs) {
   return attrs && bitEnumContainsAny(
                       *attrs, fir::FortranVariableFlagsEnum::pointer | fir::FortranVariableFlagsEnum::allocatable);
@@ -505,11 +528,12 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
         return;
       }
     }
-    // Flattening renames a record box to its leaves, so the bridge cannot name the record box's run-time lower bound.
-    // Such a member keeps the dummy's indices.
+    // Limit: a POINTER / ALLOCATABLE record member keeps the dummy's indices unless it is split into leaves (a member
+    // of a local or module struct, or an access to part of a field), so it must have the dummy's lower bounds.
+    // Flattening renames such a box without naming its run-time bounds.
     bool const deferred =
         mlir::isa<fir::PointerType, fir::HeapType>(mlir::cast<fir::BaseBoxType>(memberBox.getType()).getEleTy());
-    bool const keepIndices = deferred && isRecordElement(memberBox.getType());
+    bool const keepIndices = deferred && isRecordElement(memberBox.getType()) && !isSplitIntoLeaves(memberBox, uses);
     for (auto [useDg, use] : llvm::zip(uses, useDims)) {
       mlir::OpBuilder b(useDg);
       for (unsigned d = 0; !keepIndices && d < use.size(); ++d)

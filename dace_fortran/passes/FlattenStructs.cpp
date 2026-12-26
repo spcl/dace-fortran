@@ -1617,6 +1617,16 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         argDecls.try_emplace(argDecl.getResult(0), demangleVarName(argDecl.getUniqName()), argDecl);
     if (argDecls.empty()) return false;
 
+    // After inlining, an access roots at the callee's alias of the block-arg declare.
+    auto dummyOf = [&](mlir::Value v) {
+      while (!argDecls.contains(v)) {
+        auto adcl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
+        if (!adcl) break;
+        v = adcl.getMemref();
+      }
+      return v;
+    };
+
     // Key: (root, access-order member path, inner-member name).
     struct Key {
       void* root;
@@ -1659,12 +1669,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // ``innerDg`` must not be in ``chainDead``: the rewrite loop erases it and the dead sweep would touch freed
       // memory.
       mlir::Value v = memberChainRoot(ld.getMemref(), &path, &chainDead);
-      // After inlining, the access roots at the callee's alias of the block-arg declare.
-      while (!argDecls.contains(v)) {
-        auto adcl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
-        if (!adcl) break;
-        v = adcl.getMemref();
-      }
+      v = dummyOf(v);
       auto it = argDecls.find(v);
       if (it == argDecls.end()) return;
 
@@ -1674,7 +1679,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (!elemRec) return;
 
       // Every member must be flat. Others belong to other passes (e.g. ``LiftAllocArrayOfRecords``).
-      if (!llvm::all_of(elemRec.getTypeList(), [](const auto& p) { return isStaticFlatType(p.second); })) return;
+      if (!isStaticFlatRecord(elemRec)) return;
       mlir::Type const matchedInnerTy = elemRec.getType(innerName);
       if (!matchedInnerTy) return;
 
@@ -1747,6 +1752,26 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
             flattenEntry(ctx, name, read, outerRank + memRank, shapeExprs, /*aliasable=*/false,
                          recipeDtype(innerTy, argDecl.getLoc()), aorPath + "%" + kv.first.inner,
                          typeToString(argDecl.getResult(0).getType()), extractIntent(argDecl.getFortranAttrs())));
+      }
+
+      // The record box goes away with the flattening, so its lower bounds are those of a leaf, which all leaves share.
+      llvm::SmallVector<fir::BoxDimsOp, 4> boundReads;
+      func.walk([&](fir::BoxDimsOp bd) {
+        auto ld = bd.getVal().getDefiningOp<fir::LoadOp>();
+        if (!ld) return;
+        std::vector<std::string> path;
+        mlir::Value const v = dummyOf(memberChainRoot(ld.getMemref(), &path));
+        if (v == root && path == kv.first.path) boundReads.push_back(bd);
+      });
+      for (auto bd : boundReads) {
+        mlir::OpBuilder bb(bd);
+        if (!bd.getResult(0).use_empty()) {
+          auto leafBox = bb.create<fir::LoadOp>(bd.getLoc(), decl.getResult(0));
+          auto leafDims = bb.create<fir::BoxDimsOp>(bd.getLoc(), bd.getResult(0).getType(), bd.getResult(1).getType(),
+                                                    bd.getResult(2).getType(), leafBox.getResult(), bd.getDim());
+          bd.getResult(0).replaceAllUsesWith(leafDims.getResult(0));
+        }
+        if (bd->use_empty()) bd.erase();
       }
 
       for (auto& site : kv.second) {
@@ -3720,6 +3745,10 @@ std::vector<ShallowAliasInfo> computeShallowAliasReport(mlir::ModuleOp module) {
     for (auto t : f.getArgumentTypes()) consider(t);
   });
   return out;
+}
+
+bool isStaticFlatRecord(fir::RecordType rec) {
+  return llvm::all_of(rec.getTypeList(), [](const auto& p) { return isStaticFlatType(p.second); });
 }
 
 std::unique_ptr<mlir::Pass> createFlattenStructsPass() { return std::make_unique<FlattenStructsPass>(); }

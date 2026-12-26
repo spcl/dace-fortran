@@ -20,6 +20,10 @@
 
 namespace hlfir_bridge {
 
+/// Every member is a scalar or a static array of scalars, so FlattenStructs can split an array of these records into
+/// one array per member.
+bool isStaticFlatRecord(fir::RecordType rec);
+
 /// Walk ``v`` through any number of ``fir.convert`` ops and return the
 /// underlying value.  Null-safe: a null input maps to null.
 inline mlir::Value peelFirConverts(mlir::Value v) {

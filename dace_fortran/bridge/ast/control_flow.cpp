@@ -16,6 +16,27 @@
 
 namespace hlfir_bridge {
 
+// Whether ``ref`` is a whole variable, which the MERGE node takes by name.
+static bool isWholeVariable(mlir::Value ref) {
+  if (auto ld = ref.getDefiningOp<fir::LoadOp>()) ref = ld.getMemref();
+  return ref.getDefiningOp<hlfir::DeclareOp>() != nullptr;
+}
+
+// Whether ``ref`` is a scalar variable, or element ``(i, j, ...)`` of a whole array for the iterators of ``block``.
+static bool readsWholeOperand(mlir::Value ref, mlir::Block& block) {
+  auto dg = ref.getDefiningOp<hlfir::DesignateOp>();
+  if (!dg) return isWholeVariable(ref);
+  if (dg.getComponentAttr() || !isWholeVariable(dg.getMemref()) || dg.getIndices().size() != block.getNumArguments())
+    return false;
+  for (auto [index, iter] : llvm::zip(dg.getIndices(), block.getArguments())) {
+    // A non-default lower bound shifts the iterator: ``i + (lb - 1)``.
+    mlir::Value v = index;
+    if (auto add = v.getDefiningOp<mlir::arith::AddIOp>()) v = add.getLhs() == iter ? add.getLhs() : add.getRhs();
+    if (v != iter) return false;
+  }
+  return true;
+}
+
 std::vector<ASTNode> buildMergeLibcall(hlfir::AssignOp assign, hlfir::ElementalOp elem) {
   auto& region = elem.getRegion();
   if (region.empty()) return {};
@@ -28,7 +49,7 @@ std::vector<ASTNode> buildMergeLibcall(hlfir::AssignOp assign, hlfir::ElementalO
 
   // Each select operand must be a load of a designate or declare. Anything else takes buildElementalAssign's generic
   // tasklet path.
-  auto traceLoadSource = [](mlir::Value v) -> std::string {
+  auto traceLoadSource = [&block](mlir::Value v) -> std::string {
     for (int i = 0; i < 8; ++i) {
       auto* op = v.getDefiningOp();
       if (!op) return "";
@@ -40,16 +61,13 @@ std::vector<ASTNode> buildMergeLibcall(hlfir::AssignOp assign, hlfir::ElementalO
     if (!op) return "";
     auto ld = mlir::dyn_cast<fir::LoadOp>(op);
     if (!ld) return "";
-    auto* md = ld.getMemref().getDefiningOp();
-    if (!md) return "";
-    if (mlir::isa<hlfir::DesignateOp>(md) || mlir::isa<hlfir::DeclareOp>(md)) return traceToDecl(ld.getMemref());
-    return "";
+    return readsWholeOperand(ld.getMemref(), block) ? traceToDecl(ld.getMemref()) : "";
   };
 
   std::string const mask_name = traceLoadSource(sel.getCondition());
   std::string const t_name = traceLoadSource(sel.getTrueValue());
   std::string const f_name = traceLoadSource(sel.getFalseValue());
-  if (mask_name.empty() || t_name.empty() || f_name.empty()) return {};
+  if (mask_name.empty() || t_name.empty() || f_name.empty() || !isWholeVariable(assign.getOperand(1))) return {};
 
   ASTNode lib;
   lib.kind = "libcall";
@@ -175,7 +193,7 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
       // CSHIFT: the scalar shift goes to options["shift"], not call_args, else emit_library builds shift=None and
       // ``__shift`` stays unassigned.
       if (auto cshOp = mlir::dyn_cast<hlfir::CShiftOp>(srcOp)) {
-        auto arrName = traceToDecl(cshOp.getArray());
+        auto [arrName, arrSub] = resolveDesignateSliceSubset(cshOp.getArray(), "cshift", 0);
         if (arrName.empty())
           if (auto ae = cshOp.getArray().getDefiningOp<hlfir::ElementalOp>()) {
             auto [trName, mat] = materialiseElementalForLibcall(ae);
@@ -185,6 +203,7 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
             }
           }
         lib.call_args.push_back(arrName);
+        lib.call_arg_subsets.push_back(arrSub);
         auto shiftVal = cshOp.getShift();
         if (auto c = traceConstInt(shiftVal)) {
           lib.options["shift"] = std::to_string(*c);
@@ -197,8 +216,9 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
         preNodes.push_back(std::move(lib));
         return;
       }
+      unsigned argIdx = 0;
       for (auto operand : srcOp->getOperands()) {
-        auto n = traceToDecl(operand);
+        auto [n, sub] = resolveDesignateSliceSubset(operand, lib.callee, argIdx++);
         // An operand with no declare (inline elemental, nested libcall expr) is materialised too.
         if (auto* od = n.empty() ? operand.getDefiningOp() : nullptr) {
           if (auto inner_elem = mlir::dyn_cast<hlfir::ElementalOp>(od)) {
@@ -213,13 +233,18 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
               n = it->second;
             } else {
               ASTNode nested = libCallIntoTmp(od);
-              for (auto iop : od->getOperands()) nested.call_args.push_back(traceToDecl(iop));
+              for (auto iop : od->getOperands()) {
+                auto [nestedName, nestedSub] = resolveDesignateSliceSubset(iop, nested.callee, 0);
+                nested.call_args.push_back(nestedName);
+                nested.call_arg_subsets.push_back(nestedSub);
+              }
               n = nested.target;
               preNodes.push_back(std::move(nested));
             }
           }
         }
         lib.call_args.push_back(n);
+        lib.call_arg_subsets.push_back(sub);
       }
       preNodes.push_back(std::move(lib));
     };

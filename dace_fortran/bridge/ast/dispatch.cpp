@@ -2160,6 +2160,27 @@ static void dispatchScfWhileCall(fir::CallOp call, std::vector<ASTNode>& out) {
   dispatchCallOp(call, out, io_state, fft_plans);
 }
 
+// The element ``v`` passes to a BLAS routine (``a(1, k)``), or a null op.
+static hlfir::DesignateOp elementOperand(mlir::Value v) {
+  while (auto cv = v.getDefiningOp<fir::ConvertOp>()) v = cv.getValue();
+  if (auto ba = v.getDefiningOp<fir::BoxAddrOp>()) v = ba.getVal();
+  auto dg = v.getDefiningOp<hlfir::DesignateOp>();
+  if (!dg || dg.getComponentAttr() || dg.getIndices().empty() || llvm::is_contained(dg.getIsTriplet(), true)) return {};
+  return dg;
+}
+
+// The position of the element a ``ddot`` operand starts at, as a memlet subset of ``name``.
+static std::string elementSubset(hlfir::DesignateOp element, const std::string& name) {
+  std::string sub;
+  unsigned dim = 0;
+  for (mlir::Value const idx : element.getIndices()) {
+    std::string const lower = sectionLowerBound(element, name, dim);
+    sub += (dim ? ", " : "") + zeroBasedIndex(buildDesignateIndexExpr(element, dim, idx, 0), lower);
+    ++dim;
+  }
+  return sub;
+}
+
 // ddot over a slice with data-dependent bounds (``a(box_s(ia):box_e(ia), ih)``), which a Dot memlet cannot express, as
 // ``tgt = 0 ; do k = 1, n ; tgt = tgt + x(lo+k-1) * y(k)``.  Empty for other operand shapes (the libcall then fails).
 static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, mlir::Value nVal, mlir::Value xVal,
@@ -2201,6 +2222,17 @@ static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, m
         }
         return true;
       }
+    }
+    if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(peelBoxAddr(v).getDefiningOp());
+        dg && !dg.getComponentAttr() && !dg.getIndices().empty()) {
+      unsigned di = 0;
+      for (mlir::Value const idx : dg.getIndices()) {
+        std::string const at = buildDesignateIndexExpr(dg, di, idx, 0);
+        acc.index_vars.push_back(di == 0 ? K : at);
+        acc.index_exprs.push_back(di == 0 ? "(" + at + ") + " + K + " - 1" : at);
+        ++di;
+      }
+      return true;
     }
     acc.index_vars.push_back(K);
     acc.index_exprs.push_back(K);
@@ -2576,10 +2608,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             n.target_is_array = false;
             auto args = call.getArgOperands();
             if (!args.empty()) {
-              auto srcName = traceToDecl(args[0]);
+              auto [srcName, srcSub] = resolveDesignateSliceSubset(args[0], "norm2", 0);
               if (srcName.empty()) throw std::runtime_error("_FortranANorm2: cannot resolve source array name");
               n.call_args.push_back(srcName);
-              n.call_arg_subsets.emplace_back("");
+              n.call_arg_subsets.push_back(srcSub);
             }
             if (args.size() >= 4) {
               if (auto c = traceConstInt(args[3])) {
@@ -2600,13 +2632,23 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             auto [xName, xSub] = resolveDesignateSliceSubset(peelBoxAddr(args[1]), "ddot", 0);
             auto [yName, ySub] = resolveDesignateSliceSubset(peelBoxAddr(args[3]), "ddot", 1);
             std::string const tgt = targetName(dst);
+            if (auto element = elementOperand(args[1])) xSub = elementSubset(element, xName);
+            if (auto element = elementOperand(args[3])) ySub = elementSubset(element, yName);
+            // emit_library cuts each operand to ``n`` elements, ``inc`` apart, from where it starts.
+            std::string const count = blasScalarArg(args[0]);
+            std::string const incX = blasScalarArg(args[2]);
+            std::string const incY = blasScalarArg(args[4]);
             if (!tgt.empty() && !xName.empty() && !yName.empty()) {
               // An array element or position symbol in a bound makes the extent data-dependent, which the libcall
               // cannot size-check: lower as a loop.
               auto const dataDependent = [](const std::string& sub) {
                 return sub.find('[') != std::string::npos || sub.find("__sym_") != std::string::npos;
               };
-              if (dataDependent(xSub) || dataDependent(ySub)) {
+              if (dataDependent(xSub) || dataDependent(ySub) || dataDependent(count)) {
+                if (incX != "1" || incY != "1")
+                  throw std::runtime_error(
+                      "ddot with a data-dependent start or length and an increment other than 1 "
+                      "is not lowered");
                 if (auto dyn = buildDdotDynamicSliceNodes(tgt, args[0], args[1], xName, args[3], yName); !dyn.empty()) {
                   for (auto& nd : dyn) nodes.push_back(std::move(nd));
                   continue;
@@ -2619,6 +2661,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               n.target_is_array = false;
               n.call_args = {xName, yName};
               n.call_arg_subsets = {xSub, ySub};
+              n.options = {{"blas_n", count}, {"blas_incx", incX}, {"blas_incy", incY}};
               nodes.push_back(std::move(n));
               continue;
             }
@@ -2666,7 +2709,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               // The lib node writes straight into dst, whose shape matches the heap result.
               std::string const dstName = targetName(dst);
               if (callee == "_FortranASpread" && rtargs.size() >= 4) {
-                auto srcName = traceToDecl(rtargs[1]);
+                auto [srcName, srcSub] = resolveDesignateSliceSubset(rtargs[1], "broadcast", 0);
                 if (srcName.empty()) throw std::runtime_error("_FortranASpread: cannot resolve source array name");
                 ASTNode n;
                 n.kind = "libcall";
@@ -2674,14 +2717,14 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 n.target = dstName;
                 n.target_is_array = true;
                 n.call_args.push_back(srcName);
-                n.call_arg_subsets.emplace_back("");
+                n.call_arg_subsets.push_back(srcSub);
                 if (auto c = traceConstInt(rtargs[2])) n.reduce_axes.push_back(*c - 1);
                 nodes.push_back(std::move(n));
                 goto runtime_call_handled;
               }
               if ((callee == "_FortranAEoshiftVector" || callee.rfind("_FortranAEoshift", 0) == 0) &&
                   rtargs.size() >= 3) {
-                auto srcName = traceToDecl(rtargs[1]);
+                auto [srcName, srcSub] = resolveDesignateSliceSubset(rtargs[1], "eoshift", 0);
                 if (srcName.empty()) throw std::runtime_error("_FortranAEoshift: cannot resolve source array name");
                 ASTNode n;
                 n.kind = "libcall";
@@ -2689,7 +2732,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 n.target = dstName;
                 n.target_is_array = true;
                 n.call_args.push_back(srcName);
-                n.call_arg_subsets.emplace_back("");
+                n.call_arg_subsets.push_back(srcSub);
                 if (auto c = traceConstInt(rtargs[2])) {
                   n.options["shift"] = std::to_string(*c);
                 } else {
@@ -2974,19 +3017,25 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             if (!tp) continue;
             // matmul folds these into BLAS transA / transB (see buildLibCallNode).
             if ((libName == "matmul" && i < 2) || (libName == "matmul_transpose" && i == 1)) continue;
-            auto srcName = traceToDecl(tp.getOperand());
+            auto [srcName, srcSub] = resolveDesignateSliceSubset(tp.getOperand(), "transpose", 0);
             if (srcName.empty()) continue;
             std::string trName = "_libsrc_t_" + std::to_string(kSynthTransientCounter++);
-            // Dims reversed, from the source's own extents (flang's type says "?" for assumed shape).
-            nodes.push_back(
-                declareTransient(trName, exprDtypeString(tp.getType()), {srcName + "_d1", srcName + "_d0"}));
+            // Dims reversed, from the source's own extents (flang's type says "?" for assumed shape). A section has
+            // its own extents, which only the result type knows.
+            std::vector<std::string> trShape = {srcName + "_d1", srcName + "_d0"};
+            if (!srcSub.empty()) {
+              trShape = exprResultShape(tp.getType(), tp.getOperation());
+              if (llvm::is_contained(trShape, "?"))
+                throw std::runtime_error("TRANSPOSE of a section of " + srcName + " with unknown extents");
+            }
+            nodes.push_back(declareTransient(trName, exprDtypeString(tp.getType()), trShape));
             ASTNode tcall;
             tcall.kind = "libcall";
             tcall.callee = "transpose";
             tcall.target = trName;
             tcall.target_is_array = true;
             tcall.call_args.push_back(srcName);
-            tcall.call_arg_subsets.emplace_back("");
+            tcall.call_arg_subsets.push_back(srcSub);
             nodes.push_back(std::move(tcall));
             elemSubst[i] = std::move(trName);
             needSubst = true;
