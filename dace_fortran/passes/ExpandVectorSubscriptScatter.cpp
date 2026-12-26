@@ -78,30 +78,7 @@ struct ExpandVectorSubscriptScatterPass
     bool srcIsExpr = false;
     bool srcIsScalar = false;
     mlir::Type eleTy;
-    auto peelToSeq = [](mlir::Type t) -> fir::SequenceType {
-      for (int i = 0; i < 8; ++i) {
-        if (auto s = mlir::dyn_cast<fir::SequenceType>(t)) return s;
-        if (auto r = mlir::dyn_cast<fir::ReferenceType>(t)) {
-          t = r.getEleTy();
-          continue;
-        }
-        if (auto bx = mlir::dyn_cast<fir::BoxType>(t)) {
-          t = bx.getEleTy();
-          continue;
-        }
-        if (auto hp = mlir::dyn_cast<fir::HeapType>(t)) {
-          t = hp.getEleTy();
-          continue;
-        }
-        if (auto pt = mlir::dyn_cast<fir::PointerType>(t)) {
-          t = pt.getEleTy();
-          continue;
-        }
-        break;
-      }
-      return {};
-    };
-    if (auto seqTy = peelToSeq(srcVal.getType())) {
+    if (auto seqTy = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(srcVal.getType()))) {
       eleTy = seqTy.getEleTy();
     } else if (auto exprTy = mlir::dyn_cast<hlfir::ExprType>(srcVal.getType())) {
       srcIsExpr = true;
@@ -113,6 +90,12 @@ struct ExpandVectorSubscriptScatterPass
     } else {
       return op.emitError("hlfir-expand-vector-subscript-scatter: unsupported source type ")
              << srcVal.getType() << " (expected fir.ref/fir.box/fir.heap/fir.ptr of fir.array, hlfir.expr, or scalar)";
+    }
+
+    // The element loop copies values, which a record element does not have.
+    if (mlir::isa<fir::RecordType>(eleTy)) {
+      return op.emitError(
+          "hlfir-expand-vector-subscript-scatter: a derived-type array source (TYPE or CLASS) is not supported");
     }
 
     mlir::OpBuilder b(op);

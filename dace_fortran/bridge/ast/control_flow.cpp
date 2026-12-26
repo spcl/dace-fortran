@@ -55,9 +55,7 @@ std::vector<ASTNode> buildMergeLibcall(hlfir::AssignOp assign, hlfir::ElementalO
   lib.kind = "libcall";
   lib.callee = "merge";
   auto dest = assign.getOperand(1);
-  if (auto dd = dest.getDefiningOp())
-    if (auto declOp = mlir::dyn_cast<hlfir::DeclareOp>(dd)) lib.target = extractName(declOp.getUniqName().str());
-  if (lib.target.empty()) lib.target = traceToDecl(dest);
+  lib.target = targetName(dest);
   lib.target_is_array = isArrayRef(dest.getType());
   // MergeLibraryNode connector order: ``_t``, ``_f``, ``_mask``.
   lib.call_args.push_back(t_name);

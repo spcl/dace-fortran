@@ -49,6 +49,75 @@ bool splitDims(hlfir::DesignateOp dg, llvm::SmallVectorImpl<DimIdx>& out) {
 
 bool isConstOne(mlir::Value v) { return traceConstInt(v) == 1; }
 
+/// ``v - from + to``, a null bound meaning 1.
+mlir::Value rebaseIndex(mlir::OpBuilder& b, mlir::Location loc, mlir::Value v, mlir::Value from, mlir::Value to) {
+  auto const f = from ? traceConstInt(from) : std::optional<int64_t>(1);
+  auto const t = to ? traceConstInt(to) : std::optional<int64_t>(1);
+  if (f && t && *f == *t) return v;
+  auto value = [&](mlir::Value bound) -> mlir::Value {
+    if (bound) return toIndexValue(b, loc, bound);
+    return b.create<mlir::arith::ConstantIndexOp>(loc, 1);
+  };
+  mlir::Value const by = b.create<mlir::arith::SubIOp>(loc, value(to), value(from));
+  return b.create<mlir::arith::AddIOp>(loc, toIndexValue(b, loc, v), by);
+}
+
+/// Move dim ``d`` of an access through the alias dummy ``alias`` from the dummy's lower bound to ``lb``.
+DimIdx rebaseDim(mlir::OpBuilder& b, mlir::Location loc, DimIdx a, mlir::Value alias, unsigned d, mlir::Value lb) {
+  auto decl = alias.getDefiningOp<hlfir::DeclareOp>();
+  auto const lbs = decl ? shiftLowerBounds(decl.getShape()) : std::nullopt;
+  mlir::Value const from = lbs && d < lbs->size() ? (*lbs)[d] : mlir::Value();
+  a.lo = rebaseIndex(b, loc, a.lo, from, lb);
+  if (a.triplet) a.hi = rebaseIndex(b, loc, a.hi, from, lb);
+  return a;
+}
+
+/// Point ``dg`` at ``memref`` with the indices ``dims``.  Component, complex part and substring stay.
+void retarget(hlfir::DesignateOp dg, mlir::Value memref, llvm::ArrayRef<DimIdx> dims) {
+  dg.getMemrefMutable().assign(memref);
+  if (dims.empty()) return;
+  llvm::SmallVector<mlir::Value, 6> indices;
+  llvm::SmallVector<bool, 4> flags;
+  for (auto const& d : dims) {
+    indices.push_back(d.lo);
+    if (d.triplet) indices.append({d.hi, d.stride});
+    flags.push_back(d.triplet);
+  }
+  dg.getIndicesMutable().assign(indices);
+  dg.setIsTripletAttr(mlir::DenseBoolArrayAttr::get(dg.getContext(), flags));
+}
+
+/// The shape operand of the array behind the box ``v``, null when no whole-array ``fir.embox`` is found.
+mlir::Value emboxShape(mlir::Value v) {
+  while (v) {
+    if (auto decl = v.getDefiningOp<hlfir::DeclareOp>()) {
+      v = decl.getMemref();
+    } else if (auto cv = v.getDefiningOp<fir::ConvertOp>()) {
+      v = cv.getValue();
+    } else {
+      auto eb = v.getDefiningOp<fir::EmboxOp>();
+      return eb && !eb.getSlice() ? eb.getShape() : mlir::Value();
+    }
+  }
+  return {};
+}
+
+/// True when an alias dummy's constant extent differs from the source's in a dimension other than the last.  Sequence
+/// association then renumbers the elements, which per-dimension indices cannot express.  Extents that are not both
+/// constants are taken as equal: ``a(nproma, nlev)`` receiving an actual of that shape is the common case.
+bool reshapes(llvm::ArrayRef<hlfir::DeclareOp> aliases, mlir::Value sourceShape) {
+  auto const source = extractExtents(sourceShape);
+  for (hlfir::DeclareOp alias : aliases) {
+    auto const dummy = extractExtents(alias.getShape());
+    for (size_t d = 0; d + 1 < std::min(source.size(), dummy.size()); ++d) {
+      auto const s = traceConstInt(source[d]);
+      auto const a = traceConstInt(dummy[d]);
+      if (s && a && *s != *a) return true;
+    }
+  }
+  return false;
+}
+
 /// Record-element sections are not folded: struct-flatten later renames the data to leaf submembers and leaves the
 /// record-level offset of the reparented designate unresolved.
 bool isRecordElement(mlir::Type t) {
@@ -171,6 +240,10 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
     for (auto const& d : sec)
       if (d.triplet && !isConstOne(d.stride)) return;
     if (isRecordElement(srcDg.getResult().getType())) return;
+    if (srcDg.getComplexPartAttr() || !srcDg.getSubstring().empty()) {
+      noteBail(cin, "section reparent: the section selects a complex part or a substring");
+      return;
+    }
 
     // copy_in#0 -> fir.box_addr -> alias declare.
     auto boxAddr = firstUser<fir::BoxAddrOp>(cin.getResult(0));
@@ -192,6 +265,14 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
       return;
     }
 
+    auto const rank = static_cast<size_t>(llvm::count_if(sec, [](const DimIdx& d) { return d.triplet; }));
+    for (auto useDg : aliasUseDgs) {
+      llvm::SmallVector<DimIdx, 4> use;
+      if (!splitDims(useDg, use) || use.size() != rank) {
+        noteBail(cin, "section reparent: an alias access does not index every section dimension");
+        return;
+      }
+    }
     for (auto useDg : aliasUseDgs) rewriteAccess(useDg, srcDg, sec);
 
     // Users first, defs last.
@@ -345,7 +426,21 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
     return false;
   }
 
-  /// Rewrite every alias access to designate ``memberBox`` (the stride-carrying box) with the same indices, then erase
+  /// The lower bound of dim ``d`` of ``box``, null for 1.  A POINTER / ALLOCATABLE gets its bounds at run time, an
+  /// assumed-shape dummy from its declare.
+  static mlir::Value sourceLowerBound(mlir::OpBuilder& b, mlir::Location loc, mlir::Value box, unsigned d) {
+    auto boxTy = mlir::cast<fir::BaseBoxType>(box.getType());
+    if (mlir::isa<fir::PointerType, fir::HeapType>(boxTy.getEleTy())) {
+      auto idxTy = b.getIndexType();
+      mlir::Value const dim = b.create<mlir::arith::ConstantIndexOp>(loc, d);
+      return b.create<fir::BoxDimsOp>(loc, idxTy, idxTy, idxTy, box, dim).getResult(0);
+    }
+    auto decl = box.getDefiningOp<hlfir::DeclareOp>();
+    auto const lbs = decl ? shiftLowerBounds(decl.getShape()) : std::nullopt;
+    return lbs && d < lbs->size() ? (*lbs)[d] : mlir::Value();
+  }
+
+  /// Rewrite every alias access to designate ``memberBox`` (the stride-carrying box), then erase
   /// the pair and the alias, which would otherwise be a phantom argument.  Leaves the pair in place on any other use.
   void reparentMemberCopy(hlfir::CopyInOp cin, mlir::Value memberBox) {
     // copy_in#0 -> fir.box_addr -> (fir.convert)? -> hlfir.declare (the alias).
@@ -396,22 +491,26 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
       }
     }
 
+    if (reshapes(chain, emboxShape(memberBox))) {
+      noteBail(cin, "member reparent: the dummy's shape differs from the actual's in more than the last dimension");
+      return;
+    }
+    // The alias is indexed from the dummy's lower bound, the member box from its own.
+    auto const seq = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(memberBox.getType()));
+    llvm::SmallVector<llvm::SmallVector<DimIdx, 4>, 8> useDims;
     for (auto useDg : uses) {
+      auto& use = useDims.emplace_back();
+      if (!splitDims(useDg, use) || !seq || (!use.empty() && use.size() != seq.getDimension())) {
+        noteBail(cin, "member reparent: the alias rank differs from the source rank");
+        return;
+      }
+    }
+    for (auto [useDg, use] : llvm::zip(uses, useDims)) {
       mlir::OpBuilder b(useDg);
-      auto newOp = b.create<hlfir::DesignateOp>(useDg.getLoc(),
-                                                /*result_type=*/useDg.getResult().getType(),
-                                                /*memref=*/memberBox,
-                                                /*component=*/mlir::StringAttr{},
-                                                /*component_shape=*/mlir::Value{},
-                                                /*indices=*/useDg.getIndices(),
-                                                /*is_triplet=*/useDg.getIsTripletAttr(),
-                                                /*substring=*/mlir::ValueRange{},
-                                                /*complex_part=*/mlir::BoolAttr{},
-                                                /*shape=*/useDg.getShape(),
-                                                /*typeparams=*/useDg.getTypeparams(),
-                                                /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
-      useDg.getResult().replaceAllUsesWith(newOp.getResult());
-      useDg.erase();
+      for (unsigned d = 0; d < use.size(); ++d)
+        use[d] = rebaseDim(b, useDg.getLoc(), use[d], useDg.getMemref(), d,
+                           sourceLowerBound(b, useDg.getLoc(), memberBox, d));
+      retarget(useDg, memberBox, use);
     }
 
     for (auto bd : dims) {
@@ -441,67 +540,30 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
   }
 
   /// Rewrite ``designate %alias (j...)`` to a designate on the section's parent: each source triplet dim consumes one
-  /// alias dim, shifted by ``lo - 1`` (stride 1), and scalar source dims stay in place.
+  /// alias dim, moved from the dummy's lower bound to the triplet's, and scalar source dims stay in place.
   static void rewriteAccess(hlfir::DesignateOp useDg, hlfir::DesignateOp srcDg, llvm::ArrayRef<DimIdx> sec) {
     mlir::OpBuilder b(useDg);
-    auto loc = useDg.getLoc();
-    mlir::Value const parent = srcDg.getMemref();
-    // For a member section (``conf%fraction(1,:)``) the parent is the STRUCT, so re-attach the component and keep the
-    // section box as result type.
-    auto comp = srcDg.getComponentAttr();
-    mlir::Value const compShape = srcDg.getComponentShape();
-    mlir::Type const resultType = comp ? srcDg.getResult().getType() : useDg.getResult().getType();
-    mlir::Value const resultShape = comp ? srcDg.getShape() : useDg.getShape();
-
     llvm::SmallVector<DimIdx, 4> aliasDims;
-    if (!splitDims(useDg, aliasDims)) return;
-    if (aliasDims.size() != static_cast<size_t>(llvm::count_if(sec, [](const DimIdx& d) { return d.triplet; }))) return;
+    splitDims(useDg, aliasDims);
 
-    auto lowerShift = [&](mlir::Value lo) -> mlir::Value {
-      if (isConstOne(lo)) return {};
-      mlir::Value const one = b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(1));
-      return b.create<mlir::arith::SubIOp>(loc, toIndexValue(b, loc, lo), one);
-    };
-    auto shift = [&](mlir::Value v, mlir::Value by) -> mlir::Value {
-      if (!by) return v;
-      return b.create<mlir::arith::AddIOp>(loc, toIndexValue(b, loc, v), by);
-    };
-
-    llvm::SmallVector<mlir::Value, 6> newIndices;
-    llvm::SmallVector<bool, 4> newTripFlags;
+    llvm::SmallVector<DimIdx, 4> dims;
     unsigned aliasCursor = 0;
     for (auto const& d : sec) {
       if (!d.triplet) {
-        newIndices.push_back(d.lo);
-        newTripFlags.push_back(false);
+        dims.push_back(d);
         continue;
       }
-      auto const& a = aliasDims[aliasCursor++];
-      mlir::Value const by = lowerShift(d.lo);
-      newIndices.push_back(shift(a.lo, by));
-      if (a.triplet) {
-        newIndices.push_back(shift(a.hi, by));
-        newIndices.push_back(a.stride);
-      }
-      newTripFlags.push_back(a.triplet);
+      dims.push_back(rebaseDim(b, useDg.getLoc(), aliasDims[aliasCursor], useDg.getMemref(), aliasCursor, d.lo));
+      ++aliasCursor;
     }
 
-    auto newOp = b.create<hlfir::DesignateOp>(
-        loc,
-        /*result_type=*/resultType,
-        /*memref=*/parent,
-        /*component=*/comp,
-        /*component_shape=*/compShape,
-        /*indices=*/mlir::ValueRange{newIndices},
-        /*is_triplet=*/
-        (newTripFlags.empty() ? mlir::DenseBoolArrayAttr{} : b.getDenseBoolArrayAttr(newTripFlags)),
-        /*substring=*/mlir::ValueRange{},
-        /*complex_part=*/mlir::BoolAttr{},
-        /*shape=*/resultShape,
-        /*typeparams=*/mlir::ValueRange{},
-        /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
-    useDg.getResult().replaceAllUsesWith(newOp.getResult());
-    useDg.erase();
+    // For a member section (``conf%fraction(1,:)``) the parent is the STRUCT, so re-attach the component.  The result
+    // type and shape stay the access's own.
+    if (auto comp = srcDg.getComponentAttr()) {
+      useDg.setComponentAttr(comp);
+      if (srcDg.getComponentShape()) useDg.getComponentShapeMutable().assign(srcDg.getComponentShape());
+    }
+    retarget(useDg, srcDg.getMemref(), dims);
   }
 };
 

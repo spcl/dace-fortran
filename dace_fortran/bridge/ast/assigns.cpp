@@ -47,6 +47,44 @@ std::pair<mlir::Value, std::string> boxDimsArray(mlir::Value box) {
   return {box, name};
 }
 
+/// Whether an op may write what ``ref`` leads to.  Loads, subscripts and views are followed, an unknown use counts.
+static bool mayWriteThrough(mlir::Value ref) {
+  for (auto* user : ref.getUsers()) {
+    if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(user)) {
+      if (assign.getLhs() == ref) return true;
+    } else if (mlir::isa<fir::LoadOp, hlfir::DesignateOp, hlfir::DeclareOp, fir::DeclareOp, fir::ConvertOp,
+                         fir::BoxAddrOp, fir::EmboxOp, fir::ReboxOp>(user)) {
+      // A loaded value is done with; a loaded descriptor or address still reaches the storage.
+      for (mlir::Value const result : user->getResults())
+        if ((fir::isa_ref_type(result.getType()) || mlir::isa<fir::BaseBoxType>(result.getType())) &&
+            mayWriteThrough(result))
+          return true;
+    } else if (!mlir::isa<fir::BoxDimsOp>(user)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// ``mayWriteThrough`` for the whole storage behind ``ref``: from its root, so a write by the caller of an inlined
+/// dummy (or by the callee) is seen, and through every address of a module array.
+static bool mayBeWritten(mlir::Value ref) {
+  while (auto* def = ref.getDefiningOp()) {
+    if (!mlir::isa<fir::LoadOp, hlfir::DesignateOp, hlfir::DeclareOp, fir::DeclareOp, fir::ConvertOp, fir::BoxAddrOp,
+                   fir::EmboxOp, fir::ReboxOp>(def))
+      break;
+    ref = def->getOperand(0);
+  }
+  if (auto address = ref.getDefiningOp<fir::AddrOfOp>()) {
+    bool written = false;
+    address->getParentOfType<mlir::func::FuncOp>().walk([&](fir::AddrOfOp other) {
+      if (other.getSymbol() == address.getSymbol()) written |= mayWriteThrough(other.getResult());
+    });
+    return written;
+  }
+  return mayWriteThrough(ref);
+}
+
 std::string buildIndexExpr(mlir::Value v, int d) {
   if (d > limits::kBuildIndexExprDepth || !v) return "?";
 
@@ -122,28 +160,7 @@ std::string buildIndexExpr(mlir::Value v, int d) {
           consts.push_back(*c);
         }
         if (allConstScalar && consts.size() == 1) {
-          bool isMutable = false;
-          if (auto srcDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(dg.getMemref().getDefiningOp())) {
-            if (auto func = srcDecl->getParentOfType<mlir::func::FuncOp>()) {
-              func.walk([&](hlfir::AssignOp aop) {
-                auto lhs = aop.getLhs();
-                for (int hop = 0; hop < 8 && lhs; ++hop) {
-                  if (lhs == srcDecl.getResult(0) || lhs == srcDecl.getResult(1)) {
-                    isMutable = true;
-                    return;
-                  }
-                  auto* ld = lhs.getDefiningOp();
-                  if (!ld) break;
-                  if (auto innerDg = mlir::dyn_cast<hlfir::DesignateOp>(ld)) {
-                    lhs = innerDg.getMemref();
-                    continue;
-                  }
-                  break;
-                }
-              });
-            }
-          }
-          if (!isMutable) return internPosSymbol(arrName, consts[0]);
+          if (!mayBeWritten(dg.getMemref())) return internPosSymbol(arrName, consts[0]);
         }
         // Otherwise a Fortran 1-based subscript ``arr[idx, ...]``, rebased to 0-based by the Python emitter.
         // A rank-reducing section parent (``mill(1, off+1:blk)`` indexed by ``[k]``) hides dims of the root array:

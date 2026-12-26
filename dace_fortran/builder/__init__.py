@@ -997,6 +997,7 @@ class SDFGBuilder:
                     aos_member_path=record.aos_member_path,
                     aos_outer_rank=int(record.aos_outer_rank),
                     global_alloc_inside=bool(record.global_alloc_inside),
+                    member_alloc_inside=bool(record.member_alloc_inside),
                     aos_struct_pointer=bool(record.aos_struct_pointer),
                     aos_member_pointer=bool(record.aos_member_pointer),
                     module_origin_allocatable=bool(record.module_origin_allocatable),

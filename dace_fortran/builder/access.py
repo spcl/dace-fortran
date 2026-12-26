@@ -382,15 +382,11 @@ def iter_bracket_subscripts(text: str) -> Iterator[ArraySubscript]:
     if not isinstance(text, str) or "[" not in text:
         return
     n = len(text)
-    i = 0
-    while i < n:
-        m = re.match(r"([A-Za-z_]\w*)\[", text[i:])
-        if not m:
-            i += 1
-            continue
+    # ``\b``: a name starts at a word boundary, so ``idx[`` never also yields ``dx[``.
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\[", text):
         arr = m.group(1)
-        start = i
-        inner_start = i + len(arr) + 1
+        start = m.start()
+        inner_start = m.end()
         depth = 1
         j = inner_start
         while j < n and depth > 0:
@@ -417,7 +413,6 @@ def iter_bracket_subscripts(text: str) -> Iterator[ArraySubscript]:
                 sp = k + 1
         parts.append(inner[sp:].strip())
         yield ArraySubscript(start, j + 1, arr, parts)
-        i += 1
 
 
 def find_array_subscripts(

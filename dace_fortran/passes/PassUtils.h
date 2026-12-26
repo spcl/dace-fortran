@@ -11,6 +11,7 @@
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -85,6 +86,22 @@ inline mlir::Value toIndexValue(mlir::OpBuilder& b, mlir::Location loc, mlir::Va
   auto idxTy = b.getIndexType();
   if (v.getType() == idxTy) return v;
   return b.create<fir::ConvertOp>(loc, idxTy, v).getResult();
+}
+
+/// The lower-bound operands of a ``fir.shift`` / ``fir.shape_shift``, nullopt for any other shape.
+inline std::optional<llvm::SmallVector<mlir::Value, 4>> shiftLowerBounds(mlir::Value shape) {
+  mlir::Operation* const def = shape ? shape.getDefiningOp() : nullptr;
+  llvm::SmallVector<mlir::Value, 4> lbs;
+  if (auto s = mlir::dyn_cast_or_null<fir::ShiftOp>(def)) {
+    lbs.append(s.getOrigins().begin(), s.getOrigins().end());
+    return lbs;
+  }
+  if (auto s = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(def)) {
+    auto pairs = s.getPairs();
+    for (size_t i = 0; i < pairs.size(); i += 2) lbs.push_back(pairs[i]);
+    return lbs;
+  }
+  return std::nullopt;
 }
 
 /// The first user of ``v`` that is an ``OpT``, null when there is none.

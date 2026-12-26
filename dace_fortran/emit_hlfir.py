@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shlex
 import shutil
 import subprocess
@@ -38,13 +37,10 @@ from pathlib import Path
 
 from dace_fortran.entry_names import resolve_entry_name
 from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
+from dace_fortran.preprocess import MODULE_OPEN_RE, USE_RE, scan_code_lines
 
 #: (source_path, include_dirs, cpp_defines) of one Fortran translation unit.
 CompileEntry = tuple[Path, list[str], list[str]]
-
-#: ``MODULE <name>`` opener and ``USE <name>``, for the ``USE``-graph scan.
-_MODULE_DEF_RE = re.compile(r"^\s*MODULE\s+([A-Za-z_]\w*)\s*$", re.IGNORECASE | re.MULTILINE)
-_USE_DEP_RE = re.compile(r"^\s*USE[\s,]*(?:INTRINSIC\s*::\s*)?\s*([A-Za-z_]\w*)", re.IGNORECASE | re.MULTILINE)
 
 
 def _module_graph(sources: Iterable[Path]) -> tuple[dict[str, Path], dict[Path, list[str]]]:
@@ -52,10 +48,10 @@ def _module_graph(sources: Iterable[Path]) -> tuple[dict[str, Path], dict[Path, 
     module_owner: dict[str, Path] = {}
     file_uses: dict[Path, list[str]] = {}
     for src in sources:
-        txt = src.read_text(errors="ignore")
-        for m in _MODULE_DEF_RE.finditer(txt):
+        codes = list(scan_code_lines(src.read_text(errors="ignore")))
+        for m in filter(None, map(MODULE_OPEN_RE.match, codes)):
             module_owner[m.group(1).lower()] = src
-        file_uses[src] = [m.group(1).lower() for m in _USE_DEP_RE.finditer(txt)]
+        file_uses[src] = [m.group(1).lower() for m in map(USE_RE.match, codes) if m]
     return module_owner, file_uses
 
 
@@ -137,6 +133,21 @@ def _select_use_closure(parsed: list[CompileEntry], root_module: str) -> list[Co
     return [t for t in parsed if t[0] in needed]
 
 
+def _require_distinct_outputs(sources: Iterable[Path]) -> None:
+    """``<stem>.hlfir`` names the output, so two source files with one stem would overwrite each other.
+
+    :raises ValueError: naming the clashing sources.
+    """
+    by_stem: dict[str, list[Path]] = {}
+    for src in dict.fromkeys(src.resolve() for src in sources):
+        by_stem.setdefault(src.stem, []).append(src)
+    clashes = [str(src) for group in by_stem.values() if len(group) > 1 for src in group]
+    if clashes:
+        raise ValueError(
+            f"source files with the same stem are unsupported, emit_hlfir names each output <stem>.hlfir: {clashes}"
+        )
+
+
 def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], defines: Sequence[str]) -> Path:
     """Run one ``flang -fc1 -emit-hlfir`` invocation in ``out_dir`` and return the emitted path.
 
@@ -183,9 +194,7 @@ def emit(
     flang = flang or require_flang()
     out_dir.mkdir(parents=True, exist_ok=True)
     extra_defs = list(extra_defines)
-    emitted: list[Path] = []
-    for src in _topo_order([Path(s) for s in stubs]):
-        emitted.append(_flang_emit(flang, src, out_dir, (), extra_defs))
+    units: list[CompileEntry] = [(src, [], extra_defs) for src in _topo_order([Path(s) for s in stubs])]
     if compile_commands is not None:
         parsed = parse_compile_commands(Path(compile_commands))
         if entry is not None:
@@ -193,13 +202,12 @@ def emit(
             module = resolve_entry_name((src.read_text(errors="ignore") for src, _, _ in parsed), entry).module
             if module is not None:
                 parsed = _select_use_closure(parsed, module)
-        for src, incs, defs in parsed:
-            emitted.append(_flang_emit(flang, src, out_dir, incs, list(defs) + extra_defs))
+        units += [(src, incs, list(defs) + extra_defs) for src, incs, defs in parsed]
     else:
         incs = [str(Path(d).resolve()) for d in extra_includes]
-        for src in _topo_order([Path(s) for s in sources]):
-            emitted.append(_flang_emit(flang, src, out_dir, incs, extra_defs))
-    return emitted
+        units += [(src, incs, extra_defs) for src in _topo_order([Path(s) for s in sources])]
+    _require_distinct_outputs(src for src, _, _ in units)
+    return [_flang_emit(flang, src, out_dir, includes, defines) for src, includes, defines in units]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

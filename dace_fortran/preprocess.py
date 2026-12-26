@@ -26,10 +26,6 @@ _INT_POW_RE = re.compile(r"\*\*\s*(?:\(\s*(" + _REAL_EXP + r")\s*\)|(" + _REAL_E
 # A power base holding a call/array ref must not be duplicated.
 _CALL_IN_BASE = re.compile(r"[A-Za-z_]\w*\s*\(")
 
-_INTEGER_DECL_RE = re.compile(
-    r"\bINTEGER\b(?:\s*\([^)]*\))?(?:\s*,\s*[A-Z_]+(?:\s*\([^)]*\))?)*\s*::\s*([^\n!]+)",
-    re.IGNORECASE,
-)
 _BARE_IF_RE = re.compile(r"\b(IF\s*\(\s*)([A-Za-z_]\w*)(\s*\))", re.IGNORECASE)
 
 
@@ -72,20 +68,6 @@ def _scan_line(body: str) -> ScannedLine:
         else:
             i += 1
     return ScannedLine(n, spans)
-
-
-def _collect_integer_scalar_names(source: str) -> set[str]:
-    """Lowercased INTEGER scalars declared in ``source``. Arrays cannot be the bare operand of an ``IF``."""
-    names: set[str] = set()
-    for m in _INTEGER_DECL_RE.finditer(source):
-        for tok in m.group(1).split(","):
-            head = tok.strip().split("=", 1)[0].strip()
-            if "(" in head:
-                continue
-            name = head.split()[0] if head else ""
-            if name and name.replace("_", "").isalnum() and not name[0].isdigit():
-                names.add(name.lower())
-    return names
 
 
 class PowerBase(NamedTuple):
@@ -342,23 +324,113 @@ def normalize_kind_parameters(source: str, *, kind_map: dict | None = None, pass
     return edit_code_lines(source, _kind_edits)
 
 
+#: Intrinsic, or derived-type, declaration opener. Group 1 is the type keyword.
+_TYPE_STMT_RE = re.compile(
+    r"^\s*(INTEGER|REAL|DOUBLE\s*PRECISION|DOUBLE\s*COMPLEX|COMPLEX|LOGICAL|CHARACTER|TYPE(?=\s*\()|CLASS(?=\s*\())(?!\w)",
+    re.IGNORECASE,
+)
+# Scoping units a declaration can be local to, besides modules and submodules.
+_LOCAL_SCOPE_OPEN_RE = re.compile(
+    r"^(?!\s*END)[\w\s()*=]*?\b(?:SUBROUTINE|FUNCTION)\s+[A-Za-z]\w*\s*(?:\(|BIND\b|RESULT\b|$)"
+    r"|^\s*PROGRAM\s+[A-Za-z]\w*\s*$"
+    r"|^\s*(?:[A-Za-z]\w*\s*:\s*)?BLOCK\s*$"
+    r"|^\s*BLOCK\s*DATA\b"
+    r"|^\s*TYPE\b(?!\s*\(|\s*IS\s*\()\s*(?:,[^:]*)?(?:::)?\s*[A-Za-z]\w*\s*(?:\([^)]*\))?\s*$",
+    re.IGNORECASE,
+)
+_SUBMODULE_OPEN_RE = re.compile(r"^\s*SUBMODULE\s*\(\s*([A-Za-z]\w*)", re.IGNORECASE)
+_UNIT_END_RE = re.compile(r"^\s*END\s*(?:MODULE|SUBMODULE|PROGRAM|TYPE|BLOCK)\b", re.IGNORECASE)
+
+
+class IntegerScopes:
+    """Which names are INTEGER scalars at the current statement: fed one statement at a time, it follows
+    host association and the ``USE``-association of modules that appear earlier in the same source."""
+
+    __slots__ = ("interface_depth", "modules", "stack")
+
+    def __init__(self) -> None:
+        self.modules: dict[str, dict[str, bool]] = {}
+        self.stack: list[dict[str, bool]] = [{}]
+        self.interface_depth = 0
+
+    def is_integer(self, name: str) -> bool:
+        name = name.lower()
+        return next((scope[name] for scope in reversed(self.stack) if name in scope), False)
+
+    def feed(self, stmt: str) -> None:
+        # Interface bodies declare their own dummies, which no statement outside them sees.
+        if _INTERFACE_OPEN_RE.match(stmt):
+            self.interface_depth += 1
+        elif _INTERFACE_END_RE.match(stmt):
+            self.interface_depth -= 1
+        elif self.interface_depth:
+            return
+        elif module := MODULE_OPEN_RE.match(stmt):
+            self.stack.append(self.modules.setdefault(module.group(1).lower(), {}))
+        elif submodule := _SUBMODULE_OPEN_RE.match(stmt):
+            self.stack.append(dict(self.modules.get(submodule.group(1).lower(), {})))
+        elif _LOCAL_SCOPE_OPEN_RE.match(stmt):
+            self.stack.append({})
+        elif _UNIT_END_RE.match(stmt) or PROC_END_ANY_RE.match(stmt):
+            if len(self.stack) > 1:
+                self.stack.pop()
+        elif use := USE_RE.match(stmt):
+            self._use(use.group(1).lower(), stmt[use.end() :].lower())
+        elif decl := _TYPE_STMT_RE.match(stmt):
+            self._declare(decl.group(1).upper(), stmt[decl.end() :])
+
+    def _use(self, module: str, tail: str) -> None:
+        exported = self.modules.get(module, {})
+        only = re.match(r"\s*,\s*only\s*:", tail)
+        if only is None:
+            self.stack[-1].update(exported)
+        for item in tail[only.end() if only else 0 :].split(","):
+            local, arrow, remote = (part.strip() for part in item.partition("=>"))
+            remote = remote if arrow else local
+            if remote in exported and (only or arrow):
+                self.stack[-1][local] = exported[remote]
+
+    def _declare(self, type_keyword: str, tail: str) -> None:
+        # Every parenthesised group becomes ``@``, so commas and ``::`` inside one do not count.
+        while (flat := re.sub(r"\([^()]*\)", "@", tail)) != tail:
+            tail = flat
+        tail = re.sub(r"^\s*(?:@|\*\s*(?:\d+|@))", "", tail)
+        attributes, colons, entities = tail.partition("::")
+        if not colons:
+            attributes, entities = "", tail
+        scalar_type = type_keyword == "INTEGER" and "dimension" not in attributes.lower()
+        for entity in entities.split(","):
+            if name := re.match(r"\s*([A-Za-z]\w*)\s*(@)?", entity):
+                self.stack[-1][name.group(1).lower()] = scalar_type and name.group(2) is None
+
+
 def preprocess_fortran(source: str) -> str:
-    """Rewrite ``IF (intvar)`` to ``IF (intvar /= 0)`` for INTEGER scalars declared in ``source``: flang
-    rejects a bare INTEGER condition. Idempotent.
+    """Rewrite ``IF (intvar)`` to ``IF (intvar /= 0)`` for names that are INTEGER scalars in the scope of the
+    ``IF``: flang rejects a bare INTEGER condition. Comments and strings stay. Idempotent.
 
     :param source: Fortran source text.
     """
-    int_names = _collect_integer_scalar_names(source)
-    if not int_names:
-        return source
+    scopes = IntegerScopes()
+    continued = ""
 
-    def _rewrite(m: re.Match) -> str:
-        ident = m.group(2)
-        if ident.lower() in int_names:
-            return f"{m.group(1)}{ident} /= 0{m.group(3)}"
-        return m.group(0)
+    def _if_edits(code: str, strings: list[StringSpan]) -> list[Edit]:
+        nonlocal continued
+        blanked = _code_of(code).strip()
+        if blanked and not blanked.startswith("#"):
+            statement = continued + blanked.removeprefix("&")
+            if statement.endswith("&"):
+                continued = statement[:-1]
+            else:
+                continued = ""
+                for part in statement.split(";"):
+                    scopes.feed(part)
+        return [
+            Edit(m.end(2), m.end(2), " /= 0")
+            for m in matches_outside_strings(_BARE_IF_RE, code, strings)
+            if scopes.is_integer(m.group(2))
+        ]
 
-    return _BARE_IF_RE.sub(_rewrite, source)
+    return edit_code_lines(source, _if_edits)
 
 
 # Modules flang supplies itself, so a ``USE`` of one is left untouched.
@@ -377,10 +449,10 @@ INTRINSIC_MODULE_NAMES = frozenset(
     }
 )
 
-# ``use [, intrinsic] [::] <name>``, matched on the code part of a line.
-_USE_RE = re.compile(r"^\s*use\b\s*(?:,\s*intrinsic\s*)?(?:::)?\s*([A-Za-z]\w*)", re.IGNORECASE)
-# ``module <name>`` opener, not ``module procedure``/``subroutine``/``function``.
-_MODULE_OPEN_RE = re.compile(r"^\s*module\s+(?!procedure\b|subroutine\b|function\b)([A-Za-z]\w*)\s*$", re.IGNORECASE)
+#: ``use [[, intrinsic | non_intrinsic] ::] <name>``, matched on the code part of a line.
+USE_RE = re.compile(r"^\s*use\b(?:\s*,\s*(?:non_)?intrinsic\s*::|\s*::|(?=\s))\s*([A-Za-z]\w*)", re.IGNORECASE)
+#: ``module <name>`` opener, not ``module procedure``/``subroutine``/``function``. Code part of a line.
+MODULE_OPEN_RE = re.compile(r"^\s*module\s+(?!procedure\b|subroutine\b|function\b)([A-Za-z]\w*)\s*$", re.IGNORECASE)
 #: Words closing a block construct, derived type or program unit, never the ``<name>`` of ``END <name>``.
 NON_PROC_END_WORDS = (
     "INTERFACE|IF|DO|SELECT|WHERE|FORALL|ASSOCIATE|BLOCK|CRITICAL|ENUM|TEAM|"
@@ -472,7 +544,7 @@ def _module_blocks(text: str) -> Iterator[ModuleBlock]:
     i = 0
     last_end = 0  # next-after the previous module's END MODULE (or 0)
     while i < n:
-        m = _MODULE_OPEN_RE.match(codes[i])
+        m = MODULE_OPEN_RE.match(codes[i])
         if not m:
             i += 1
             continue
@@ -506,7 +578,7 @@ def _used_modules(text: str) -> list:
     """Lowercased non-intrinsic modules ``USE``-d in ``text``, in order, without duplicates."""
     seen, out = set(), []
     for code in scan_code_lines(text):
-        m = _USE_RE.match(code)
+        m = USE_RE.match(code)
         if not m:
             continue
         nm = m.group(1).lower()
@@ -556,6 +628,23 @@ def matches_external(name: str, targets: Iterable[str]) -> bool:
     return any(name == t or name.startswith(t + "_") for t in targets)
 
 
+#: Directives that survive in a dropped body: they keep the conditionals balanced and the macros defined.
+_STUB_KEPT_DIRECTIVES = frozenset({"if", "ifdef", "ifndef", "elif", "else", "endif", "define", "undef"})
+
+
+def _cpp_directives(lines: Sequence[str]) -> list[str | None]:
+    """Per line, the cpp directive it belongs to (backslash continuations included), else ``None``."""
+    out: list[str | None] = []
+    current: str | None = None
+    for line in lines:
+        if current is None and (m := re.match(r"\s*#\s*(\w*)", line)):
+            current = m.group(1)
+        out.append(current)
+        if not line.rstrip().endswith("\\"):
+            current = None
+    return out
+
+
 def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
     """Empty the executable body of every procedure :func:`matches_external` ``names``, keeping opener,
     spec part and ``END`` so call sites stay legal and halo/MPI/I/O internals never enter the TU."""
@@ -565,6 +654,7 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
 
     lines = text.splitlines(keepends=True)
     codes = list(scan_code_lines(text))
+    directives = _cpp_directives(lines)
     out: list = []
     i, n = 0, len(lines)
     while i < n:
@@ -574,9 +664,14 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
             i += 1
             continue
         out.append(lines[i])
+        continued = codes[i].rstrip().endswith("&")
         i += 1
         while i < n:
             c = codes[i]
+            if directives[i] is not None:
+                out.append(lines[i])
+                i += 1
+                continue
             if _INTERFACE_OPEN_RE.match(c):
                 depth_if = 0
                 while i < n:
@@ -590,16 +685,21 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
                         if depth_if == 0:
                             break
                 continue
-            if PROC_END_ANY_RE.match(c) or _CONTAINS_RE.match(c) or _PROC_OPEN_RE.match(c):
-                break
-            if c.strip() and not _SPEC_LINE_RE.match(c):
-                break  # first executable statement
+            if c.strip():
+                if not continued:
+                    if PROC_END_ANY_RE.match(c) or _CONTAINS_RE.match(c) or _PROC_OPEN_RE.match(c):
+                        break
+                    if not _SPEC_LINE_RE.match(c):
+                        break  # first executable statement
+                continued = c.rstrip().endswith("&")
             out.append(lines[i])
             i += 1
         # Drop the body, keep the matching END (not an internal subprogram's).
         depth = 1
         while i < n:
             c = codes[i]
+            if directives[i] in _STUB_KEPT_DIRECTIVES:
+                out.append(lines[i])
             if _PROC_OPEN_RE.match(c):
                 depth += 1
             elif PROC_END_ANY_RE.match(c):
@@ -754,7 +854,7 @@ def _scope_already_uses(scope_lines: Iterable[str], mod_name: str) -> bool:
     """Whether ``scope_lines`` already has a ``USE <mod_name>``."""
     target = mod_name.lower()
     for raw in scope_lines:
-        m = _USE_RE.match(_code_of(raw))
+        m = USE_RE.match(_code_of(raw))
         if m and m.group(1).lower() == target:
             return True
     return False

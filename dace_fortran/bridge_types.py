@@ -106,6 +106,9 @@ class VarRecord(Protocol):
     def global_alloc_inside(self) -> bool: ...
 
     @property
+    def member_alloc_inside(self) -> bool: ...
+
+    @property
     def aos_struct_pointer(self) -> bool: ...
 
     @property

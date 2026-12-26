@@ -15,6 +15,29 @@ whose CI is green).
 - `#if` expressions with `!=` select the right arm in the OpenACC residency scan.
 - `build_sdfg_from_files` refuses inputs that share a base name instead of overwriting one.
 
+Wrong results without an error, now fixed:
+
+- An array member or section passed to a dummy with another lower bound (`v(0:n)` to `a(n+1)`) keeps its elements.
+- A module variable keeps its initial value when a file that uses it is parsed before its module.
+- A pointer read between two rebinds, or rebound in a branch, is refused instead of read through the later target.
+- An actual whose constant shape differs from the dummy's in more than the last dimension is refused. Shapes known only
+  at run time are not compared.
+
+Now supported, refused or failed before:
+
+- BLAS and LAPACK operands that start at an element or a section, partial windows and increments.
+- `SUM`, `PRODUCT`, `MINVAL` and `MAXVAL` of an array section with `DIM=`, array constructors of array elements, `%re` and
+  `%im` through a copied dummy, and assignments after a second `ALLOCATE`.
+- Entry names longer than about 50 characters, records nested in the C shim, and `bind(c)` in the output of the inliner.
+- `use, non_intrinsic ::`, `module x ! comment`, declarations after `#ifdef` in a stubbed procedure, and `IF (i)` resolved
+  per scope.
+
+Now a clear error:
+
+- BLAS functions without a lowering (`dnrm2`, `dasum`, `idamax`), allocatable or pointer members below an array of derived
+  type, rank-2 allocatable members of a struct array, and sources with the same stem in `emit_hlfir`.
+- At run time: a module record's member that the kernel allocates and the caller left unallocated.
+
 ## 2.0.0a8 (2026-12-26)
 
 ### Character flags

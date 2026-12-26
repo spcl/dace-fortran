@@ -146,13 +146,21 @@ def strip_builtin_stub_modules(ast: f03.Program) -> f03.Program:
     return ast
 
 
+def serialize_single_tu(ast: f03.Program) -> str:
+    """The compilable text of an inlined AST. Strips the builtin stub modules from ``ast``."""
+    # The partial ``iso_c_binding`` stub would shadow the real module (no ``c_ptr``).
+    f90 = strip_builtin_stub_modules(ast).tofortran()
+    # fparser drops the mandatory ``()`` of a no-argument ``SUBROUTINE foo() BIND(C)``.
+    return re.sub(r"(?im)^(\s*(?:[A-Z_]+\s+)*SUBROUTINE\s+\w+)\s+(BIND\s*\()", r"\1() \2", f90)
+
+
 def find_all_f90_files(root: Path) -> Iterable[Path]:
     """Yield every Fortran source under ``root`` (recursively), or ``root`` itself when it is a file."""
     if root.is_file():
         yield root
         return
     for pat in ("*.f90", "*.F90", "*.incf"):
-        yield from root.rglob(pat)
+        yield from sorted(root.rglob(pat))
 
 
 class ParseConfig:
@@ -169,6 +177,7 @@ class ParseConfig:
         "drop_noop_calls",
         "entry_points",
         "f2py_safe",
+        "keep_bind_c",
         "keep_type_components",
         "make_noop",
         "make_return_false",
@@ -196,6 +205,7 @@ class ParseConfig:
     rename_specifics: dict[str, str]
     specialize_at_source: list[str]
     f2py_safe: bool
+    keep_bind_c: bool
 
     def __init__(
         self,
@@ -213,6 +223,7 @@ class ParseConfig:
         rename_specifics: dict[str, str] | None = None,
         specialize_at_source: Iterable[str] | None = None,
         f2py_safe: bool = False,
+        keep_bind_c: bool = False,
     ) -> None:
         # Make the configs canonical, by processing the various types upfront.
         if not sources:
@@ -270,6 +281,9 @@ class ParseConfig:
         # f2py safety (empty-type placeholder, CLASS -> TYPE stub dummies). Off keeps a gfortran-only
         # extraction byte-identical to its committed TU.
         self.f2py_safe = f2py_safe
+        # ``BIND(C)`` on subprograms in the output. Off for the HLFIR path: flang names a ``BIND(C)`` symbol by
+        # its binding label, and the bridge looks procedures up by their Fortran names.
+        self.keep_bind_c = keep_bind_c
 
     def set_all_possible_entry_points_from(self, ast: f03.Program) -> None:
         """Make every top-level subprogram / main program an entry point."""
@@ -612,6 +626,44 @@ def restore_cross_module_uses(ast: f03.Program) -> f03.Program:
     return ast
 
 
+class ProcBinding(NamedTuple):
+    stmt: f03.Base
+    name: str
+    spec: f03.Language_Binding_Spec
+
+
+def collect_proc_bindings(ast: f03.Program) -> list[ProcBinding]:
+    """The ``BIND(C)`` suffix of every subprogram definition, which the pipeline strips. ``INTERFACE`` bodies
+    are captured whole by :func:`collect_external_interfaces`."""
+    return [
+        ProcBinding(spec_owner, spec_owner.children[1].string, spec)
+        for spec in walk(ast, f03.Language_Binding_Spec)
+        if utils.find_ancestor(spec, f03.Interface_Block) is None
+        for spec_owner in [utils.find_ancestor(spec, (f03.Subroutine_Stmt, f03.Function_Stmt))]
+        if spec_owner is not None
+    ]
+
+
+def restore_proc_bindings(bindings: list[ProcBinding]) -> None:
+    """Re-attach in place the suffixes of :func:`collect_proc_bindings`. A renamed procedure keeps its C name.
+
+    :raises ValueError: for a ``BIND(C)`` procedure that was given the consolidated global-data argument.
+    """
+    for stmt, name, spec in bindings:
+        prefix, new_name, dummies, tail = stmt.children
+        if dummies is not None and cleanup.GLOBAL_DATA_OBJ_NAME in (str(d).lower() for d in dummies.children):
+            raise ValueError(
+                f"consolidate_global_data is unsupported with BIND(C) procedure {name!r}: the consolidated "
+                "derived-type argument is not interoperable"
+            )
+        if spec.children[0] is None and new_name.string != name:
+            spec = f03.Language_Binding_Spec(f'BIND(C, NAME="{name}")')
+        if isinstance(tail, f03.Suffix):
+            utils.set_children(tail, (tail.children[0], spec))
+        else:
+            utils.set_children(stmt, (prefix, new_name, dummies, spec))
+
+
 def _external_noop_specs(ast: f03.Program, names: Iterable[str]) -> list[types.SPEC]:
     """``make_noop`` specs of the subprograms :func:`matches_external` ``names``."""
     targets = {n.lower() for n in names}
@@ -684,6 +736,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     # The pipeline strips these, so capture them now and restore them at the end.
     captured_intrinsic_uses = collect_intrinsic_uses(ast)
     captured_external_interfaces = collect_external_interfaces(ast)
+    captured_bindings = collect_proc_bindings(ast) if cfg.keep_bind_c else []
     _checkpoint_ast(cfg, "ast_v0.f90", ast)
 
     if cfg.make_noop:
@@ -859,6 +912,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     ast = restore_cross_module_uses(ast)
     ast = restore_intrinsic_uses(ast, captured_intrinsic_uses)
     ast = restore_external_interfaces(ast, captured_external_interfaces)
+    restore_proc_bindings(captured_bindings)
     _checkpoint_ast(cfg, "ast_v6.f90", ast)
 
     return ast
@@ -1029,6 +1083,7 @@ def inline_to_ast(
     specialize_at_source: Iterable[str] = (),
     f2py_safe: bool = False,
     optimize: bool = True,
+    keep_bind_c: bool = False,
 ) -> f03.Program:
     """Run the inliner pipeline and return the combined fparser AST.
 
@@ -1040,6 +1095,8 @@ def inline_to_ast(
     :param tolerate_external_uses: leave ``USE``s of libraries without source (``netcdf``, ``mpi``)
         unresolved and let pruning drop their users.
     :param optimize: see :func:`run_fparser_transformations`.
+    :param keep_bind_c: keep ``BIND(C)`` on subprograms, for a tree that is serialised for a Fortran compiler
+        rather than lowered by the bridge.
     """
     src_map = _normalize_sources(sources)
     if expand_cpp:
@@ -1064,6 +1121,7 @@ def inline_to_ast(
         rename_specifics=rename_specifics,
         specialize_at_source=specialize_at_source,
         f2py_safe=f2py_safe,
+        keep_bind_c=keep_bind_c,
     )
     if include_builtins:
         cfg.sources.setdefault("_builtins.f90", BUILTINS)
@@ -1188,12 +1246,9 @@ def inline_to_single_tu(
         rename_specifics=rename_specifics,
         specialize_at_source=specialize_at_source,
         f2py_safe=f2py_safe,
+        keep_bind_c=True,
     )
-    # The partial ``iso_c_binding`` stub would shadow the real module (no ``c_ptr``).
-    ast = strip_builtin_stub_modules(ast)
-    f90 = ast.tofortran()
-    # fparser drops the mandatory ``()`` of a no-argument ``SUBROUTINE foo() BIND(C)``.
-    f90 = re.sub(r"(?im)^(\s*SUBROUTINE\s+\w+)\s+(BIND\s*\()", r"\1() \2", f90)
+    f90 = serialize_single_tu(ast)
     if acc_table is not None:
         f90 = decode_acc_directives(f90, acc_table)
 
@@ -1263,8 +1318,9 @@ def main(argv: list[str] | None = None) -> int:
             consolidate_global_data=args.consolidate_global_data,
             rename_uniquely=args.rename_uniquely,
             checkpoint_dir=args.checkpoint_dir,
+            keep_bind_c=True,
         )
-        print(ast.tofortran())
+        print(serialize_single_tu(ast))
         return 0
 
     out = inline_to_single_tu(

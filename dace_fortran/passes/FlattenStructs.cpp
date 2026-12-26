@@ -716,11 +716,6 @@ std::string typeToString(mlir::Type t) {
   return out;
 }
 
-std::string recipeDtype(mlir::Type memTy) {
-  std::string dtype = dtypeName(memberElementType(memTy));
-  return dtype.empty() ? "float64" : dtype;
-}
-
 /// ``($i<first>, ...)`` with ``count`` placeholders, empty for a scalar.
 std::string placeholderSubscript(unsigned first, unsigned count) {
   std::string out;
@@ -1345,6 +1340,18 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     getOperation()->setAttr("hlfir.flatten_plan", plan);
   }
 
+  /// The SDFG dtype of ``memTy``'s element. An element type without one fails the pass.
+  std::string recipeDtype(mlir::Type memTy, mlir::Location loc) {
+    mlir::Type const elem = memberElementType(memTy);
+    std::string dtype = dtypeName(elem);
+    if (dtype.empty()) {
+      mlir::emitError(loc) << "hlfir-flatten-structs: no SDFG dtype for element type " << elem
+                           << " (an ALLOCATABLE or POINTER member below an array of derived type is unsupported)";
+      signalPassFailure();
+    }
+    return dtype;
+  }
+
   /// Append one entry per member of a split struct dummy (the jagged form has no plan entry). Separate entries keep
   /// each member's own dtype. ``excludeMembers`` are covered by ``recordAosAllocEntry``.
   void recordStructArgEntry(hlfir::DeclareOp argDecl, fir::RecordType rec, llvm::StringRef intentStr,
@@ -1380,7 +1387,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // Zero-copy alias only for a rank-0 struct. For an array of struct the memory is member-first while the
       // companion is member-last, so aliasing would transpose the data: deep-copy.
       planEntries.push_back(flattenEntry(ctx, flat, read, outerRank + memRank, shapeExprs,
-                                         /*aliasable=*/outerRank == 0, recipeDtype(memTy),
+                                         /*aliasable=*/outerRank == 0, recipeDtype(memTy, argDecl.getLoc()),
                                          sourceBase + "%" + memName.str(), outerType, intentStr));
     }
   }
@@ -1400,12 +1407,13 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       llvm::SmallVector<mlir::Attribute, 4> shapeExprs;
       appendSizeExprs(b, dotted, leafRank, shapeExprs);
       planEntries.push_back(flattenEntry(ctx, flat, dotted + placeholderSubscript(1, leafRank), leafRank, shapeExprs,
-                                         /*aliasable=*/true, recipeDtype(leaf.leafTy), dotted, outerType, intentStr));
+                                         /*aliasable=*/true, recipeDtype(leaf.leafTy, argDecl.getLoc()), dotted,
+                                         outerType, intentStr));
     }
   }
 
   /// Entry for an allocatable member of an array of struct: the bindings pad to the largest per-instance size
-  /// ``cap_<base>_<member>`` and pack a ``(N, cap)`` buffer. The member is taken to be 1-D.
+  /// ``cap_<base>_<member>`` and pack a ``(N, cap)`` buffer. An accessed member is 1-D.
   void recordAosAllocEntry(hlfir::DeclareOp argDecl, fir::RecordType rec, llvm::StringRef memName,
                            llvm::StringRef intentStr, llvm::ArrayRef<int64_t> outerShape) {
     auto* ctx = argDecl.getContext();
@@ -1425,7 +1433,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     shapeExprs.push_back(b.getStringAttr(capName));
 
     planEntries.push_back(flattenEntry(ctx, flatName, read, outerRank + 1, shapeExprs, /*aliasable=*/false,
-                                       memTy ? recipeDtype(memTy) : "float64", outerName,
+                                       recipeDtype(memTy, argDecl.getLoc()), outerName,
                                        typeToString(argDecl.getResult(0).getType()), intentStr, capName));
   }
 
@@ -1598,7 +1606,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   ///
   /// :param func: the function whose dummies to split.
   /// :returns: true if a companion was inserted.
-  static bool splitMultiDimAoRScalarMembers(mlir::func::FuncOp func) {
+  bool splitMultiDimAoRScalarMembers(mlir::func::FuncOp func) {
     auto& block = func.front();
     auto* ctx = func.getContext();
 
@@ -1736,9 +1744,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         // rewrites the plan from scratch. ``runOnOperation`` collects the stamps.
         decl->setAttr(
             "hlfir_bridge.aor_flat_entry",
-            flattenEntry(ctx, name, read, outerRank + memRank, shapeExprs, /*aliasable=*/false, recipeDtype(innerTy),
-                         aorPath + "%" + kv.first.inner, typeToString(argDecl.getResult(0).getType()),
-                         extractIntent(argDecl.getFortranAttrs())));
+            flattenEntry(ctx, name, read, outerRank + memRank, shapeExprs, /*aliasable=*/false,
+                         recipeDtype(innerTy, argDecl.getLoc()), aorPath + "%" + kv.first.inner,
+                         typeToString(argDecl.getResult(0).getType()), extractIntent(argDecl.getFortranAttrs())));
       }
 
       for (auto& site : kv.second) {
@@ -2621,6 +2629,17 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         signalPassFailure();
         continue;
       }
+      // The padded companion is ``(N, cap)``, so an accessed member of another rank would be indexed wrongly.
+      auto const badRank = llvm::find_if(p.aosAllocMembers, [&](const std::string& m) {
+        return liveComps.contains(m) && memberRank(p.rec.getType(m)) != 1;
+      });
+      if (badRank != p.aosAllocMembers.end()) {
+        p.argDecl->emitError("allocatable or pointer member '" + *badRank + "' of rank " +
+                             std::to_string(memberRank(p.rec.getType(*badRank))) +
+                             " in an array-of-struct dummy is unsupported: only rank 1 can be padded");
+        signalPassFailure();
+        continue;
+      }
       for (auto& m : p.aosAllocMembers) recordAosAllocEntry(p.argDecl, p.rec, m, intentStr, p.outerShape);
       recordStructArgEntry(p.argDecl, p.rec, intentStr, p.outerIsArray, p.outerShape, aosAllocSet);
       replaceStructArg(func, idx, p.argDecl, p.rec, p.outerIsArray, p.outerShape, aosAllocSet);
@@ -2996,7 +3015,11 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       for (int i = 0; i < kFlattenMaxDepth && v; ++i) {
         auto* d = v.getDefiningOp();
         if (!d) return false;
-        if (auto outer = mlir::dyn_cast<hlfir::DeclareOp>(d)) return outer == decl;
+        if (auto outer = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+          if (outer == decl) return true;
+          v = outer.getMemref();  // a dummy of a dummy, one level per inlined call
+          continue;
+        }
         if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
           v = cv.getValue();
           continue;
