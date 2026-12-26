@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Hoist branch-computed transient sizing out of the conditional that allocates the array.
 
-DaCe allocates a scope-lifetime transient at the block that dominates all of its accesses.  When a Fortran
+DaCe allocates a transient without a requested lifetime at the block that dominates all of its accesses.  When a Fortran
 ``IF`` computes a transient's extent (for example, QE ``qvan_init`` summing ``nij`` inside ``IF (okvan)`` before
 ``ALLOCATE(qgm(ngms, nij))``, or an ``IF/ELSE`` assigning ``a_d0`` and filling ``a`` in each arm before post-``IF``
 reads), that dominating ``ConditionalBlock`` runs BEFORE the extent assignment, so DaCe would allocate with the
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import copy
 
-from dace import InterstateEdge, data, dtypes
+from dace import InterstateEdge, data
 from dace.sdfg import SDFG
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import (
@@ -266,12 +266,7 @@ def hoist_conditional_sizing(sdfg: SDFG) -> None:
         sym_transients = {
             name: {str(s) for s in desc.free_symbols}
             for name, desc in sd.arrays.items()
-            if (
-                type(desc) is data.Array
-                and desc.transient
-                and desc.lifetime == dtypes.AllocationLifetime.Scope
-                and desc.free_symbols
-            )
+            if (type(desc) is data.Array and desc.transient and desc.lifetime.is_automatic and desc.free_symbols)
         }
         if not sym_transients:
             continue
