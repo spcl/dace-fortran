@@ -41,6 +41,7 @@ from dace_fortran.bindings.bind_c_shim import scalar_pointer_members
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.external import Arg, ArgKind, CAbi, Intent, clear_external_registry, keep_external
 from dace_fortran.llvm_toolchain import find_flang
+from scripts.icon_dirs import icon_mod_dirs, icon_search_dirs
 from tests._util import build_sdfg
 
 # Re-use the iface + module-symbol-forward constants already pinned by
@@ -225,7 +226,7 @@ def render_icon_wrapper(plan: AccTransferPlan = None) -> str:
 
 def acc_residency_sidecar(sdfg_dir: Path) -> Path:
     """Where the ``DACE_FORTRAN_ACC_RESIDENCY`` hook drops its sidecar."""
-    return Path(sdfg_dir) / f"{_VELOCITY_ENTRY_QUALIFIED.split('::')[-1]}.acc_residency.json"
+    return Path(sdfg_dir) / f"{_VELOCITY_ENTRY_QUALIFIED.rsplit('::', maxsplit=1)[-1]}.acc_residency.json"
 
 
 def acc_transfer_plan(sdfg, residency_path) -> AccTransferPlan:
@@ -267,30 +268,6 @@ _ICON_EXTERNAL_STUBS = (
 )
 
 
-def _icon_search_dirs(icon_src: Path) -> list:
-    """The USE-graph closure of ``mo_velocity_advection``: ICON's ``src`` plus
-    the external library trees ICON bundles.  Same set the real-source build
-    test bisected down to."""
-    return [
-        icon_src / "src",
-        icon_src / "externals/fortran-support/src",
-        icon_src / "externals/mtime/src",
-        icon_src / "externals/iconmath/src",
-        icon_src / "externals/cdi/src",
-        icon_src / "externals/memman/src/bindings/fortran",
-        icon_src / "support",
-    ]
-
-
-def _icon_mod_dirs(icon_build: Path) -> list:
-    """Every directory under the ICON build holding a compiled ``.mod``.  ICON
-    scatters them across its own ``mod/`` plus each bundled external's build tree
-    (fortran-support, mtime, iconmath, cdi, memman), so a single ``-I .../mod``
-    misses e.g. ``mo_fortran_tools.mod``.  Absolute -- the gfortran link runs with
-    ``cwd`` set to the output dir, so a relative ``-I`` would not resolve."""
-    return sorted({p.parent.resolve() for p in icon_build.rglob("*.mod")})
-
-
 def build_velocity_sdfg_from_icon_source(icon_src: Path, icon_build: Path, sdfg_dir: Path):
     """Lower ICON's REAL ``mo_velocity_advection.f90`` to an SDFG.
 
@@ -321,14 +298,14 @@ def build_velocity_sdfg_from_icon_source(icon_src: Path, icon_build: Path, sdfg_
 
     if os.environ.get("DACE_FORTRAN_ACC_RESIDENCY"):
         sidecar = dace_fortran.write_acc_residency_sidecar(
-            entry_src, _VELOCITY_ENTRY_QUALIFIED.split("::")[-1], sdfg_dir
+            entry_src, _VELOCITY_ENTRY_QUALIFIED.rsplit("::", maxsplit=1)[-1], sdfg_dir
         )
         print(f"[build_icon_dace_libs] ACC residency sidecar: {sidecar}", flush=True)
 
     hlfir = dace_fortran.emit_hlfir_from_codebase(
         entry_source=entry_src.read_text(),
         out_path=sdfg_dir / "velocity.hlfir",
-        search_dirs=_icon_search_dirs(icon_src),
+        search_dirs=icon_search_dirs(icon_src),
         library_stubs=["mpi", "netcdf"],
         defines=args["defines"] + ["NO_MPI_CHOICE_ARG"],
         include_dirs=args["include_dirs"],
@@ -435,7 +412,7 @@ def build_velocity_inner_wrap(
         # real t_patch's ``..._decomp_info_glb2loc_index_..._lb0`` (66 chars) would
         # only break a shim ICON does not link.  Dropping it also moots the
         # module-symbol-forward table (a C-shim-only detail).
-        icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build)) if real_source else ()
+        icon_incs = tuple(f"-I{d}" for d in icon_mod_dirs(icon_build)) if real_source else ()
         lib = build_fortran_library(
             sdfg,
             iface=iface,

@@ -1,42 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// RejectPolymorphism.cpp  --  refuse programs that exercise runtime
-// polymorphism.
-// ============================================================================
-//
-// What it rejects:
-//   * ``fir.dispatch``     --  virtual method call ``obj%method()`` whose
-//                           target depends on the runtime type of
-//                           ``obj``.
-//   * ``fir.select_type``  --  ``SELECT TYPE`` block dispatching on
-//                           runtime type.
-//
-// Why we don't try to lower these:
-//   Flang ships a ``fir-polymorphic-op`` conversion pass that
-//   statically devirtualises some cases.  Linking it pulls in
-//   ``libFIRTransforms.a`` + ``libFIRCodeGenDialect.a`` +
-//   ``libFIRCodeGen.a`` + ``libFIROpenACCSupport.a`` +
-//   ``libFortranSupport.a``  --  the LLVMTypeConverter machinery and a
-//   transitive OpenACC dialect-registration hook.  Several MB and a
-//   sprawling dependency for a feature the bridge doesn't actually
-//   want: even with the lowering, surviving dispatches are still
-//   unsupportable at the SDFG level.
-//
-//   Instead we walk for these ops directly and call ``op.emitError``,
-//   which makes ``run_passes`` return failure that the Python side
-//   raises as ``RuntimeError("run_passes: pipeline failed")``.  The
-//   error message points at the source location of the dispatch.
-//
-// What's still supported:
-//   * Non-polymorphic ``CLASS(t)`` declares  --  ``hlfir.designate
-//     %obj{"field"}`` style member access without virtual dispatch.
-//     Flang represents these as ``fir.class<T>`` type wrappers; the
-//     bridge's ``BaseBoxType`` peel in ``FlattenStructs`` walks
-//     through them like ``fir.box<T>``.
-//   * Type extensions used purely for static dispatch (``call
-//     concrete_proc(obj)`` rather than ``obj%method()``).
-// ============================================================================
+// Reports an error for fir.dispatch and fir.select_type: runtime polymorphism is not supported.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "mlir/IR/BuiltinOps.h"

@@ -31,10 +31,8 @@ BYTES_PER_KB = 1024
 def staged_files() -> list[str]:
     """Return the repo's currently-staged file paths (added / copied / modified)."""
     out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"], check=False, capture_output=True, text=True
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"], check=True, capture_output=True, text=True
     )
-    if out.returncode != 0:
-        return []
     return [ln for ln in out.stdout.splitlines() if ln.strip()]
 
 
@@ -55,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("files", nargs="*", help="files to check (default: the staged set)")
     args = ap.parse_args(argv)
 
-    candidates = args.files if args.files else staged_files()
+    candidates = args.files or staged_files()
     max_bytes = args.max_kb * BYTES_PER_KB
     offenders = sorted(oversized(candidates, max_bytes))
 

@@ -1,37 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LowerFirSelectCase.cpp  --  Lower fir.select_case to arith.cmp + cf.cond_br.
-// ============================================================================
-// Problem:
-//     ``fir.select_case`` is a multi-successor terminator that the upstream
-//     ``mlir::inlineCall`` API mishandles when cloning a callee with one
-//     into the caller  --  the inliner segfaults during block-operand remap.
-//     This blocks the bridge's ``hlfir-inline-all`` pass on any module
-//     where a ``contains``-nested subroutine uses ``SELECT CASE`` (e.g.
-//     ``module/contains/subroutine foo: select case (v) case(a) ... end``).
-//
-// Fix:
-//     Lower every ``fir.select_case`` into a chain of plain ``arith.cmpi``
-//     comparisons with ``cf.cond_br`` between intermediate check blocks
-//     before ``hlfir-inline-all`` runs.  Once the IR is in plain CFG
-//     form, the inliner has no special-cased multi-successor op left to
-//     trip on, and ``lift-cf-to-scf`` later reconstitutes the ``scf.if``
-//     chain that the bridge's AST emitter consumes via the existing
-//     ``scf.IfOp`` handler.
-//
-// Per-tag lowering (matches the bridge's existing ``buildSelectCaseChain``
-// in extract_ast.cpp so the resulting SDFG is identical):
-//     #fir.point %v          -> ``selector == v``
-//     #fir.interval %lo %hi  -> ``(selector >= lo) and (selector <= hi)``
-//     #fir.lower %lo         -> ``selector >= lo``
-//     #fir.upper %hi         -> ``selector <= hi``
-//     unit                   -> fall-through (default arm)
-//
-// Float selectors fall back to ``arith.cmpf oeq`` / ``oge`` / ``ole``.
-// String selectors are not handled  --  Fortran ``CHARACTER`` selectors
-// reach this pass as runtime-call compares, never as ``fir.select_case``.
-// ============================================================================
+// Lowers fir.select_case to arith.cmpi and cf.cond_br: mlir::inlineCall crashes on the original op.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallVector.h"

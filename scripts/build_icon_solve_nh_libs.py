@@ -53,6 +53,7 @@ import dace_fortran
 from dace_fortran.bindings import FlattenPlan, build_fortran_library
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
+from scripts.icon_dirs import icon_mod_dirs, icon_search_dirs
 from tests._util import build_sdfg, have_flang
 from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_FINALIZE_NAME, SOLVE_NH_WRAPPER_NAME
 from tests.icon.full.test_dycore_from_icon_source import (
@@ -111,19 +112,6 @@ def _real_source(icon_src: Path) -> Path:
     return bak if bak.is_file() else src
 
 
-def _icon_search_dirs(icon_src: Path) -> list:
-    """Roots for the ``merge_used_modules`` search closure."""
-    return [
-        icon_src / "src",
-        icon_src / "externals/fortran-support/src",
-        icon_src / "externals/mtime/src",
-        icon_src / "externals/iconmath/src",
-        icon_src / "externals/cdi/src",
-        icon_src / "externals/memman/src/bindings/fortran",
-        icon_src / "support",
-    ]
-
-
 def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
     """ICON's real ``-D`` / ``-I`` set when a configured build exists.
 
@@ -178,11 +166,6 @@ def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
         "source": extracted.get("source", _real_source(icon_src)),
         "command": extracted.get("command", ""),
     }
-
-
-def _icon_mod_dirs(icon_build: Path) -> list:
-    """Every directory under the ICON build holding compiled ``.mod`` files."""
-    return sorted({p.parent.resolve() for p in icon_build.rglob("*.mod")})
 
 
 def render_icon_wrapper() -> str:
@@ -253,7 +236,7 @@ def build_solve_nh_sdfg(icon_src: Path, icon_build: Path, sdfg_dir: Path):
     hlfir = dace_fortran.emit_hlfir_from_codebase(
         entry_source=entry_src.read_text(),
         out_path=sdfg_dir / "solve_nh.hlfir",
-        search_dirs=_icon_search_dirs(icon_src),
+        search_dirs=icon_search_dirs(icon_src),
         library_stubs=["mpi", "netcdf"],
         defines=args["defines"] + ["NO_MPI_CHOICE_ARG"],
         include_dirs=args["include_dirs"],
@@ -367,7 +350,7 @@ def build_solve_nh_binding(
         plan = FlattenPlan.from_dict(sdfg._flatten_plan_raw or {})
 
         wrapper_f90.write_text(render_icon_wrapper())
-        icon_incs = tuple(f"-I{d}" for d in _icon_mod_dirs(icon_build))
+        icon_incs = tuple(f"-I{d}" for d in icon_mod_dirs(icon_build))
 
         lib = build_fortran_library(
             sdfg,

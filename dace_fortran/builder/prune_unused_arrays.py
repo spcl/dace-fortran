@@ -19,13 +19,18 @@ kernel can touch -- it must not survive as a caller argument.  Entry dummies
 
 from __future__ import annotations
 
+import re
 from collections.abc import Set as AbstractSet
 
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as _nodes
 from dace.sdfg.sdfg import SDFG
+from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.utils import get_used_data
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
+
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z_0-9]*\b")
 
 
 def _code_text(code: CodeBlock | str | None) -> str:
@@ -44,11 +49,6 @@ def _collect_live_names(sdfg: SDFG) -> set[str]:
     / frame init-exit code (needed because a length-1 scalar promoted to a free
     symbol is only referenced textually).  The grep is over-broad in the safe
     direction -- may keep a dead array, never over-prunes."""
-    import re
-
-    _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z_0-9]*\b")
-    from dace.sdfg.utils import get_used_data
-
     live: set[str] = set()
     for state in sdfg.states():
         live |= get_used_data(state)
@@ -71,8 +71,6 @@ def _collect_live_names(sdfg: SDFG) -> set[str]:
         _grep(_code_text(cond))
     # Control-flow regions (LoopRegion/ConditionalBlock) carry their own
     # conditions naming SDFG arrays directly -- interstate edges don't have them.
-    from dace.sdfg.state import ConditionalBlock, LoopRegion
-
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, LoopRegion):
             for cb in (region.loop_condition, region.init_statement, region.update_statement):

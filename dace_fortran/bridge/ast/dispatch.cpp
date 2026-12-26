@@ -132,10 +132,6 @@ static ASTNode buildScfIfAsConditional(mlir::scf::IfOp ifOp) {
   return c;
 }
 
-// Forward decl for walkSCFBeforeRegion's fir.do_loop dispatch (defined further down).
-// traceLB/traceConstInt/buildIndexExpr come from ast_helpers.h.
-static std::string traceLoopIter(fir::DoLoopOp loop);
-
 /// Rejects ``a(i) % p => target``: a POINTER component of an array ELEMENT rebound to new storage (e.g. QE buiol's
 /// ``new(i) % data => old(i) % data``, a linked list of regrowable pointer records).  The flattened companion array has
 /// no per-element descriptor to retarget, so lowering the store as a value assign would silently miscompile.
@@ -538,15 +534,6 @@ static ASTNode buildWhileNode(mlir::scf::WhileOp whileOp) {
   return n;
 }
 
-static std::string traceLoopIter(fir::DoLoopOp loop) {
-  for (auto& op : loop.getRegion().front())
-    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
-      auto n = traceToDecl(st.getMemref());
-      if (!n.empty()) return n;
-    }
-  return "";
-}
-
 // MPI point-to-point recognition: flang lowers "call MPI_Send(...)" to fir.call @_QPmpi_send(...) (case-insensitive,
 // lowercased); pattern-matched by callee name -> dace.libraries.comm. ABI:
 // mpi_send(buf,count,datatype,dest,tag,comm,ierr), mpi_recv(buf,count,datatype,src,tag,comm,status,ierr).
@@ -716,6 +703,14 @@ static const std::set<std::string>& knownLapackNames() {
   return names;
 }
 
+/// Lower-cased procedure name of a QE callee, without the ``_QM<mod>P`` / ``_QP`` mangling.
+static std::string qeProcName(const std::string& callee) {
+  std::string low = normaliseBlasName(callee);
+  auto p = low.find('p');
+  if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
+  return low;
+}
+
 // QE FFT-interfaces recognition: QE's generic ``CALL fwfft(fft_kind, f, dfft [, howmany])`` / ``invfft``
 // (FFTXlib/src/fft_interfaces.f90) resolves to fwfft_y/invfft_y (standard grid) or invfft_b (box grid). First cut
 // ignores dfft (3-D dims) and howmany; emits a single fftcall ASTNode on the buffer with direction from the routine
@@ -724,11 +719,7 @@ static const std::set<std::string>& knownLapackNames() {
 /// Returns "forward" for fwfft-family callees, "backward" for invfft-family, else empty. Accepts both generic and
 /// specific (fwfft_y/invfft_y/fwfft_b/invfft_b) names.
 static std::string qeFftCalleeTag(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
-  // Strips the QE module prefix (e.g. ``_QMfft_interfacesPinvfft_y`` after normaliseBlasName drops the leading _QP);
-  // permissive about _QM<mod>P-style decorations.
-  auto p = low.find('p');
-  if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
+  std::string const low = qeProcName(callee);
   if (low == "fwfft" || low == "fwfft_y" || low == "fwfft_b") return "forward";
   if (low == "invfft" || low == "invfft_y" || low == "invfft_b") return "backward";
   return std::string{};
@@ -736,9 +727,7 @@ static std::string qeFftCalleeTag(const std::string& callee) {
 
 /// Returns "real"/"complex" for QE's fft_interpolate_real/fft_interpolate_complex specific subroutines, else empty.
 static std::string qeFftInterpolateCalleeTag(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
-  auto p = low.find('p');
-  if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
+  std::string const low = qeProcName(callee);
   if (low == "fft_interpolate_real") return "real";
   if (low == "fft_interpolate_complex") return "complex";
   return std::string{};
@@ -751,9 +740,7 @@ static std::string qeFftInterpolateCalleeTag(const std::string& callee) {
 /// Returns "axis=X,dir=Y" (X=0/1/2, Y=forward/backward) for a recognised cft_1z/cft_1y/cft_1x callee, else empty.
 /// cft_1x->0, cft_1y->1, cft_1z->2 (row-major order).
 static std::string qePencilCalleeTag(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
-  auto p = low.find('p');
-  if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
+  std::string const low = qeProcName(callee);
   if (low == "cft_1x") return "axis=0";
   if (low == "cft_1y") return "axis=1";
   if (low == "cft_1z") return "axis=2";
@@ -786,9 +773,7 @@ static ASTNode buildQePencilCallNode(fir::CallOp call, const std::string& axisTa
 
 /// Returns "xy" or "yz" for QE's fft_scatter_xy/fft_scatter_yz alltoall transposes, else empty.
 static std::string qeScatterCalleeTag(const std::string& callee) {
-  std::string low = normaliseBlasName(callee);
-  auto p = low.find('p');
-  if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
+  std::string const low = qeProcName(callee);
   if (low == "fft_scatter_xy") return "xy";
   if (low == "fft_scatter_yz") return "yz";
   return std::string{};

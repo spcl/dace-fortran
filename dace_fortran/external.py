@@ -359,8 +359,6 @@ def _apply_linker_config() -> None:
     flags of every registration's libraries.  This is the global,
     register/clear-scoped config mutation the chosen design accepts
     (verbatim shared-linker flags -- not the CMake-list ``DACE_LIBS``)."""
-    import dace
-
     orig_args = _STATE.orig_linker_args
     if orig_args is None:
         orig_args = str(dace.Config.get("compiler", "linker", "args") or "")
@@ -386,7 +384,8 @@ def register_external(name: str, signature: ExternalSignature) -> None:
     :param signature: its :class:`ExternalSignature`.
     """
     _STATE.signatures[name] = signature
-    if signature.libraries:
+    # A replaced signature may have contributed flags: recompute once any library was ever linked
+    if signature.libraries or _STATE.orig_linker_args is not None:
         _apply_linker_config()
 
 
@@ -629,8 +628,6 @@ def clear_external_registry() -> None:
     its pre-registration value (test isolation / no global leak)."""
     _STATE.signatures.clear()
     if _STATE.orig_linker_args is not None:
-        import dace
-
         dace.Config.set("compiler", "linker", "args", value=_STATE.orig_linker_args)
         _STATE.orig_linker_args = None
 

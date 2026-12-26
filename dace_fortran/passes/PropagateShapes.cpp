@@ -1,35 +1,7 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// PropagateShapes.cpp  --  Caller -> callee shape propagation.
-// ============================================================================
-// Problem:
-//     When Flang emits HLFIR for a subroutine with an assumed-shape dummy
-//     argument A(:,:), the hlfir.declare for that dummy has no fir.shape
-//     operand  --  the extents live in the incoming fir.box and are opaque
-//     inside the callee.  The bridge falls back to synthetic symbols
-//     (A_d0, A_d1), which is correct but uninformative.
-//
-// Approach:
-//     For every fir.call in the module, inspect the actual arguments and
-//     trace them back to the fir.shape / fir.shape_shift that described
-//     them at the call site.  Resolve each extent SSA value to a Fortran
-//     name via traceToDecl, and stamp an ArrayAttr of StringAttrs on the
-//     callee's dummy declare.  extract_vars.cpp picks this up before
-//     falling back to synthetics.
-//
-// Multi-site merge policy:
-//     If the same callee dummy is invoked from multiple sites with
-//     different shapes (e.g. sub(A(nlev,nproma)) and sub(B(nz,nx))), we
-//     keep names that agree per-dimension and empty-string out the rest.
-//     The bridge then emits synthetics only for the disagreeing dims.
-//     When you want perf from shape-specialisation across all callers,
-//     a SpecializeCallees pass can clone the callee per shape tuple.
-//
-// Transitive propagation:
-//     main -> sub1 -> sub2 where sub1 forwards its own dummy.  Handled
-//     by iterating the whole-module walk to a fixed point.
-// ============================================================================
+// Stamps extent names known at the call sites on assumed-shape dummy declares.
+// Dimensions on which call sites disagree stay synthetic.
 
 #include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"

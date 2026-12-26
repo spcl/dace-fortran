@@ -1,55 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// PruneUnreachable.cpp  --  drop the dispatch-table bindings that keep
-// entry-unreachable procedures alive, so symbol-dce can remove them.
-// ============================================================================
-//
-// Merging a large USE-closure into one translation unit (the cross-module
-// "inline everything" path) pulls in infrastructure modules the entry uses only
-// for their *types* -- key/value stores, hash tables, axis registries, and the
-// like, whose type-bound procedures often do ``fir.select_type`` over a
-// ``class(*)`` payload.  When the entry never dynamically dispatches to such a
-// binding, its procedures are dead, but the merged module's ``fir.type_info``
-// dispatch tables (``fir.dt_entry`` bindings) still reference them, so
-// ``symbol-dce`` treats them as used and keeps them -- and the structurizing /
-// polymorphism passes then choke on an unsupported ``select_type`` sitting in
-// code the entry never reaches.
-//
-// This pass records the method names invoked by ``fir.dispatch`` ops reachable
-// from the public entry point(s) over static ``fir.call`` / ``func.call``
-// edges, then erases every ``fir.dt_entry`` whose binding method no reachable
-// dispatch invokes: that drops the only static reference holding the bound
-// procedures, so the following ``symbol-dce`` can remove whichever of them are
-// otherwise unreferenced.  Matching by method name is intentionally
-// conservative -- a name a reachable dispatch invokes keeps that binding on
-// *every* type, so a binding a reachable dispatch genuinely needs is never
-// erased (devirtualisation downstream still finds it); only bindings no
-// reachable dispatch could ever select are dropped.  The procedures themselves
-// are left for ``symbol-dce`` to remove -- it accounts for every reference
-// kind, avoiding dangling-symbol bugs.
-//
-// The dispatch tables are not the only hold, though: flang also emits, per
-// derived type, a ``linkonce_odr`` binding-table vtable
-// (``fir.global @...E.v.<type>``) whose elements are ``fir.address_of`` the
-// type-bound procedures, alongside the descriptor / component / name RTTI
-// globals (``E.dt.`` / ``E.c.`` / ``E.n.`` / ...).  Those globals are not
-// ``private``, so ``symbol-dce`` treats them as roots and keeps the bound
-// procedures -- and everything they reach -- alive even once the dt_entries are
-// gone.  ``linkonce_odr`` is precisely flang's "discard if unused" linkage for
-// this compiler-generated RTTI, so this pass privatises it: the following
-// ``symbol-dce`` then discards the descriptors no reachable code references
-// (cascading through the proc-pointer web), while keeping the descriptors the
-// entry's live data genuinely uses.
-//
-// This does NOT remove a procedure the entry's call graph genuinely reaches --
-// e.g. a hash table reached transitively through a halo-exchange wrapper is
-// live and survives, by design.  The pass only unsticks the dead dispatch
-// tables.
-//
-// Runs before ``symbol-dce`` and the structurizing passes.  A no-op for an
-// ordinary single-procedure input (no dispatch tables, nothing unreachable).
-// ============================================================================
+// Erases dispatch-table bindings no entry-reachable fir.dispatch invokes, so symbol-dce drops their procedures.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallPtrSet.h"

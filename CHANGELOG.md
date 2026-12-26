@@ -7,6 +7,14 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+- Relative `out_dir`, output, source and include paths work in the three flang drivers, and relative
+  `compile_commands.json` entries are no longer skipped.
+- `preprocess_cli --inplace` keeps the file mode.
+- `#if` expressions with `!=` select the right arm in the OpenACC residency scan.
+- `build_sdfg_from_files` refuses inputs that share a base name instead of overwriting one.
+
 ## 2.0.0a8 (2026-12-26)
 
 ### Character flags

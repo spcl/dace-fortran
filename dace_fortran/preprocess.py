@@ -655,10 +655,7 @@ _PROC_OPEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: ``END SUBROUTINE`` / ``END FUNCTION`` (optionally naming the procedure); bare
-#: ``END`` and ``END <name>`` also close the procedure (legal pre-F2008 style).
-#: A name that is really a block-construct closer (``END IF``, ...) never matches.
-_PROC_END_RE = PROC_END_ANY_RE
+_NAMED_PROC_END_RE = re.compile(r"^\s*END\s+(SUBROUTINE|FUNCTION)\b", re.IGNORECASE)
 
 #: A ``CONTAINS`` line opening a scope's internal-subprogram part.
 _CONTAINS_RE = re.compile(r"^\s*CONTAINS\b", re.IGNORECASE)
@@ -737,7 +734,7 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
                         if depth_if == 0:
                             break
                 continue
-            if _PROC_END_RE.match(c) or _CONTAINS_RE.match(c) or _PROC_OPEN_RE.match(c):
+            if PROC_END_ANY_RE.match(c) or _CONTAINS_RE.match(c) or _PROC_OPEN_RE.match(c):
                 break
             if c.strip() and not _SPEC_LINE_RE.match(c):
                 break  # first executable statement -- body ends here
@@ -750,7 +747,7 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
             c = _code_of(lines[i].rstrip("\r\n"))
             if _PROC_OPEN_RE.match(c):
                 depth += 1
-            elif _PROC_END_RE.match(c):
+            elif PROC_END_ANY_RE.match(c):
                 depth -= 1
                 if depth == 0:
                     out.append(lines[i])
@@ -758,6 +755,14 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
                     break
             i += 1
     return "".join(out)
+
+
+def _fortran_files(path: str | Path) -> list[Path]:
+    """``path`` itself if it is a file, else every Fortran source below it."""
+    path = Path(path)
+    if path.is_file():
+        return [path]
+    return sorted([*path.rglob("*.f90"), *path.rglob("*.F90"), *path.rglob("*.incf")])
 
 
 def merge_used_modules(
@@ -780,8 +785,6 @@ def merge_used_modules(
     internals never enter the TU.  ``external_functions`` gets an EMITted
     external call, ``do_not_emit`` gets the call DROPped.
     """
-    from pathlib import Path
-
     from dace_fortran.external_functions import dont_inline_names, validate_registry
 
     validate_registry(external_functions, do_not_emit)
@@ -790,11 +793,7 @@ def merge_used_modules(
     in_source = {nm for nm, _ in _module_blocks(source)}
     index: dict = {}
     for d in search_dirs:
-        d = Path(d)
-        files = (
-            [d] if d.is_file() else sorted(list(d.rglob("*.f90")) + list(d.rglob("*.F90")) + list(d.rglob("*.incf")))
-        )
-        for f in files:
+        for f in _fortran_files(d):
             try:
                 txt = f.read_text()
             except (OSError, UnicodeDecodeError):
@@ -844,9 +843,6 @@ _EXTERNAL_DECL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# ``SUBROUTINE``/``FUNCTION`` scope opener -- synthesised ``USE`` lines are
-# inserted right after it, stacking with any imports already present.
-
 
 def _index_procedures_in_modules(search_dirs: Sequence[str | Path]) -> dict[str, str]:
     """Index every ``SUBROUTINE``/``FUNCTION`` declared inside a ``MODULE``
@@ -854,16 +850,9 @@ def _index_procedures_in_modules(search_dirs: Sequence[str | Path]) -> dict[str,
     module_name_lower}``.  Sibling of :func:`merge_used_modules`'s scan;
     feeds :func:`replace_external_with_modules`.
     """
-    from pathlib import Path
-
     index: dict = {}
     for d in search_dirs:
-        d = Path(d)
-        if d.is_file():
-            files = [d]
-        else:
-            files = sorted(list(d.rglob("*.f90")) + list(d.rglob("*.F90")) + list(d.rglob("*.incf")))
-        for f in files:
+        for f in _fortran_files(d):
             try:
                 txt = f.read_text()
             except (OSError, UnicodeDecodeError):
@@ -887,6 +876,31 @@ _FUNC_RESULT_TYPE_DECL_RE = re.compile(
     r"(?P<names>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*$",
     re.IGNORECASE,
 )
+
+
+class ProcScope(NamedTuple):
+    start: int
+    end: int
+    name: str
+
+
+def _procedure_scopes(lines: Sequence[str]) -> list[ProcScope]:
+    """Line ranges of the procedures in ``lines``: each runs from its opener to the next opener or its ``END``."""
+    scopes: list[ProcScope] = []
+    opener: tuple[int, str] | None = None
+    for i, raw in enumerate(lines):
+        code = _code_of(raw)
+        match = _PROC_OPEN_RE.match(code)
+        if match:
+            if opener is not None:
+                scopes.append(ProcScope(opener[0], i, opener[1]))
+            opener = (i, match.group(1).lower())
+        elif opener is not None and _NAMED_PROC_END_RE.match(code):
+            scopes.append(ProcScope(opener[0], i + 1, opener[1]))
+            opener = None
+    if opener is not None:
+        scopes.append(ProcScope(opener[0], len(lines), opener[1]))
+    return scopes
 
 
 def _scope_already_uses(scope_lines: Iterable[str], mod_name: str) -> bool:
@@ -925,27 +939,10 @@ def replace_external_with_modules(source: str, *, search_dirs: Sequence[str | Pa
 
     lines = source.splitlines(keepends=True)
 
-    # Pass 1: find scope-opener indices + each scope's ``EXTERNAL`` lines. A
-    # scope opens at SUBROUTINE/FUNCTION, closes at the next one or its END.
-    scopes = []  # list of (opener_idx, end_idx_exclusive)
-    cur_open = None
-    for i, raw in enumerate(lines):
-        code = _code_of(raw)
-        if _PROC_OPEN_RE.match(code):
-            if cur_open is not None:
-                scopes.append((cur_open, i))
-            cur_open = i
-        elif re.match(r"^\s*END\s+(SUBROUTINE|FUNCTION)\b", code, re.IGNORECASE):
-            if cur_open is not None:
-                scopes.append((cur_open, i + 1))
-                cur_open = None
-    if cur_open is not None:
-        scopes.append((cur_open, len(lines)))
-
     # Pass 2: resolve EXTERNAL names per scope; build USE-insertions + EXTERNAL-deletions.
     delete_idx = set()
     insert_at_idx: dict = {}  # opener_idx -> list of synthesized USE lines
-    for opener_idx, end_idx in scopes:
+    for opener_idx, end_idx, _ in _procedure_scopes(lines):
         scope_lines = lines[opener_idx:end_idx]
         # Collect EXTERNAL declarations + resolve, grouped by defining module.
         per_mod_names: dict = {}
@@ -1112,30 +1109,10 @@ def rewrite_string_enum_to_integer(source: str) -> tuple:
     """
     lines = source.splitlines(keepends=True)
 
-    # Reuse the EXTERNAL pass's scope extraction.
-    scopes: list = []
-    cur_open = None
-    cur_name = None
-    for i, raw in enumerate(lines):
-        code = _code_of(raw)
-        m = _PROC_OPEN_RE.match(code)
-        if m:
-            if cur_open is not None:
-                scopes.append((cur_open, i, cur_name))
-            cur_open = i
-            cur_name = m.group(1).lower()
-        elif re.match(r"^\s*END\s+(SUBROUTINE|FUNCTION)\b", code, re.IGNORECASE):
-            if cur_open is not None:
-                scopes.append((cur_open, i + 1, cur_name))
-                cur_open = None
-                cur_name = None
-    if cur_open is not None:
-        scopes.append((cur_open, len(lines), cur_name))
-
     enum_maps: dict = {}
     delete_idx: dict = {}  # line idx -> replacement string (or None for delete)
 
-    for opener_idx, end_idx, proc_name in scopes:
+    for opener_idx, end_idx, proc_name in _procedure_scopes(lines):
         scope_lines = lines[opener_idx:end_idx]
         scope_body = "".join(scope_lines)
 
@@ -1154,7 +1131,6 @@ def rewrite_string_enum_to_integer(source: str) -> tuple:
         if not decl_targets:
             continue
 
-        # Skip a dummy the scope never compares against a string literal.
         for li, var, lead in decl_targets:
             mapping = _scan_string_enum_uses(scope_body, var)
             if not mapping:
@@ -1257,11 +1233,7 @@ def fparser_merge(
 
     src_map: dict[str, str] = {}
     for d in search_dirs:
-        d = Path(d)
-        files = (
-            [d] if d.is_file() else sorted(list(d.rglob("*.f90")) + list(d.rglob("*.F90")) + list(d.rglob("*.incf")))
-        )
-        for f in files:
+        for f in _fortran_files(d):
             try:
                 src_map.setdefault(str(f), f.read_text())
             except (OSError, UnicodeDecodeError):

@@ -132,6 +132,9 @@ bool isAllocationRuntimeCall(llvm::StringRef name);
 /// re-ALLOCATEd variables resolve to their current per-allocation transient (x, x_alloc1, ...).
 std::string traceToDecl(mlir::Value val, int max = limits::kTraceToDeclMax);
 
+/// Fortran name of ``loop``'s induction variable: the declare its body first stores to, or "".
+std::string traceLoopIter(fir::DoLoopOp loop);
+
 /// Look up the active alias for a raw allocatable name; returns the raw name unchanged if none set.
 std::string allocAliasFor(const std::string& raw);
 

@@ -1,27 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// VerifyNoUnresolvedCalls.cpp  --  fail fast on missing HLFIR inputs.
-// ============================================================================
-// Motivation:
-//     The multi-file driver parses several ``.hlfir`` files, merges them,
-//     and runs ``hlfir-inline-all`` to collapse cross-file call trees into
-//     a single flat body.  If the caller forgot to pass one of the
-//     dependencies, inlining silently leaves a fir.call to an external
-//     declaration  --  the SDFG builder then produces something wrong
-//     (or fails deep in extraction).
-//
-//     This pass runs right after ``hlfir-inline-all`` and errors out if
-//     any fir.call still points at an external declaration that is not
-//     on the Flang-runtime / intrinsic allowlist.  The message lists the
-//     offending callees so the caller can add the missing HLFIR file.
-//
-// Allowlist:
-//     We tolerate callees that clearly come from the Flang runtime or
-//     libm (mathematical intrinsics)  --  these are resolved at link time
-//     against libFortranRuntime / libm and are not expected to have an
-//     HLFIR body.
-// ============================================================================
+// Fails on any call to an external declaration that is no Flang runtime or libm function.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "llvm/ADT/SmallVector.h"

@@ -130,7 +130,7 @@ def _cpp_expr_true(expr: str, defines: frozenset) -> bool:
     e = re.sub(r"defined\s*\(\s*(\w+)\s*\)", lambda m: "1" if m.group(1) in defines else "0", expr)
     e = re.sub(r"defined\s+(\w+)", lambda m: "1" if m.group(1) in defines else "0", e)
     e = re.sub(r"\b[A-Za-z_]\w*\b", "0", e)
-    e = e.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    e = re.sub(r"!(?!=)", " not ", e.replace("&&", " and ").replace("||", " or "))
     try:
         return bool(eval(e))  # arithmetic/logic over literals only after the rewrites
     except Exception:

@@ -1,65 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LiftReductionOperands.cpp  --  pre-lower reduction intrinsics that appear as
-// inline expression operands.
-// ============================================================================
-//
-// Motivation:
-//     The bridge's ``buildExpr`` (expressions.cpp) handles scalar-shape
-//     ops (arith.*, math.*, hlfir.designate, fir.load, ...) but has no
-//     case for array-reducing intrinsics  --  ``hlfir.sum`` / ``maxval`` /
-//     ``minval`` / ``product`` / ``any`` / ``all``.  Those map to scalar
-//     values but can't be rendered as a tasklet expression: a tasklet
-//     reads scalars, not array slices.
-//
-//     The dispatcher in ``dispatch.cpp`` already handles the top-level
-//     case: ``target = MAXVAL(arr)`` routes to ``buildReduceNode`` /
-//     ``buildSectionReduceAssign`` / ``buildElementalAnyAllReduce``.  The
-//     gap is reductions used as INLINE operands:
-//
-//         max_vcfl_dyn = MAX(p_diag%max_vcfl_dyn, MAXVAL(vcflmax(s:e)))
-//
-//     ``buildExpr`` returns ``"?"`` for the inner ``MAXVAL``, the resulting
-//     tasklet code ``_out = max(_in_..., ?)`` fails Python ``ast.parse``,
-//     and the SDFG can't build.
-//
-// What the pass does:
-//     For each ``hlfir.assign`` in the module, walk its RHS subtree for
-//     any reduction op that is NOT the immediate RHS.  For each such
-//     "nested" reduction:
-//
-//         1. Insert ``%tmp = fir.alloca T`` + ``%tmp_decl = hlfir.declare``
-//            in the function entry, where T is the reduction's scalar
-//            result type.
-//         2. Insert ``hlfir.assign <reduction_op_result> to %tmp_decl#0``
-//            immediately BEFORE the consuming assign.
-//         3. Replace uses of the reduction op's result in the RHS subtree
-//            with ``fir.load %tmp_decl#0``.
-//
-//     After this pass:
-//         - The lifted ``temp = MAXVAL(slice)`` is a top-level reduction
-//           assign  --  ``buildSectionReduceAssign`` handles it.
-//         - The outer ``max_vcfl_dyn = MAX(p_diag_..., load(temp))``
-//           sees only a scalar load  --  the existing buildExpr arith.maxnumf
-//           handler renders it correctly.
-//
-// Pipeline position:
-//     After ``hlfir-flatten-structs`` (so designate chains on flattened
-//     companions are already rewritten) and BEFORE the AST extractor's
-//     dispatch (``buildAssignNode`` / ``buildExpr``).  Insertion point in
-//     the bridge's DEFAULT_PIPELINE: directly before
-//     ``hlfir-default-intent`` is fine.
-//
-// Out of scope:
-//     * ``hlfir.count``  --  already routed through a libcall in the dispatch
-//       table; that codepath supports inline use via the libcall's emit
-//       path.  If it ever surfaces as a problem, fold in here.
-//     * Reductions whose source is an ``hlfir.elemental`` (a compound
-//       boolean expression).  The dispatcher's Mode-C path already
-//       materialises a transient mask before calling the reduce; that
-//       same path covers the lifted top-level case here.
-// ============================================================================
+// Stores reductions used inside an expression (MAX(a, MAXVAL(x))) in a temporary before the assign.
 
 #include "flang/Optimizer/Builder/Complex.h"
 #include "flang/Optimizer/Builder/FIRBuilder.h"

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .llvm_toolchain import intrinsic_modules_path, require_flang
+from .llvm_toolchain import flang_fc1_command, require_flang
 from .preprocess import merge_used_modules
 
 # ---------------------------------------------------------------------------
@@ -273,7 +273,7 @@ _FORTRAN_SOURCE_RE = re.compile(r"(\S+\.[fF]9?0)(?:\s|$)")
 
 
 def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str = "make") -> dict:
-    """Run ``make -n -B <target>`` in ``makefile_dir`` and parse the
+    """Run ``make -n <target>`` in ``makefile_dir`` and parse the
     compile command for the source's ``-D`` defines, ``-I`` include
     dirs, and source path.
 
@@ -292,10 +292,7 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
         compile line).
     :raises RuntimeError: if no Fortran compile line is found.
     """
-    # ``make -n -B`` would also re-emit recipes for the target's
-    # prerequisites and can fail on out-of-tree external builds.
-    # Force a re-emit only for ``target`` by deleting its product
-    # first; ``make -n`` then prints the recipe and exits 0.
+    # Delete the product so ``make -n`` prints its recipe. ``-B`` would also rebuild every prerequisite
     artefact = makefile_dir / target
     if artefact.is_file():
         artefact.unlink()
@@ -309,9 +306,7 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
         None,
     )
     if compile_line is None:
-        raise RuntimeError(
-            f"could not find a Fortran compile line for {target!r} in the output of `{make_program} -n -B`"
-        )
+        raise RuntimeError(f"could not find a Fortran compile line for {target!r} in the output of `{make_program} -n`")
     defines = sorted(set(_DEFINE_RE.findall(compile_line)))
     include_dirs = [Path(p) for p in _INCLUDE_RE.findall(compile_line)]
     src_match = _FORTRAN_SOURCE_RE.search(compile_line)
@@ -442,7 +437,8 @@ def emit_hlfir_from_codebase(
     :raises subprocess.CalledProcessError: if flang's exit code is
         non-zero (its stderr is forwarded so the failure is visible).
     """
-    out_path = Path(out_path)
+    # flang runs with ``cwd=out_path.parent``, so a relative path would nest under itself
+    out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tu_source, flang_flags = prepare_flang_translation_unit(
         entry_source,
@@ -456,23 +452,10 @@ def emit_hlfir_from_codebase(
     )
     tu_path = out_path.with_suffix(".F90")
     tu_path.write_text(tu_source)
-    # Run flang with ``cwd = out_path.parent`` so its default module
-    # search (which includes ".") doesn't pick up stale gfortran-format
-    # ``.mod`` files left in the caller's working directory from prior
-    # test runs.  Flang's ``.mod`` format is incompatible with
-    # gfortran's; a chance collision surfaces as ``Cannot use module
-    # file for module X``.
-    flang = flang_program or require_flang()
+    # cwd is searched for ``.mod`` files first: run next to the output, away from stale gfortran ones
     subprocess.check_call(
         [
-            flang,
-            "-fc1",
-            "-cpp",
-            "-U_OPENMP",
-            "-U_OPENACC",
-            # -fc1 searches only <bin>/../include/flang, which LLVM 23 no longer ships.
-            "-fintrinsic-modules-path",
-            str(intrinsic_modules_path(flang)),
+            *flang_fc1_command(flang_program or require_flang()),
             *flang_flags,
             *extra_flang_flags,
             "-emit-hlfir",

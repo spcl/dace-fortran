@@ -1,44 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// EliminateDoubleBufferToggle.cpp  --  unroll a constant-trip loop that
-// reassigns a double-buffer time-level toggle, substituting the toggle away.
-// ============================================================================
-// Problem (ICON ``mo_solve_nonhydro::solve_nh``):
-//
-//     DO istep = 1, 2
-//       IF (istep == 1) THEN ; nvar = nnow ; ELSE ; nvar = nnew ; END IF
-//       ... p_nh%prog(nnow)%rho(..) ... p_nh%prog(nvar)%rho(..) ...
-//     END DO
-//
-//     ``p_nh%prog(:)`` is an alloc array-of-records double buffer.  The bridge
-//     splits ``prog(nnow)`` / ``prog(nnew)`` into one static per-symbol dummy
-//     lane bound at call time (``splitDoubleBufferMembers``).  ``nvar`` is a
-//     THIRD index symbol, but it is REASSIGNED in-kernel (``nvar = nnow``
-//     predictor / ``nvar = nnew`` corrector), so a static lane cannot be
-//     re-pointed mid-kernel and the split rejects the function.
-//
-// Key observation: ``nvar`` is a pure alias of the time-level symbols -- its
-// only definitions are ``nvar = nnow`` and ``nvar = nnew`` under a branch on
-// the (constant-trip) ``istep`` loop.  Fully unrolling that loop makes the
-// branch condition constant per copy, so ``nvar`` resolves to ``nnow`` in the
-// predictor copy and ``nnew`` in the corrector copy.  After substitution only
-// the stable symbols ``nnow`` / ``nnew`` index ``prog``, and the existing
-// static-lane split handles them with no runtime-indexed companion.
-//
-// What this pass does (narrow by construction):
-//   * Detects a reassigned toggle: a scalar slot whose loaded value indexes an
-//     alloc/pointer array-of-records element AND that is stored to in-kernel.
-//   * Finds the enclosing ``fir.do_loop`` of the toggle store; requires a
-//     constant trip count.
-//   * Fully unrolls that one loop, substituting the induction constant per
-//     copy, folding the ``fir.if`` whose condition becomes constant, and
-//     forwarding the toggle store to its loads -- so the toggle slot is dead
-//     and every ``prog(toggle)`` reads ``prog(nnow)`` / ``prog(nnew)``.
-//
-// What it does NOT touch: any loop that does not assign a double-buffer toggle
-// (it is a no-op there).  Runs BEFORE ``hlfir-split-aor-dummies``.
-// ============================================================================
+// Unrolls a constant-trip loop that reassigns a double-buffer time-level index and substitutes the index away.
 
 #include <algorithm>
 #include <map>

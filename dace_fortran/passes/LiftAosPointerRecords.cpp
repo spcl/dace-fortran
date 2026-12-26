@@ -1,53 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LiftAosPointerRecords.cpp  --  Lower AoS-of-pointer-records to flat
-// per-member concatenation arrays.
-// ============================================================================
-//
-// Motivating pattern (Graupel ``q``):
-//
-//     TYPE t_qx_ptr
-//       REAL(wp), POINTER :: p(:), x(:,:)
-//     END TYPE
-//     TYPE(t_qx_ptr) :: q(N)
-//
-//     q(c1)%x => qv      ! N rebinds at function entry, ``c`` constant
-//     q(c2)%x => qc
-//     ...
-//
-//     ... = q(idx)%x(i, j)        ! ``idx`` may be a runtime value
-//     q(idx)%x(i, j) = ...
-//
-// ``hlfir-flatten-structs`` rejects this shape (its docstring lists
-// ``AoS-with-pointer-members`` as out of scope) and ``hlfir-rewrite-
-// pointer-assigns`` rebinds only top-level pointer declares.  The
-// result is the bridge emits ``q[(_i-1), (_j-1)]`` against a scalar-
-// shape descriptor.
-//
-// Transformation
-// --------------
-// For each AoS-of-pointer-records ``q`` of static outer extent ``N``,
-// per pointer-typed member ``m`` allocate a flat top-level transient
-// ``q_<m>`` of shape ``(N, target_inner_shape...)``:
-//
-//   * Each rebind ``q(c)%m => target_c`` becomes an element-wise copy
-//     loop into ``q_<m>(c, ...)`` at the rebind site.
-//   * Each access ``q(idx)%m(i, j, ...)`` is rewritten to a direct
-//     ``hlfir.designate`` over ``q_<m>(idx, i, j, ...)``.
-//   * Before each ``func.return`` the matching copy-out loop writes
-//     ``q_<m>(c, ...)`` back to ``target_c`` so the original sees any
-//     in-body updates the alias made.
-//   * Between the rebind and that copy-out the concat is the live copy, so a
-//     direct access to ``target_c`` there is redirected to it: an element
-//     access ``target_c(i, j)`` becomes ``q_<m>(c, i, j)``; any other use
-//     (whole-array, call) is bracketed by a copy-out before and a copy-in after.
-//
-// Pipeline placement: BEFORE ``hlfir-flatten-structs`` so flatten
-// never sees the unsupported shape, and BEFORE ``hlfir-rewrite-
-// pointer-assigns`` because the rebinds we eliminate here are not
-// top-level pointer rebinds the sibling pass would handle anyway.
-// ============================================================================
+// Lowers arrays of pointer records (q(i)%x => v) to flat per-member concatenation arrays.
 
 #include <algorithm>
 #include <optional>

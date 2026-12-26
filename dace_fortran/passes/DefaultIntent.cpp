@@ -1,37 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// DefaultIntent.cpp  --  Fill in ``intent_inout`` for dummies that lack an
-// intent.
-// ============================================================================
-// Problem:
-//     Fortran lets a subroutine declare a dummy argument without any INTENT
-//     attribute; the standard treats it as effectively ``intent(inout)``
-//     for callers.  Flang emits such a dummy as
-//         hlfir.declare %arg0 dummy_scope %0 {uniq_name = ...} : ...
-//     with no ``fortran_attrs`` attribute at all.  Downstream consumers
-//     (our extract_vars, code that chooses between transient/non-transient
-//     SDFG descriptors, ...) can't tell the difference between "a local"
-//     and "a dummy without explicit intent" from the attribute alone.
-//
-// What this pass does:
-//     For every func.func in the module, walk its entry-block arguments,
-//     find the hlfir.declare that uses each arg, and if that declare's
-//     fortran_attrs has no intent bit set, OR the attribute is absent
-//     entirely, set it to include ``intent_inout``.
-//
-// Why it's safe:
-//     The standard requires a dummy to be treated like intent_inout when
-//     no intent is given, so canonicalising the IR to say so doesn't
-//     change semantics  --  it just makes the subsequent passes / extract
-//     code trivially correct.
-//
-// Written integer dummies:
-//     An integer scalar read as an index or in a condition becomes an SDFG
-//     symbol, and a symbol passes by value: a write would never reach the
-//     caller. The body runs on a local copy instead, stored back to the dummy
-//     before every return.
-// ============================================================================
+// Gives every dummy without an INTENT the intent_inout attribute.
 
 #include "flang/Optimizer/Builder/HLFIRTools.h"
 #include "flang/Optimizer/Dialect/FIRAttr.h"

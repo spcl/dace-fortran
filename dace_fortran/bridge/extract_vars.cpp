@@ -706,17 +706,6 @@ static bool designateRootedAt(hlfir::DesignateOp dg, hlfir::DeclareOp decl) {
   return false;
 }
 
-/// Find the fir.do_loop induction variable's Fortran name by looking for
-/// `fir.store %block_arg, %alloca` in the loop body.
-static std::string traceLoopIter(fir::DoLoopOp loop) {
-  for (auto& op : loop.getRegion().front())
-    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
-      auto n = traceToDecl(st.getMemref());
-      if (!n.empty()) return n;
-    }
-  return "";
-}
-
 /// Walk the defining-op graph backwards from an integer-valued
 /// expression, collecting the Fortran names of every ``hlfir.declare``'d
 /// integer scalar that feeds into it.  Used by pass 2c to promote scalars

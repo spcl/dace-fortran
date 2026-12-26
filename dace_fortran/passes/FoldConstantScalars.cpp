@@ -1,29 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// FoldConstantScalars.cpp  --  Replace loads from a scalar alloca with a
-// single constant store by that constant, then erase the dead memory.
-// ============================================================================
-// Problem:
-//     Flang lowers local scalar assignments like ``IWARMRAIN = 2`` to a
-//     ``fir.alloca`` + ``fir.store`` + subsequent ``fir.load`` chain.  The
-//     upstream ``sccp`` pass works on SSA values, not memory, so the loads
-//     survive and the bridge emits a runtime scalar transient that hides the
-//     constant from DaCe.  The resulting SDFG keeps whole ``IF (x == 1) ...
-//     ELSEIF (x == 2) ...`` chains alive even though ``x`` is statically known.
-//
-// Fix:
-//     For every scalar ``fir.alloca`` that has exactly one constant store and
-//     only load uses, replace every load with the stored constant and erase the
-//     store/alloca/declare chain.  This exposes the constant to the existing
-//     ``sccp,canonicalize,cse`` run at the end of the pipeline, which then
-//     folds the branch conditions and removes dead code.
-//
-// Safety:
-//     Only folds when the single store dominates every load and there are no
-//     other memory users (calls, addresses, unknown ops) of the alloca.  This
-//     keeps the pass a local, obviously-correct memory-to-SSA promotion.
-// ============================================================================
+// Replaces the loads of a scalar alloca that has one dominating constant store by the constant.
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"

@@ -1,30 +1,7 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// MarshalExternalStructs.cpp  --  expand struct args of external calls to
-// per-member arguments, for deep-copy SoA<->AoS marshalling.
-// ============================================================================
-//
-// A ``keep_external`` procedure receives a Fortran derived type by reference,
-// expecting the contiguous array-of-structs (AoS) layout.  But
-// ``hlfir-flatten-structs`` later splits a struct into per-member SoA arrays
-// for DaCe, so a struct passed whole at the call site would have no coherent
-// home after flattening.
-//
-// This pass (run BEFORE ``hlfir-flatten-structs``) rewrites each external call
-// ``ext(S, ...)`` and the external's declaration so the struct travels as its
-// individual members: ``ext(S%m1, S%m2, ..., ...)``.  ``hlfir-flatten-structs``
-// then turns each ``S%mi`` designate into the SoA flat ``S_mi``, so the call
-// ends up referencing the SoA arrays directly -- the SDFG dataflow stays SoA.
-// The callee is tagged (``hlfir.aos_marshal_groups`` = flat ``[start, count,
-// ...]``) so the binding emitter knows that args ``[start, start+count)`` are
-// one struct's members and re-packs them into a local AoS buffer inside the
-// generated C tasklet (the AoS cast never appears in the SDFG).
-//
-// v1 handles a struct whose members are all simple scalars (the per-member
-// designates are scalar refs needing no shape).  Array / nested members are a
-// follow-up (their designates need shape operands and an outer copy loop).
-// ============================================================================
+// Passes struct arguments of external calls as separate members; runs before hlfir-flatten-structs.
+// Supports structs of scalar members.
 
 #include <algorithm>
 #include <functional>

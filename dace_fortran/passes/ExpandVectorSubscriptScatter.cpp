@@ -1,57 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// ExpandVectorSubscriptScatter.cpp  --  replace hlfir.region_assign with
-// elemental_addr destination (Fortran array-based scatter) by an explicit DO
-// loop.
-// ============================================================================
-//
-// Pattern matched (Fortran ``d(cols) = source``  --  array-based scatter):
-//
-//     hlfir.region_assign {
-//         hlfir.yield %source : !fir.ref<!fir.array<NxT>>
-//     } to {
-//         %idx_elem = hlfir.elemental %shape : (...) -> !hlfir.expr<Nxi64> {
-//             ^bb(%i):  // gather cols(i)
-//                 ...; hlfir.yield_element %col_i : i64
-//         }
-//         hlfir.elemental_addr %shape : !fir.shape<1> {
-//             ^bb(%i):
-//                 %idx = hlfir.apply %idx_elem, %i : (...) -> i64
-//                 %addr = hlfir.designate %d (%idx) : ... -> !fir.ref<T>
-//                 hlfir.yield %addr : !fir.ref<T>
-//         } cleanup {
-//             hlfir.destroy %idx_elem : !hlfir.expr<NxT>
-//         }
-//     }
-//
-// Rewrite to:
-//
-//     fir.do_loop %i = 1 to N step 1 {
-//         %src_addr = hlfir.designate %source (%i)
-//         %src_v    = fir.load %src_addr
-//         // ... destination region body, with block arg -> %i ...
-//         hlfir.assign %src_v to %dest_addr
-//     }
-//
-// Why a separate pass from ExpandVectorSubscriptGather:
-//     The gather case (rhs ``d(cols)``) flows through ``hlfir.associate`` of an
-//     ``hlfir.elemental``  --  a value-producing expression that the bridge's
-//     read path can hook into via the synth temp's ``hlfir.declare``.
-//     The scatter case is destination-side: there's no value to materialise,
-//     just a sequence of stores to a noncontiguous set of addresses.  The two
-//     shapes need different lowerings even though both are "expand into a
-//     loop with one indirection symbol per iteration".
-//
-// Constraints (loud-bail via ``op.emitError`` if violated):
-//   * Source region must yield a single ``!fir.ref<!fir.array<NxT>>`` value
-//     (a contiguous source).  Strided sources need a more careful walk;
-//     defer.
-//   * Destination ``hlfir.elemental_addr`` must be rank-1 with a constant
-//     extent.  Same constraint as the gather pass  --  see
-//     ExpandVectorSubscriptGather.cpp's header for the full DaCe-side
-//     rationale.
-// ============================================================================
+// Replaces hlfir.region_assign to a vector-subscripted destination (d(cols) = src) by a DO loop.
 
 #include "flang/Optimizer/Dialect/CUF/Attributes/CUFAttr.h"
 #include "flang/Optimizer/Dialect/FIROps.h"

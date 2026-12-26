@@ -1,55 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// VersionShapeScalars.cpp  --  SSA-version a straight-line reassigned scalar
-// that is used as an array shape.
-// ============================================================================
-// Problem:
-//     A local integer scalar used as an array extent (``ALLOCATE(x(m))``) may
-//     be REASSIGNED before another array is sized from it:
-//
-//         m = base * 2
-//         ALLOCATE(x(m))        ! x's extent is m's FIRST value
-//         m = m + 3
-//         ALLOCATE(y(m))        ! y's extent is m's SECOND value
-//         x = x * 2.0           ! whole-array op over x's shape
-//
-//     The bridge resolves BOTH ``x`` and ``y`` extents to the bare name ``m``
-//     (``traceExtentExpr`` -> ``traceToDecl`` drops the version), so both get
-//     ``shape = (m,)``.  ``m`` is then a MUTABLE SDFG symbol: after ``m = m+3``
-//     a whole-array op over ``x``'s shape maps ``m = base*2+3`` iterations over
-//     an array allocated to ``base*2`` -> heap corruption / OOB.
-//
-// The precise hazard:
-//     The corruption needs a reassignment ORDERED AFTER an array was allocated
-//     from the scalar (so the array's mutable extent symbol diverges from its
-//     real extent while the array is live).  Two cases are therefore NOT
-//     hazards and are left untouched:
-//       * accumulate-then-allocate-once -- ``nij = 0; do .. nij = nij + ..;
-//         ALLOCATE(qgm(.., nij))`` -- every reassignment precedes the single
-//         allocation, so the extent is frozen for the array's lifetime; and
-//       * data-access scalars -- a loop bound (``do jb = .., i_endblk``) or a
-//         subscript (``z(1:jb)``) mints a trip-count / section ``fir.shape``
-//         but never an ``fir.allocmem`` extent, so it is not a shape at all.
-//
-// What this pass does (straight line only):
-//     For a scalar whose value feeds an ``fir.allocmem`` (ALLOCATE) extent and
-//     that is reassigned AFTER that allocation in a single straight-line block,
-//     it splits the scalar into one immutable version per store (``m``,
-//     ``m_2``, ...).  Each store writes its own version; each load binds to the
-//     version live at that point.  Downstream, ``x`` sizes from ``m`` and ``y``
-//     from ``m_2`` -- both immutable -- and the hazard is gone.
-//
-// What it FREEZES (the loop / branch case):
-//     If the post-allocation reassignment is NOT in a straight line -- a store
-//     inside a loop or a conditional branch -- the value live at a downstream
-//     array cannot be statically named as one version.  Instead of refusing,
-//     SNAPSHOT the extent at each ALLOCATE: bind the array to a fresh immutable
-//     ``m_ext<k>`` capturing ``m``'s value AT that allocation.  Fortran freezes
-//     an allocatable's extent at ALLOCATE, so the snapshot is exact; ``m`` stays
-//     mutable for its data-access (subscript / counter) uses.  Each allocation
-//     captures its own live value -- no static across-iteration naming needed.
-// ============================================================================
+// Versions a scalar that sizes an array and is reassigned afterwards, so each extent keeps its value.
 
 #include <algorithm>
 #include <limits>

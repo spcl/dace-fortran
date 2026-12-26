@@ -1,41 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// InlineAll.cpp  --  Aggressive whole-program inlining.
-// ============================================================================
-// Problem:
-//     For deployment-time specialisation (namelist constant injection +
-//     SCCP), we need interprocedural constant propagation across call
-//     boundaries.  Rather than building a full context-sensitive SCCP,
-//     we flatten the call tree: inline every callee into its caller
-//     until only external/intrinsic declarations remain.
-//
-// Approach:
-//     Fixed-point iteration that flattens the call tree into the public
-//     (entry) root functions only.  Each sweep inlines every fir.call that
-//     currently lives inside a root; a call buried in a not-yet-inlined
-//     private helper is pulled in transitively on a later round, once that
-//     helper has itself been inlined into a root.  After each sweep, private
-//     helpers whose last caller was just absorbed are erased.
-//
-//     Restricting the inline targets to the roots and pruning absorbed
-//     helpers each round keeps the working set to (the growing root bodies +
-//     the still-un-duplicated helper library) instead of ballooning every
-//     function in a large merged USE-closure at once -- the difference
-//     between a few hundred MB and tens of GB for the ICON dynamical core,
-//     whose entry pulls in a ~500-function closure.  When the module has no
-//     public function (an ordinary module with no designated entry), the pass
-//     falls back to inlining into every function so behaviour is unchanged.
-//
-// Assumptions:
-//     - No recursive functions.  The pass does not detect cycles; if
-//       recursion exists, it will hit the iteration cap and bail out.
-//     - Code size explosion is acceptable  --  the result is meant for
-//       specialisation, not direct compilation.
-//
-// After this pass, the root function(s) contain the full flattened program
-// body; any remaining dead callees are removed with --symbol-dce.
-// ============================================================================
+// Inlines every call into the public entry functions, round by round, and erases absorbed private helpers.
 
 #include <cstdlib>
 

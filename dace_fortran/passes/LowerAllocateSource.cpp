@@ -1,34 +1,6 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ============================================================================
-// LowerAllocateSource.cpp  --  ALLOCATE(x, SOURCE=y) as allocmem + x = y.
-// ============================================================================
-// Problem:
-//     flang lowers a plain ``ALLOCATE(x(n, m))`` inline (fir.allocmem + embox + store), but
-//     ``ALLOCATE(x, SOURCE=y)`` to runtime calls:
-//
-//       fir.call @_FortranAAllocatableSetBounds(x, dim, lb, ub)     ! once per dim
-//       fir.call @_FortranAAllocatableAllocateSource(x, y, ...)
-//
-//     The bridge models neither call, so ``x`` kept free shape symbols and never received
-//     ``y``'s values (QE vexx_bp_k_gpu: ``ALLOCATE(psi_d, SOURCE = psi)`` gave an empty psi_d,
-//     and the whole exchange term came out zero).
-//
-// What the pass does:
-//     Rewrites each such pair into the IR flang emits for ``ALLOCATE(x(lb:ub, ...)); x = y``:
-//     fir.allocmem with the SetBounds extents, fir.shape (every lower bound the literal 1) or
-//     fir.shape_shift (the literal lower bound every ALLOCATE of an allocatable source gives it; QE h_psi's
-//     iexx_istart reads its bound off the source's descriptor) +
-//     fir.embox + fir.store into x's descriptor, then ``hlfir.assign y to x realloc``.  The
-//     runtime's stat result becomes 0.
-//
-//     A scalar allocatable gets the same without a shape (ICON's ``ALLOCATE(x, SOURCE=y)`` of a scalar).
-//
-// Limits (left as runtime calls, never lowered silently wrong):
-//     a polymorphic allocatable (with a warning), a missing SetBounds for some dim, a lower bound that is no
-//     literal at some ALLOCATE of the source. The bridge refuses such a call where a translated procedure makes
-//     it; a module procedure the kernel never calls (ICON's CLASS(*) key-value store) builds as before.
-// ============================================================================
+// Rewrites ALLOCATE(x, SOURCE=y) into the IR of ALLOCATE(x(lb:ub)); x = y.
 
 #include <optional>
 

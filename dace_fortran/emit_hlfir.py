@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dace_fortran.entry_names import resolve_entry_name
-from dace_fortran.llvm_toolchain import intrinsic_modules_path, require_flang
+from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
 
 #: (source_path, include_dirs, cpp_defines) of one Fortran translation unit.
 CompileEntry = tuple[Path, list[str], list[str]]
@@ -105,7 +105,9 @@ def parse_compile_commands(cc_path: Path) -> list[CompileEntry]:
         entries = json.load(f)
     out: list[CompileEntry] = []
     for e in entries:
-        src = Path(e["file"])
+        # ``file`` and relative ``-I`` paths are relative to the entry's ``directory``
+        directory = Path(e.get("directory", "."))
+        src = directory / e["file"]
         # Fortran TUs only -- a mixed project's C/C++ entries (yaxt,
         # cdi, ...) share the same compile_commands.json and must be
         # skipped.  Suffix already lower-cased, so ``.F90`` is covered.
@@ -144,7 +146,7 @@ def parse_compile_commands(cc_path: Path) -> list[CompileEntry]:
                 i += 1
                 continue
             i += 1
-        out.append((src, includes, defines))
+        out.append((src, [str(directory / inc) for inc in includes], defines))
     return out
 
 
@@ -186,34 +188,18 @@ def _select_use_closure(parsed: list[CompileEntry], root_module: str) -> list[Co
 
 
 def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], defines: Sequence[str]) -> None:
-    """Run one ``flang -fc1 -emit-hlfir`` invocation.  ``cwd`` and
-    ``-J/-I`` all point at ``out_dir`` so flang only ever sees the
-    ``.mod`` files it wrote itself -- with ``cwd`` set to ``out_dir`` the
-    implicit ``.`` lookup and the leading ``-I`` both resolve there, ahead
-    of any build ``-I`` dir, so the gfortran-format binary ``.mod`` files
-    the regular build emits next door (and the stubs') never shadow ours.
-    ``out_dir`` is resolved to an absolute path first: it doubles as
-    ``cwd``, so a relative ``-J/-I out_dir`` would otherwise nest under
-    itself.
+    """Run one ``flang -fc1 -emit-hlfir`` invocation in ``out_dir``.
 
-    We deliberately do NOT pass ``-fhermetic-module-files``: a hermetic
-    ``.mod`` embeds a private copy of every type it transitively uses, so a
-    type reaching a module by two ``USE`` paths (e.g. ICON's
-    ``t_tracer_meta`` arriving both directly and inside
-    ``t_var_metadata_dynamic``) loses identity, and ``SELECT TYPE`` /
-    ``TYPE IS`` against it fails with "must be an extension of itself".
-    Plain (path-referencing) ``.mod`` files keep one identity per type, and
-    the ``out_dir``-first search order already prevents cross-format
-    collisions, so hermetic mode buys nothing here."""
+    ``out_dir`` leads the module search path, ahead of any build ``-I`` holding gfortran-format ``.mod`` files.
+    No ``-fhermetic-module-files``: a type reached by two ``USE`` paths would lose its identity.
+    """
     out_dir = out_dir.resolve()
-    cmd = [flang, "-fc1", "-cpp", "-U_OPENMP", "-U_OPENACC", "-J", str(out_dir), "-I", str(out_dir)]
-    # -fc1 searches only <bin>/../include/flang, which LLVM 23 no longer ships.
-    cmd += ["-fintrinsic-modules-path", str(intrinsic_modules_path(flang))]
+    cmd = [*flang_fc1_command(flang), "-J", str(out_dir), "-I", str(out_dir)]
     for d in includes:
         cmd += ["-I", str(d)]
     for d in defines:
         cmd += ["-D", d]
-    cmd += ["-emit-hlfir", str(src), "-o", str(out_dir / f"{src.stem}.hlfir")]
+    cmd += ["-emit-hlfir", str(src.resolve()), "-o", str(out_dir / f"{src.stem}.hlfir")]
     subprocess.check_call(cmd, cwd=str(out_dir))
 
 
@@ -279,7 +265,7 @@ def emit(
             _flang_emit(flang, src, out_dir, incs, list(defs) + extra_defs)
             emitted.append(out_dir / f"{src.stem}.hlfir")
     else:
-        incs = [str(d) for d in extra_includes]
+        incs = [str(Path(d).resolve()) for d in extra_includes]
         for src in _topo_order([Path(s) for s in sources]):
             _flang_emit(flang, src, out_dir, incs, extra_defs)
             emitted.append(out_dir / f"{src.stem}.hlfir")

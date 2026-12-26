@@ -541,6 +541,15 @@ std::string traceToDecl(mlir::Value val, int max) {
   return "";
 }
 
+std::string traceLoopIter(fir::DoLoopOp loop) {
+  for (auto& op : loop.getRegion().front())
+    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
+      auto n = traceToDecl(st.getMemref());
+      if (!n.empty()) return n;
+    }
+  return "";
+}
+
 mlir::Value globalInitValue(fir::GlobalOp gop) {
   if (!gop || gop.getRegion().empty()) return {};
   for (auto& op : gop.getRegion().front())
