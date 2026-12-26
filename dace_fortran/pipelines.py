@@ -375,6 +375,32 @@ def order_free_reductions(sdfg: SDFG) -> int:
     return rewritten
 
 
+def loops_to_maps(sdfg: SDFG) -> int:
+    """Apply ``LoopToMap`` until no loop accepts it, asking each loop once per round, outer loops first.
+
+    ``apply_transformations_repeated`` asks every refused loop again after each application. With dace-extended 1.2.0 one
+    refusal of CloudSC's block loop takes over a minute, and about 180 loops are lifted.
+
+    shortcut: drop for ``apply_transformations_repeated`` once dace-extended 1.2.1 makes a refusal cheap.
+
+    :return: the number of loops that became maps.
+    """
+    lifted, changed = 0, True
+    while changed:
+        changed = False
+        loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+        present = set(loops)
+        for loop in loops:
+            # Lifting an outer loop can replace the loops inside it: the next round asks the new ones
+            if loop not in present or not LoopToMap.can_be_applied_to(loop.sdfg, loop=cast(Any, loop)):
+                continue
+            with symbolic.serialization_symbol_dtypes(dict(loop.sdfg.symbols), inherit=True):
+                LoopToMap.apply_to(loop.sdfg, loop=cast(Any, loop), verify=False, annotate=False, save=False)
+            present = {r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
+            lifted, changed = lifted + 1, True
+    return lifted
+
+
 def verify_numerics(reference: SDFG, optimized: SDFG, inputs: dict[str, Any]) -> None:
     """Run both SDFGs on the same inputs and require BIT-IDENTICAL results.
 
@@ -481,7 +507,9 @@ def optimize(
     # was private to each iteration, or LoopToMap sees one container shared by all those loops.
     fission_scalars(sdfg)
     order_free_reductions(sdfg)
-    sdfg.apply_transformations_repeated(LoopToMap, validate=validate)
+    loops_to_maps(sdfg)
+    if validate:
+        sdfg.validate()
     # A loop LoopToMap refused only for a branch on a loop-invariant condition (CloudSC: IF (LAERICESED .AND.
     # JM == NCLDQI) around the jl loop) becomes two versions: a map when the condition is false, the loop otherwise.
     VersionUnderConstraintPremises().apply_pass(sdfg, {})
