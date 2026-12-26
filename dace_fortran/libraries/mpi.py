@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import dace
 import dace.library
@@ -80,6 +80,18 @@ def _reject_noncontiguous_buffers(node: Any, parent_sdfg: SDFG, parent_state: SD
                 f"MPI {type(node).__name__}: non-contiguous collective buffers are unsupported; "
                 "copy them to an explicit contiguous section"
             )
+
+
+class EmptyMessage:
+    """A point-to-point node whose empty buffer needs no derived datatype: no element is transferred, and DaCe derives
+    the vector's extents by dividing by the empty size (NaN)."""
+
+    def validate(self, sdfg: SDFG, state: SDFGState) -> Any:
+        buffer_info, *operands = cast(Any, super()).validate(sdfg, state)
+        (edge,) = [e for e in state.all_edges(cast(Any, self)) if "_buffer" in (e.src_conn, e.dst_conn)]
+        if (cast(Any, edge.data.subset).num_elements_exact() == 0) == True:  # noqa: E712 (symbolic comparison)
+            buffer_info = (*buffer_info[:3], None)
+        return (buffer_info, *operands)
 
 
 @dace.library.expansion
@@ -164,17 +176,17 @@ class ExpandFortranSendMPI(ExpandTransformation):
 
 
 @dace.library.node
-class FortranSend(Send):
+class FortranSend(EmptyMessage, Send):
     implementations = {"MPI": ExpandFortranSendMPI}
 
 
 @dace.library.node
-class FortranIsend(Isend):
+class FortranIsend(EmptyMessage, Isend):
     implementations = {"MPI": ExpandFortranStockMPI}
 
 
 @dace.library.node
-class FortranIrecv(Irecv):
+class FortranIrecv(EmptyMessage, Irecv):
     implementations = {"MPI": ExpandFortranStockMPI}
 
 
@@ -420,7 +432,7 @@ class ExpandFortranRecvMPI(ExpandTransformation):
 
 
 @dace.library.node
-class FortranRecv(Recv):
+class FortranRecv(EmptyMessage, Recv):
     implementations = {"MPI": ExpandFortranRecvMPI}
 
     def __init__(self, name: str) -> None:

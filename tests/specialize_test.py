@@ -11,7 +11,6 @@ import pytest
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
-from dace_fortran import extended
 from dace_fortran.specialize import specialize_scalars, specialize_symbols
 
 RNG = np.random.default_rng(0)
@@ -532,9 +531,6 @@ def test_interacting_values_reach_a_folded_tasklet():
 
 def test_map_parameter_shadows_the_symbol():
     sdfg = dace.SDFG("map_parameter_name")
-    # DaCe extended rejects a graph that declares a map parameter as a symbol too, DaCe accepts it
-    if not extended.available():
-        sdfg.add_symbol("k", dace.int32)
     sdfg.add_array("out", [3], dace.int32)
     state = sdfg.add_state(is_start_block=True)
     tasklet, entry, _ = state.add_mapped_tasklet(
