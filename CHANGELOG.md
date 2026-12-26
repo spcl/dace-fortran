@@ -7,7 +7,7 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
-## Unreleased
+## 2.0.0a9 (2026-12-27)
 
 - Relative `out_dir`, output, source and include paths work in the three flang drivers, and relative
   `compile_commands.json` entries are no longer skipped.
@@ -53,7 +53,10 @@ Now a clear error:
 
 Known limits:
 
+- A `DIM=` reduction of an expression, and a reduction or `COUNT` into a section of a struct member, can be refused with
+  an error about unresolved symbols.
 - Shapes of actual and dummy that are known only at run time are not compared.
+- A pointer member that holds records which cannot be split into arrays is read with the lower bounds of the dummy.
 - A module record's member that only an assignment allocates (`g%k = expr`) has to be allocated by the caller.
 
 ## 2.0.0a8 (2026-12-26)
