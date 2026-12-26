@@ -71,12 +71,14 @@ struct VarInfo {
   /// Marshalling metadata for a flattened component of a module-level array-of-structs global (QE ``us_exx``'s
   /// ``becxx(ikq)%k``): aos_origin_mod/aos_origin_struct/aos_member_path identify the owning module/global/%-joined
   /// member path, aos_outer_rank is the AoS dim count, global_alloc_inside means the kernel itself ALLOCATEs it
-  /// (binding must allocate the host and skip copy-in). All empty/0 for ordinary vars.
+  /// (binding must allocate the host and skip copy-in). member_alloc_inside: the kernel ALLOCATEs the component itself,
+  /// so a scalar struct's binding cannot size it while the host has not. All empty/0 for ordinary vars.
   std::string aos_origin_mod;
   std::string aos_origin_struct;
   std::string aos_member_path;
   int aos_outer_rank = 0;
   bool global_alloc_inside = false;
+  bool member_alloc_inside = false;
   /// aos_struct_pointer/aos_member_pointer flag a Fortran POINTER (vs ALLOCATABLE) struct/component; binding must guard
   /// with associated() not allocated() (wrong intrinsic is a hard type error), falling back to a degenerate buffer
   /// instead of an undefined size() when unassociated.

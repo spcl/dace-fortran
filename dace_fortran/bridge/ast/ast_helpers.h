@@ -233,4 +233,7 @@ int64_t traceLB(mlir::Value v);
 /// assigns.cpp.
 hlfir::DesignateOp asSectionDesignate(mlir::Value v);
 
+/// The Fortran lower bound of dimension ``dim`` of the array ``arr`` behind ``memref``.
+std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim);
+
 }  // namespace hlfir_bridge

@@ -345,7 +345,7 @@ llvm::SmallVector<mlir::Value, 5> printedOperands(mlir::Operation* op) {
 
 /// Fortran lower bound of dimension ``dim`` of the storage behind ``memref``, as the literal or offset symbol a memlet
 /// subtracts.
-static std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim) {
+std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned dim) {
   hlfir::DeclareOp decl;
   for (int hop = 0; hop < limits::kConvertChainDepth && memref && !decl; ++hop) {
     auto* d = memref.getDefiningOp();

@@ -1802,6 +1802,18 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     getOperation()->setAttr("hlfir.flatten_plan", plan);
   }
 
+  /// The SDFG dtype of ``memTy``'s element. An element type without one fails the pass.
+  std::string recipeDtype(mlir::Type memTy, mlir::Location loc) {
+    mlir::Type const elem = memberElementType(memTy);
+    std::string dtype = dtypeName(elem);
+    if (dtype.empty()) {
+      mlir::emitError(loc) << "hlfir-flatten-structs: no SDFG dtype for element type " << elem
+                           << " (an ALLOCATABLE or POINTER member below an array of derived type is unsupported)";
+      signalPassFailure();
+    }
+    return dtype;
+  }
+
   /// Append one FlattenEntry dict to ``planEntries`` describing the
   /// just-performed struct-dummy split.  Covers the *per-member* path
   /// (``replaceStructArg``); the jagged-ELLPACK path is omitted from
@@ -1888,8 +1900,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         read += ")";
       }
 
-      std::string scratchDtype = dtypeName(memberElementType(memTy));
-      if (scratchDtype.empty()) scratchDtype = "float64";
+      std::string const scratchDtype = recipeDtype(memTy, argDecl.getLoc());
 
       // Shape exprs for this member: outer-array dims first
       // (sampled from ``outer``), then the member's own dims
@@ -2026,8 +2037,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         read += ")";
       }
 
-      std::string scratchDtype = dtypeName(memberElementType(leaf.leafTy));
-      if (scratchDtype.empty()) scratchDtype = "float64";
+      std::string const scratchDtype = recipeDtype(leaf.leafTy, argDecl.getLoc());
 
       llvm::SmallVector<mlir::Attribute, 4> shapeExprs;
       for (int i = 1; i <= leafRank; ++i) {
@@ -2088,9 +2098,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         break;
       }
 
-    std::string scratchDtype = "float64";
-    if (memTy)
-      if (std::string const dt = dtypeName(memberElementType(memTy)); !dt.empty()) scratchDtype = dt;
+    std::string const scratchDtype = recipeDtype(memTy, argDecl.getLoc());
 
     std::string const flatName = outerName + "_" + memName.str();
     std::string const capName = "cap_" + flatName;
@@ -2440,7 +2448,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   ///
   /// :param func: the function whose AoR-rooted dummies to split.
   /// :returns: true if a per-inner-member companion was inserted.
-  static bool splitMultiDimAoRScalarMembers(mlir::func::FuncOp func) {
+  bool splitMultiDimAoRScalarMembers(mlir::func::FuncOp func) {
     auto& block = func.front();
     auto* ctx = func.getContext();
 
@@ -2457,6 +2465,16 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       argDecls.try_emplace(argDecl.getResult(0), demangleVarName(argDecl.getUniqName()), argDecl);
     }
     if (argDecls.empty()) return false;
+
+    // After inlining, an access roots at the callee's alias of the block-arg declare.
+    auto dummyOf = [&](mlir::Value v) {
+      while (!argDecls.contains(v)) {
+        auto adcl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
+        if (!adcl) break;
+        v = adcl.getMemref();
+      }
+      return v;
+    };
 
     // Key: (root, access-order member path, inner-member name).
     struct Key {
@@ -2525,11 +2543,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // ``hlfir-inline-all`` the access roots at the callee's dummy alias, not
       // the outer block arg (e.g. ICON-O coriolis' ``operators_coefficients``
       // reached through the inlined ``rot_vertex_ocean_3d``'s ``p_op_coeff``).
-      while (!argDecls.contains(v)) {
-        auto adcl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
-        if (!adcl) break;
-        v = adcl.getMemref();
-      }
+      v = dummyOf(v);
       auto it = argDecls.find(v);
       if (it == argDecls.end()) return;
 
@@ -2546,25 +2560,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // (e.g. ``LiftAllocArrayOfRecords``).  A static-array leaf flattens to a
       // companion whose trailing dims are the member's extents and whose
       // whole-member read (``%x``) becomes a trailing contiguous section.
-      auto isFlatLeaf = [](mlir::Type t) -> bool {
-        if (isSimpleScalar(t)) return true;
-        if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) {
-          for (auto d : seq.getShape())
-            if (d == fir::SequenceType::getUnknownExtent()) return false;
-          return isSimpleScalar(seq.getEleTy());
-        }
-        return false;
-      };
-      bool flatLeavesOnly = true;
-      mlir::Type matchedInnerTy;
-      for (auto& p : elemRec.getTypeList()) {
-        if (!isFlatLeaf(p.second)) {
-          flatLeavesOnly = false;
-          break;
-        }
-        if (p.first == innerName) matchedInnerTy = p.second;
-      }
-      if (!flatLeavesOnly || !matchedInnerTy) return;
+      if (!isStaticFlatRecord(elemRec)) return;
+      mlir::Type const matchedInnerTy = elemRec.getType(innerName);
+      if (!matchedInnerTy) return;
 
       Key key;
       key.root = v.getAsOpaquePointer();
@@ -2673,8 +2671,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           for (int i = 1; i <= memRank; ++i)
             shapeExprs.push_back(mkStr("size(" + sample + ", dim=" + std::to_string(i) + ")"));
         }
-        std::string dtype = dtypeName(memberElementType(innerTy));
-        if (dtype.empty()) dtype = "float64";
+        std::string const dtype = recipeDtype(innerTy, argDecl.getLoc());
         std::string const intentStr = extractIntent(argDecl.getFortranAttrs());
         std::string outerType;
         {
@@ -2707,6 +2704,32 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         // ``runOnOperation`` collects these stamps so the final plan carries the
         // gather entry too (mirrors the ``hlfir_bridge.dbuf_source`` stamp).
         decl->setAttr("hlfir_bridge.aor_flat_entry", entry);
+      }
+
+      // The record box goes away with the flattening, so its lower bounds are those of a leaf, which all leaves share.
+      llvm::SmallVector<fir::BoxDimsOp, 4> boundReads;
+      func.walk([&](fir::BoxDimsOp bd) {
+        auto ld = bd.getVal().getDefiningOp<fir::LoadOp>();
+        if (!ld) return;
+        std::vector<std::string> path;
+        mlir::Value v = ld.getMemref();
+        while (auto md = v.getDefiningOp<hlfir::DesignateOp>()) {
+          auto comp = md.getComponentAttr();
+          if (!comp) break;
+          path.insert(path.begin(), comp.getValue().str());
+          v = md.getMemref();
+        }
+        if (dummyOf(v) == root && path == kv.first.path) boundReads.push_back(bd);
+      });
+      for (auto bd : boundReads) {
+        mlir::OpBuilder bb(bd);
+        if (!bd.getResult(0).use_empty()) {
+          auto leafBox = bb.create<fir::LoadOp>(bd.getLoc(), decl.getResult(0));
+          auto leafDims = bb.create<fir::BoxDimsOp>(bd.getLoc(), bd.getResult(0).getType(), bd.getResult(1).getType(),
+                                                    bd.getResult(2).getType(), leafBox.getResult(), bd.getDim());
+          bd.getResult(0).replaceAllUsesWith(leafDims.getResult(0));
+        }
+        if (bd->use_empty()) bd.erase();
       }
 
       for (auto& site : kv.second) {
@@ -4131,6 +4154,17 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // allocatable member.  Then emit the regular entry
       // covering the non-allocatable members (skipped via the
       // exclude set).
+      // The padded companion is ``(N, cap)``, so an accessed member of another rank would be indexed wrongly.
+      auto const badRank = llvm::find_if(p.aosAllocMembers, [&](const std::string& m) {
+        return liveComps.contains(m) && memberRank(p.rec.getType(m)) != 1;
+      });
+      if (badRank != p.aosAllocMembers.end()) {
+        p.argDecl->emitError("allocatable or pointer member '" + *badRank + "' of rank " +
+                             std::to_string(memberRank(p.rec.getType(*badRank))) +
+                             " in an array-of-struct dummy is unsupported: only rank 1 can be padded");
+        signalPassFailure();
+        continue;
+      }
       for (auto& m : p.aosAllocMembers) recordAosAllocEntry(p.argDecl, p.rec, m, intentStr, p.outerShape);
       recordStructArgEntry(p.argDecl, p.rec, intentStr, p.outerIsArray, p.outerShape, aosAllocSet);
       replaceStructArg(func, idx, p.argDecl, p.rec, p.outerIsArray, p.outerShape, aosAllocSet);
@@ -4694,7 +4728,11 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       for (int i = 0; i < kFlattenMaxDepth && v; ++i) {
         auto* d = v.getDefiningOp();
         if (!d) return false;
-        if (auto outer = mlir::dyn_cast<hlfir::DeclareOp>(d)) return outer == decl;
+        if (auto outer = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+          if (outer == decl) return true;
+          v = outer.getMemref();  // a dummy of a dummy, one level per inlined call
+          continue;
+        }
         if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
           v = cv.getValue();
           continue;
@@ -5938,6 +5976,15 @@ std::vector<ShallowAliasInfo> computeShallowAliasReport(mlir::ModuleOp module) {
     for (auto t : f.getArgumentTypes()) consider(t);
   });
   return out;
+}
+
+bool isStaticFlatRecord(fir::RecordType rec) {
+  return llvm::all_of(rec.getTypeList(), [](const auto& p) {
+    if (isSimpleScalar(p.second)) return true;
+    auto seq = mlir::dyn_cast<fir::SequenceType>(p.second);
+    return seq && isSimpleScalar(seq.getEleTy()) &&
+           !llvm::is_contained(seq.getShape(), fir::SequenceType::getUnknownExtent());
+  });
 }
 
 std::unique_ptr<mlir::Pass> createFlattenStructsPass() { return std::make_unique<FlattenStructsPass>(); }

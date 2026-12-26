@@ -9,11 +9,16 @@ alias), ``render_copy_in_loop`` (allocate + forward do-loop copy),
 return ``List[str]`` of lines pre-indented to wrapper-body level.
 """
 
+import re
+
 from dace_fortran.bindings.flatten_plan import (
     FlattenRecipe,
     strip_index_args,
     substitute_indices,
 )
+
+# A read of one field of each record of an array: ``<records>($i1, ...)%<field>``.
+_RECORD_LEAF_RE = re.compile(r"\(\$i1(?:, \$i\d+)*\)%")
 
 
 def _loop_index_names(rank: int) -> tuple[str, ...]:
@@ -62,6 +67,13 @@ def render_copy_in_loop(recipe: FlattenRecipe) -> list[str]:
     if recipe.aliasable:
         raise ValueError("render_copy_in_loop called on aliasable recipe  --  use render_alias_calls")
     out: list[str] = []
+    # The loops and the offset_<flat>_d<i> symbols of a record-array leaf both count from 1.
+    leaf = _RECORD_LEAF_RE.search(recipe.read_exprs[0])
+    if leaf:
+        records = recipe.read_exprs[0][: leaf.start()]
+        out.append(f"    if (any(lbound({records}) /= 1)) then")
+        out.append(f"      error stop '{records}: a lower bound other than 1 is not supported'")
+        out.append("    end if")
     for flat in recipe.flat_names:
         out.append(f"    allocate({flat}({', '.join(recipe.shape_exprs)}))")
 

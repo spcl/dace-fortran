@@ -22,6 +22,52 @@
 
 namespace hlfir_bridge {
 
+std::string targetName(mlir::Value dest) {
+  // The alias map comes first: the declare's own name is stale after a re-ALLOCATE.
+  std::string name;
+  if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(dest.getDefiningOp()))
+    name = allocAliasFor(extractName(decl.getUniqName().str()));
+  return name.empty() ? traceToDecl(dest) : name;
+}
+
+/// Whether an op may write what ``ref`` leads to.  Loads, subscripts and views are followed, an unknown use counts.
+static bool mayWriteThrough(mlir::Value ref) {
+  for (auto* user : ref.getUsers()) {
+    if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(user)) {
+      if (assign.getLhs() == ref) return true;
+    } else if (mlir::isa<fir::LoadOp, hlfir::DesignateOp, hlfir::DeclareOp, fir::DeclareOp, fir::ConvertOp,
+                         fir::BoxAddrOp, fir::EmboxOp, fir::ReboxOp>(user)) {
+      // A loaded value is done with; a loaded descriptor or address still reaches the storage.
+      for (mlir::Value const result : user->getResults())
+        if ((fir::isa_ref_type(result.getType()) || mlir::isa<fir::BaseBoxType>(result.getType())) &&
+            mayWriteThrough(result))
+          return true;
+    } else if (!mlir::isa<fir::BoxDimsOp>(user)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// ``mayWriteThrough`` for the whole storage behind ``ref``: from its root, so a write by the caller of an inlined
+/// dummy (or by the callee) is seen, and through every address of a module array.
+static bool mayBeWritten(mlir::Value ref) {
+  while (auto* def = ref.getDefiningOp()) {
+    if (!mlir::isa<fir::LoadOp, hlfir::DesignateOp, hlfir::DeclareOp, fir::DeclareOp, fir::ConvertOp, fir::BoxAddrOp,
+                   fir::EmboxOp, fir::ReboxOp>(def))
+      break;
+    ref = def->getOperand(0);
+  }
+  if (auto address = ref.getDefiningOp<fir::AddrOfOp>()) {
+    bool written = false;
+    address->getParentOfType<mlir::func::FuncOp>().walk([&](fir::AddrOfOp other) {
+      if (other.getSymbol() == address.getSymbol()) written |= mayWriteThrough(other.getResult());
+    });
+    return written;
+  }
+  return mayWriteThrough(ref);
+}
+
 //
 // Per-shape assign builders + small type / value helpers.  Owns:
 //   * buildIndexExpr body (continuation from expressions.cpp's forward
@@ -187,28 +233,7 @@ std::string buildIndexExpr(mlir::Value v, int d) {
           consts.push_back(*c);
         }
         if (allConstScalar && consts.size() == 1) {
-          bool isMutable = false;
-          if (auto srcDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(dg.getMemref().getDefiningOp())) {
-            if (auto func = srcDecl->getParentOfType<mlir::func::FuncOp>()) {
-              func.walk([&](hlfir::AssignOp aop) {
-                auto lhs = aop.getLhs();
-                for (int hop = 0; hop < 8 && lhs; ++hop) {
-                  if (lhs == srcDecl.getResult(0) || lhs == srcDecl.getResult(1)) {
-                    isMutable = true;
-                    return;
-                  }
-                  auto* ld = lhs.getDefiningOp();
-                  if (!ld) break;
-                  if (auto innerDg = mlir::dyn_cast<hlfir::DesignateOp>(ld)) {
-                    lhs = innerDg.getMemref();
-                    continue;
-                  }
-                  break;
-                }
-              });
-            }
-          }
-          if (!isMutable) return internPosSymbol(arrName, consts[0]);
+          if (!mayBeWritten(dg.getMemref())) return internPosSymbol(arrName, consts[0]);
           // Mutable source  --  fall through.  The matching
           // Python-side fix lives in
           // ``builder/access.py::build_memlet_index``: the
@@ -1499,6 +1524,59 @@ ASTNode buildMemsetNode(hlfir::AssignOp assign) {
   return n;
 }
 
+std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, unsigned dim) {
+  if (dg.getComponentAttr()) return "1";
+  mlir::Value v = dg.getMemref();
+  for (int hop = 0; hop < limits::kSsaBackWalkDepth && v; ++hop) {
+    auto* d = v.getDefiningOp();
+    if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(d)) {
+      v = ld.getMemref();
+      continue;
+    }
+    if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
+      // ALLOCATE and pointer association set the lower bounds after the declare: only the offset symbol has them.
+      if (decl.getFortranAttrs() &&
+          bitEnumContainsAny(*decl.getFortranAttrs(),
+                             fir::FortranVariableFlagsEnum::allocatable | fir::FortranVariableFlagsEnum::pointer))
+        return "offset_" + name + "_d" + std::to_string(dim);
+      return rootLowerBound(dg.getMemref(), name, dim);
+    }
+    auto parent = mlir::dyn_cast_or_null<hlfir::DesignateOp>(d);
+    if (!parent || parent.getComponentAttr()) break;
+    v = parent.getMemref();
+  }
+  return "1";
+}
+
+std::string zeroBasedIndex(const std::string& expr, const std::string& lower) {
+  if (expr == lower) return "0";
+  if (lower == "1") return "(" + expr + " - 1)";
+  return "((" + expr + ") - (" + lower + "))";
+}
+
+// The exclusive end of a triplet whose last Fortran index is ``hi``.
+static std::string exclusiveEnd(const std::string& hi, const std::string& lower) {
+  return lower == "1" ? hi : "((" + hi + ") - (" + lower + ") + 1)";
+}
+
+// The value behind the boxing a runtime call or a library operand wraps around a section.
+static mlir::Value peelBoxing(mlir::Value v) {
+  for (int hop = 0; hop < limits::kConvertChainDepth; ++hop) {
+    auto* d = v.getDefiningOp();
+    if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else if (auto eb = mlir::dyn_cast_or_null<fir::EmboxOp>(d); eb && !eb.getSlice())
+      v = eb.getMemref();
+    else if (auto rb = mlir::dyn_cast_or_null<fir::ReboxOp>(d); rb && !rb.getSlice())
+      v = rb.getBox();
+    else if (auto ba = mlir::dyn_cast_or_null<fir::BoxAddrOp>(d))
+      v = ba.getVal();
+    else
+      break;
+  }
+  return v;
+}
+
 /// ``target = matmul(a, b)`` / ``transpose(a)`` / ``dot_product(x, y)`` /
 /// ``count(mask [,dim])``  --  the source of an hlfir.assign is a first-class
 /// hlfir linalg / reduction op.  Emit ``kind="libcall"`` so hlfir_to_sdfg
@@ -1517,9 +1595,7 @@ ASTNode buildMemsetNode(hlfir::AssignOp assign) {
 // it -- see the hlfir.assign handler in dispatch.cpp.
 std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value operand, llvm::StringRef calleeName,
                                                                 unsigned argIdx) {
-  auto* def = operand.getDefiningOp();
-  if (!def) return {traceToDecl(operand), std::string{}};
-  auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def);
+  auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(peelBoxing(operand).getDefiningOp());
   if (!dg) return {traceToDecl(operand), std::string{}};
   // Whole-member cartesian / AoS companion read (gate #12): ``dot_product(diag % pvd(i) % x, ...)`` -- the ``%x``
   // designate selects the WHOLE array member (no triplet, no own indices) but ``traceToDecl`` resolved it to a
@@ -1601,39 +1677,41 @@ std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value oper
   // Walk dims and build the subset expression per dim. Track the flat-operand cursor manually so we can also peek at
   // the raw mlir::Value for traceConstInt's tighter constant fold (avoids wrapping ``5`` as ``(5 - 1)`` when we can
   // just emit ``4``).
+  // A literal index folds (``4`` rather than ``(5 - 1)``).
+  auto zeroBased = [](mlir::Value idx, const std::string& expr, const std::string& lower) {
+    auto const c = traceConstInt(idx);
+    if (!c) return zeroBasedIndex(expr, lower);
+    if (lower == "1") return std::to_string(*c - 1);
+    return zeroBasedIndex(std::to_string(*c), lower);
+  };
   std::string sub;
   auto idxs = dg.getIndices();
   unsigned flatCursor = 0;
+  unsigned dimNo = 0;
   for (const auto& dim : dims) {
     if (!sub.empty()) sub += ", ";
+    std::string const lower = sectionLowerBound(dg, name, dimNo++);
     if (dim.isTriplet) {
-      // DaCe 0-based half-open: lo - 1 : hi : stride. Drop the explicit ``:1`` stride to keep the common case readable.
-      std::string lo0;
-      if (auto c = traceConstInt(idxs[flatCursor])) {
-        lo0 = std::to_string(*c - 1);
-      } else {
-        lo0 = "(" + dim.lo + " - 1)";
-      }
-      sub += lo0 + ":" + dim.hi;
+      sub += zeroBased(idxs[flatCursor], dim.lo, lower) + ":" + exclusiveEnd(dim.hi, lower);
       // Library nodes read consecutive elements: a stride would walk the wrong ones
       if (!dim.strideExpr.empty() || dim.strideConst != 1)
         throw std::runtime_error("libcall \"" + std::string(calleeName) + "\" arg " + std::to_string(argIdx) +
                                  ": non-unit stride in the section of \"" + name + "\"");
       flatCursor += 3;
     } else {
-      // Mixed scalar+slice: emit a single-element subset for the scalar dim so the memlet's rank matches the underlying
-      // array.
-      std::string idx0;
-      if (auto c = traceConstInt(idxs[flatCursor])) {
-        idx0 = std::to_string(*c - 1);
-      } else {
-        idx0 = "(" + dim.scalarIdx + " - 1)";
-      }
-      sub += idx0;
+      // A scalar subscript is a single-element subset, so the memlet's rank matches the array.
+      sub += zeroBased(idxs[flatCursor], dim.scalarIdx, lower);
       flatCursor += 1;
     }
   }
   return {name, sub};
+}
+
+void captureSectionTarget(mlir::Value dest, llvm::StringRef callee, ASTNode& n) {
+  auto dg = dest.getDefiningOp<hlfir::DesignateOp>();
+  if (!dg || !llvm::is_contained(dg.getIsTriplet(), true) || dg.getComponentAttr()) return;
+  n.target_subset = resolveDesignateSliceSubset(dest, callee, 0).second;
+  if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
 }
 
 ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::string_view callee) {
@@ -1644,15 +1722,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
   auto dest = assign.getOperand(1);
   captureElementDesignateWrite(dest, n);
   if (!n.target_is_array) n.target_is_array = isArrayRef(dest.getType());
-  // A section destination is a slice, not an element: its designate indices hold (lb, ub, stride) triples, which the
-  // element write access would read as one dimension each.
-  if (auto dg = dest.getDefiningOp<hlfir::DesignateOp>()) {
-    bool const isSection = llvm::any_of(dg.getIsTriplet(), [](bool t) { return t; });
-    if (isSection && !dg.getComponentAttr()) {
-      n.target_subset = resolveDesignateSliceSubset(dest, callee, 0).second;
-      if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
-    }
-  }
+  captureSectionTarget(dest, callee, n);
 
   // Linalg ops use call_args for every operand; reduction-style ops
   // (count) treat the first operand as the array source and any

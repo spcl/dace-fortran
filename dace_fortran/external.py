@@ -385,7 +385,8 @@ def register_external(name: str, signature: ExternalSignature) -> None:
     :param signature: its :class:`ExternalSignature`.
     """
     _STATE.signatures[name] = signature
-    if signature.libraries:
+    # A replaced signature may have contributed flags: recompute once any library was ever linked
+    if signature.libraries or _STATE.orig_linker_args is not None:
         _apply_linker_config()
 
 

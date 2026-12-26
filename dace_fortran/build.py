@@ -37,6 +37,7 @@ import contextlib
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Union
@@ -139,6 +140,8 @@ def _emit_hlfir(
     equivalent of the ``-D`` flags tier 3 reads from
     ``compile_commands.json``.
     """
+    # flang runs with ``cwd=out_dir``, so a relative path would nest under itself
+    out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     # The bridge's external registry is the single source of truth: every
     # registered external (emit or stub) must NOT be inlined by the merge.
@@ -501,6 +504,10 @@ def build_sdfg_from_files(
     ]
     if not roots:
         raise ValueError(f"no input file defines procedure {entry!r}; given {[p.name for p in paths]}")
+
+    duplicates = sorted(n for n, count in Counter(p.name for p in {p.resolve() for p in paths}).items() if count > 1)
+    if duplicates:
+        raise ValueError(f"input files share a base name and would overwrite each other when staged: {duplicates}")
 
     with _scratch_dir(out_dir, f"hlfir_{name}_") as d:
         d.mkdir(parents=True, exist_ok=True)

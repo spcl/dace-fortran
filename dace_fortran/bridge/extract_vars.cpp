@@ -1380,6 +1380,46 @@ static std::set<std::string> buildWrittenGlobals(mlir::ModuleOp module) {
   return written;
 }
 
+/// ``<global symbol>%<component path>`` of every module-global component the kernel ALLOCATEs: its box takes a
+/// ``fir.allocmem`` or goes to an allocate runtime call. Flang names the allocmem after the type, one name for every
+/// instance, so the box's designate chain is what tells them apart.
+static std::set<std::string> buildAllocatedMembers(mlir::ModuleOp module) {
+  std::set<std::string> allocated;
+  auto record = [&](mlir::Value box) {
+    std::string path;
+    for (int i = 0; i < limits::kSsaBackWalkDepth && box; ++i) {
+      auto* d = box.getDefiningOp();
+      if (!d) return;
+      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
+        if (auto comp = dg.getComponentAttr()) path = "%" + comp.getValue().str() + path;
+        box = dg.getMemref();
+      } else if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+        box = dc.getMemref();
+      } else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+        box = cv.getValue();
+      } else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+        box = ld.getMemref();
+      } else {
+        if (auto ad = mlir::dyn_cast<fir::AddrOfOp>(d); ad && !path.empty())
+          allocated.insert(ad.getSymbol().getRootReference().str() + path);
+        return;
+      }
+    }
+  };
+  module.walk([&](fir::StoreOp st) {
+    auto embox = st.getValue().getDefiningOp<fir::EmboxOp>();
+    if (embox && embox.getMemref().getDefiningOp<fir::AllocMemOp>()) record(st.getMemref());
+  });
+  module.walk([&](fir::CallOp call) {
+    auto callee = call.getCallee();
+    if (!callee || call.getArgs().empty()) return;
+    llvm::StringRef const name = callee->getRootReference().getValue();
+    bool const onDescriptor = name.starts_with("_FortranAAllocatable") || name.starts_with("_FortranAPointer");
+    if (onDescriptor && name.contains("Allocate") && !name.contains("Deallocate")) record(call.getArgs()[0]);
+  });
+  return allocated;
+}
+
 static bool globalIsWritten(const std::string& sym, mlir::ModuleOp module,
                             const std::set<std::string>* writtenGlobals = nullptr) {
   if (writtenGlobals) return writtenGlobals->count(sym) > 0;
@@ -2124,6 +2164,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   // these stay valid for every lookup below.
   const AllocSitesIndex allocIdx = buildAllocSitesIndex(module);
   const std::set<std::string> writtenGlobals = buildWrittenGlobals(module);
+  const std::set<std::string> allocatedMembers = buildAllocatedMembers(module);
   const std::set<std::string> allocatedReaderNames = buildAllocatedReaderNames(module);
 
   // Pass 1: collect every hlfir.declare.  Skip assumed-shape alias
@@ -2806,6 +2847,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                       // becxx(...))``), the host has no data to copy IN and the
                       // binding must allocate the host global before copy-OUT.
                       mv.global_alloc_inside = !collectAllocSites(globalSym, module, &allocIdx).empty();
+                      mv.member_alloc_inside = allocatedMembers.count(globalSym + "%" + mv.aos_member_path) > 0;
                       // Write provenance (binding copy-OUT): a kernel store to
                       // ANY element of the AoS global (``becxx(i)%k(:,jb) =
                       // ...``, possibly through an inlined dummy) roots a

@@ -168,7 +168,7 @@ def needs_build() -> bool:
     so_mtime = so.stat().st_mtime
     for pat in ("**/*.cpp", "**/*.h", "CMakeLists.txt"):
         for src in _HERE.glob(pat):
-            if "build" in src.parts:
+            if "build" in src.relative_to(_HERE).parts:
                 continue
             if src.stat().st_mtime > so_mtime:
                 return True

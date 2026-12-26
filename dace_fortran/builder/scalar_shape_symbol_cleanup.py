@@ -67,7 +67,7 @@ class RemoveScalarFortranShapeSymbols(ppl.Pass):
             for state in sdfg.states():
                 for node in state.nodes():
                     if isinstance(node, dace.nodes.NestedSDFG):
-                        self._rewrite(node.sdfg)
+                        removed |= self._rewrite(node.sdfg)
         return removed
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict) -> set[str] | None:

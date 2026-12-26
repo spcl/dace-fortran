@@ -28,26 +28,26 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from dace_fortran.entry_names import resolve_entry_name
 from dace_fortran.llvm_toolchain import intrinsic_modules_path, require_flang
+from dace_fortran.preprocess import MODULE_OPEN_RE, USE_RE, scan_code_lines
 
 #: (source_path, include_dirs, cpp_defines) of one Fortran translation unit.
 CompileEntry = tuple[Path, list[str], list[str]]
 
-#: ``MODULE <name>`` opener at the top of a Fortran source.  Used for
-#: the (fallback) ``--source`` topo-sort when no ``compile_commands.json``
-#: artefact is supplied.
-_MODULE_DEF_RE = re.compile(r"^\s*MODULE\s+([A-Za-z_]\w*)\s*$", re.IGNORECASE | re.MULTILINE)
-#: ``USE <name>`` -- captured for the same fallback topo-sort.
-_USE_DEP_RE = re.compile(r"^\s*USE[\s,]*(?:INTRINSIC\s*::\s*)?\s*([A-Za-z_]\w*)", re.IGNORECASE | re.MULTILINE)
+
+def _module_scan(src: Path) -> tuple[list[str], list[str]]:
+    """``(modules defined, modules USE-d)`` of one source file, lower-cased."""
+    codes = list(scan_code_lines(src.read_text(errors="ignore")))
+    defined = [m.group(1).lower() for m in map(MODULE_OPEN_RE.match, codes) if m]
+    return defined, [m.group(1).lower() for m in map(USE_RE.match, codes) if m]
 
 
 def _topo_order(sources: Sequence[Path]) -> list[Path]:
@@ -62,9 +62,7 @@ def _topo_order(sources: Sequence[Path]) -> list[Path]:
     module_owner: dict = {}
     file_uses: dict = {}
     for src in sources:
-        txt = src.read_text(errors="ignore")
-        file_modules[src] = [m.group(1).lower() for m in _MODULE_DEF_RE.finditer(txt)]
-        file_uses[src] = [m.group(1).lower() for m in _USE_DEP_RE.finditer(txt)]
+        file_modules[src], file_uses[src] = _module_scan(src)
         for nm in file_modules[src]:
             module_owner[nm] = src
 
@@ -105,7 +103,9 @@ def parse_compile_commands(cc_path: Path) -> list[CompileEntry]:
         entries = json.load(f)
     out: list[CompileEntry] = []
     for e in entries:
-        src = Path(e["file"])
+        # ``file`` and relative ``-I`` paths are relative to the entry's ``directory``
+        directory = Path(e.get("directory", "."))
+        src = directory / e["file"]
         # Fortran TUs only -- a mixed project's C/C++ entries (yaxt,
         # cdi, ...) share the same compile_commands.json and must be
         # skipped.  Suffix already lower-cased, so ``.F90`` is covered.
@@ -144,7 +144,7 @@ def parse_compile_commands(cc_path: Path) -> list[CompileEntry]:
                 i += 1
                 continue
             i += 1
-        out.append((src, includes, defines))
+        out.append((src, [str(directory / inc) for inc in includes], defines))
     return out
 
 
@@ -162,10 +162,8 @@ def _select_use_closure(parsed: list[CompileEntry], root_module: str) -> list[Co
     module_owner: dict = {}
     file_uses: dict = {}
     for src, _, _ in parsed:
-        txt = src.read_text(errors="ignore")
-        for m in _MODULE_DEF_RE.finditer(txt):
-            module_owner[m.group(1).lower()] = src
-        file_uses[src] = [u.group(1).lower() for u in _USE_DEP_RE.finditer(txt)]
+        defined, file_uses[src] = _module_scan(src)
+        module_owner.update(dict.fromkeys(defined, src))
 
     root = module_owner.get(root_module)
     if root is None:
@@ -183,6 +181,21 @@ def _select_use_closure(parsed: list[CompileEntry], root_module: str) -> list[Co
             if owner is not None:
                 stack.append(owner)
     return [t for t in parsed if t[0] in needed]
+
+
+def _require_distinct_outputs(sources: Iterable[Path]) -> None:
+    """``<stem>.hlfir`` names the output, so two source files with one stem would overwrite each other.
+
+    :raises ValueError: naming the clashing sources.
+    """
+    by_stem: dict[str, list[Path]] = {}
+    for src in dict.fromkeys(src.resolve() for src in sources):
+        by_stem.setdefault(src.stem, []).append(src)
+    clashes = [str(src) for group in by_stem.values() if len(group) > 1 for src in group]
+    if clashes:
+        raise ValueError(
+            f"source files with the same stem are unsupported, emit_hlfir names each output <stem>.hlfir: {clashes}"
+        )
 
 
 def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], defines: Sequence[str]) -> None:
@@ -213,7 +226,7 @@ def _flang_emit(flang: str, src: Path, out_dir: Path, includes: Sequence[str], d
         cmd += ["-I", str(d)]
     for d in defines:
         cmd += ["-D", d]
-    cmd += ["-emit-hlfir", str(src), "-o", str(out_dir / f"{src.stem}.hlfir")]
+    cmd += ["-emit-hlfir", str(src.resolve()), "-o", str(out_dir / f"{src.stem}.hlfir")]
     subprocess.check_call(cmd, cwd=str(out_dir))
 
 
@@ -262,12 +275,7 @@ def emit(
     flang = flang or require_flang()
     out_dir.mkdir(parents=True, exist_ok=True)
     extra_defs = list(extra_defines)
-    emitted: list = []
-    # 1. stubs first (USE-order across stubs; usually a flat list).
-    for src in _topo_order([Path(s) for s in stubs]):
-        _flang_emit(flang, src, out_dir, (), extra_defs)
-        emitted.append(out_dir / f"{src.stem}.hlfir")
-    # 2. project sources.
+    units: list[CompileEntry] = [(src, [], extra_defs) for src in _topo_order([Path(s) for s in stubs])]
     if compile_commands is not None:
         parsed = parse_compile_commands(Path(compile_commands))
         if entry is not None:
@@ -275,14 +283,15 @@ def emit(
             module = resolve_entry_name((src.read_text(errors="ignore") for src, _, _ in parsed), entry).module
             if module is not None:
                 parsed = _select_use_closure(parsed, module)
-        for src, incs, defs in parsed:
-            _flang_emit(flang, src, out_dir, incs, list(defs) + extra_defs)
-            emitted.append(out_dir / f"{src.stem}.hlfir")
+        units += [(src, incs, list(defs) + extra_defs) for src, incs, defs in parsed]
     else:
-        incs = [str(d) for d in extra_includes]
-        for src in _topo_order([Path(s) for s in sources]):
-            _flang_emit(flang, src, out_dir, incs, extra_defs)
-            emitted.append(out_dir / f"{src.stem}.hlfir")
+        incs = [str(Path(d).resolve()) for d in extra_includes]
+        units += [(src, incs, extra_defs) for src in _topo_order([Path(s) for s in sources])]
+    _require_distinct_outputs(src for src, _, _ in units)
+    emitted: list[Path] = []
+    for src, includes, defines in units:
+        _flang_emit(flang, src, out_dir, includes, defines)
+        emitted.append(out_dir / f"{src.stem}.hlfir")
     return emitted
 
 

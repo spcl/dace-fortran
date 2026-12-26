@@ -186,6 +186,7 @@ def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
     via a sibling tempfile + rename.  Returns the enum_maps (empty
     when --rewrite-string-enum is off)."""
     import os
+    import shutil
     import tempfile
 
     src_text = in_path.read_text()
@@ -200,6 +201,7 @@ def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(rewritten)
+        shutil.copymode(in_path, tmp)  # mkstemp creates the file 0600
         os.replace(tmp, str(in_path))
     except Exception:
         with contextlib.suppress(OSError):
