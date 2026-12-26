@@ -3,20 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pre-commit guard: reject a commit that stages an oversized file.
 
-The repo keeps only source + small fixtures; large binaries (datasets, compiled
-artifacts, model dumps) belong out of git. This hook fails the commit when any
-staged file exceeds ``--max-kb`` kilobytes (default 500), so a stray artifact is
-caught before it lands rather than after it bloats history.
-
-Cross-platform by construction: pure ``pathlib``/``os.stat`` with no shell, so it
-runs identically on macOS, WSL, and Linux (``language: system`` in
-``.pre-commit-config.yaml`` -- no network fetch of a remote hook repo).
-
-pre-commit passes the staged files as positional arguments; run standalone with no
-arguments and the checker falls back to ``git diff --cached`` to find them itself.
-
-Exit status: 0 when every checked file is within the limit, 1 when one or more
-exceed it (each offender and its size are printed).
+Checks the files given as arguments, else the staged set. Exits 1 when one exceeds ``--max-kb`` KiB (default 500).
 """
 
 import argparse

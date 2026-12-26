@@ -113,9 +113,7 @@ def _build_icon(
             shutil.copy2(solve_nh_f90, solve_nh_bak)
         else:
             shutil.copy2(solve_nh_bak, solve_nh_f90)
-        write_patched_solve_nh(
-            solve_nh_bak if solve_nh_bak.is_file() else solve_nh_f90, solve_nh_f90, dace_only=dace_only
-        )
+        write_patched_solve_nh(solve_nh_bak, solve_nh_f90, dace_only=dace_only)
         print(f"[build_icon:{label}] patched {solve_nh_f90}", flush=True)
         # Finalize the binding after the time loop, so DaCe writes its instrumentation reports.
         if not atmo_bak.is_file():
@@ -143,8 +141,7 @@ def _build_icon(
     _run(["make", f"-j{jobs}"], cwd=build_dir, env=env)
     src_bin = build_dir / "bin" / "icon"
     dst_bin = build_dir / "bin" / f"icon.{label}"
-    if dst_bin.exists() or dst_bin.is_symlink():
-        dst_bin.unlink()
+    dst_bin.unlink(missing_ok=True)
     shutil.copy2(src_bin, dst_bin)
 
 
@@ -165,9 +162,7 @@ def _make_experiment(icon_src: Path, build_dir: Path, exp_name: str, grid_dir: P
     text = re.sub(r"^start_output=.*", 'start_output="2000-01-01T00:00:02Z"', text, flags=re.MULTILINE)
     text = re.sub(r"^atm_file_interval=.*", 'atm_file_interval="PT2S"', text, flags=re.MULTILINE)
     text = re.sub(r"^atm_output_interval=.*", 'atm_output_interval="PT2S"', text, flags=re.MULTILINE)
-    # pinit_seed guard: force 0 to avoid the unallocated soil-temp perturbation segfault.
-    text = re.sub(r"pinit_seed\s*=\s*[-]?[0-9]+", "pinit_seed = 0", text, flags=re.MULTILINE)
-    text = re.sub(r"init_seed\s*=\s*[-]?[0-9]+", "init_seed = 0", text, flags=re.MULTILINE)
+    # every *seed, pinit_seed included, to 0: a nonzero one segfaults on the unallocated soil-temp perturbation
     text = re.sub(r"seed\s*=\s*[-]?[0-9]+", "seed = 0", text, flags=re.MULTILINE)
     # Pure compute run so the halo exchange is exercised at low rank count.
     text = re.sub(r"num_io_procs\s*=\s*[0-9]+", "num_io_procs = 0", text, flags=re.MULTILINE)
@@ -220,8 +215,7 @@ def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks
     # directory so stock and dace builds do not share (and overwrite) one script.
     src_run_script = icon_src / "run" / f"exp.{exp_name}.run"
     run_script = build_dir / "run" / f"exp.{exp_name}.run"
-    if run_script.exists() or run_script.is_symlink():
-        run_script.unlink()
+    run_script.unlink(missing_ok=True)
     shutil.copy2(src_run_script, run_script)
     # The generated script names ${basedir}/bin/icon; point it at the labelled
     # binary so we never overwrite a running executable (text file busy).
@@ -260,10 +254,7 @@ _DYCORE_VARS = ("u", "v", "w", "temp", "geopot", "u_10m", "v_10m", "t_2m")
 
 
 def _check_diff_log(log: Path) -> tuple[int, int]:
-    """Parse the patched run log for ``[diff] solve_nh TOTAL: N`` lines.
-
-    Returns the number of solve_nh calls observed and asserts every diff is 0.
-    """
+    """``(solve_nh calls seen, calls with a nonzero diff)`` from the patched run's log."""
     pattern = re.compile(r"\[diff\] solve_nh TOTAL:\s*(\d+)")
     calls = 0
     bad = 0

@@ -21,12 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .llvm_toolchain import flang_fc1_command, require_flang
-from .preprocess import merge_used_modules
-
-# ---------------------------------------------------------------------------
-# 1. Library stubs.
-# ---------------------------------------------------------------------------
+from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
+from dace_fortran.preprocess import merge_used_modules
 
 # MODULE mpi wrapping OpenMPI's mpif-*.h. Skips mpif-sizeof.h (flang
 # rejects its COMPLEX(KIND=-1)). Adds an interface for mpi_get_library_version
@@ -62,13 +58,6 @@ END MODULE mpi
 #: Seconds a wrapper's ``--showme`` query may take before it is treated as absent.
 _MPI_PROBE_TIMEOUT_S = 10
 
-#: Wrapper invocations that print an OpenMPI install's include dirs.
-_MPI_INCDIR_PROBES = (
-    ("mpicc", "--showme:incdirs"),
-    ("mpifort", "--showme:incdirs"),
-    ("mpif90", "--showme:incdirs"),
-)
-
 
 def openmpi_include_candidates() -> tuple[str, ...]:
     """Every directory that might hold OpenMPI's ``mpif-*.h``, best guess first.
@@ -77,12 +66,12 @@ def openmpi_include_candidates() -> tuple[str, ...]:
     module-loaded or site-local OpenMPI is found rather than whichever one the distro happens to ship.
     """
     found: list[str] = []
-    for exe, flag in _MPI_INCDIR_PROBES:
+    for exe in ("mpicc", "mpifort", "mpif90"):
         if shutil.which(exe) is None:
             continue
         try:
             out = subprocess.run(
-                [exe, flag], capture_output=True, text=True, timeout=_MPI_PROBE_TIMEOUT_S, check=True
+                [exe, "--showme:incdirs"], capture_output=True, text=True, timeout=_MPI_PROBE_TIMEOUT_S, check=True
             ).stdout
         except (subprocess.SubprocessError, OSError):
             continue
@@ -173,9 +162,6 @@ def netcdf_stub_source(fortran_dir: Path) -> str:
     return (fortran_dir / "module_typesizes.F90").read_text() + "\n" + (fortran_dir / "netcdf4.F90").read_text()
 
 
-# Registry: name -> (stub source provider, include-path provider).  The
-# stub source goes into the merged TU; the include-path provider
-# returns a list of ``-I<dir>`` flags to append to flang's command line.
 @dataclass(frozen=True, slots=True)
 class LibraryStub:
     """A pluggable wrapper for an upstream Fortran library that ships
@@ -223,10 +209,6 @@ LIBRARY_STUBS: dict[str, LibraryStub] = {
     "netcdf": LibraryStub(name="netcdf", source=_netcdf_source, flags=_netcdf_flags),
 }
 
-# ---------------------------------------------------------------------------
-# 2. Flang bug patches (Fortran-text rewrites).
-# ---------------------------------------------------------------------------
-
 # ``CALL MPI_SIZEOF(arg, sz, err)`` -- flang's generic resolution
 # can't disambiguate the overload set in OpenMPI's ``mpif-sizeof.h``.
 # Real callers use this only to learn the byte size of a built-in
@@ -259,10 +241,6 @@ def patch_mpi_sizeof(source: str) -> str:
 FLANG_BUG_PATCHES: dict[str, Callable[[str], str]] = {
     "mpi_sizeof": patch_mpi_sizeof,
 }
-
-# ---------------------------------------------------------------------------
-# 3. Compile-arg extraction from a make / cmake build.
-# ---------------------------------------------------------------------------
 
 # A ``-Dfoo`` or ``-Dfoo=bar`` argument inside a compile line.
 _DEFINE_RE = re.compile(r"(?<!\S)-D([A-Za-z_][\w]*(?:=\S+)?)")
@@ -318,11 +296,6 @@ def extract_make_compile_args(makefile_dir: Path, target: str, make_program: str
         "source": Path(src_match.group(1)),
         "command": compile_line.strip(),
     }
-
-
-# ---------------------------------------------------------------------------
-# 4. The composer.
-# ---------------------------------------------------------------------------
 
 
 class TranslationUnit(NamedTuple):
@@ -401,11 +374,6 @@ def prepare_flang_translation_unit(
             raise KeyError(f"unknown flang patch {name!r}; available: {sorted(FLANG_BUG_PATCHES)}") from e
 
     return TranslationUnit(source, flags)
-
-
-# ---------------------------------------------------------------------------
-# 5. Driving flang directly with the composed TU.
-# ---------------------------------------------------------------------------
 
 
 def emit_hlfir_from_codebase(

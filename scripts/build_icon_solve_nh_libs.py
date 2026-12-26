@@ -1,32 +1,14 @@
 #!/usr/bin/env python3
 # Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Standalone driver: build the DaCe-backed ``libsolve_nh_fortran.so``
-(and ICON-side wrapper) that a patched ICON atmosphere model links against.
+"""Build the DaCe-backed ``libsolve_nh_fortran.so`` and ICON-side wrapper that a patched ICON links against.
 
-Lifts the build steps out of ``tests/icon/full/test_dycore_from_icon_source.py``
-and ``test_icon_solve_nh_swap.py`` so they can be run outside ``pytest``.
+By default the SDFG comes from the pre-merged single-file checkpoint
+``tests/icon/atmosphere/solve_nonhydro_inlined_velocity_single_tu.f90``, whose stub type layouts match ICON's.
+``--real-source`` lowers ICON's ``mo_solve_nonhydro.f90`` with ``velocity_tendencies`` external (slower, fragile).
 
-Two SDFG sources are supported:
-
-* ``--single-tu`` (default): the pre-merged single-file checkpoint
-  ``tests/icon/atmosphere/solve_nonhydro_inlined_velocity_single_tu.f90``, the
-  whole dycore step with ``velocity_tendencies`` inlined.  It carries
-  stub modules whose type layouts match ICON's real types, so the generated
-  binding can be linked into the real model.  This path is fast and stable
-  enough for CI.
-
-* ``--real-source``: lower ICON's real ``mo_solve_nonhydro.f90`` so the
-  binding's flattened struct layout is derived from the actual
-  ``t_nh_state`` / ``t_patch`` / ``t_int_state`` / ``t_prepare_adv`` types.
-  ``velocity_tendencies`` is kept as an external and resolves at ICON link time
-  to the stock Fortran implementation.  This path is more faithful but slower
-  and currently fragile in the local environment.
-
-``--transform MODULE:FUNCTION`` calls ``FUNCTION(sdfg)`` from ``MODULE`` on the lifted
-SDFG before the binding is generated, e.g. a layout or precision variant for an
-experiment.  The function changes the SDFG in place and must keep the argument
-arrays' shapes and types, since the Fortran interface is derived from them.
+``--transform MODULE:FUNCTION`` changes the SDFG in place before the binding is generated. It must keep the
+argument arrays' shapes and types, since the Fortran interface is derived from them.
 
 Usage::
 
@@ -63,39 +45,12 @@ from tests.icon.full.test_dycore_from_icon_source import (
 
 _DACE_FORTRAN = Path(__file__).resolve().parent.parent
 
-_RELEASE_FFLAGS = (
-    "-O3",
-    "-fno-fast-math",
-    "-ffp-contract=off",
-    "-ffree-line-length-none",
-)
-
-_DEBUG_FFLAGS = (
-    "-O0",
-    "-g",
-    "-fno-fast-math",
-    "-ffp-contract=off",
-    "-ffree-line-length-none",
-)
-
-_RELEASE_CXX_FLAGS = (
-    "-O3",
-    "-fno-fast-math",
-    "-ffp-contract=off",
-    "-fPIC",
-    "-Wno-unused-parameter",
-    "-Wno-unused-label",
-)
-
-_DEBUG_CXX_FLAGS = (
-    "-O0",
-    "-g",
-    "-fno-fast-math",
-    "-ffp-contract=off",
-    "-fPIC",
-    "-Wno-unused-parameter",
-    "-Wno-unused-label",
-)
+_FP_FLAGS = ("-fno-fast-math", "-ffp-contract=off")
+_CXX_ONLY_FLAGS = ("-fPIC", "-Wno-unused-parameter", "-Wno-unused-label")
+_RELEASE_FFLAGS = ("-O3", *_FP_FLAGS, "-ffree-line-length-none")
+_DEBUG_FFLAGS = ("-O0", "-g", *_FP_FLAGS, "-ffree-line-length-none")
+_RELEASE_CXX_FLAGS = ("-O3", *_FP_FLAGS, *_CXX_ONLY_FLAGS)
+_DEBUG_CXX_FLAGS = ("-O0", "-g", *_FP_FLAGS, *_CXX_ONLY_FLAGS)
 
 #: Fortran object target used to extract ICON's real compile flags.
 _SOLVE_NH_TARGET = "src/atm_dyn_iconam/mo_solve_nonhydro.o"
@@ -105,38 +60,26 @@ _SOLVE_NH_ENTRY = "mo_solve_nonhydro::solve_nh"
 
 
 def _real_source(icon_src: Path) -> Path:
-    """Pristine ``mo_solve_nonhydro.f90``; prefer ``.bak`` when the live file
-    has been patched."""
+    """``mo_solve_nonhydro.f90``, preferring the pristine ``.bak`` of a patched tree."""
     src = icon_src / "src" / "atm_dyn_iconam" / "mo_solve_nonhydro.f90"
     bak = src.with_suffix(".f90.bak")
     return bak if bak.is_file() else src
 
 
 def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
-    """ICON's real ``-D`` / ``-I`` set when a configured build exists.
-
-    Falls back to the canonical fallback defines + ``src/include`` when the
-    build is missing or ``make -n`` does not produce a recognizable command.
-    """
+    """ICON's real ``-D`` / ``-I`` set, or the fallback set without a usable configured build."""
     fallback_incs = [icon_src / "src/include", icon_src / "externals" / "iconmath" / "include"]
     fallback_incs = [p for p in fallback_incs if p.is_dir()]
+    fallback = {"defines": list(_ICON_DEFINES_FALLBACK), "include_dirs": fallback_incs}
     if not (icon_build / "Makefile").is_file():
-        return {
-            "defines": list(_ICON_DEFINES_FALLBACK),
-            "include_dirs": fallback_incs,
-        }
+        return fallback
 
     try:
         extracted = dace_fortran.extract_make_compile_args(makefile_dir=icon_build, target=_SOLVE_NH_TARGET)
     except (RuntimeError, subprocess.CalledProcessError):
-        return {
-            "defines": list(_ICON_DEFINES_FALLBACK),
-            "include_dirs": fallback_incs,
-        }
+        return fallback
 
-    # ``make -n`` for an ICON target emits prerequisite builds first; the helper
-    # can grab a dependency's compile line instead of ``mo_solve_nonhydro.f90``.
-    # Re-scan the full dry-run output for the actual source file and merge.
+    # ``make -n`` prints prerequisite builds first, so the helper may have grabbed a dependency's compile line
     real_src = _real_source(icon_src).name
     if extracted.get("source") is None or extracted["source"].name != real_src:
         artefact = icon_build / _SOLVE_NH_TARGET
@@ -155,9 +98,7 @@ def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
                 }
                 break
 
-    # Always include the fallback defines and the key include directories; ICON's
-    # Makefile may express some of these through wrapper defaults or environment
-    # variables that ``extract_make_compile_args`` does not capture.
+    # ICON's Makefile can hide some defines in wrapper defaults, so always add the fallback set
     defines = sorted(set(list(_ICON_DEFINES_FALLBACK) + extracted.get("defines", [])))
     include_dirs = list(dict.fromkeys([*fallback_incs, *extracted.get("include_dirs", [])]))
     return {
@@ -169,12 +110,7 @@ def _icon_compile_args(icon_src: Path, icon_build: Path) -> dict:
 
 
 def render_icon_wrapper() -> str:
-    """Render a Fortran wrapper ``solve_nh_dace_icon`` that forwards to the
-    SDFG-generated ``solve_nh_dace`` inside ``solve_nh_dace_bindings``.
-
-    The wrapper signature matches ``tests/icon/full/_icon_solve_nh_patch.py``
-    exactly so the patched ``mo_solve_nonhydro.f90`` INTERFACE block resolves.
-    """
+    """Fortran wrapper ``solve_nh_dace_icon``, matching the INTERFACE in ``tests/icon/full/_icon_solve_nh_patch.py``."""
     name = SOLVE_NH_WRAPPER_NAME
     lines = [
         "! ICON-side wrapper: forwards to the SDFG-generated",
@@ -254,17 +190,11 @@ _SINGLE_TU = _DACE_FORTRAN / "tests" / "icon" / "atmosphere" / "solve_nonhydro_i
 
 
 def build_solve_nh_sdfg_single_tu(sdfg_dir: Path):
-    """Lower the pre-merged single-file ``solve_nonhydro`` checkpoint to an SDFG.
+    """Lower the single-file checkpoint, which inlines ``velocity_tendencies`` and the halo exchange.
 
-    The checkpoint contains stub modules used only during DaCe lowering.  The
-    generated binding is compiled against ICON's real module files.  The
-    checkpoint inlines ``velocity_tendencies`` and the halo exchange, so the SDFG
-    is the whole step: the other solve_nh checkpoints leave ``velocity_tendencies``
-    an empty stub, which lowers to nothing and leaves the advection tendencies stale.
+    The other checkpoints stub ``velocity_tendencies`` empty, which leaves the advection tendencies stale.
+    Its stub modules are not compiled into the library: they would shadow ICON's real types.
     """
-    # HLFIR emission with flang uses the *original* single-TU; the stub modules
-    # are not compiled into the binding library because their type definitions
-    # would shadow the real ICON modules.
     sdfg = build_sdfg(_SINGLE_TU.read_text(), out_dir=sdfg_dir / "sdfg", name="solve_nh", entry=_SOLVE_NH_ENTRY).build()
     sdfg.name = "solve_nh"
     return sdfg
@@ -297,13 +227,9 @@ def build_solve_nh_binding(
     single_tu: bool = True,
     transform: Callable[[dace.SDFG], None] | None = None,
 ):
-    """Build ``libsolve_nh_fortran.so`` from either the single-TU checkpoint or real source.
+    """Build ``libsolve_nh_fortran.so``, its ``.mod`` and the wrapper source into ``out_dir``.
 
-    ``transform``, when given, changes the lifted SDFG in place before the binding is
-    generated; it must keep the argument arrays' shapes and types.
-
-    The output directory receives the .so, the .mod
-    (``solve_nh_dace_bindings.mod``), and the wrapper source.
+    ``transform`` changes the SDFG in place and must keep the argument arrays' shapes and types.
     """
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -327,20 +253,10 @@ def build_solve_nh_binding(
     try:
         if single_tu:
             sdfg = build_solve_nh_sdfg_single_tu(sdfg_dir)
-            sdfg.build_folder = str(sdfg_dir / "dacecache")
-            # The wrapper reads ICON's own module state (the e2e makes it public, see
-            # tests/icon/full/_icon_binding_access.py); no single-TU stub module or object
-            # enters the library, so every module symbol resolves to ICON's at link time.
-            prelude_sources = [diff_f90]
-            extra_sources = [wrapper_f90]
-            bind_c_shim = True
         else:
             sdfg = build_solve_nh_sdfg(icon_src.resolve(), icon_build.resolve(), sdfg_dir)
             sdfg.name = "solve_nh"
-            sdfg.build_folder = str(sdfg_dir / "dacecache")
-            prelude_sources = [diff_f90]
-            extra_sources = [wrapper_f90]
-            bind_c_shim = False
+        sdfg.build_folder = str(sdfg_dir / "dacecache")
 
         if transform is not None:
             transform(sdfg)
@@ -358,9 +274,11 @@ def build_solve_nh_binding(
             plan=plan,
             out_dir=str(out_dir),
             name="solve_nh",
-            prelude_sources=prelude_sources,
-            extra_sources=extra_sources,
-            bind_c_shim=bind_c_shim,
+            # The wrapper reads ICON's own module state (public via tests/icon/full/_icon_binding_access.py),
+            # so no stub module enters the library and module symbols resolve to ICON's at link time.
+            prelude_sources=[diff_f90],
+            extra_sources=[wrapper_f90],
+            bind_c_shim=single_tu,
             flags=(*fflags, *icon_incs),
             downcasts=_POLYMORPHIC_MEMBERS,
         )
@@ -407,13 +325,12 @@ def main():
         print(f"error: no ICON build at {args.icon_build} (expected a configured Makefile)", file=sys.stderr)
         return 1
 
-    single_tu = args.single_tu and not args.real_source
     build_solve_nh_binding(
         args.icon_src,
         args.icon_build,
         args.out_dir,
         release=args.release,
-        single_tu=single_tu,
+        single_tu=not args.real_source,
         transform=args.transform,
     )
     return 0

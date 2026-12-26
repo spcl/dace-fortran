@@ -45,7 +45,8 @@ from typing import Union
 from dace import SDFG
 
 from dace_fortran.build_bridge import hb  # noqa: F401  -- ensures the bridge is built
-from dace_fortran.builder import DEFAULT_PIPELINE, SDFGBuilder
+from dace_fortran.builder import DEFAULT_PIPELINE, SDFGBuilder, demangle_fortran_proc, module_of_fortran_sym
+from dace_fortran.emit_hlfir import emit
 from dace_fortran.entry_names import (
     procedure_definitions,
     require_fortran_name,
@@ -85,14 +86,10 @@ def _scratch_dir(out_dir: Union[str, Path] | None, prefix: str) -> Iterator[Path
 
 
 def _merge_external_names(external_names: Sequence[str] = ()) -> list[str]:
-    """The procedure names the module-merge must keep external (NOT inline) =
-    any explicit ``external_names`` unioned with every name in the bridge's
-    external registry (:func:`dace_fortran.external.registered_names`).
+    """``external_names`` plus every registered external: the procedures the module-merge stubs instead of inlining.
 
-    Sourcing from the registry is what makes a single ``keep_external`` /
-    ``apply_external_functions`` declaration govern BOTH halves of the build:
-    the merge stubs the procedure's body, and the bridge later externalises the
-    surviving call.  Order-stable and de-duplicated."""
+    One ``keep_external`` declaration thereby governs both the merge and the bridge's externalisation.
+    """
     return list(dict.fromkeys([*external_names, *registered_names()]))
 
 
@@ -258,31 +255,12 @@ def build_sdfg(
     ).build()
 
 
-#: ``func.func @<symbol>(`` -- the MLIR opener for a procedure
-#: **definition** inside a flang-emitted ``.hlfir``.  The negative
-#: lookahead drops the ``func.func private @<sym>(...)`` form, which
-#: is just a forward declaration for a cross-TU call site (flang
-#: emits one of those in every ``.hlfir`` whose source calls the
-#: procedure); only the file with the actual body should match.
+#: Opener of a procedure definition in ``.hlfir``. ``private`` marks a forward declaration of a cross-TU callee.
 _HLFIR_FUNC_RE = re.compile(r"func\.func\s+(?!private\b)@([A-Za-z_]\w*)\s*\(")
 
 
 def _resolve_hlfir_for_entry(root: Path, entry: str) -> Path:
-    """Walk ``root`` for ``.hlfir`` files and return the one whose
-    MLIR text defines ``func.func @<entry>(...)``.
-
-    Real build systems (cmake / make / fpm) emit one ``.hlfir`` per
-    translation unit into a build / artefact tree -- the caller knows
-    the entry symbol, not which TU it lives in.  This scan keeps the
-    caller from having to track that mapping by hand.
-
-    ``entry`` is the Fortran name (``csr_spmv``) or a ``module::proc``
-    qualifier; the ``.hlfir`` defines the flang-mangled symbol, so we
-    demangle-compare each ``func.func @<sym>`` against the requested proc
-    (and module, when qualified).
-    """
-    from dace_fortran.builder import demangle_fortran_proc, module_of_fortran_sym
-
+    """The one ``.hlfir`` under ``root`` that defines ``entry`` (Fortran name or ``module::proc``)."""
     want_mod, want_proc = split_qualified_entry(entry)
 
     def _is_entry(sym: str) -> bool:
@@ -411,8 +389,6 @@ def build_sdfg_from_project(
         values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     """
-    from dace_fortran.emit_hlfir import emit
-
     with _scratch_dir(out_dir, "hlfir_project_") as d:
         # ``entry`` restricts a whole-project compile_commands.json to the
         # entry's USE-closure (a codebase like ICON lists ~900 TUs; we only

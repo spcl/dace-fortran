@@ -1,16 +1,11 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Supportability analysis for static-vtable monomorphisation of polymorphic TBP
-dispatch (ICON-O ocean-solver pattern): recognises programs where a runtime
-``this%act%solve`` dispatch (flang lowers to ``fir.dispatch``, rejected by the
-bridge) can be soundly replaced by a static ``if`` ladder over the closed set of
-concrete subtypes, and produces :class:`MonomorphizationPlan`; else rejects via
-:class:`UnsupportedProgram` (fail loudly instead of mis-compiling).
+"""Supportability analysis for static-vtable monomorphisation: whether a runtime ``this%act%solve``
+dispatch (``fir.dispatch``, rejected by the bridge) can soundly become an ``if`` ladder over the closed
+set of subtypes. Else raises :class:`UnsupportedProgram` instead of miscompiling.
 
-Locked accepted class: single-level inheritance only (no chains/diamonds --
-Fortran has no multiple inheritance); no ``CLASS(*)`` (no closed subtype set);
-every ``DEFERRED`` binding overridden by every concrete arm.
-"""
+Accepted: single-level inheritance, no ``CLASS(*)`` (no closed subtype set), every ``DEFERRED``
+binding overridden by every concrete arm."""
 
 from __future__ import annotations
 
@@ -119,14 +114,10 @@ def reject_unlimited_polymorphic(ast: f03.Program, scopes: list[f03.Base] | None
 
 
 def analyze(ast: f03.Program, only_bases: Iterable[str] | None = None) -> list[MonomorphizationPlan]:
-    """Return one :class:`MonomorphizationPlan` per monomorphisable abstract base
-    (``[]`` if none), or raise :class:`UnsupportedProgram` if a hierarchy cannot
-    be soundly rewritten.
+    """One :class:`MonomorphizationPlan` per monomorphisable abstract base, or :class:`UnsupportedProgram`.
 
-    ``only_bases`` restricts analysis + validation (incl. ``CLASS(*)`` rejection)
-    to those bases -- what :func:`monomorphize` passes, so an unrelated dispatch
-    root or ``CLASS(*)`` container pulled in by a large extraction closure isn't
-    wrongly rejected. ``None`` validates the whole program."""
+    ``only_bases`` restricts analysis and validation to those bases, so that an unrelated ``CLASS(*)`` or
+    dispatch root in a large closure is not rejected."""
     only = {b.lower() for b in only_bases} if only_bases is not None else None
     if only is None:
         reject_unlimited_polymorphic(ast)

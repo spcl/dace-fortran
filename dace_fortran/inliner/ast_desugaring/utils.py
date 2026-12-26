@@ -8,7 +8,7 @@ from typing import NamedTuple, Union
 
 import fparser.two.Fortran2003 as f03
 from fparser.api import get_reader
-from fparser.two.utils import Base, BlockBase
+from fparser.two.utils import Base, BlockBase, walk
 
 from dace_fortran.inliner import ast_utils
 
@@ -125,12 +125,35 @@ def find_name_of_node(node: Base) -> str | None:
     return find_name_of_stmt(stmt)
 
 
-def find_scope_ancestor(node: Base) -> SCOPE_OBJECT_TYPES | None:
-    """Nearest ancestor node that defines a scope, or None."""
+def defined_proc_names(ast: f03.Program) -> set[str]:
+    """Lowercased names of procedures with a body. Interface declarations are not subprograms."""
+    subprograms = walk(ast, (f03.Subroutine_Subprogram, f03.Function_Subprogram))
+    return {nm.lower() for sp in subprograms if (nm := find_name_of_node(sp))}
+
+
+def find_ancestor(node: Base, classes: type | tuple[type, ...]) -> Base | None:
+    """Nearest strict ancestor of ``node`` that is an instance of ``classes``, or None."""
     anc = node.parent
-    while anc and not isinstance(anc, SCOPE_OBJECT_CLASSES):
+    while anc is not None and not isinstance(anc, classes):
         anc = anc.parent
     return anc
+
+
+def enclosing_unit_name(node: Base, ast: f03.Program) -> str:
+    """Lowercased name of the module / main program around ``node``, else of the first top-level subroutine."""
+    unit = find_ancestor(node, (f03.Module, f03.Main_Program))
+    if unit:
+        stmt = get_module_or_program_parts(unit)[0]
+    else:
+        subroutines = list(ast_utils.children_of_type(ast, f03.Subroutine_Subprogram))
+        assert subroutines
+        stmt = ast_utils.singular(ast_utils.children_of_type(subroutines[0], f03.Subroutine_Stmt))
+    return ast_utils.singular(ast_utils.children_of_type(stmt, f03.Name)).string.lower()
+
+
+def find_scope_ancestor(node: Base) -> SCOPE_OBJECT_TYPES | None:
+    """Nearest ancestor node that defines a scope, or None."""
+    return find_ancestor(node, SCOPE_OBJECT_CLASSES)
 
 
 def find_named_ancestor(node: Base) -> NAMED_STMTS_OF_INTEREST_TYPES | None:

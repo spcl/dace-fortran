@@ -20,14 +20,12 @@ _CASE_RANGE_BOUNDS = 2
 
 
 def make_practically_constant_arguments_constants(ast: f03.Program, keepers: list[types.SPEC]) -> f03.Program:
-    """
-    Analyzes function/subroutine calls to find arguments that are always passed the same constant value.
-    If such an argument is found, its usage within the function body is replaced by the constant value.
-    It also handles optional arguments and can resolve `PRESENT` intrinsic calls if the argument's presence is constant.
-    :param ast: The Fortran AST to optimize.
-    :param keepers: A list of function/subroutine specifications whose arguments should not be optimized.
-    :return: The optimized Fortran AST.
-    """
+    """Replace arguments every caller passes the same constant (and the ``PRESENT`` of constantly present
+    optionals) inside the callee.
+
+    :param ast: program.
+    :param keepers: procedures whose arguments stay.
+    :return: the program."""
     alias_map = analysis.alias_specs(ast)
 
     # First, build a table to see what possible values a function argument may see.
@@ -52,29 +50,19 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
         kwargs = {k.string: v for k, v in kwarg_pairs}
         fnspec = analysis.search_real_local_alias_spec(fn, alias_map)
         if not fnspec:
-            # A call to a procedure with no resolvable source (e.g. an external
-            # MPI routine like ``mpi_abort`` reached through a stubbed error
-            # path).  When tolerating externals, its argument usage cannot be
-            # analysed -- skip it (pruning drops the dead path later).
+            # A call without source (``mpi_abort`` in a stubbed path): skip under tolerated externals.
             if analysis.OPTIONS.tolerate_external_uses:
                 continue
             assert fnspec, fn
         fnstmt = alias_map[fnspec]
         if isinstance(fnstmt, f03.Interface_Stmt):
-            # The call resolves to a generic interface whose specifics were left
-            # unresolved (tolerating externals -- e.g. a kept-external halo
-            # generic, or a ``dbg_print`` reached from dead code): a generic has
-            # no dummy-argument list of its own, so there is nothing to analyse.
+            # An unresolved generic has no dummy list of its own.
             continue
         anc = fnstmt.parent
         while anc is not None and not isinstance(anc, f03.Interface_Block):
             anc = anc.parent
         if anc is not None:
-            # The call resolves to a procedure declared in an INTERFACE block --
-            # an EXTERNAL (e.g. BIND(C)) declaration with no body in this project
-            # (ICON's ``util_exit`` / ocean C externals).  Like the generic case
-            # above there is nothing to fold (a later pass reaching its non-existent
-            # Execution_Part would assert); skip it.
+            # A body-less EXTERNAL ``BIND(C)`` interface (ICON's ``util_exit``): nothing to fold.
             continue
         fnspec = analysis.ident_spec(fnstmt)
         if fnspec in keepers:
@@ -84,14 +72,8 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
         fnargs = fnargs.children if fnargs else tuple()
         assert len(args) <= len(fnargs), f"Cannot pass more arguments({len(args)}) than defined ({len(fnargs)})"
 
-        # Iterate through the dummy arguments to match them with actual arguments from the call site.
-        # Resolve every dummy's declaration up front: the matching below is
-        # POSITIONAL, so a single unresolvable dummy (e.g. an externalized /
-        # stubbed callee reached through the dycore closure, whose declaration
-        # the alias map no longer carries) would misalign the whole call.  When
-        # that happens, mark every resolvable dummy of this callee UNDECIDABLE
-        # (so it is never folded) and skip the call -- conservative, never an
-        # unsafe fold.
+        # Matching is POSITIONAL, so one unresolvable dummy would misalign the call: mark all resolvable
+        # dummies of this callee undecidable and skip.
         maybe_dummy_specs = [analysis.search_real_local_alias_spec(a, alias_map) for a in fnargs]
         dummy_specs = [s for s in maybe_dummy_specs if s is not None]
         if len(dummy_specs) != len(maybe_dummy_specs):
@@ -105,9 +87,7 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
                 # If no more supplied arguments, remaining dummy arguments must be optional.
                 assert atype.optional
                 # Record absence for optional arguments.
-                if aspec not in fnargs_optional_presence:
-                    fnargs_optional_presence[aspec] = set()
-                fnargs_optional_presence[aspec].add(False)
+                fnargs_optional_presence.setdefault(aspec, set()).add(False)
                 continue
             kwargs_zone = isinstance(args[0], f03.Actual_Arg_Spec)  # Check if we are in keyword arguments territory.
             if kwargs_zone:
@@ -118,21 +98,10 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
                 # Otherwise, pop the next positional argument.
                 v, args = args[0], args[1:]
             if atype.optional:
-                # Record presence for optional arguments.  A bare reference to
-                # one of the CALLER's own OPTIONAL dummies propagates its
-                # runtime presence into this dummy (F2018 15.5.2.12), so
-                # PRESENT() here is NOT a compile-time constant: record both
-                # outcomes and pass 2's "presence varies" check keeps the
-                # guard.  (ICON: ``div_oce_3D_mlevels`` forwards its optional
-                # ``opt_start_level`` positionally into
-                # ``div_oce_3D_mlevels_onTriangles``; folding PRESENT .TRUE.
-                # deleted the ``ELSE start_level = 1`` default, so the absent
-                # scalar read 0 and the vertical loop ran from level 0 -- an
-                # out-of-bounds read with silently wrong ocean numerics.)
-                # Only a BARE name qualifies: any larger expression must
-                # evaluate its operand, which requires presence.
-                if aspec not in fnargs_optional_presence:
-                    fnargs_optional_presence[aspec] = set()
+                # A bare reference to one of the CALLER's OPTIONAL dummies propagates absence (F2018
+                # 15.5.2.12): record both outcomes so the guard stays. Folding it deleted ICON's
+                # ``ELSE start_level = 1`` default and read out of bounds.
+                presences = fnargs_optional_presence.setdefault(aspec, set())
                 forwarded_optional = False
                 if isinstance(v, f03.Name):
                     vspec = analysis.search_real_local_alias_spec(v, alias_map)
@@ -140,9 +109,9 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
                         vtype = analysis.find_type_of_entity(alias_map[vspec], alias_map)
                         forwarded_optional = bool(vtype and vtype.optional)
                 if forwarded_optional:
-                    fnargs_optional_presence[aspec].update((True, False))
+                    presences.update((True, False))
                 else:
-                    fnargs_optional_presence[aspec].add(v is not None)
+                    presences.add(v is not None)
             if atype.out:
                 # Writable (OUT) arguments cannot be treated as practically constant.
                 continue
@@ -156,14 +125,10 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
             if isinstance(v, types.LITERAL_CLASSES):
                 v = analysis.const_eval_basic_type(v, alias_map)
                 assert v is not None
-                if aspec not in fnargs_possible_values:
-                    fnargs_possible_values[aspec] = set()
-                fnargs_possible_values[aspec].add(v)
+                fnargs_possible_values.setdefault(aspec, set()).add(v)
             elif v is None:
                 assert atype.optional
-                if aspec not in fnargs_possible_values:
-                    fnargs_possible_values[aspec] = set()
-                fnargs_possible_values[aspec].add(v)
+                fnargs_possible_values.setdefault(aspec, set()).add(v)
             else:
                 fnargs_undecidables.add(aspec)
 
@@ -232,17 +197,7 @@ def make_practically_constant_arguments_constants(ast: f03.Program, keepers: lis
 
 
 def exploit_locally_constant_variables(ast: f03.Program) -> f03.Program:
-    """
-    Performs local constant propagation within each execution part of the AST.
-
-    This function iterates through all execution parts (e.g., subroutine or function bodies).
-    For each part, it tracks variables that are assigned a constant value. If a variable is
-    used later within the same scope and has not been reassigned, its usage is replaced
-    by the constant value.
-
-    :param ast: The Fortran AST to optimize.
-    :return: The optimized Fortran AST.
-    """
+    """Propagate constants assigned to locals into their later uses, per execution part."""
     alias_map = analysis.alias_specs(ast)
 
     for expart in walk(ast, f03.Execution_Part):
@@ -254,24 +209,7 @@ def exploit_locally_constant_variables(ast: f03.Program) -> f03.Program:
 
 
 def const_eval_nodes(ast: f03.Program) -> f03.Program:
-    """
-    Performs constant folding and evaluation on various expression nodes in the AST.
-
-    This function walks the AST and attempts to evaluate any expression or part of an expression
-    that can be resolved to a compile-time constant. If an expression can be fully evaluated,
-    the corresponding AST node is replaced with a literal constant node.
-
-    The process is iterative and handles various contexts:
-    - Right-hand sides of assignments.
-    - Values in `CASE` statements.
-    - General expressions (`+, -, *, /`, intrinsics, etc.).
-    - `KIND` selectors in type declarations.
-    - Other statements that may contain constant-evaluable parts, like array indices or
-      loop bounds.
-
-    :param ast: The Fortran AST to optimize.
-    :return: The optimized Fortran AST.
-    """
+    """Fold constant expressions, kind selectors and names in bounds and other statements into literals."""
     EXPRESSION_CLASSES = (
         types.LITERAL_CLASSES,
         f03.Expr,
@@ -402,17 +340,8 @@ def _val_2_lit(val: Union[str, bool, float], type_spec: types.SPEC) -> types.LIT
 
 
 def _item_comp_matches_actual_comp(item_comp: str, actual_comp: str) -> bool:
-    """
-    Checks if a component name from an injection rule matches a component name from the AST.
-
-    This function handles special f2dace-generated variable names, such as the `_a` suffix for
-    the allocation status of an allocatable array, and the `__f2dace_SO?A_..._d_..._s` pattern
-    for array dimension sizes/offsets.
-
-    :param item_comp: The component name from the injection rule.
-    :param actual_comp: The actual component name found in the AST.
-    :return: True if the names are considered a match, False otherwise.
-    """
+    """Whether a rule's component name matches, including the f2dace ``_a`` (allocated) and
+    ``__f2dace_SO?A_..._d_..._s`` (size/offset) names."""
     if actual_comp == item_comp:
         # Exactly matched the leaf.
         return True
@@ -427,22 +356,8 @@ def _item_comp_matches_actual_comp(item_comp: str, actual_comp: str) -> bool:
 def _type_injection_applies_to_instance(
     item: types.ConstTypeInjection, defn_spec: types.SPEC, comp_spec: types.SPEC, alias_map: types.SPEC_TABLE
 ) -> bool:
-    """
-    Determines if a `ConstTypeInjection` rule applies to a specific variable instance.
-
-    This function checks several conditions:
-    1. The scope of the rule (`item.scope_spec`) must match the scope of the instance.
-    2. The rule must target a valid derived type definition.
-    3. The type of the instance must match the type targeted by the rule, potentially after
-       traversing down the component path (`comp_spec`).
-    4. The component path in the rule must match the final component of the instance reference.
-
-    :param item: The constant type injection rule to check.
-    :param defn_spec: The specification of the variable's definition.
-    :param comp_spec: The component path of the variable reference (e.g., `('field', 'subfield')`).
-    :param alias_map: The alias map for the AST.
-    :return: True if the injection rule applies to the instance, False otherwise.
-    """
+    """Whether a type injection applies to an instance: same scope, a valid derived type, the instance's
+    type along ``comp_spec``, and the final component."""
     # ASSUMPTION: `item.scope_spec` must have been taken care of already.
 
     if not comp_spec:
@@ -489,17 +404,7 @@ def _type_injection_applies_to_instance(
 def _instance_injection_applies_to_instance(
     item: types.ConstInstanceInjection, defn_spec: types.SPEC, comp_spec: types.SPEC
 ) -> bool:
-    """
-    Determines if a `ConstInstanceInjection` rule applies to a specific variable instance.
-
-    This function checks if the rule, which targets a specific variable by its definition and
-    component path, matches the given instance reference.
-
-    :param item: The constant instance injection rule to check.
-    :param defn_spec: The specification of the variable's definition.
-    :param comp_spec: The component path of the variable reference.
-    :return: True if the injection rule applies to the instance, False otherwise.
-    """
+    """Whether an instance injection targets this variable and component path."""
     # ASSUMPTION: `item.scope_spec` must have been taken care of already.
 
     if len(defn_spec) != len(item.root_spec):
@@ -531,18 +436,7 @@ def _find_items_applicable_to_instance(
     inst_ref: Union[f03.Name, f03.Part_Ref, f03.Data_Ref, f03.Entity_Decl],
     alias_map: types.SPEC_TABLE,
 ) -> Generator[types.ConstInjection, None, None]:
-    """
-    Finds and yields all constant injection rules applicable to a given instance reference.
-
-    This generator function analyzes an AST node (which can be a name, data reference, or declaration)
-    to determine its full specification. It then iterates through a list of injection rules, yielding
-    each rule that matches the instance based on its scope, type, and/or instance specification.
-
-    :param items: An iterable of `ConstInjection` rules to check.
-    :param inst_ref: The AST node representing the variable instance.
-    :param alias_map: The alias map for the AST.
-    :return: A generator that yields applicable `ConstInjection` rules.
-    """
+    """Yield the injection rules applicable to an instance reference."""
     # Find out if `inst_ref` can match any item at all.
     local_spec: types.SPEC | None
     comp_spec: types.SPEC
@@ -579,14 +473,7 @@ def _find_items_applicable_to_instance(
 
 
 def _type_injection_applies_to_component(item: types.ConstTypeInjection, defn_spec: types.SPEC, comp: str) -> bool:
-    """
-    Determines if a `ConstTypeInjection` rule applies to a component within a derived type definition.
-
-    :param item: The constant type injection rule to check.
-    :param defn_spec: The specification of the derived type definition containing the component.
-    :param comp: The name of the component declaration.
-    :return: True if the injection rule applies to the component, False otherwise.
-    """
+    """Whether a type injection applies to a component declaration."""
     assert len(item.component_spec) == 1, (
         f"Unimplemented: type injection must have just one-level of component for now; "
         f"got {item.component_spec} to match against {comp}"
@@ -603,17 +490,7 @@ def _type_injection_applies_to_component(item: types.ConstTypeInjection, defn_sp
 def _find_items_applicable_to_component(
     items: Iterable[types.ConstInjection], comp_ref: f03.Component_Decl
 ) -> Generator[types.ConstTypeInjection, None, None]:
-    """
-    Finds and yields all constant type injection rules applicable to a component declaration.
-
-    This generator analyzes a component declaration within a derived type definition to see if any
-    of the provided type injection rules apply to it based on scope, the enclosing type's
-    specification, and the component's name.
-
-    :param items: An iterable of `ConstInjection` rules to check.
-    :param comp_ref: The AST node for the component declaration.
-    :return: A generator that yields applicable `ConstTypeInjection` rules.
-    """
+    """Yield the type injections applicable to a component declaration."""
     # Find out if `inst_ref` can match any item at all.
     tstmt = utils.find_named_ancestor(comp_ref)
     assert isinstance(tstmt, f03.Derived_Type_Stmt)
@@ -631,27 +508,12 @@ def _find_items_applicable_to_component(
 
 
 def inject_const_evals(ast: f03.Program, inject_consts: list[types.ConstInjection] | None = None) -> f03.Program:
-    """
-    Injects pre-defined constant values into the AST based on a list of injection rules.
+    """Apply constant injections: replace variables and components with literals, fold ``ALLOCATED``, and
+    make allocatables with injected sizes static.
 
-    This function processes a list of `ConstTypeInjection` and `ConstInstanceInjection` rules
-    to replace parts of the AST with constant literals. It can:
-    - Replace usages of a variable or derived-type component with a constant value.
-    - Resolve `ALLOCATED(var)` intrinsic calls to `.TRUE.` or `.FALSE.`.
-    - Fix the shape of an allocatable array if its dimension sizes are injected, effectively
-      making it a static array.
-
-    The process involves:
-    1. Validating and organizing the injection rules by their specified scope.
-    2. Traversing the AST within each scope to find potential replacement sites (variable names,
-       data references, `ALLOCATED` calls, etc.).
-    3. Using helper functions to determine if an injection rule applies to a given AST node.
-    4. Replacing the node with the corresponding constant literal if a match is found.
-
-    :param ast: The Fortran AST to modify.
-    :param inject_consts: A list of constant injection rules.
-    :return: The modified Fortran AST.
-    """
+    :param ast: program, modified in place.
+    :param inject_consts: the rules.
+    :return: the program."""
     inject_consts = inject_consts or []
     alias_map = analysis.alias_specs(ast)
 
@@ -782,30 +644,16 @@ def inject_const_evals(ast: f03.Program, inject_consts: list[types.ConstInjectio
             if not any(s == ":" for s in typ.shape):
                 typ.alloc = False
             nudecl = typ.to_decl(name)
-            if isinstance(al, f03.Component_Decl):
-                clist = al.parent
-                decl = clist.parent
-                cpart = decl.parent
-                nudecl = f03.Data_Component_Def_Stmt(nudecl)
-                if len(clist.children) == 1:
-                    # Just a single element, so we replace the whole thing.
-                    utils.replace_node(decl, nudecl)
-                else:
-                    # Otherwise, remove `al` and append its new declaration separately.
-                    utils.remove_self(al)
-                    utils.append_children(cpart, nudecl)
-            elif isinstance(al, f03.Entity_Decl):
-                elist = al.parent
-                decl = elist.parent
-                spart = decl.parent
-                nudecl = Type_Declaration_Stmt(nudecl)
-                if len(elist.children) == 1:
-                    # Just a single element, so we replace the whole thing.
-                    utils.replace_node(decl, nudecl)
-                else:
-                    # Otherwise, remove `al` and append its new declaration separately.
-                    utils.remove_self(al)
-                    utils.append_children(spart, nudecl)
+            alist = al.parent
+            decl = alist.parent
+            part = decl.parent
+            stmt_class = f03.Data_Component_Def_Stmt if isinstance(al, f03.Component_Decl) else Type_Declaration_Stmt
+            nudecl = stmt_class(nudecl)
+            if len(alist.children) == 1:
+                utils.replace_node(decl, nudecl)
+            else:
+                utils.remove_self(al)
+                utils.append_children(part, nudecl)
 
         # --- Handle direct value injections for data references (e.g., a%b%c) --- #
         for dr in drefs:

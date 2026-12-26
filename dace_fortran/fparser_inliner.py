@@ -1,39 +1,12 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""fparser-based single-TU module inliner (opt-in alternative to the
-regex ``merge_used_modules`` text-splicer).
+"""fparser-based single-TU module inliner (opt-in alternative to the regex ``merge_used_modules``).
 
-This is a faithful port of the upstream DaCe Fortran-frontend tooling
-(``create_preprocessed_ast.py`` + the ``ast_desugaring`` package),
-restricted to its **source-text** product: it parses a multi-file
-Fortran project into one combined fparser AST, resolves ``USE``
-statements and inlines the needed modules, prunes everything not
-reachable from the requested entry point, runs the desugaring /
-optimization pipeline, and serialises the result back to a single
-self-contained ``.f90`` file.
+Port of the source-text half of the upstream DaCe Fortran frontend: parse a multi-file project into one
+fparser AST, resolve ``USE``, prune what the entry cannot reach, desugar, and serialise to one ``.f90``.
+The SDFG translator is not vendored.
 
-Upstream entry-point map (what the windmill tooling produces):
-
-- ``tools/create_preprocessed_ast.py`` -> a preprocessed single
-  ``.f90`` written from ``run_fparser_transformations(...).tofortran()``.
-- ``tools/create_singular_sdfg_from_ast.py`` -> an SDFG (NOT ported
-  here: that is the windmill SDFG-construction path, out of scope for a
-  source-text single-TU producer; dace-fortran has its own HLFIR
-  builder for the SDFG step).
-
-The heavy ``fortran_parser.py`` SDFG translator and ``fix_utils.py``
-(SDFG post-processing) are deliberately *not* vendored -- they are not
-on the ``inline_to_single_tu`` path.  Only ``ParseConfig``,
-``create_fparser_ast``, ``construct_full_ast``,
-``run_fparser_transformations`` (and the small parsing helpers) are
-ported, plus the ``ast_desugaring`` package they depend on.
-
-Public API
-----------
-``inline_to_single_tu(sources, entry, ...) -> Path``  -- the headline
-entry point: emit ONE combined ``.f90`` and return its path.  It also
-exposes the combined fparser AST via ``inline_to_ast(...)`` for callers
-that want to inspect / further-transform the tree before serialisation.
+Public API: ``inline_to_single_tu`` (writes the file) and ``inline_to_ast`` (returns the tree).
 """
 
 from __future__ import annotations
@@ -70,13 +43,11 @@ from dace_fortran.inliner.ast_desugaring import (
 from dace_fortran.inliner.ast_desugaring.monomorphize_rewrite import monomorphize_auto
 from dace_fortran.inliner.ast_utils import atmost_one, children_of_type, singular
 from dace_fortran.llvm_toolchain import require_flang
+from dace_fortran.preprocess import INTRINSIC_MODULE_NAMES, matches_external
 
 logger = logging.getLogger(__name__)
 
-#: Stub implementations of the standard intrinsic modules so ``USE
-#: iso_c_binding`` / ``USE iso_fortran_env`` resolve during parsing even
-#: when the full standard-library sources are not on the search path.
-#: Ported verbatim from ``tools/create_preprocessed_ast.py``.
+#: Stubs so ``USE iso_c_binding``/``iso_fortran_env`` parse without the standard library sources.
 BUILTINS = """
 ! This file provides stub implementations for standard Fortran intrinsic modules.
 ! These are included during preprocessing to ensure that `USE` statements for
@@ -135,86 +106,33 @@ module iso_fortran_env
 end module iso_fortran_env
 """
 
-#: Names of the intrinsic-module stubs ``BUILTINS`` defines.  These are
-#: injected only so the inliner's fparser parse resolves ``USE iso_c_binding``
-#: / ``USE iso_fortran_env``; the real modules are compiler-provided, so any
-#: stub that survives pruning (e.g. when nothing prunes it because no entry
-#: point is given) must be dropped before the text is handed to flang -- a
-#: stub definition would otherwise collide with the compiler's own.
+#: Stubs surviving pruning (no entry point) must be dropped, or they collide with the compiler's modules.
 BUILTIN_STUB_MODULE_NAMES = frozenset({"iso_c_binding", "iso_fortran_env"})
 
-#: Compiler-provided intrinsic modules.  Their ``USE`` statements must survive
-#: the merge so the serialised Fortran compiles (flang supplies the real module),
-#: but the pipeline strips them as "resolved internally" -- and the symbols they
-#: export (``c_double_complex``, ``c_ptr``, kind parameters, ...) are not module
-#: procedures, so ``restore_cross_module_uses`` does not bring them back.  We
-#: instead capture these ``USE``s before the pipeline and restore them after.
-#: They are otherwise irrelevant to the SDFG dace emits (kinds resolve to plain
-#: integers downstream), so a verbatim pass-through is exactly right.
-INTRINSIC_MODULE_NAMES = frozenset(
-    {
-        "iso_c_binding",
-        "iso_fortran_env",
-        "ieee_arithmetic",
-        "ieee_exceptions",
-        "ieee_features",
-        "omp_lib",
-        "omp_lib_kinds",
-        "openacc",
-        "mpi",
-        "mpi_f08",
-    }
-)
-
-#: The subset of the above that are EXTERNAL LIBRARIES (MPI / OpenMP / OpenACC)
-#: rather than Fortran-standard intrinsic modules.  flang supplies them when it
-#: compiles, so they are preserved by default -- but under
-#: ``tolerate_external_uses`` (a self-contained kernel extraction) their ``USE``s
-#: are DROPPED like any other unresolved external library: the kernel
-#: externalises all communication / synchronisation, the directives are
-#: pre-stripped (``-U_OPENMP -U_OPENACC``), and no ``.mod`` is on a downstream
-#: gfortran's path.  This is exactly the ``netcdf`` / ``mpi`` / ``cdi`` set the
-#: tolerate mode is documented to ingest-then-drop.
+#: External libraries among :data:`INTRINSIC_MODULE_NAMES`. ``tolerate_external_uses`` (a self-contained
+#: kernel extraction) drops their ``USE``s, since no ``.mod`` is on a downstream gfortran's path.
 EXTERNAL_LIBRARY_MODULE_NAMES = frozenset({"omp_lib", "omp_lib_kinds", "openacc", "mpi", "mpi_f08"})
 
 
-def _preserved_intrinsic_modules(ast: f03.Program | None = None) -> frozenset:
-    """The compiler-provided modules whose ``USE`` is captured before the
-    pipeline and restored after.  Under ``tolerate_external_uses`` the external
-    -library group (:data:`EXTERNAL_LIBRARY_MODULE_NAMES`) is excluded so those
-    ``USE``s are dropped, not resurrected -- see that constant's note.
+def _preserved_intrinsic_modules(ast: f03.Program) -> frozenset:
+    """Compiler-provided modules whose ``USE`` is captured before the pipeline and restored after.
 
-    EXCEPTION: an external-library module that is ACTUALLY PROVIDED as a stub
-    ``MODULE`` in the merged closure is NOT external here -- the inlined halo
-    mode injects a real ``module mpi`` (see ``tests/icon/_halo_modes._MPI_STUB``),
-    so gfortran gets its ``.mod`` from that stub and ``USE mpi`` must SURVIVE:
-    ``mo_mpi`` resolves the raw ``mpi_recv`` / ``mpi_irecv`` / ``mpi_send`` /
-    ``mpi_isend`` calls against the stub's assumed-type interfaces instead of
-    leaving them implicit externals (which forces the unsound
-    ``-fallow-argument-mismatch`` on the reference build).  In the external halo
-    mode no such stub is provided and ``mo_mpi`` is not inlined, so the group is
-    still dropped as before.  Pass ``ast`` to enable the provided-module check."""
+    Under ``tolerate_external_uses`` the external libraries are excluded, unless ``ast`` provides them as
+    a stub ``MODULE``: the inlined halo mode injects ``module mpi``, and ``mo_mpi``'s raw ``mpi_*``
+    calls then resolve against its assumed-type interfaces instead of needing
+    ``-fallow-argument-mismatch``."""
     if not analysis.OPTIONS.tolerate_external_uses:
         return INTRINSIC_MODULE_NAMES
-    preserved = INTRINSIC_MODULE_NAMES - EXTERNAL_LIBRARY_MODULE_NAMES
-    if ast is not None:
-        provided = set()
-        for ms in walk(ast, f03.Module_Stmt):
-            nm = next(iter(children_of_type(ms, f03.Name)), None)
-            if nm is not None:
-                provided.add(nm.string.lower())
-        preserved = preserved | (EXTERNAL_LIBRARY_MODULE_NAMES & provided)
-    return frozenset(preserved)
+    provided = set()
+    for ms in walk(ast, f03.Module_Stmt):
+        nm = next(iter(children_of_type(ms, f03.Name)), None)
+        if nm is not None:
+            provided.add(nm.string.lower())
+    return (INTRINSIC_MODULE_NAMES - EXTERNAL_LIBRARY_MODULE_NAMES) | (EXTERNAL_LIBRARY_MODULE_NAMES & provided)
 
 
 def strip_builtin_stub_modules(ast: f03.Program) -> f03.Program:
-    """Remove the injected intrinsic-module stubs (see ``BUILTINS`` /
-    :data:`BUILTIN_STUB_MODULE_NAMES`) from a merged AST, in place.
-
-    The pruning pipeline drops them automatically when an entry point scopes
-    the closure, but a whole-project merge (no entry) keeps every top-level
-    unit -- including the stubs.  flang supplies the real intrinsic modules,
-    so the stub blocks are redundant and would collide; this removes them."""
+    """Remove the injected intrinsic-module stubs (:data:`BUILTIN_STUB_MODULE_NAMES`) in place."""
     kept = []
     for child in ast.children:
         if isinstance(child, f03.Module):
@@ -229,9 +147,7 @@ def strip_builtin_stub_modules(ast: f03.Program) -> f03.Program:
 
 
 def find_all_f90_files(root: Path) -> Iterable[Path]:
-    """Yield every Fortran source under ``root`` (recursively), or ``root``
-    itself when it is a file.  Ported from ``tools/helpers.py``.
-    """
+    """Yield every Fortran source under ``root`` (recursively), or ``root`` itself when it is a file."""
     if root.is_file():
         yield root
         return
@@ -240,13 +156,8 @@ def find_all_f90_files(root: Path) -> Iterable[Path]:
 
 
 class ParseConfig:
-    """Configuration for parsing and inlining a Fortran project.
-
-    A faithful port of ``fortran_parser.ParseConfig`` restricted to the
-    fields the source-text inliner consumes.  Canonicalises the various
-    accepted input forms up front (``sources`` list/dict, single-tuple
-    entry points, etc.).
-    """
+    """Configuration of one inliner run, canonicalising the accepted input forms (see
+    :func:`inline_to_single_tu` for the parameters)."""
 
     __slots__ = (
         "ast_checkpoint_dir",
@@ -332,68 +243,36 @@ class ParseConfig:
         self.sources = sources
         self.entry_points = entry_points
         self.config_injections = []
-        #: Lower-cased names of stubbed LOGICAL functions whose body is replaced
-        #: with ``<result> = .FALSE.`` (a subset of ``make_noop``); populated by
-        #: :func:`inline_to_ast` from its ``make_return_false`` argument.
+        # Stubbed LOGICAL functions returning .FALSE., a subset of ``make_noop``.
         self.make_return_false = set()
         self.do_not_prune = do_not_prune
         self.do_not_rename = do_not_rename
         self.make_noop = make_noop
-        #: Lower-cased names of the EXPLICIT make_noop procedures (snapshotted
-        #: before :func:`inline_to_ast` merges the do_not_emit / external-function
-        #: stubs in).  A call to one of these is a semantic no-op and is
-        #: dropped outright; the external stubs keep their call sites (the
-        #: bridge or an external implementation handles them).
+        # The EXPLICIT make_noop names, snapshotted before the external stubs are merged in: calls to
+        # these are dropped, calls to external stubs stay.
         self.drop_noop_calls = {s[-1].lower() for s in make_noop}
         self.ast_checkpoint_dir = ast_checkpoint_dir
         self.consolidate_global_data = consolidate_global_data
         self.rename_uniquely = rename_uniquely
         self.do_not_prune_type_components = do_not_prune_type_components
-        #: ``typename -> [component names]`` -- derived-type components to keep
-        #: through pruning EVEN when no body reference reaches them.  Unlike
-        #: :attr:`do_not_prune_type_components` (all-or-nothing over every type),
-        #: this preserves EXACTLY the named members, at their source declaration
-        #: positions (pruning removes non-survivors in place, so kept members
-        #: keep their relative order).  Used to make one kernel's extracted
-        #: single-TU carry the union of struct members a SIBLING kernel also
-        #: consumes, so a per-member-SoA callback ABI lines up member-for-member
-        #: on both sides (the marshal-expansion leaf order == the binding shim's
-        #: slot order, both being source declaration order).  Type / component
-        #: names are matched case-insensitively.  Resolved to
-        #: ``Component_Decl`` specs by :meth:`keep_named_type_components`.
+        # ``typename -> components`` kept in place through pruning.
         self.keep_type_components = {
             t.lower(): [c.lower() for c in comps] for t, comps in (keep_type_components or {}).items()
         }
-        #: Run the single-level abstract-dispatch monomorphisation pass (default
-        #: on, always): collapse a ``CLASS(base)`` virtual dispatch the bridge
-        #: cannot lower into a static call.  A precise no-op when the program
-        #: has no live abstract dispatch (the common case) and when the dispatch
-        #: has been externalised away.
+        # Collapse single-level abstract ``CLASS(base)`` dispatch into static calls (the bridge cannot
+        # lower it). No-op without live dispatch.
         self.monomorphize = monomorphize
-        #: ``old -> new`` renames for a specific module procedure that shares its
-        #: name with the generic interface it belongs to (see
-        #: :func:`cleanup.rename_clashing_specifics`).  Applied before the
-        #: externalisation / interface deconstruction that the collision breaks.
+        # ``old -> new`` for a specific sharing its generic's name (cleanup.rename_clashing_specifics).
         self.rename_specifics = dict(rename_specifics or {})
-        #: Names of subprograms to SPECIALIZE to their call sites by source-level
-        #: inlining (per-call-site monomorphization), in addition to the structural
-        #: module merge.  Used for ICON's halo ``sync_patch_array`` family, whose
-        #: runtime-selected ``p_pat => p_patch%comm_pat_<typ>`` rebind the bridge
-        #: cannot lower while ``typ`` is symbolic: inlining the wrapper lets the call
-        #: site's compile-time-constant ``typ`` flow in so the constant-fold /
-        #: branch-prune collapses the ladder to a single-source rebind BEFORE the
-        #: bridge's pointer-rewrite (HLFIR inlining is too late).  See
-        #: :mod:`inliner.ast_desugaring.specialize_at_source`.
+        # Subprograms inlined per call site. ICON's ``sync_patch_array`` rebinds a pointer under a
+        # ``typ`` ladder the bridge cannot lower while ``typ`` is symbolic, and HLFIR inlining is too late.
         self.specialize_at_source = [n.lower() for n in (specialize_at_source or [])]
-        #: Apply f2py-safety transforms so numpy f2py can wrap the TU: a placeholder
-        #: member for emptied derived types + CLASS(t)->TYPE(t) stub-dummy demotion.
-        #: Only the f2py-wrapped path (CLOUDSC) sets this; a gfortran-only extraction
-        #: leaves both alone to stay byte-identical to its committed TU.
+        # f2py safety (empty-type placeholder, CLASS -> TYPE stub dummies). Off keeps a gfortran-only
+        # extraction byte-identical to its committed TU.
         self.f2py_safe = f2py_safe
 
     def set_all_possible_entry_points_from(self, ast: f03.Program) -> None:
-        """Treat every top-level subprogram / main program as an entry point
-        (used when no explicit entry point was supplied)."""
+        """Make every top-level subprogram / main program an entry point."""
         self.entry_points = [
             analysis.ident_spec(singular(children_of_type(c, utils.NAMED_STMTS_OF_INTEREST_CLASSES)))
             for c in walk(ast, utils.ENTRY_POINT_OBJECT_CLASSES)
@@ -408,15 +287,8 @@ class ParseConfig:
         self.do_not_prune = list(set(comp_specs + self.do_not_prune))
 
     def keep_named_type_components(self, ast: f03.Program) -> None:
-        """Mark the specific derived-type components named in
-        :attr:`keep_type_components` to be preserved during pruning.
-
-        A component spec is ``(module, typename, component)`` (see
-        :func:`analysis.identifier_specs`); we match on the last two tuple
-        elements case-insensitively so the caller names only ``typename`` +
-        ``component`` (the defining module is resolved from wherever the type
-        lands after the merge).  Unmatched entries are ignored (a type the
-        merge pruned entirely before this runs contributes nothing)."""
+        """Keep the :attr:`keep_type_components` components through pruning. Specs are
+        ``(module, type, component)``: match the last two, so the caller need not name the module."""
         if not self.keep_type_components:
             return
         ident_map = analysis.identifier_specs(ast)
@@ -431,8 +303,7 @@ class ParseConfig:
 
 
 def top_level_objects_map(ast: f03.Program, path: str) -> dict[str, Base]:
-    """Map lowercase names of top-level objects (modules, main programs) to
-    their fparser nodes.  Warns (and skips) leftover cpp directives."""
+    """``{lowercase name: node}`` of the top-level units. Leftover cpp directives are warned and skipped."""
     out: dict[str, Base] = {}
     for top in ast.children:
         if type(top).__name__ in CPP_CLASS_NAMES:
@@ -449,14 +320,13 @@ def top_level_objects_map(ast: f03.Program, path: str) -> dict[str, Base]:
 
 
 def _get_toplevel_objects(
-    path_f90: tuple[str, str], parser: Callable[..., f03.Program], sources: dict[str, str]
+    path: str, f90: str, parser: Callable[..., f03.Program], sources: dict[str, str]
 ) -> dict[str, Base]:
     """Parse one source file, resolve its ``INCLUDE`` statements by text
     substitution from ``sources``, and map its top-level objects."""
-    path, f90 = path_f90
     assert isinstance(f90, str)
     try:
-        # C++ preprocessor would not resolve the Fortran include statements, so we resolve them ourselves first.
+        # cpp does not resolve Fortran INCLUDE statements.
         cast = parser(get_reader(f90))
         inc_map = {}
         for inc in walk(cast, f03.Include_Stmt):
@@ -488,12 +358,11 @@ def _get_toplevel_objects(
 def construct_full_ast(
     sources: dict[str, str], parser: Callable[..., f03.Program], entry_points: Iterable[types.SPEC] | None = None
 ) -> f03.Program:
-    """Combine every source file into one fparser AST, resolving
-    ``INCLUDE`` directives and pruning modules unreachable from
-    ``entry_points`` (all modules kept when ``entry_points`` is ``None``)."""
+    """Combine every source file into one AST, resolving ``INCLUDE`` and pruning modules unreachable
+    from ``entry_points`` (``None`` keeps all)."""
     tops: dict[str, Base] = {}
     for path, f90 in sources.items():
-        ctops = _get_toplevel_objects((path, f90), parser=parser, sources=sources)
+        ctops = _get_toplevel_objects(path, f90, parser=parser, sources=sources)
         if ctops.keys() & tops.keys():
             logger.warning("Found duplicate names for top-level objects: %s", ctops.keys() & tops.keys())
         tops.update(ctops)
@@ -507,8 +376,7 @@ def construct_full_ast(
 
 
 def _module_name_of_use(use: f03.Use_Stmt) -> str | None:
-    """The module name a ``USE`` statement imports from (its first ``Name``
-    child -- the ``ONLY:`` list / renames are separate child nodes)."""
+    """Lowercased module name of a ``USE`` statement."""
     nm = next(iter(children_of_type(use, f03.Name)), None)
     return nm.string.lower() if nm else None
 
@@ -519,14 +387,8 @@ class VisibleNames(NamedTuple):
 
 
 def _scope_visible_names(scope: Base, host_spec: f03.Specification_Part | None) -> VisibleNames:
-    """Names already bound in ``scope`` that must NOT be re-imported / shadowed,
-    plus the set of modules ``scope`` imports *whole* (``USE x`` with no
-    ``ONLY:``, which brings in every public name of ``x``).
-
-    Collects: the procedure's own name + dummy arguments, locally declared
-    entities, and every ``USE``-imported name -- from the scope's own
-    specification part and, for a module-contained procedure, the host module's
-    specification part (host association)."""
+    """Names bound in ``scope`` (own name, dummies, entities, ``USE`` imports, plus the host module's)
+    that must not be re-imported, and the modules imported whole."""
     visible: set[str] = set()
     whole_use_mods: set[str] = set()
     own_stmt = atmost_one(children_of_type(scope, (f03.Subroutine_Stmt, f03.Function_Stmt, f03.Program_Stmt)))
@@ -553,35 +415,32 @@ def _scope_visible_names(scope: Base, host_spec: f03.Specification_Part | None) 
     return VisibleNames(visible, whole_use_mods)
 
 
+def _insert_spec_part(scope: Base, source: str) -> None:
+    """Give ``scope`` a Specification_Part parsed from ``source``, right after its opening statement."""
+    kids = list(scope.children)
+    kids.insert(1, f03.Specification_Part(get_reader(source)))
+    utils.set_children(scope, kids)
+
+
 def _prepend_use(scope: Base, clause: str) -> None:
-    """Add a ``USE`` statement to the front of ``scope``'s specification part,
-    creating one (in the correct position, right after the opening statement)
-    when the scope has none -- so the ``USE`` lands before ``IMPLICIT`` /
-    declarations rather than after the body (which is illegal Fortran)."""
+    """Put a ``USE`` statement ahead of ``IMPLICIT`` and the declarations of ``scope``."""
     spec = atmost_one(children_of_type(scope, f03.Specification_Part))
     if spec is not None:
         utils.prepend_children(spec, f03.Use_Stmt(clause))
     else:
-        kids = list(scope.children)
-        kids.insert(1, f03.Specification_Part(get_reader(clause)))
-        utils.set_children(scope, kids)
+        _insert_spec_part(scope, clause)
 
 
 _SCOPE_CLASSES = (f03.Module, f03.Main_Program, f03.Subroutine_Subprogram, f03.Function_Subprogram)
-_SCOPE_STMT_CLASSES = (f03.Module_Stmt, f03.Program_Stmt, f03.Subroutine_Stmt, f03.Function_Stmt)
 
 
 def _scope_qualname(scope: Base) -> tuple[str, ...]:
-    """The qualified name of ``scope`` -- the lower-cased names of the enclosing
-    program units, root-first (``('m', 'foo')`` for subprogram ``foo`` in module
-    ``m``).  Stable across the (no-body-inlining) merge, so it keys a scope
-    before and after the pipeline."""
+    """Lowercased names of the enclosing program units, root first. Keys a scope across the pipeline."""
     names: list[str] = []
     node: Base | None = scope
     while node is not None:
         if isinstance(node, _SCOPE_CLASSES):
-            stmt = atmost_one(children_of_type(node, _SCOPE_STMT_CLASSES))
-            nm = utils.find_name_of_stmt(stmt) if stmt is not None else None
+            nm = utils.find_name_of_node(node)
             if nm:
                 names.append(nm.lower())
         node = node.parent
@@ -589,17 +448,13 @@ def _scope_qualname(scope: Base) -> tuple[str, ...]:
 
 
 def collect_intrinsic_uses(ast: f03.Program) -> dict[tuple[str, ...], list[str]]:
-    """Record every ``USE`` of a compiler-provided intrinsic module
-    (:data:`INTRINSIC_MODULE_NAMES`), keyed by the qualified name of the scope
-    that holds it.  Run BEFORE the pipeline, which strips these ``USE``s."""
+    """Every ``USE`` of a preserved intrinsic module, keyed by the qualified name of its scope."""
     preserved = _preserved_intrinsic_modules(ast)
     captured: dict[tuple[str, ...], list[str]] = {}
     for use in walk(ast, f03.Use_Stmt):
         if _module_name_of_use(use) not in preserved:
             continue
-        scope = use.parent
-        while scope is not None and not isinstance(scope, _SCOPE_CLASSES):
-            scope = scope.parent
+        scope = utils.find_ancestor(use, _SCOPE_CLASSES)
         if scope is None:
             continue
         captured.setdefault(_scope_qualname(scope), []).append(str(use).strip())
@@ -607,34 +462,17 @@ def collect_intrinsic_uses(ast: f03.Program) -> dict[tuple[str, ...], list[str]]
 
 
 def restore_intrinsic_uses(ast: f03.Program, captured: dict[tuple[str, ...], list[str]]) -> f03.Program:
-    """Re-add the intrinsic-module ``USE``s captured by
-    :func:`collect_intrinsic_uses` to their original scopes (matched by
-    qualified name), so the merged Fortran still compiles -- flang supplies the
-    real intrinsic module.  No-op for scopes that already carry the ``USE``."""
+    """Re-add the ``USE``s captured by :func:`collect_intrinsic_uses` to their scopes."""
     if not captured:
         return ast
-    # 1. Drop every intrinsic-module ``USE`` the pipeline left behind.  Those are
-    #    redistributed *partial* ``ONLY:`` imports of the (now-stripped) stub's
-    #    names (``ONLY: c_int``) -- they neither import what the stub lacked
-    #    (``c_double_complex``) nor carry the ``, INTRINSIC`` attribute, so flang
-    #    rejects them.  We replace the lot with the captured originals.
+    # The pipeline leaves partial ``ONLY:`` imports of the stripped stubs' names, without
+    # ``, INTRINSIC``, which flang rejects: replace them all with the originals.
     preserved = _preserved_intrinsic_modules(ast)
     for use in list(walk(ast, f03.Use_Stmt)):
         if _module_name_of_use(use) in preserved:
             utils.remove_self(use)
-    # 2. Restore the original intrinsic ``USE``s at their scopes (matched by
-    #    qualified name); a module-level ``USE`` is host-associated into every
-    #    contained procedure, so the per-subprogram partials are not needed.
-    #
-    #    EXCEPTION: an external-library ``USE`` whose stub ``MODULE`` was folded
-    #    away and pruned during the pipeline (the inlined-halo ``module mpi``
-    #    constants stub: once ``mpi_status_size`` &c. fold to literals nothing
-    #    references it, so pruning drops it).  Restoring ``USE mpi`` then
-    #    dangles -- flang has no ``mpi.mod`` -- so skip restoring an
-    #    external-library ``USE`` whose module is no longer defined in the AST.
-    #    A genuine flang-provided intrinsic (``iso_c_binding`` &c.) has no
-    #    in-AST ``MODULE`` either but is NOT external-library, so it is still
-    #    restored.
+    # An external-library stub module can be folded away and pruned (the halo ``module mpi`` of
+    # constants). Restoring its ``USE`` would dangle, as flang has no ``mpi.mod``.
     still_defined = {
         (stmt.children[1].string.lower() if stmt else None)
         for m in walk(ast, f03.Module)
@@ -649,20 +487,6 @@ def restore_intrinsic_uses(ast: f03.Program, captured: dict[tuple[str, ...], lis
     return ast
 
 
-def _defined_proc_names(ast: f03.Program) -> set[str]:
-    """Names of every procedure DEFINED with a body (module / internal
-    subprograms).  Interface-body declarations are not subprograms, so they are
-    excluded -- which is exactly what lets us tell a declared-external procedure
-    from a locally-defined one."""
-    names: set[str] = set()
-    for sp in walk(ast, (f03.Subroutine_Subprogram, f03.Function_Subprogram)):
-        stmt = atmost_one(children_of_type(sp, (f03.Subroutine_Stmt, f03.Function_Stmt)))
-        nm = utils.find_name_of_stmt(stmt) if stmt is not None else None
-        if nm:
-            names.add(nm.lower())
-    return names
-
-
 def _interface_block_decl_names(ib: f03.Interface_Block) -> set[str]:
     """The lower-cased names of the procedures an ``INTERFACE`` block declares."""
     return {
@@ -673,35 +497,21 @@ def _interface_block_decl_names(ib: f03.Interface_Block) -> set[str]:
 
 
 def collect_external_interfaces(ast: f03.Program) -> dict[tuple[str, ...], list[str]]:
-    """Capture ``INTERFACE`` blocks that declare *external* procedures -- an
-    explicit interface for a procedure with no definition anywhere in the
-    project (e.g. a C-library function via ``BIND(C)``), keyed by the scope's
-    qualified name.  The pipeline removes these ("no candidate to resolve to"),
-    but they are declarations the serialised Fortran needs to compile (to an
-    object -- the external symbol is resolved at link time, which the bridge's
-    compile-to-HLFIR step never does)."""
-    defined = _defined_proc_names(ast)
+    """``INTERFACE`` blocks declaring procedures defined nowhere in the project (C library ``BIND(C)``),
+    keyed by scope. The pipeline removes them, but the serialised Fortran needs them to compile."""
+    defined = utils.defined_proc_names(ast)
     captured: dict[tuple[str, ...], list[str]] = {}
     for ib in walk(ast, f03.Interface_Block):
-        # An ABSTRACT INTERFACE declares deferred-binding *templates* (referenced
-        # by ``PROCEDURE(name), DEFERRED``), never an external link-time
-        # procedure that a call binds to -- so it is not the kind of declaration
-        # this capture/restore preserves.  Worse, restoring one would resurrect a
-        # body whose ``IMPORT``ed types were pruned as dead baggage (ICON's
-        # comm-pattern ``interface_exchange_data_*`` import ``t_comm_pattern_collection``,
-        # ``t_ptr_3d_dp``, ...), leaving a dangling ``IMPORT`` that cannot compile.
+        # ABSTRACT blocks are templates, not link-time procedures, and their ``IMPORT``ed types may be
+        # pruned, which would leave a dangling ``IMPORT``.
         istmt = ib.children[0]
         if isinstance(istmt, f03.Interface_Stmt) and istmt.children[0] == "ABSTRACT":
             continue
         decl = _interface_block_decl_names(ib)
-        # Skip a generic interface (no procedure bodies -> ``MODULE PROCEDURE``)
-        # and any interface a locally-defined procedure backs (the pipeline
-        # resolves / inlines that one correctly).
+        # Skip generic interfaces and those a local procedure backs: the pipeline resolves them.
         if not decl or (decl & defined):
             continue
-        scope = ib.parent
-        while scope is not None and not isinstance(scope, _SCOPE_CLASSES):
-            scope = scope.parent
+        scope = utils.find_ancestor(ib, _SCOPE_CLASSES)
         if scope is None:
             continue
         captured.setdefault(_scope_qualname(scope), []).append(str(ib))
@@ -709,10 +519,7 @@ def collect_external_interfaces(ast: f03.Program) -> dict[tuple[str, ...], list[
 
 
 def restore_external_interfaces(ast: f03.Program, captured: dict[tuple[str, ...], list[str]]) -> f03.Program:
-    """Re-insert the external-procedure ``INTERFACE`` blocks captured by
-    :func:`collect_external_interfaces` into their scopes' specification parts
-    (matched by qualified name), so the calls to those external procedures have
-    an explicit interface and the single TU compiles."""
+    """Re-insert the blocks captured by :func:`collect_external_interfaces` into their scopes."""
     if not captured:
         return ast
     for scope in walk(ast, _SCOPE_CLASSES):
@@ -720,13 +527,8 @@ def restore_external_interfaces(ast: f03.Program, captured: dict[tuple[str, ...]
         if not blocks:
             continue
         spec = atmost_one(children_of_type(scope, f03.Specification_Part))
-        # The pipeline may have left a MANGLED in-place copy of a captured block
-        # (``remove_access_and_bind_statements`` strips its ``BIND(C)``, const-eval
-        # folds its kinds) which no longer matches the verbatim capture -- so it
-        # would not be deduped by text and the restore would add a SECOND
-        # declaration of the same external procedure (a compile error).  Drop any
-        # existing block that overlaps a captured block's procedure names first;
-        # the verbatim capture re-added below is the single source of truth.
+        # The pipeline may have left a mangled copy (``BIND(C)`` stripped, kinds folded) that text
+        # dedup misses, giving a second declaration. The verbatim capture replaces it.
         captured_names = {
             n for text in blocks for n in _interface_block_decl_names(f03.Interface_Block(get_reader(text)))
         }
@@ -739,9 +541,7 @@ def restore_external_interfaces(ast: f03.Program, captured: dict[tuple[str, ...]
             if text in present:
                 continue
             if spec is None:
-                kids = list(scope.children)
-                kids.insert(1, f03.Specification_Part(get_reader(text)))
-                utils.set_children(scope, kids)
+                _insert_spec_part(scope, text)
                 spec = atmost_one(children_of_type(scope, f03.Specification_Part))
             else:
                 utils.append_children(spec, f03.Interface_Block(get_reader(text)))
@@ -750,20 +550,9 @@ def restore_external_interfaces(ast: f03.Program, captured: dict[tuple[str, ...]
 
 
 def restore_cross_module_uses(ast: f03.Program) -> f03.Program:
-    """Re-add the inter-module ``USE`` statements the pipeline strips, so the
-    serialised Fortran is a valid, single-file-compilable program (in place).
-
-    The inliner resolves every symbol through its own alias map and drops
-    ``USE`` statements as redundant -- correct for its native AST->SDFG path,
-    but a real compiler (flang / gfortran) needs the ``USE`` for legal scoping.
-    For every reference to a procedure that survives as a *different* module's
-    procedure, this restores ``USE <mod>, ONLY: <proc>`` -- at the host module
-    level (host-associated to every contained procedure, matching the original
-    style), or in the scope itself for a free subprogram / main program.  Names
-    that are locally declared / dummy arguments / siblings / already imported,
-    and procedure names defined in more than one module (ambiguous), are left
-    untouched -- so a local array or variable that merely shares a name with
-    some module procedure is never mis-imported."""
+    """Restore in place the ``USE <mod>, ONLY: <proc>`` statements the pipeline dropped, which a real
+    compiler needs. Local names, dummies, existing imports and procedures defined in several modules
+    are left alone, so a local array sharing a procedure's name is never imported."""
     # Map each module-procedure name to its defining module(s).
     proc_mods: dict[str, set[str]] = {}
     for mod in walk(ast, f03.Module):
@@ -772,27 +561,22 @@ def restore_cross_module_uses(ast: f03.Program) -> f03.Program:
         if not mname or subpart is None:
             continue
         for sp in children_of_type(subpart, (f03.Subroutine_Subprogram, f03.Function_Subprogram)):
-            pstmt = atmost_one(children_of_type(sp, (f03.Subroutine_Stmt, f03.Function_Stmt)))
-            pname = utils.find_name_of_stmt(pstmt) if pstmt is not None else None
+            pname = utils.find_name_of_node(sp)
             if pname:
                 proc_mods.setdefault(pname.lower(), set()).add(mname.lower())
-    # Only unambiguously-defined module procedures can be safely imported by name.
     unique_proc_mod = {p: next(iter(m)) for p, m in proc_mods.items() if len(m) == 1}
     if not unique_proc_mod:
         return ast
 
-    # Plan the additions per target node (a module, or a free scope), so two
-    # sibling procedures needing the same import add it once at module level.
+    # Planned per target node, so sibling procedures needing one import add it once at module level.
     plan: dict[int, tuple[Base, dict[str, set[str]]]] = {}
     planned: dict[int, set[str]] = {}
     for scope in walk(ast, (f03.Subroutine_Subprogram, f03.Function_Subprogram, f03.Main_Program)):
         exec_part = atmost_one(children_of_type(scope, f03.Execution_Part))
         if exec_part is None:
             continue
-        # Enclosing module: USE goes there (host association); else the scope itself.
-        host = scope.parent
-        while host is not None and not isinstance(host, f03.Module):
-            host = host.parent
+        # The USE goes into the enclosing module (host association), else the scope itself.
+        host = utils.find_ancestor(scope, f03.Module)
         cmod, host_spec, target = None, None, scope
         if isinstance(host, f03.Module):
             cmod = utils.find_name_of_stmt(singular(children_of_type(host, f03.Module_Stmt)))
@@ -801,9 +585,6 @@ def restore_cross_module_uses(ast: f03.Program) -> f03.Program:
             target = host
 
         visible, whole_use_mods = _scope_visible_names(scope, host_spec)
-        # Procedure names referenced in this scope: CALL targets + function/array
-        # references (the latter guarded by ``visible`` so a local array of the
-        # same name is excluded).
         refs: set[str] = set()
         for call in walk(exec_part, f03.Call_Stmt):
             nm = next(iter(children_of_type(call, f03.Name)), None)
@@ -831,38 +612,15 @@ def restore_cross_module_uses(ast: f03.Program) -> f03.Program:
     return ast
 
 
-def _resolve_dont_inline_names(external_functions: Iterable[ExternalFunction], do_not_emit: Iterable[str]) -> set[str]:
-    """Union the (lower-cased) don't-inline names the inliner must stub.
-
-    The external-function policy (see :mod:`dace_fortran.external_functions`)
-    is two collections: ``external_functions`` (don't-inline + the bridge EMITs
-    an external call) and ``do_not_emit`` (don't-inline + the bridge DROPs the
-    call).  The inliner treats both the same -- it only needs the *names* not to
-    inline -- so this returns their validated union (:func:`dont_inline_names`)."""
-    validate_registry(external_functions, do_not_emit)
-    return dont_inline_names(external_functions, do_not_emit)
-
-
 def _external_noop_specs(ast: f03.Program, names: Iterable[str]) -> list[types.SPEC]:
-    """Resolve a caller-supplied list of *external* procedure names to the
-    ``make_noop`` specs that stub them.
-
-    A name matches a subprogram either exactly or as the generic it belongs to
-    -- ICON's generic interfaces expand to ``<generic>_<suffix>`` specifics
-    (``sync_patch_array`` -> ``sync_patch_array_3d_dp`` ...), so a single
-    ``sync_patch_array`` entry stubs the whole family.  Stubbing (emptying the
-    body) keeps the call site valid while dropping the procedure's internals --
-    e.g. the halo-exchange ``%exchange_data`` type-bound call that has no
-    Fortran source -- so they are never inlined.  The list is passed in by the
-    caller (not hardcoded here)."""
+    """``make_noop`` specs of the subprograms :func:`matches_external` ``names``."""
     targets = {n.lower() for n in names}
     if not targets:
         return []
     specs: list[types.SPEC] = []
     for fn in walk(ast, (f03.Subroutine_Stmt, f03.Function_Stmt)):
         spec = analysis.ident_spec(fn)
-        nm = spec[-1].lower()
-        if nm in targets or any(nm.startswith(t + "_") for t in targets):
+        if matches_external(spec[-1], targets):
             specs.append(spec)
     return specs
 
@@ -872,19 +630,8 @@ _NAMELIST_GROUP_RE = re.compile(r"/\s*(\w+)\s*/\s*([^/]+)")
 
 
 def _prune_namelists_to_declared(ast: f03.Program) -> None:
-    """Rewrite each surviving ``NAMELIST`` statement to reference only the
-    variables still declared after pruning; drop a namelist that loses all of
-    its objects.
-
-    A namelist is a supported construct (its READ lowers to an I/O node, and a
-    namelist variable is an ordinary variable populated by that read).  But
-    entity-level pruning legitimately drops the namelist parameters a kernel
-    does not use (a module declares hundreds of config variables across many
-    namelist groups; the kernel touches only a few).  Without this pass the
-    emitted TU would still *name* the dropped variables in their namelist
-    statements -- "No explicit type declared for ...".  Run AFTER pruning so
-    the surviving-declaration set is final; the namelists that retain a live
-    variable (e.g. ``/ocean_dynamics_nml/ n_zlev``) are kept intact."""
+    """Restrict each ``NAMELIST`` to variables pruning kept (dropping emptied ones), else the TU names
+    undeclared variables. Run after pruning."""
     declared = {
         nm.string.lower()
         for ed in walk(ast, f03.Entity_Decl)
@@ -904,8 +651,7 @@ def _prune_namelists_to_declared(ast: f03.Program) -> None:
 
 
 def create_fparser_ast(cfg: ParseConfig) -> f03.Program:
-    """Parse the configured sources into one combined, lowercased fparser
-    AST (the first stage of the inliner pipeline)."""
+    """Parse the configured sources into one combined, lowercased AST."""
     parser = ParserFactory().create(std="f2008")
     ast = construct_full_ast(cfg.sources, parser, cfg.entry_points or None)
     ast = cleanup.lower_identifier_names(ast)
@@ -922,40 +668,20 @@ def _checkpoint_ast(cfg: ParseConfig, name: str, ast: f03.Program) -> None:
 
 
 def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize: bool = True) -> f03.Program:
-    """Run the desugaring / pruning / optimization pipeline that turns the
-    raw combined AST into a simplified, self-contained single-TU AST.
+    """Turn the raw combined AST into a simplified, self-contained single-TU AST.
 
-    Ported faithfully from ``fortran_parser.run_fparser_transformations``;
-    the only omitted stages are the ones that have no effect on a
-    source-text product (none -- the full pipeline is reproduced).
-
-    ``optimize=False`` runs the structural passes only -- procedure /
-    interface inlining, coarse pruning, entity-level prune-to-used, and
-    ``USE`` consolidation -- and SKIPS the constant-propagation /
-    branch-pruning optimizations (``inject_const_evals``,
-    ``make_practically_constant_arguments_constants``,
-    ``exploit_locally_constant_variables``, ``const_eval_nodes``,
-    ``prune_branches``).  This is the mode the HLFIR build path
-    (:func:`dace_fortran.preprocess.fparser_merge`) uses: flang and the
-    bridge do their own constant-folding / dead-branch elimination, so the
-    merge only needs a valid inlined single TU -- and skipping the
-    optimizers both matches the legacy regex merge's "splice and let flang
-    inline" semantics and sidesteps optimizer fragilities (e.g. the
-    ``exploit_locally_constant_variables`` local-alias assertion) on
-    inlined-call patterns that never reach the f2dace numpy backend."""
+    :param ast: combined AST from :func:`create_fparser_ast`.
+    :param cfg: the run's configuration.
+    :param optimize: run constant propagation, branch and entity pruning. The HLFIR build path turns it
+        off: flang and the bridge fold constants, and the optimizers are fragile on inlined calls.
+    """
     if not cfg.entry_points:
         cfg.set_all_possible_entry_points_from(ast)
     if cfg.do_not_prune_type_components:
         cfg.avoid_pruning_type_components(ast)
-    # Resolve + preserve the specific named union components (if any) BEFORE the
-    # first prune, so a sibling kernel's struct members survive even though this
-    # kernel's body never references them.  Runs after the all-components flag so
-    # both can coexist; a no-op when ``keep_type_components`` is empty.
+    # Before the first prune, or members only a sibling kernel reads are gone.
     cfg.keep_named_type_components(ast)
-    # Intrinsic-module ``USE``s (``iso_c_binding`` for C-interop kinds/types, ...)
-    # and external-procedure ``INTERFACE`` blocks (C-library declarations) are
-    # stripped by the pipeline as "resolved internally" / "no candidate"; capture
-    # them now and restore them at the end so the serialised Fortran compiles.
+    # The pipeline strips these, so capture them now and restore them at the end.
     captured_intrinsic_uses = collect_intrinsic_uses(ast)
     captured_external_interfaces = collect_external_interfaces(ast)
     _checkpoint_ast(cfg, "ast_v0.f90", ast)
@@ -963,12 +689,8 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     if cfg.make_noop:
         logger.debug("FParser Op: Making certain functions no-op in the AST...")
         noop_missed: set[types.SPEC] = set(cfg.make_noop)
-        # CLASS(t)->TYPE(t) dummy demotion is an f2py-safety transform: a stubbed
-        # module proc with a CLASS dummy makes numpy f2py emit a NULL module entry
-        # (import segfault). Only the f2py path needs it; a gfortran-only extraction
-        # keeps CLASS (and MUST, to stay byte-identical to its committed TU). An
-        # ABSTRACT t is never demoted -- TYPE(abstract) is illegal (ICON-O's
-        # ocean_solve_construct t_lhs_agen/t_transfer dummies).
+        # f2py only: a stubbed module procedure with a CLASS dummy gives a NULL f2py module entry
+        # (import segfault). An ABSTRACT type is never demoted, ``TYPE(abstract)`` is illegal.
         abstract_type_names = set()
         if cfg.f2py_safe:
             for dtd in walk(ast, f03.Derived_Type_Def):
@@ -994,9 +716,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
                             and str(tname).lower() not in abstract_type_names
                         ):
                             utils.replace_node(dts, f03.Declaration_Type_Spec(f"TYPE({tname})"))
-            # A return-false stub keeps a valid body so the (kept) call sites
-            # still bind: replace the emptied body with `<result> = .FALSE.`
-            # instead of leaving the LOGICAL result undefined.
+            # Return-false stubs need a body, or the LOGICAL result stays undefined.
             if isinstance(fn, f03.Function_Stmt) and fnspec[-1].lower() in cfg.make_return_false:
                 result = utils.function_result_name(fn)
                 end = fn.parent.children[-1]  # End_Function_Stmt stays last
@@ -1005,19 +725,8 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
             logger.warning("The following functions could not be found for making no-op: %s", noop_missed)
 
     if cfg.monomorphize:
-        # Collapse single-level abstract type-bound dispatch (ICON's halo
-        # ``t_comm_pattern``) into static calls BEFORE the procedure-call
-        # deconstruction resolves them and BEFORE pruning (which, seeing a
-        # still-polymorphic dispatch, would drop the concrete arm overrides as
-        # unreferenced): a retyped concrete passed-object makes every
-        # ``p_pat%exchange_data_*`` a static bind the inliner then inlines,
-        # instead of a ``fir.dispatch`` the bridge rejects.  A precise no-op
-        # unless the unit has live abstract dispatch with a concrete arm present
-        # (a kernel whose halo is externalised, or whose arm is built by an
-        # externalised factory, has no arm to retype to).  Runs always; only the
-        # fparser path devirtualises (the regex merge cannot, and the bridge's
-        # polymorphism reject is the loud backstop if dispatch reaches it from
-        # any other path).
+        # Before procedure-call deconstruction and pruning, which would drop the concrete arm
+        # overrides of a still-polymorphic dispatch as unreferenced.
         stats = monomorphize_auto(ast)
         if any(
             (
@@ -1033,19 +742,14 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
             _checkpoint_ast(cfg, "ast_v0b.f90", ast)
 
     logger.debug("FParser Op: Removing local indirections from AST...")
-    # fparser splits a scope's spec/exec parts at a decl-after-statement-function
-    # boundary (ECMWF fcttre/fccld includes); fold them back before any pass
-    # that assumes a single Specification_Part / Execution_Part.
+    # fparser splits spec/exec parts after a statement function (ECMWF includes): merge them first.
     ast = desugaring.coalesce_split_specification_parts(ast)
     ast = desugaring.deconstruct_enums(ast)
     ast = desugaring.deconstruct_associations(ast)
     ast = cleanup.remove_access_and_bind_statements(ast)
     ast = desugaring.deconstruct_goto_statements(ast)
     ast = desugaring.deconstruct_external_statements(ast)
-    # NOTE: We need a coarse pruning as early (and as often) as reasonably
-    # possible to make it easier on the operations that rely on full
-    # resolution (e.g., building an alias map).  After this pruning, a full
-    # resolution is expected.
+    # Prune coarsely early: later alias maps need full resolution.
     ast = pruning.prune_coarsely(ast, cfg.do_not_prune)
     ast.init([n for n in ast.children if n is not None])
     _checkpoint_ast(cfg, "ast_v1.f90", ast)
@@ -1056,22 +760,10 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     ast = desugaring.deconstruct_statement_functions(ast)
     ast = desugaring.deconstruct_procedure_calls(ast)
 
-    # An EXPLICIT make_noop SUBROUTINE has an empty body, so a CALL to it is a
-    # pure no-op -- drop the call statements outright (post
-    # deconstruct_procedure_calls, so former type-bound calls are plain CALLs
-    # under the procedure's real name).  The stubs then lose their last
-    # references and prune away with their scaffolding: CLOUDSC's
-    # PERFORMANCE_TIMER stubs otherwise survive as module procedures with
-    # derived-type dummies, which numpy f2py cannot wrap -- it emits a NULL
-    # module entry and the import of the reference leg segfaults.  Scoped to
-    # ``cfg.drop_noop_calls`` (the caller's explicit make_noop): the
-    # external stubs merged into ``cfg.make_noop`` later MUST keep their
-    # call sites -- those calls are real (the bridge / an external
-    # implementation serves them).
+    # Drop calls to EXPLICIT noops (after deconstruct_procedure_calls made them plain CALLs), so the
+    # stubs prune away: f2py cannot wrap CLOUDSC's PERFORMANCE_TIMER stubs. External stubs keep calls.
     def drop_explicit_noop_calls(a: f03.Program) -> None:
-        # ``deconstruct_procedure_calls`` clones a type-bound target per call
-        # site under ``<name>_deconproc_<n>`` -- a clone of a no-op is a no-op,
-        # so match the clone naming alongside the base name.
+        # A ``<name>_deconproc_<n>`` clone of a noop is a noop.
         def is_noop_name(nm: str) -> bool:
             nm = nm.lower()
             if nm in cfg.drop_noop_calls:
@@ -1091,9 +783,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     while not ast_f90_old or ast_f90_old != ast_f90_new:
         ast = cleanup.correct_for_function_calls(ast)
         ast = desugaring.deconstruct_interface_calls(ast)
-        # Late-resolved calls (a type-bound ``timer%thread_start`` only
-        # becomes a plain CALL once its interface/procedure indirection is
-        # deconstructed inside this loop) get the same no-op treatment.
+        # Calls resolved only inside this loop get the same treatment.
         if cfg.drop_noop_calls:
             drop_explicit_noop_calls(ast)
         ast = pruning.prune_coarsely(ast, cfg.do_not_prune)
@@ -1102,15 +792,8 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
         _checkpoint_ast(cfg, "ast_v1.error.f90", ast)
         if not analysis.OPTIONS.tolerate_external_uses:
             raise RuntimeError("Could not remove all the interfaces from AST")
-        # Tolerating externals: a generic interface whose calls could not all be
-        # resolved to a specific is left in place.  This happens for a
-        # kept-external halo generic (e.g. ``sync_patch_array_mult``) called only
-        # from code unreachable from the entry, with operands whose type the
-        # matcher cannot infer -- the call survives coarse (module-level) pruning
-        # but the fine reachability prune below drops it.  An unresolved generic
-        # is still valid Fortran (the interface plus its stubbed module
-        # procedures resolve at the call site), and the final gfortran gate
-        # rejects a genuinely uncompilable TU, so this is safe to leave.
+        # A kept-external generic called only from unreachable code may stay unresolved. It is still
+        # valid Fortran, and the final gfortran gate rejects a TU that does not compile.
         surviving = sorted(
             {name for i in walk(ast, f03.Interface_Stmt) if (name := utils.find_name_of_stmt(i)) is not None}
         )
@@ -1122,12 +805,8 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     ast = cleanup.correct_for_function_calls(ast)
     _checkpoint_ast(cfg, "ast_v2.f90", ast)
 
-    # Specialize the configured targets (ICON's halo ``sync_patch_array`` family)
-    # to their call sites by source-level inlining.  Runs AFTER generic-interface /
-    # type-bound resolution (so call names are the concrete specifics) and BEFORE
-    # the constant-fold / branch-prune loop below, which then collapses the
-    # now-constant ``typ`` ladder the wrappers carry into a single-source pointer
-    # rebind the bridge can lower.  A no-op when ``specialize_at_source`` is empty.
+    # After generic/type-bound resolution (call names are concrete) and before the fold loop, which
+    # collapses the now-constant ``typ`` ladder.
     if cfg.specialize_at_source:
         n_sub, n_fun = specialize_at_source_mod.specialize_at_source(ast, cfg.specialize_at_source)
         if n_sub or n_fun:
@@ -1150,16 +829,8 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
             ast = optimizations.exploit_locally_constant_variables(ast)
             ast = optimizations.const_eval_nodes(ast)
             ast = pruning.prune_branches(ast)
-            # ``prune_unused_objects`` trims unused entities WITHIN kept scopes
-            # (unused locals / parameters).  It is skipped in merge mode
-            # (``optimize=False``): the coarse pruning above already drops
-            # unreferenced procedures / modules (the real size win), keeping
-            # unused locals is always safe for flang, and the entity-level
-            # prune has an upstream bug -- for an unused F77-style named
-            # constant (separate ``DOUBLE PRECISION x`` + ``PARAMETER(x=..)``
-            # statements) it removes the type declaration but leaves the
-            # orphaned ``PARAMETER`` statement, which then fails to compile
-            # (hit by NPB LU's unused ``tolrsd*_def``).
+            # Not in merge mode: it removes the declaration of an unused F77 named constant but leaves
+            # the orphaned ``PARAMETER`` statement (NPB LU's ``tolrsd*_def``), which fails to compile.
             ast = pruning.prune_unused_objects(ast, cfg.do_not_prune, f2py_safe=cfg.f2py_safe)
         ast = pruning.consolidate_uses(ast)
         ast_f90_old, ast_f90_new = ast_f90_new, ast.tofortran()
@@ -1167,9 +838,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     _checkpoint_ast(cfg, "ast_v3.f90", ast)
 
     if analysis.OPTIONS.tolerate_external_uses:
-        # Drop interface bodies left dangling by pruning external baggage -- the
-        # halo-exchange comm-pattern abstract interfaces whose IMPORTed comm
-        # types were pruned away.  A no-op under full resolution.
+        # Comm-pattern abstract interfaces whose IMPORTed types were pruned.
         ast = pruning.prune_dangling_interface_bodies(ast)
         _checkpoint_ast(cfg, "ast_v3b.f90", ast)
 
@@ -1186,13 +855,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
         ast = pruning.consolidate_uses(ast)
         _checkpoint_ast(cfg, "ast_v5.f90", ast)
 
-    # The pipeline resolves symbols through its own alias map and drops the
-    # inter-module ``USE`` statements as redundant -- fine for the native
-    # AST->SDFG path, but the serialised Fortran is handed to a real compiler
-    # that needs those ``USE``s for legal scoping.  Restore them so the output
-    # is a single self-contained, compilable translation unit.  (Do NOT run
-    # ``consolidate_uses`` afterwards: it re-applies the same redundant-USE
-    # pruning and would strip exactly what we just restored.)
+    # Restore what the pipeline stripped. No ``consolidate_uses`` afterwards: it would strip it again.
     ast = restore_cross_module_uses(ast)
     ast = restore_intrinsic_uses(ast, captured_intrinsic_uses)
     ast = restore_external_interfaces(ast, captured_external_interfaces)
@@ -1202,10 +865,7 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
 
 
 def parse_and_improve(sources: dict[str, str], entry_points: Iterable[types.SPEC] | None = None) -> f03.Program:
-    """Parse ``sources`` into one combined AST and apply the
-    ``correct_for_function_calls`` improver -- the light-weight entry used
-    by the ported unit tests (matches the upstream
-    ``fortran_test_helper.parse_and_improve``)."""
+    """Parse ``sources`` and apply only ``correct_for_function_calls``, for the ported unit tests."""
     parser = ParserFactory().create(std="f2008")
     ast = construct_full_ast(sources, parser, entry_points=entry_points)
     ast = cleanup.correct_for_function_calls(ast)
@@ -1214,12 +874,8 @@ def parse_and_improve(sources: dict[str, str], entry_points: Iterable[types.SPEC
 
 
 def _entry_to_spec(source: str, entry: str | None) -> types.SPEC | None:
-    """Resolve ``entry`` (``proc`` / ``module::proc``) to an fparser entry-point SPEC ``(module, proc)`` or
-    ``(proc,)``.
-
-    Resolution goes through dace-fortran's own ``resolve_entry_name`` (so the inliner agrees with the HLFIR build path
-    on which procedure is the root).  ``None`` passes through (every top-level subprogram is kept as an entry
-    point)."""
+    """``entry`` (``proc`` / ``module::proc``) as an entry-point SPEC, through the same
+    ``resolve_entry_name`` as the HLFIR build path. ``None`` passes through."""
     if entry is None:
         return None
     module, proc = resolve_entry_name([source], entry)
@@ -1232,9 +888,7 @@ _ACC_SENTINEL_LINE_RE = re.compile(r"^\s*!\s*\$\s*acc\b", re.IGNORECASE)
 _ACC_MARKER_STEM = "dace_acc_dirmark_"
 #: A serialised marker call in the emitted single-TU text.
 _ACC_MARKER_CALL_RE = re.compile(rf"^\s*CALL\s+{_ACC_MARKER_STEM}(\d+)\s*$", re.IGNORECASE)
-#: Directive heads that live in the SPECIFICATION part; a CALL marker there is
-#: an illegal executable statement, so these are left as plain comments (and
-#: thus dropped by fparser, exactly as with the flag off).
+#: Specification-part directives stay comments (and are lost): a CALL marker there does not parse.
 _ACC_SPEC_PART_HEADS = frozenset({"declare", "routine"})
 
 
@@ -1244,18 +898,12 @@ class EncodedAccDirectives(NamedTuple):
 
 
 def encode_acc_directives(src_map: dict[str, str]) -> EncodedAccDirectives:
-    """Replace each logical ``!$acc`` directive (continuations joined) with a
-    ``CALL dace_acc_dirmark_<n>`` marker statement, returning the rewritten
-    sources and the ``{n: [original lines]}`` table :func:`decode_acc_directives`
-    restores from.
+    """Replace each ``!$acc`` directive (continuations joined) with a marker ``CALL``, which survives
+    fparser's comment dropping and is pruned with the code it annotates.
 
-    fparser drops comments, but a plain CALL to an (external, never-defined)
-    marker subroutine parses, rides through the merge / inlining / pruning
-    pipeline attached to exactly its neighbouring statements, and is pruned
-    with the code region it annotates -- so a directive surviving into the
-    single TU is one whose statement context survived.  Specification-part
-    directive heads (``DECLARE`` / ``ROUTINE``) stay comments: a CALL between
-    declarations would not parse."""
+    :param src_map: ``{name: source}``.
+    :returns: rewritten sources and ``{marker number: original lines}``.
+    """
     table: dict[int, list[str]] = {}
     out_map: dict[str, str] = {}
     counter = 0
@@ -1289,9 +937,7 @@ def encode_acc_directives(src_map: dict[str, str]) -> EncodedAccDirectives:
 
 
 def decode_acc_directives(text: str, table: dict[int, list[str]]) -> str:
-    """Inverse of :func:`encode_acc_directives` on serialised Fortran: each
-    surviving marker CALL becomes its original ``!$acc`` line(s) again (verbatim,
-    original indentation).  Markers whose region was pruned simply never appear."""
+    """Turn surviving marker CALLs of serialised Fortran back into their ``!$acc`` lines."""
     out: list[str] = []
     for line in text.splitlines():
         match = _ACC_MARKER_CALL_RE.match(line)
@@ -1302,49 +948,25 @@ def decode_acc_directives(text: str, table: dict[int, list[str]]) -> str:
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
-#: A standalone ``CONTIGUOUS :: a, b`` attribute statement.  fparser's f2008
-#: grammar does not accept it as a stand-alone declaration, so it aborts the
-#: whole file parse.  DaCe assumes contiguous storage, so the attribute is
-#: semantically inert -- :func:`_cpp_expand_one` comments these lines out (kept
-#: as comments to preserve line numbers) after preprocessing so the module
-#: stays parseable.
+#: fparser cannot parse a standalone ``CONTIGUOUS :: a`` statement, which is inert under DaCe's
+#: contiguity assumption. Commented out rather than deleted to keep line numbers.
 _STANDALONE_CONTIGUOUS_RE = re.compile(r"(?im)^([ \t]*)CONTIGUOUS([ \t]*::.*)$")
 
 
 def _strip_unparseable_attrs(text: str) -> str:
-    """Comment out Fortran attribute statements that are inert under DaCe's
-    contiguous-storage assumption but that fparser cannot parse (currently
-    the standalone ``CONTIGUOUS :: ...`` statement ICON emits behind its
-    ``USE_CONTIGUOUS`` cpp guard)."""
+    """Comment out the attribute statements fparser cannot parse."""
     return _STANDALONE_CONTIGUOUS_RE.sub(r"\1! CONTIGUOUS\2", text)
 
 
 def _cpp_expand_one(name: str, content: str, *, defines: list[str], include_dirs: list[Path], flang: str | None) -> str:
-    """Run the C preprocessor (via flang ``-cpp -E -P``) over one source's
-    text and return the expanded Fortran.
-
-    fparser parses standard Fortran and does *not* run cpp, so a source
-    that carries cpp ``#include`` directives (e.g. ICON's
-    ``#include "icon_definitions.inc"`` / the DSL macros in
-    ``iconfor_dsl_definitions.inc``) or ``#ifdef`` arms cannot be parsed
-    directly -- it raises before the inliner gets a chance to resolve the
-    ``USE`` graph.  Expanding cpp up front turns the source into pure
-    Fortran, mirroring the ``-cpp -U_OPENMP -U_OPENACC -I... -D...`` flags
-    flang gets in the regex/codebase compile path
-    (:data:`dace_fortran.flang_codebase` / ``emit_hlfir.py:328``) -- except
-    here flang only preprocesses (``-E``) instead of compiling.  ``-P``
-    suppresses ``# <line> "<file>"`` linemarkers, which fparser would also
-    reject.
-    """
+    """Expand cpp (flang ``-cpp -E -P``) in one source: fparser runs none. ``-P`` drops the linemarkers
+    fparser rejects."""
     with tempfile.TemporaryDirectory() as td:
-        # Capital ``.F90`` makes cpp unambiguous; keep the basename so flang
-        # diagnostics name the right source.
+        # ``.F90`` for cpp, the basename for diagnostics.
         stem = Path(name).stem or "src"
         srcf = Path(td) / f"{stem}.F90"
         srcf.write_text(content)
-        # ``#include "x.inc"`` resolves relative to the source dir first, then
-        # ``-I`` dirs.  The source's real directory (when ``name`` is a path)
-        # carries co-located includes, so add it to the search path too.
+        # Co-located includes live next to the real source.
         local = Path(name).parent
         inc = ([local] if local.is_dir() else []) + list(include_dirs)
         cmd = [flang or require_flang(), "-cpp", "-E", "-P", "-U_OPENMP", "-U_OPENACC"]
@@ -1366,15 +988,13 @@ def cpp_expand_sources(
     include_dirs: Iterable[Union[str, Path]] = (),
     flang: str | None = None,
 ) -> dict[str, str]:
-    """Preprocess every source in a ``{name: content}`` map through the C
-    preprocessor and return the expanded map.
+    """cpp-expand every source of a ``{name: content}`` map (``expand_cpp=True`` of the inline entry
+    points).
 
-    This is the cpp pre-pass that lets :func:`inline_to_single_tu` /
-    :func:`inline_to_ast` ingest real ICON sources (which ``#include`` the
-    DSL macro headers) -- pass ``expand_cpp=True`` to those entry points to
-    apply it automatically.  ``defines`` selects ``#ifdef`` arms (e.g. the
-    ``__LVECTOR__`` cpp twin); ``include_dirs`` must contain the directory
-    holding the ``.inc`` headers (ICON: ``src/include``).
+    :param src_map: ``{name: content}``.
+    :param defines: cpp macros selecting ``#ifdef`` arms.
+    :param include_dirs: must hold the ``.inc`` headers (ICON: ``src/include``).
+    :param flang: flang executable, found on the system when omitted.
     """
     defs = list(defines)
     incs = [Path(d) for d in include_dirs]
@@ -1410,51 +1030,27 @@ def inline_to_ast(
     f2py_safe: bool = False,
     optimize: bool = True,
 ) -> f03.Program:
-    """Run the full inliner pipeline and return the combined fparser AST.
+    """Run the inliner pipeline and return the combined fparser AST.
 
-    ``sources`` is either a ``{filename: content}`` mapping or an iterable
-    of file paths / directories (each directory is globbed for Fortran
-    sources).  ``entry`` selects the root procedure (and thus what is kept
-    by pruning); ``None`` keeps every top-level subprogram.
+    Parameters are those of :func:`inline_to_single_tu`, plus:
 
-    ``external_functions`` / ``do_not_emit`` declare the external-function
-    policy (see :mod:`dace_fortran.external_functions`): procedures that are NOT
-    inlined.  ``external_functions`` are :class:`ExternalFunction` specs the
-    bridge later emits as external calls; ``do_not_emit`` are plain names whose
-    calls the bridge drops.  The inliner treats both identically -- it only
-    needs the *names* (and their generic-interface specifics, e.g.
-    ``sync_patch_array`` -> ``sync_patch_array_3d_dp``) -- stubbing each to an
-    empty body so its internals (the halo-exchange ``%exchange_data`` type-bound
-    call, MPI, I/O) never enter the TU.  Nothing ICON-specific is hardcoded.
-
-    ``tolerate_external_uses`` lets the pipeline ingest a kernel whose
-    enclosing module ``USE``s an external library with no Fortran source on
-    the search path (ICON: ``netcdf`` / ``mpi`` / ``cdi``): such imports are
-    left unresolved and the reachability pruning drops the procedures that
-    referenced them (see
-    :data:`dace_fortran.inliner.ast_desugaring.analysis.OPTIONS.tolerate_external_uses`).
-
-    ``optimize=False`` skips the constant-propagation / branch-pruning
-    optimization passes (see :func:`run_fparser_transformations`) -- used by
-    the HLFIR build-path merge, which only needs a valid inlined single TU.
+    :param external_functions: procedures the bridge later emits as external calls.
+    :param do_not_emit: procedures whose calls the bridge drops. Both kinds (and their generic
+        specifics) are stubbed empty so their internals never enter the TU.
+    :param tolerate_external_uses: leave ``USE``s of libraries without source (``netcdf``, ``mpi``)
+        unresolved and let pruning drop their users.
+    :param optimize: see :func:`run_fparser_transformations`.
     """
     src_map = _normalize_sources(sources)
     if expand_cpp:
         src_map = cpp_expand_sources(src_map, defines=defines, include_dirs=include_dirs, flang=flang)
     if force_double_precision:
-        # Force every parametrized real kind to fp64: the model's precision
-        # kinds are all defined via ``SELECTED_REAL_KIND(...)`` (the parkind1
-        # JPRB/JPRL/JPRM/... family), so rewriting each to the fp64 kind (8)
-        # collapses the whole kind graph to double.  This is the caller's
-        # explicit "parametrized precision -> fp64" contract: a kernel written
-        # for mixed / reduced precision (SC2026 CLOUDSC's FP16/FP32 variants)
-        # is lowered and compared at uniform fp64 on both legs.  Integer kinds
-        # (``SELECTED_INT_KIND``) are untouched.
+        # Every parametrized real kind is a ``SELECTED_REAL_KIND``: all become fp64. Integer kinds stay.
         src_map = {
             name: re.sub(r"SELECTED_REAL_KIND\s*\([^)]*\)", "8", src, flags=re.IGNORECASE)
             for name, src in src_map.items()
         }
-    spec = _entry_to_spec(_concat_sources(src_map), entry)
+    spec = _entry_to_spec("\n".join(src_map.values()), entry)
     cfg = ParseConfig(
         sources=dict(src_map),
         entry_points=spec,
@@ -1471,36 +1067,24 @@ def inline_to_ast(
     )
     if include_builtins:
         cfg.sources.setdefault("_builtins.f90", BUILTINS)
-    dont_inline = _resolve_dont_inline_names(external_functions, do_not_emit)
+    validate_registry(external_functions, do_not_emit)
+    dont_inline = dont_inline_names(external_functions, do_not_emit)
     # Return-false stubs are also non-inlined (stubbed), then assigned .FALSE.
     cfg.make_return_false = {n.lower() for n in make_return_false}
     dont_inline |= cfg.make_return_false
     with analysis.tolerate_external_uses(tolerate_external_uses):
         ast = create_fparser_ast(cfg)
         if cfg.rename_specifics:
-            # Disambiguate a specific procedure that shares its name with its
-            # generic interface BEFORE the make-noop specs are resolved below --
-            # so externalising the generic stubs the RENAMED specific (otherwise
-            # its body, and any external it reaches, would survive).
+            # Before the noop specs resolve, so externalising the generic stubs the renamed specific.
             n = cleanup.rename_clashing_specifics(ast, cfg.rename_specifics)
             if n:
                 logger.debug("FParser Op: renamed %d generic/specific name-clash specific(s)", n)
         if dont_inline:
-            # Stub the policy's non-inlined procedures (and their generic
-            # specifics) BEFORE the transformations inline them.  NEVER stub an
-            # ENTRY POINT, even if it is also named as an external: a kernel
-            # extracted AS its own single-TU (e.g. ICON's ``velocity_tendencies``
-            # is both the extraction entry and a registered external of
-            # ``solve_nh``) must keep its real body -- an empty entry would
-            # unreference every struct it reads, so pruning would drop those
-            # types (and any ``keep_type_components`` members riding on them),
-            # yielding a body-less, member-stripped TU.  Entry specs are
-            # subtracted from the resolved noop set here.
+            # Never stub an ENTRY POINT even if also external (``velocity_tendencies`` is both): an
+            # empty entry unreferences every struct it reads and pruning drops them.
             noop_specs = [s for s in _external_noop_specs(ast, dont_inline) if s not in cfg.entry_points]
             cfg.make_noop = list(cfg.make_noop or []) + noop_specs
         ast = run_fparser_transformations(ast, cfg, optimize=optimize)
-        # NAMELIST statements survive pruning but may name variables pruning
-        # dropped; rewrite them to the surviving declarations (or drop empties).
         _prune_namelists_to_declared(ast)
     assert ast.children, "Nothing remains in this AST after pruning."
     return ast
@@ -1535,13 +1119,7 @@ def inline_to_single_tu(
     f2py_safe: bool = False,
     keep_acc_directives: bool = False,
 ) -> Path:
-    """Inline a multi-file Fortran project into ONE self-contained ``.f90``
-    and return the path to it.
-
-    This is the headline public entry point.  It parses ``sources``,
-    resolves ``USE`` statements, inlines the needed modules, prunes
-    everything unreachable from ``entry``, runs the desugaring pipeline,
-    and serialises the resulting fparser AST back to Fortran text.
+    """Inline a multi-file Fortran project into one self-contained ``.f90`` and return its path.
 
     :param sources: ``{filename: content}`` mapping, or an iterable of
         file / directory paths.
@@ -1576,16 +1154,14 @@ def inline_to_single_tu(
     :param keep_acc_directives: opt-in -- carry ``!$acc`` directive lines
         through the (comment-dropping) fparser pipeline as marker statements
         and restore them, attached to the surviving statements, in the emitted
-        TU (see :func:`encode_acc_directives`).  OFF by default: with the flag
-        off no code path changes and the output stays byte-identical.
+        TU (see :func:`encode_acc_directives`).
     :returns: the path to the written single-TU ``.f90``.
     """
     acc_table: dict[int, list[str]] | None = None
     if keep_acc_directives:
         src_map = _normalize_sources(sources)
         if expand_cpp:
-            # cpp must run BEFORE the marker encoding (markers only in live arms);
-            # the inner inline_to_ast then skips its own expansion.
+            # cpp before marker encoding, so only live arms get markers.
             src_map = cpp_expand_sources(src_map, defines=defines, include_dirs=include_dirs, flang=flang)
             expand_cpp = False
         sources, acc_table = encode_acc_directives(src_map)
@@ -1613,17 +1189,10 @@ def inline_to_single_tu(
         specialize_at_source=specialize_at_source,
         f2py_safe=f2py_safe,
     )
-    # Drop the injected intrinsic-module stubs (``iso_c_binding`` / ``iso_fortran_env``)
-    # before serialising: they exist only so ``USE`` resolves during parsing, but a
-    # PARTIAL stub (the ``iso_c_binding`` one defines just ``c_int``) shadows the real
-    # intrinsic at compile time, so a kept C-interop ``USE iso_c_binding, ONLY: c_ptr``
-    # would fail to resolve ``c_ptr``.  Removed, a plain ``USE`` falls back to the
-    # compiler's intrinsic module -- exactly as the whole-project merge path does.
+    # The partial ``iso_c_binding`` stub would shadow the real module (no ``c_ptr``).
     ast = strip_builtin_stub_modules(ast)
     f90 = ast.tofortran()
-    # fparser serialises a no-argument ``SUBROUTINE foo() BIND(C)`` without its
-    # (mandatory) empty parentheses; restore them on the final text so an emitted
-    # external C interface (ICON's ``util_abort``) compiles.
+    # fparser drops the mandatory ``()`` of a no-argument ``SUBROUTINE foo() BIND(C)``.
     f90 = re.sub(r"(?im)^(\s*SUBROUTINE\s+\w+)\s+(BIND\s*\()", r"\1() \2", f90)
     if acc_table is not None:
         f90 = decode_acc_directives(f90, acc_table)
@@ -1639,8 +1208,7 @@ def inline_to_single_tu(
 
 
 def _normalize_sources(sources: Union[dict[str, str], Iterable[Union[str, Path]]]) -> dict[str, str]:
-    """Accept a ``{name: content}`` mapping or an iterable of file /
-    directory paths and return a ``{name: content}`` mapping."""
+    """``{name: content}`` from such a mapping or from file / directory paths."""
     if isinstance(sources, dict):
         return dict(cast(dict[str, str], sources))
     out: dict[str, str] = {}
@@ -1649,11 +1217,6 @@ def _normalize_sources(sources: Union[dict[str, str], Iterable[Union[str, Path]]
         for f in find_all_f90_files(p):
             out[str(f)] = f.read_text()
     return out
-
-
-def _concat_sources(src_map: dict[str, str]) -> str:
-    """Join all source texts (for the entry-name scan)."""
-    return "\n".join(src_map.values())
 
 
 def main(argv: list[str] | None = None) -> int:

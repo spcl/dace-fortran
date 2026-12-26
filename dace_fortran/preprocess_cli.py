@@ -183,6 +183,10 @@ def _apply_passes(source: str, args: argparse.Namespace) -> PassResult:
     return PassResult(source, enum_maps)
 
 
+def _enum_maps_json(enum_maps: dict) -> str:
+    return json.dumps(enum_maps, indent=2, sort_keys=True)
+
+
 def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
     """Read ``in_path``, apply passes, atomically replace the original
     via a sibling tempfile + rename.  Returns the enum_maps (empty
@@ -207,7 +211,7 @@ def _rewrite_inplace(in_path: Path, args: argparse.Namespace) -> dict:
         raise
     if emaps:
         sidecar = in_path.with_name(in_path.name + ".enum_maps.json")
-        sidecar.write_text(json.dumps(emaps, indent=2, sort_keys=True))
+        sidecar.write_text(_enum_maps_json(emaps))
     return emaps
 
 
@@ -245,12 +249,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         out.write_text(source)
         if args.rewrite_string_enum and enum_maps:
             sidecar = out.with_suffix(out.suffix + ".enum_maps.json")
-            sidecar.write_text(json.dumps(enum_maps, indent=2, sort_keys=True))
+            sidecar.write_text(_enum_maps_json(enum_maps))
             print(f"wrote {sidecar} ({sum(len(t) for t in enum_maps.values())} args)", file=sys.stderr)
     else:
         sys.stdout.write(source)
         if args.rewrite_string_enum and enum_maps:
-            print(json.dumps(enum_maps, indent=2, sort_keys=True), file=sys.stderr)
+            print(_enum_maps_json(enum_maps), file=sys.stderr)
 
     return 0
 
