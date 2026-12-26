@@ -34,7 +34,7 @@ def recurrence_around_parallel_loops() -> dace.SDFG:
 
 
 # Reproducer: with dace-extended 1.2.0, apply_transformations_repeated asked CloudSC's block loop again after each of
-# about 180 lifted loops, over a minute each time, and the CloudSC pipeline test did not finish in 74 minutes
+# the loops it lifted, over a minute each time, and the CloudSC pipeline test did not finish in 74 minutes
 def test_a_refused_loop_is_asked_once_per_round(monkeypatch):
     sdfg = recurrence_around_parallel_loops()
     asked = []

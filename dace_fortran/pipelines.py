@@ -379,7 +379,7 @@ def loops_to_maps(sdfg: SDFG) -> int:
     """Apply ``LoopToMap`` until no loop accepts it, asking each loop once per round, outer loops first.
 
     ``apply_transformations_repeated`` asks every refused loop again after each application. With dace-extended 1.2.0 one
-    refusal of CloudSC's block loop takes over a minute, and about 180 loops are lifted.
+    refusal of CloudSC's block loop takes over a minute, and the pipeline test did not finish in 74 minutes.
 
     shortcut: drop for ``apply_transformations_repeated`` once dace-extended 1.2.1 makes a refusal cheap.
 
