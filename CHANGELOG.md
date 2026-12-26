@@ -20,7 +20,7 @@ Wrong results without an error, now fixed:
 - A pointer read between two rebinds, or rebound in a branch, is refused instead of read through the later target.
 - A copy keeps the value it read when a library call or reduction right after it writes the same array
   (`y = w` then `w = transpose(a)`).
-- `dcopy` from an array section starts at the section, and `merge` of sections and scalars stays inside its arrays.
+- `dcopy` from an array section copies `n` elements from where the section starts. Before, it copied the whole array.
 - `ddot` and `sdot` read `n` elements from where each operand starts, with the increments of the call.
 - `norm2`, `merge`, `spread` and `cshift` of an array section read the section, and sections of an array with another
   lower bound than 1 are not shifted in `dot_product`, `matmul`, `transpose`, `count`, `minloc`, `maxloc` and `cshift`.
