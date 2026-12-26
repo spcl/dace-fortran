@@ -7,9 +7,11 @@ the functions, so the package imports on either one and a missing feature names 
 """
 
 from importlib.util import find_spec
+from typing import Any, cast
 
-from dace import SDFG, symbolic
+from dace import SDFG, data, dtypes, symbolic
 from dace.sdfg.state import LoopRegion
+from dace.transformation.interstate.loop_to_map import LoopToMap
 
 
 def available() -> bool:
@@ -25,6 +27,50 @@ def require(feature: str) -> None:
     """
     if not available():
         raise ImportError(f'{feature} needs DaCe extended: pip install --pre "dace-fortran[dace-extended]"')
+
+
+def allocated_automatically(desc: data.Data) -> bool:
+    """Whether code generation chooses where to allocate ``desc``, the default lifetime: ``Automatic`` in DaCe extended,
+    where nothing equals ``Scope``, and ``Scope`` in DaCe."""
+    return desc.lifetime.is_automatic if available() else desc.lifetime == dtypes.AllocationLifetime.Scope
+
+
+def read_constant_tables(sdfg: SDFG) -> None:
+    """Write each integer constant read at a known index as its value.
+
+    shortcut: for the cost of ``LoopToMap`` in dace-extended 1.2.0, drop once 1.2.1 is the floor.
+    """
+    require("reading constant tables as values")
+    from dace.transformation.passes import constant_tables
+
+    constant_tables.read_constant_tables(sdfg)
+
+
+def loops_to_maps(sdfg: SDFG) -> int:
+    """Apply ``LoopToMap`` until no loop accepts it, asking each loop once per round, outer loops first.
+
+    ``apply_transformations_repeated`` asks every refused loop again after each application. With dace-extended 1.2.0 one
+    refusal of CloudSC's block loop takes over a minute, and the pipeline test did not finish in 74 minutes.
+
+    shortcut: drop for ``apply_transformations_repeated`` once dace-extended 1.2.1 makes a refusal cheap.
+
+    :return: the number of loops that became maps.
+    """
+    require("lifting loops in rounds")
+    lifted, changed = 0, True
+    while changed:
+        changed = False
+        loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+        present = set(loops)
+        for loop in loops:
+            # Lifting an outer loop can replace the loops inside it: the next round asks the new ones
+            if loop not in present or not LoopToMap.can_be_applied_to(loop.sdfg, loop=cast(Any, loop)):
+                continue
+            with symbolic.serialization_symbol_dtypes(dict(loop.sdfg.symbols), inherit=True):
+                LoopToMap.apply_to(loop.sdfg, loop=cast(Any, loop), verify=False, annotate=False, save=False)
+            present = {r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
+            lifted, changed = lifted + 1, True
+    return lifted
 
 
 def version_loops(sdfg: SDFG) -> None:

@@ -52,6 +52,12 @@ whose CI is green).
 
 ### Packaging and cleanup
 - Requires dace-extended 1.2.0, which 2.0.0a7 cannot import.
+- Follow the new default allocation lifetime of dace-extended 1.2.0, so that arrays sized inside an `IF` still get their size
+  before they are allocated and arrays private to a loop still go on the stack.
+- `optimize` reads integer `PARAMETER` tables as their values, so a loop over a local array indexed through one
+  (`iqx = qx_ind(ix)`) becomes a map. With dace-extended 1.2.0, ICON's graupel otherwise ran past 15 minutes in `optimize`.
+- `optimize` asks each loop once per round whether it can become a map. Asking a refused loop again after every lifted one
+  made CloudSC run for hours with dace-extended 1.2.0.
 - **Breaking:** the extra is named `dace-fortran[dace-extended]`, after the package it installs. `[extended]` is gone.
 - `optimize` uses `VersionUnderConstraintPremises`, the name dace-extended 1.2.0 keeps for `ParallelizeUnderConstraint`.
 - Require Python `>=3.12`, add `sympy` to the `testing` dependency group, declare the `ordered-set` dependency,

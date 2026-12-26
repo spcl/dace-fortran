@@ -5,7 +5,7 @@
 ``optimize`` is the end-to-end parallelization pipeline (see the body of
 :func:`optimize` for the exact order):
 
-    specialize -> len1-to-scalar -> short-loop-unroll -> unique-loop-iterators -> scalar-fission
+    specialize -> len1-to-scalar -> short-loop-unroll -> constant-tables -> unique-loop-iterators -> scalar-fission
       -> simplify -> state-fusion-extended -> demote-non-structural-symbols -> scalar-fission
       -> order-free-reductions -> loop2map -> version-loops (on request) -> state-fusion-extended
       -> move-if-into-map -> inline-sdfg -> propagate-memlets -> mapfusion -> prune-connectors
@@ -467,6 +467,10 @@ def optimize(
     convert_length_one_arrays_preserving_abi(sdfg)
 
     ShortLoopUnroll(unroll_limit).apply_pass(sdfg, {})
+    # An unrolled copy reads its element of a PARAMETER table (graupel: iqx = qx_ind(ix)). As a number, simplify writes
+    # it into the subsets, and LoopToMap matches the reads of sink(iqx) with its stores instead of trying proofs.
+    if extended.available():
+        extended.read_constant_tables(sdfg)
     # Keeps Fortran counted-DO exit values where read after the loop;
     # shared iterator names otherwise make LoopToMap refuse merged siblings.
     UniqueLoopIterators().apply_pass(sdfg, {})
@@ -482,7 +486,12 @@ def optimize(
     # was private to each iteration, or LoopToMap sees one container shared by all those loops.
     fission_scalars(sdfg)
     order_free_reductions(sdfg)
-    sdfg.apply_transformations_repeated(LoopToMap, validate=validate)
+    if extended.available():
+        extended.loops_to_maps(sdfg)
+    else:
+        sdfg.apply_transformations_repeated(LoopToMap, validate=False)
+    if validate:
+        sdfg.validate()
     if version_loops:
         # A loop LoopToMap refused only for a branch on a loop-invariant condition (CloudSC: IF (LAERICESED .AND.
         # JM == NCLDQI) around the jl loop) becomes two versions: a map when the condition is false, the loop otherwise.

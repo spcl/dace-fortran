@@ -1,4 +1,5 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests promotion of program-wide-sized transients to Persistent allocation."""
 
 import dace
@@ -6,6 +7,7 @@ import numpy as np
 from dace.sdfg import dealias
 from dace.sdfg.state import LoopRegion
 
+from dace_fortran.extended import allocated_automatically
 from dace_fortran.omp_threads import OMP_NUM_THREADS_SYMBOL
 from dace_fortran.persistent_transients import MakeTransientsPersistent
 from dace_fortran.pipelines import optimize
@@ -102,7 +104,7 @@ def test_reassigned_size_symbol_is_not_promoted():
     loop.add_edge(loop.nodes()[0], loop.add_state("bump"), dace.InterstateEdge(assignments={"M": "M + 1"}))
 
     assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-    assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
+    assert allocated_automatically(sdfg.arrays["buf"])
     assert not allocates_in_init(sdfg, "buf")
 
 
@@ -133,7 +135,7 @@ def test_loop_variable_sized_nested_transient_is_not_promoted():
     sdfg.validate()
 
     assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
-    assert nest.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
+    assert allocated_automatically(nest.arrays["buf"])
 
 
 def test_stronger_lifetimes_are_not_demoted():

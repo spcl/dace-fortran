@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Place the arrays a loop owns on the stack.
 
-A Fortran ``ALLOCATE`` / automatic array inside a ``DO`` body becomes a scope-lifetime transient whose
+A Fortran ``ALLOCATE`` / automatic array inside a ``DO`` body becomes a transient whose
 size is often a runtime value; on the heap it costs an allocation per iteration.  An array that is
 only ever touched inside one outermost loop is private to that loop, so it is marked
 ``StorageType.Register(force=True)``, which places it on the stack whatever its size; a symbolic size
@@ -15,6 +15,7 @@ from dace import data, dtypes
 from dace.sdfg import SDFG
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 
+from dace_fortran import extended
 from dace_fortran.demote_symbols import enclosing_loops
 
 
@@ -25,7 +26,7 @@ def _outermost_loop(block: ControlFlowBlock) -> LoopRegion | None:
 
 
 def place_loop_local_arrays_on_stack(sdfg: SDFG) -> None:
-    """Mark every scope-lifetime transient array accessed within a single outermost loop (and nowhere
+    """Mark every transient array without a requested lifetime accessed within a single outermost loop (and nowhere
     else) of its SDFG as ``StorageType.Register(force=True)``."""
     for sd in sdfg.all_sdfgs_recursive():
         owners: dict[str, set[LoopRegion | None]] = {}
@@ -48,7 +49,7 @@ def place_loop_local_arrays_on_stack(sdfg: SDFG) -> None:
             if (
                 type(desc) is data.Array
                 and desc.transient
-                and desc.lifetime == dtypes.AllocationLifetime.Scope
+                and extended.allocated_automatically(desc)
                 and desc.storage in (dtypes.StorageType.Default, dtypes.StorageType.Register)
                 and len(loops) == 1
                 and None not in loops
