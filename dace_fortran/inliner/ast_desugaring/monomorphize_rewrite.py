@@ -614,7 +614,13 @@ def _ensure_use(sub: f03.Base, module: str, name: str) -> None:
     spec = ast_utils.atmost_one(ast_utils.children_of_type(sub, f03.Specification_Part))
     if spec is not None:
         for u in ast_utils.children_of_type(spec, f03.Use_Stmt):
-            if name.lower() in str(u).lower() and module.lower() in str(u).lower():
+            used = ast_utils.atmost_one(ast_utils.children_of_type(u, f03.Name))
+            only = ast_utils.atmost_one(ast_utils.children_of_type(u, f03.Only_List))
+            if used is None or only is None or used.string.lower() != module.lower():
+                continue
+            # A rename ``local => remote`` binds its local name.
+            local_names = (str(c.children[1] if isinstance(c, f03.Rename) else c) for c in only.children)
+            if name.lower() in (n.lower() for n in local_names):
                 return
         prepend_children(spec, f03.Use_Stmt(f"USE {module}, ONLY: {name}"))
     else:

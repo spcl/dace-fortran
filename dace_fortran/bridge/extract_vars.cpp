@@ -874,6 +874,45 @@ static std::set<std::string> buildWrittenGlobals(mlir::ModuleOp module) {
   return written;
 }
 
+/// ``<global symbol>%<component path>`` of every module-global component the kernel ALLOCATEs: its box takes a
+/// ``fir.allocmem`` or goes to an allocate runtime call. Flang names the allocmem after the type, one name for every
+/// instance, so the box's designate chain is what tells them apart.
+static std::set<std::string> buildAllocatedMembers(mlir::ModuleOp module) {
+  std::set<std::string> allocated;
+  auto record = [&](mlir::Value box) {
+    std::string path;
+    for (int i = 0; i < limits::kSsaBackWalkDepth && box; ++i) {
+      auto* d = box.getDefiningOp();
+      if (!d) return;
+      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
+        if (auto comp = dg.getComponentAttr()) path = "%" + comp.getValue().str() + path;
+        box = dg.getMemref();
+      } else if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+        box = dc.getMemref();
+      } else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+        box = cv.getValue();
+      } else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
+        box = ld.getMemref();
+      } else {
+        if (auto ad = mlir::dyn_cast<fir::AddrOfOp>(d); ad && !path.empty())
+          allocated.insert(ad.getSymbol().getRootReference().str() + path);
+        return;
+      }
+    }
+  };
+  module.walk([&](fir::StoreOp st) {
+    auto embox = st.getValue().getDefiningOp<fir::EmboxOp>();
+    if (embox && embox.getMemref().getDefiningOp<fir::AllocMemOp>()) record(st.getMemref());
+  });
+  module.walk([&](fir::CallOp call) {
+    auto callee = call.getCallee();
+    if (!callee || call.getArgs().empty()) return;
+    llvm::StringRef const name = callee->getRootReference().getValue();
+    if (isAllocationRuntimeCall(name) && !name.contains("Deallocate")) record(call.getArgs()[0]);
+  });
+  return allocated;
+}
+
 namespace {
 
 // Text after the last ``E`` of a mangled name, the whole name without one.
@@ -1567,6 +1606,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   // Indices built once: per-variable module walks are O(variables x module). Extraction does not mutate the IR.
   const AllocSitesIndex allocIdx = buildAllocSitesIndex(module);
   const std::set<std::string> writtenGlobals = buildWrittenGlobals(module);
+  const std::set<std::string> allocatedMembers = buildAllocatedMembers(module);
   const std::set<std::string> allocatedReaderNames = buildAllocatedReaderNames(module);
   // Declares deallocated then allocated again: their extent belongs to the caller, not to the re-ALLOCATE.
   const std::set<std::string> reallocatedNames = buildReallocatedNames(module);
@@ -1939,6 +1979,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                       mv.aos_struct_pointer = isPointerAttr;
                       // ALLOCATEd by the kernel: the binding must allocate the host before copy-out.
                       mv.global_alloc_inside = !collectAllocSites(globalSym, module, &allocIdx).empty();
+                      mv.member_alloc_inside = allocatedMembers.count(globalSym + "%" + mv.aos_member_path) > 0;
                       // Written: the binding copies the SoA buffer back on exit.
                       mv.is_written = writtenGlobals.count(globalSym) > 0;
                       // A scalar member of a scalar struct global is host module state like a module scalar: the

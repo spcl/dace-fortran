@@ -3,7 +3,6 @@
 // Replaces every access through a rebound Fortran POINTER by a designate on its TARGET parent.
 // Assumes distinct names never alias, which Fortran does not guarantee.
 
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 
@@ -259,22 +258,6 @@ bool mergeIndices(llvm::ArrayRef<hlfir::DesignateOp> steps, mlir::ValueRange acc
 
 bool hasTriplet(hlfir::DesignateOp dg) { return llvm::is_contained(dg.getIsTriplet(), true); }
 
-/// The lower-bound operands of a ``fir.shift`` / ``fir.shape_shift``, nullopt for any other shape.
-std::optional<llvm::SmallVector<mlir::Value, 4>> shiftLowerBounds(mlir::Value shape) {
-  mlir::Operation* const def = shape ? shape.getDefiningOp() : nullptr;
-  llvm::SmallVector<mlir::Value, 4> lbs;
-  if (auto s = mlir::dyn_cast_or_null<fir::ShiftOp>(def)) {
-    lbs.append(s.getOrigins().begin(), s.getOrigins().end());
-    return lbs;
-  }
-  if (auto s = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(def)) {
-    auto pairs = s.getPairs();
-    for (size_t i = 0; i < pairs.size(); i += 2) lbs.push_back(pairs[i]);
-    return lbs;
-  }
-  return std::nullopt;
-}
-
 /// flang puts a shift on every rebox, so a lower bound of literal 1 or the source box's own ``fir.box_dims`` #0
 /// is no remap.
 bool isIdentityOrigin(mlir::Value lb, mlir::Value srcBox) {
@@ -372,6 +355,14 @@ fir::LoadOp firstUndominatedLoad(const mlir::DominanceInfo& dom, mlir::Operation
   for (auto ld : loads)
     if (!dom.dominates(store, ld.getOperation())) return ld;
   return {};
+}
+
+/// True when ``a`` runs before ``b``.  Dominance alone misses a rebind inside an earlier ``IF`` or loop body.
+bool precedes(const mlir::DominanceInfo& dom, mlir::Operation* a, mlir::Operation* b) {
+  if (dom.dominates(a, b)) return true;
+  for (mlir::Operation* x = a; x->getBlock(); x = x->getParentOp())
+    if (mlir::Operation* y = x->getBlock()->findAncestorOpInBlock(*b)) return x != y && x->isBeforeInBlock(y);
+  return false;
 }
 
 /// Every designate of one (base, component) slot and what uses them.
@@ -517,23 +508,59 @@ struct RewritePointerAssignsPass
     // the reshape.
     if (ptrDecl->hasAttr("hlfir_bridge.bounds_remap_view")) return;
 
-    llvm::SmallVector<fir::StoreOp, 4> nonNullifyStores;
-    llvm::SmallVector<fir::LoadOp, 4> loads;
-    for (auto* u : ptrDecl.getResult(0).getUsers()) {
-      if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) loads.push_back(ld);
-      if (auto st = mlir::dyn_cast<fir::StoreOp>(u))
-        if (!isNullifyStore(st)) nonNullifyStores.push_back(st);
+    // Inlined callee dummies declared on this pointer are the same storage.  Left alone they would surface as
+    // independent arrays with their own ``<alias>_d0`` symbols.
+    llvm::SmallVector<hlfir::DeclareOp, 4> aliasDecls;
+    if (auto func = ptrDecl->getParentOfType<mlir::func::FuncOp>()) {
+      func.walk([&](hlfir::DeclareOp other) {
+        if (other == ptrDecl || !isPointerDecl(other)) return;
+        mlir::Value mr = other.getMemref();
+        for (int i = 0; i < 128 && mr; ++i) {
+          if (mr == ptrDecl.getResult(0) || mr == ptrDecl.getResult(1)) {
+            aliasDecls.push_back(other);
+            return;
+          }
+          auto* d = mr.getDefiningOp();
+          if (!d) return;
+          if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
+            mr = cv.getValue();
+            continue;
+          }
+          if (auto inner = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
+            mr = inner.getMemref();
+            continue;
+          }
+          return;
+        }
+      });
     }
 
-    // IR order, so the last store is the effective rebind.
-    std::sort(nonNullifyStores.begin(), nonNullifyStores.end(),
-              [](fir::StoreOp a, fir::StoreOp b) { return a->isBeforeInBlock(b); });
+    // A callee reads and rebinds the pointer through its alias, so both count here.
+    llvm::SmallVector<fir::StoreOp, 4> nonNullifyStores;
+    llvm::SmallVector<fir::LoadOp, 4> loads;
+    llvm::SmallVector<hlfir::DeclareOp, 4> decls{ptrDecl};
+    decls.append(aliasDecls);
+    for (auto decl : decls)
+      for (auto* u : decl.getResult(0).getUsers()) {
+        if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) loads.push_back(ld);
+        if (auto st = mlir::dyn_cast<fir::StoreOp>(u))
+          if (!isNullifyStore(st)) nonNullifyStores.push_back(st);
+      }
+    if (nonNullifyStores.empty()) return;
+
+    // The effective rebind is the one every other rebind runs before.  Earlier ones are dead stores.
+    mlir::DominanceInfo const dom;
+    auto const* const last = llvm::find_if(nonNullifyStores, [&](fir::StoreOp s) {
+      return llvm::all_of(nonNullifyStores, [&](fir::StoreOp other) { return precedes(dom, other, s); });
+    });
 
     // A read between two rebinds observes the earlier target, which one View / collapse cannot express.  Checked by
     // dominance: a read inside a nested ``scf`` region has no IR order against the stores.
-    mlir::DominanceInfo const dom;
     if (nonNullifyStores.size() > 1) {
-      if (auto undominated = firstUndominatedLoad(dom, nonNullifyStores.back().getOperation(), loads)) {
+      // Rebinds on exclusive paths have no last one.
+      auto undominated = last == nonNullifyStores.end() ? (loads.empty() ? fir::LoadOp{} : loads.front())
+                                                        : firstUndominatedLoad(dom, *last, loads);
+      if (undominated) {
         undominated.emitError("hlfir-rewrite-pointer-assigns: pointer ``" + ptrDecl.getUniqName().str() +
                               "`` is read between two rebind sites (interleaved "
                               "rebind)  --  the bridge lowers a rebind as a View of "
@@ -545,10 +572,8 @@ struct RewritePointerAssignsPass
         return;
       }
     }
-
-    if (nonNullifyStores.empty()) return;
-    // Earlier stores are dead-store rebinds.
-    fir::StoreOp rebindStore = nonNullifyStores.back();
+    if (last == nonNullifyStores.end()) return;
+    fir::StoreOp rebindStore = *last;
 
     // Constant lower bounds of a bounds remap (``w(0:n-1) => src(1:n)``): a View can carry them as access offsets,
     // an index rewrite cannot.
@@ -605,33 +630,6 @@ struct RewritePointerAssignsPass
     RebindChain chain = traceRebindChain(rebindStore.getValue());
     if (!chain.parent) return;
 
-    // Inlined callee dummies declared on this pointer are the same storage.  Left alone they would surface as
-    // independent arrays with their own ``<alias>_d0`` symbols.
-    llvm::SmallVector<hlfir::DeclareOp, 4> aliasDecls;
-    if (auto func = ptrDecl->getParentOfType<mlir::func::FuncOp>()) {
-      func.walk([&](hlfir::DeclareOp other) {
-        if (other == ptrDecl || !isPointerDecl(other)) return;
-        mlir::Value mr = other.getMemref();
-        for (int i = 0; i < 128 && mr; ++i) {
-          if (mr == ptrDecl.getResult(0) || mr == ptrDecl.getResult(1)) {
-            aliasDecls.push_back(other);
-            return;
-          }
-          auto* d = mr.getDefiningOp();
-          if (!d) return;
-          if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-            mr = cv.getValue();
-            continue;
-          }
-          if (auto inner = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-            mr = inner.getMemref();
-            continue;
-          }
-          return;
-        }
-      });
-    }
-
     // Section, whole-array and scalar rebinds are only TAGGED: extract_vars emits a ``view_alias``, which gets
     // non-packed strides right.
     if (aliasDecls.empty()) {
@@ -674,8 +672,8 @@ struct RewritePointerAssignsPass
       if (firstUndominatedLoad(dom, rebindStore.getOperation(), loads)) return;
       // A surviving dead store would write INTO the View, which DaCe rejects as ambiguous.
       if (tagAsView || tagScalarView) {
-        for (size_t i = 0; i + 1 < nonNullifyStores.size(); ++i) {
-          fir::StoreOp dead = nonNullifyStores[i];
+        for (fir::StoreOp dead : nonNullifyStores) {
+          if (dead == rebindStore) continue;
           auto* valDef = dead.getValue().getDefiningOp();
           dead.erase();
           if (valDef && valDef->use_empty()) valDef->erase();
@@ -864,12 +862,6 @@ struct RewritePointerAssignsPass
     };
 
     for (auto ld : loads) rewriteLoadUsers(ld);
-    for (auto alias : aliasDecls) {
-      llvm::SmallVector<fir::LoadOp, 4> aliasLoads;
-      for (auto* u : alias.getResult(0).getUsers())
-        if (auto ld = mlir::dyn_cast<fir::LoadOp>(u)) aliasLoads.push_back(ld);
-      for (auto ld : aliasLoads) rewriteLoadUsers(ld);
-    }
 
     // Queue order puts users before their load.
     for (auto* op : deadReaders)

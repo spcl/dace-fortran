@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import dace.symbolic
 from dace import InterstateEdge, Memlet, dtypes
+from dace.subsets import Range
 
 from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
 from dace_fortran.builder.emit_cfg import materialize_indirect_syms
@@ -173,6 +174,96 @@ def section_alias_slab(builder: SDFGBuilder, ctx: Ctx, name: str) -> tuple[str, 
         for src_dim, slot, dummy_dim in iter_view_dim_map(v.view_dim_map)
     ]
     return v.view_source, ", ".join(parts)
+
+
+def _slab_operand(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str) -> tuple[str, str]:
+    """``(array, subset)`` that the operand ``name[subset]`` reads: ``subset`` of a ``section_alias`` dummy is composed
+    with the dummy's slab of its source.
+
+    :raises NotImplementedError: ``subset`` does not have the dummy's rank.
+    """
+    slab = section_alias_slab(builder, ctx, name)
+    if slab is None:
+        return name, subset
+    source, slab_subset = slab
+    if not subset:
+        return source, slab_subset
+    inner = Range.from_string(subset).ranges
+    kept = [d for d in iter_view_dim_map(builder.arrays[name].view_dim_map) if d.dummy_dim is not None]
+    if len(inner) != len(kept):
+        raise NotImplementedError(f"cannot compose {name}[{subset}] with the section {source}[{slab_subset}] it names")
+    ranges = list(Range.from_string(slab_subset).ranges)
+    # The slab starts at 0 in every kept dimension, so a position in the dummy is the same position in the slab.
+    for src_dim, _, dummy_dim in kept:
+        ranges[src_dim] = inner[cast(int, dummy_dim)]
+    return source, str(Range(ranges))
+
+
+def _read_without_fixed_dims(
+    builder: SDFGBuilder, ctx: Ctx, state: SDFGState, alias: str, source: str, subset: str, node: LibraryNode, conn: str
+) -> None:
+    """Read ``source[subset]``, an operand in the section dummy ``alias``, through a view of the dummy's rank: a node
+    that takes every dimension of its memlet would otherwise count the fixed ones."""
+    desc = ctx.sdfg.arrays[source]
+    ranges = Range.from_string(subset)
+    kept = [d.src_dim for d in iter_view_dim_map(builder.arrays[alias].view_dim_map) if d.dummy_dim is not None]
+    sizes = ranges.size()
+    view = f"{alias}_slab_{builder.nid()}"
+    strides = [cast(Any, desc.strides[d]) * ranges.ranges[d][2] for d in kept]
+    ctx.sdfg.add_view(view, [sizes[d] for d in kept], desc.dtype, strides=strides)
+    view_node = state.add_access(view)
+    state.add_edge(acc(builder, state, source), None, view_node, "views", Memlet(data=source, subset=ranges))
+    state.add_edge(view_node, None, node, conn, Memlet.from_array(view, ctx.sdfg.arrays[view]))
+
+
+def _vector_window(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str, count: str, inc: str) -> str:
+    """The ``count`` elements, ``inc`` apart, that a BLAS routine reads of the vector starting at ``name[subset]``.
+
+    The subset stays as it is when ``count`` is provably all of it.
+
+    :raises NotImplementedError: an increment that is no positive literal, or a vector that visibly runs past the
+        dimension it starts in.
+    """
+    if not inc.isdecimal() or int(inc) == 0:
+        raise NotImplementedError(f"ddot: the increment {inc!r} on {name!r} is not a positive literal")
+    if slab := section_alias_slab(builder, ctx, name):
+        sizes = Range.from_string(slab[1]).size()
+        kept = iter_view_dim_map(builder.arrays[name].view_dim_map)
+        shape = [sizes[d.src_dim] for d in kept if d.dummy_dim is not None]
+    else:
+        shape = list(ctx.sdfg.arrays[name].shape)
+    ranges: list[Any] = list(Range.from_string(subset).ranges) if subset else [(0, e - 1, 1) for e in shape]
+    taken = Range(ranges).size()
+    length: Any = dace.symbolic.pystr_to_symbolic(count)
+    total: Any = dace.symbolic.pystr_to_symbolic(str(math.prod(taken)))
+    element = all(size == 1 for size in taken)
+    if inc == "1" and not element and (total - length).simplify() == 0:
+        return subset
+    axis = next((i for i, size in enumerate(taken) if size != 1), 0)
+    begin, end, stride = ranges[axis]
+    last = begin + (length - 1) * stride * int(inc)
+    limit = shape[axis] - 1 if element else end
+    if (last - limit).is_number and last > limit:
+        raise NotImplementedError(f"ddot: {count} elements of {name!r} run past the dimension they start in")
+    ranges[axis] = (begin, last, stride * int(inc))
+    return str(Range(ranges))
+
+
+def _merge_window(ctx: Ctx, names: Sequence[str]) -> str:
+    """The subset every non-scalar operand and the target of a MERGE are accessed with, or ``""`` for whole arrays.
+
+    ``MergeLibraryNode`` needs extents spelled alike, which a re-ALLOCATEd target (``w_alloc1_d0``) against sources of
+    extent 3 is not. ``Min`` of the spellings is the Fortran extent for conforming shapes and stays in bounds otherwise.
+
+    :raises NotImplementedError: two different literal extents, which only a re-allocating assignment can produce.
+    """
+    shapes = [tuple(ctx.sdfg.arrays[name].shape) for name in names]
+    extents = [dict.fromkeys(axis) for axis in zip(*(s for s in shapes if any(e != 1 for e in s)), strict=True)]
+    if all(len(axis) == 1 for axis in extents):
+        return ""
+    if any(sum(not dace.symbolic.issymbolic(e) for e in axis) > 1 for axis in extents):
+        raise NotImplementedError(f"MERGE into {names[-1]!r} of another shape re-allocates it, which is not lowered")
+    return ", ".join(f"0:{dace.symbolic.pystr_to_symbolic(f'Min({", ".join(map(str, axis))})')}" for axis in extents)
 
 
 def add_copy_node(builder: SDFGBuilder, ctx: Ctx, state: SDFGState, src_name: str, tgt_name: str) -> None:
@@ -360,10 +451,18 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         add_copy_node(builder, ctx, ctx.new_state(builder, region), buffer, n.target)
         return
 
-    *arg_subsets, target_subset = symbolize_subset_indices(
-        builder, ctx, region, [*(n.call_arg_subsets or []), n.target_subset or ""]
+    # ``ddot`` states its length and increments, which ``DOT_PRODUCT`` leaves to its operands.
+    blas = n.options if n.callee == "dot_product" and "blas_n" in (n.options or {}) else None
+    *arg_subsets, target_subset, count = symbolize_subset_indices(
+        builder, ctx, region, [*(n.call_arg_subsets or []), n.target_subset or "", blas["blas_n"] if blas else ""]
     )
     state = ctx.cur
+    if blas:
+        arg_subsets = [
+            _vector_window(builder, ctx, name, sub, count, inc)
+            for name, sub, inc in zip(n.call_args, arg_subsets, (blas["blas_incx"], blas["blas_incy"]), strict=True)
+        ]
+    state = _state_for_whole_write(builder, ctx, region, n.target)
 
     spec = libnode_spec(n.callee)
     if spec is None:
@@ -473,8 +572,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             raise NotImplementedError("DOT_PRODUCT expects two operands")
         # Section aliases have no descriptor: resolve them before reading dtypes.
         for arg_i, src in enumerate(effective_args):
-            if slab := section_alias_slab(builder, ctx, src):
-                effective_args[arg_i], arg_subsets[arg_i] = slab
+            effective_args[arg_i], arg_subsets[arg_i] = _slab_operand(builder, ctx, src, arg_subsets[arg_i])
 
         # The sum runs at the operand promotion kind, not the destination's: ``REAL(4) x REAL(8)`` accumulated in
         # float32 loses digits. See ``dot_promotion_dtype``.
@@ -521,10 +619,22 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
             effective_args[arg_i] = converted
             arg_subsets[arg_i] = ""
 
+    if (
+        spec.node_cls == "MergeLibraryNode"
+        and not target_subset
+        and all(a in ctx.sdfg.arrays for a in effective_args)
+        and (window := _merge_window(ctx, [*effective_args, n.target]))
+    ):
+        arg_subsets = [window if any(e != 1 for e in ctx.sdfg.arrays[a].shape) else "" for a in effective_args]
+        target_subset = window
+
     for conn, src, sub in zip(effective_in_conns, effective_args, arg_subsets, strict=False):
-        if slab := section_alias_slab(builder, ctx, src):
-            src, sub = slab
+        alias = src
+        src, sub = _slab_operand(builder, ctx, src, sub)
         src_desc = ctx.sdfg.arrays[src]
+        if alias != src and type(node).operand_subsets == "exact":
+            _read_without_fixed_dims(builder, ctx, state, alias, src, sub, node, conn)
+            continue
         in_memlet = Memlet(f"{src}[{sub}]") if sub else Memlet.from_array(src, src_desc)
         state.add_edge(acc(builder, state, src), None, node, conn, in_memlet)
 
@@ -536,8 +646,6 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     if target_subset:
         # ``target_subset`` is composed over the chain root, whose rank can exceed the innermost designate's. Fail here
         # rather than at validation.
-        from dace.subsets import Range
-
         subset_rank = len(Range.from_string(target_subset))
         if subset_rank != len(tgt_desc.shape):
             raise NotImplementedError(
@@ -1908,15 +2016,9 @@ def emit_unsupported_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region
     )
 
 
-def refuse_literal_window(routine: str, name: str, shape: Sequence[Any], sizes: Sequence[str]) -> None:
-    """For routines with no view lowering: a literal size that selects part of ``name``."""
-    for extent, size in zip(shape, sizes, strict=False):
-        if str(size).isdigit() and str(extent).isdigit() and str(size) != str(extent):
-            raise NotImplementedError(f"{routine}: size {size} selects part of {name!r} of extent {extent}")
-
-
 def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Lower a BLAS call to a :mod:`dace.libraries.blas` node (real32 / real64 only).
+    """Lower a BLAS call to a :mod:`dace.libraries.blas` node (real32 / real64 only), and ``getrf`` / ``potrf`` to a
+    :mod:`dace.libraries.lapack` node.
 
     ``axpy``, ``scal``, ``gemv``, ``gemm``, ``ger``, ``symv``, ``symm`` and ``syrk`` get BLAS nodes, ``copy`` a copy
     node and ``swap`` a sequential map. The triangular routines have no node and are rejected. ``ddot`` goes through
@@ -2025,6 +2127,8 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         """Split the bridge's ``name`` / ``name[i1, i2]`` (1-based start element) form; a non-literal start index is
         staged into a fresh symbol on the BLAS state's inbound edge."""
         name, indices = _split(arg)
+        if name not in ctx.sdfg.arrays:
+            raise NotImplementedError(f"{routine}: operand {arg!r} names no array")
         if not indices:
             return _Operand(name, None)
         zero_based = []
@@ -2100,15 +2204,18 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         """Whether the sizes of a call spell the declared shape of ``name``, so the call reads all of it."""
         return [str(extent) for extent in ctx.sdfg.arrays[name].shape] == list(sizes)
 
-    def refuse_window(name: str, *sizes: str) -> None:
-        refuse_literal_window(routine, name, ctx.sdfg.arrays[name].shape, sizes)
+    def _partial(*operands: tuple[_Operand, Sequence[str]]) -> bool:
+        """True when an operand needs a view: by sequence association, or the call's sizes are not its shape."""
+        return _by_sequence_association([(op, len(sizes)) for op, sizes in operands]) or not all(
+            whole(op.name, *sizes) for op, sizes in operands
+        )
 
-    def _view(op: _Operand, shape: Sequence[Any], strides: Sequence[Any]) -> str:
-        """A ``real_type`` view of ``op``'s storage in the column-major shape the routine addresses it by."""
+    def _view(op: _Operand, shape: Sequence[Any], strides: Sequence[Any], dtype: Any = real_type) -> str:
+        """A ``dtype`` view of ``op``'s storage in the column-major shape the routine addresses it by."""
         if any(isinstance(stride, int) and stride < 0 for stride in strides):
             raise NotImplementedError(f"{routine}: a negative increment on {op.name!r} has no lowering")
         view = f"{op.name}_{routine}_{builder.nid()}"
-        ctx.sdfg.add_view(view, list(shape), real_type, strides=list(strides))
+        ctx.sdfg.add_view(view, list(shape), dtype, strides=list(strides))
         return view
 
     def _link(op: _Operand) -> Memlet:
@@ -2255,30 +2362,45 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
 
     if routine in ("dcopy", "scopy"):
         # A BLAS copy is an element move; the standard copy node picks the lowering from the descriptors.
-        x, y, length, inc_x, inc_y = n.call_args
-        if (inc_x, inc_y) != ("1", "1"):
-            raise NotImplementedError(f"{routine}: increments {inc_x}, {inc_y} have no lowering")
-        refuse_window(x, length)
-        refuse_window(y, length)
-        add_copy_node(builder, ctx, state, x, y)
+        x_arg, y_arg, length, inc_x, inc_y = n.call_args
+        op_x, op_y = _operand(x_arg), _operand(y_arg)
+        if (inc_x, inc_y) == ("1", "1") and not _partial((op_x, (length,)), (op_y, (length,))):
+            add_copy_node(builder, ctx, state, op_x.name, op_y.name)
+            return
+        from dace.libraries.standard.nodes import CopyLibraryNode
+
+        size, incx_stride, incy_stride = _size(length), _size(inc_x), _size(inc_y)
+        _apply_promotions()
+        node = CopyLibraryNode(name=f"copy_{op_y.name}_{builder.nid()}")
+        state.add_node(node)
+        x_view = _view(op_x, (size,), (incx_stride,))
+        _read_view(node, input_connector(CopyLibraryNode), op_x, x_view, f"0:{size}")
+        y_view = _view(op_y, (size,), (incy_stride,))
+        _write_view(node, output_connector(CopyLibraryNode), op_y, y_view, f"0:{size}")
         return
 
     if routine in ("dswap", "sswap"):
         # No vendor kernel gains anything on an element exchange: one sequential map over the vector.
-        x, y, length, inc_x, inc_y = n.call_args
-        x_desc, y_desc = ctx.sdfg.arrays[x], ctx.sdfg.arrays[y]
-        if len(x_desc.shape) != 1 or len(y_desc.shape) != 1 or (inc_x, inc_y) != ("1", "1"):
-            raise NotImplementedError(f"{routine} on {x!r}/{y!r}: only rank-1 operands at unit increment are lowered")
-        extent = _size(length)
+        x_arg, y_arg, length, inc_x, inc_y = n.call_args
+        op_x, op_y = _operand(x_arg), _operand(y_arg)
+        size, incx_stride, incy_stride = _size(length), _size(inc_x), _size(inc_y)
         _apply_promotions()
+        x_view, y_view = _view(op_x, (size,), (incx_stride,)), _view(op_y, (size,), (incy_stride,))
+        reads, writes = {}, {}
+        for op, view in ((op_x, x_view), (op_y, y_view)):
+            reads[view], writes[view] = state.add_access(view), state.add_access(view)
+            state.add_edge(state.add_read(op.name), None, reads[view], "views", _link(op))
+            state.add_edge(writes[view], "views", state.add_write(op.name), None, _link(op))
         state.add_mapped_tasklet(
             f"swap_{builder.nid()}",
-            {"__i": f"0:{extent}"},
-            {"__x": Memlet(f"{x}[__i]"), "__y": Memlet(f"{y}[__i]")},
+            {"__i": f"0:{size}"},
+            {"__x": Memlet(f"{x_view}[__i]"), "__y": Memlet(f"{y_view}[__i]")},
             "__xo = __y\n__yo = __x",
-            {"__xo": Memlet(f"{x}[__i]"), "__yo": Memlet(f"{y}[__i]")},
+            {"__xo": Memlet(f"{x_view}[__i]"), "__yo": Memlet(f"{y_view}[__i]")},
             schedule=dtypes.ScheduleType.Sequential,
             external_edges=True,
+            input_nodes=reads,
+            output_nodes=writes,
         )
         return
 
@@ -2314,25 +2436,34 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
 
     if routine in ("dsymv", "ssymv"):
         uplo_l = blas_flag(n.expr)
-        alpha, A, x, beta, y, n_arg, lda_arg, inc_x, inc_y = n.call_args
-        if (inc_x, inc_y) != ("1", "1"):
-            raise NotImplementedError(f"{routine}: increments {inc_x}, {inc_y} have no lowering")
-        refuse_window(A, lda_arg, n_arg)
-        refuse_window(x, n_arg)
-        refuse_window(y, n_arg)
+        alpha, a_arg, x_arg, beta, y_arg, n_arg, lda_arg, inc_x, inc_y = n.call_args
+        op_a, op_x, op_y = _operand(a_arg), _operand(x_arg), _operand(y_arg)
         node = blas_nodes.Symv(f"symv_{builder.nid()}", uplo=(uplo_l == "U"), alpha=_scalar(alpha), beta=_scalar(beta))
+        if (
+            lda_arg != n_arg
+            or (inc_x, inc_y) != ("1", "1")
+            or _partial((op_a, (lda_arg, n_arg)), (op_x, (n_arg,)), (op_y, (n_arg,)))
+        ):
+            size, lda, incx_stride, incy_stride = (_size(a) for a in (n_arg, lda_arg, inc_x, inc_y))
+            _apply_promotions()
+            state.add_node(node)
+            _read_view(node, "_A", op_a, _view(op_a, (lda, size), (1, lda)), f"0:{size}, 0:{size}")
+            _read_view(node, "_x", op_x, _view(op_x, (size,), (incx_stride,)), f"0:{size}")
+            y_view = _view(op_y, (size,), (incy_stride,))
+            _read_view(node, "_yin", op_y, y_view, f"0:{size}")
+            _write_view(node, "_yout", op_y, y_view, f"0:{size}")
+            return
         _apply_promotions()
         state.add_node(node)
-        _wire_whole(node, ((A, "_A"), (x, "_x"), (y, "_yin")), "_yout", y)
+        _wire_whole(node, ((op_a.name, "_A"), (op_x.name, "_x"), (op_y.name, "_yin")), "_yout", op_y.name)
         return
 
     if routine in ("dsymm", "ssymm"):
         flags = n.expr.split(",")
         side_l, uplo_l = blas_flag(flags[0]), blas_flag(flags[1])
-        alpha, A, B, beta, C, m_arg, n_arg, lda_arg, ldb_arg, ldc_arg = n.call_args
-        refuse_window(A, lda_arg, m_arg if side_l == "L" else n_arg)
-        refuse_window(B, ldb_arg, n_arg)
-        refuse_window(C, ldc_arg, n_arg)
+        alpha, a_arg, b_arg, beta, c_arg, m_arg, n_arg, lda_arg, ldb_arg, ldc_arg = n.call_args
+        op_a, op_b, op_c = _operand(a_arg), _operand(b_arg), _operand(c_arg)
+        order_arg = m_arg if side_l == "L" else n_arg
         node = blas_nodes.Symm(
             f"symm_{builder.nid()}",
             side=(side_l == "R"),
@@ -2340,27 +2471,100 @@ def emit_blas(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
             alpha=_scalar(alpha),
             beta=_scalar(beta),
         )
+        if (lda_arg, ldb_arg, ldc_arg) != (order_arg, m_arg, m_arg) or _partial(
+            (op_a, (lda_arg, order_arg)), (op_b, (ldb_arg, n_arg)), (op_c, (ldc_arg, n_arg))
+        ):
+            rows, cols, order, lda, ldb, ldc = (_size(a) for a in (m_arg, n_arg, order_arg, lda_arg, ldb_arg, ldc_arg))
+            _apply_promotions()
+            state.add_node(node)
+            _read_view(node, "_A", op_a, _view(op_a, (lda, order), (1, lda)), f"0:{order}, 0:{order}")
+            _read_view(node, "_B", op_b, _view(op_b, (ldb, cols), (1, ldb)), f"0:{rows}, 0:{cols}")
+            c_view = _view(op_c, (ldc, cols), (1, ldc))
+            _read_view(node, "_Cin", op_c, c_view, f"0:{rows}, 0:{cols}")
+            _write_view(node, "_Cout", op_c, c_view, f"0:{rows}, 0:{cols}")
+            return
         _apply_promotions()
         state.add_node(node)
-        _wire_whole(node, ((A, "_A"), (B, "_B"), (C, "_Cin")), "_Cout", C)
+        _wire_whole(node, ((op_a.name, "_A"), (op_b.name, "_B"), (op_c.name, "_Cin")), "_Cout", op_c.name)
         return
 
     if routine in ("dsyrk", "ssyrk"):
         flags = n.expr.split(",")
         uplo_l, trans_l = blas_flag(flags[0]), blas_flag(flags[1])
-        alpha, A, beta, C, n_arg, k_arg, lda_arg, ldc_arg = n.call_args
-        refuse_window(A, lda_arg, n_arg if trans_l in ("T", "C") else k_arg)
-        refuse_window(C, ldc_arg, n_arg)
+        alpha, a_arg, beta, c_arg, n_arg, k_arg, lda_arg, ldc_arg = n.call_args
+        op_a, op_c = _operand(a_arg), _operand(c_arg)
+        transposed = trans_l in ("T", "C")
+        rows_arg, cols_arg = (k_arg, n_arg) if transposed else (n_arg, k_arg)
         node = blas_nodes.Syrk(
             f"syrk_{builder.nid()}",
             uplo=(uplo_l == "U"),
-            transA=(trans_l in ("T", "C")),
+            transA=transposed,
             alpha=_scalar(alpha),
             beta=_scalar(beta),
         )
+        if (lda_arg, ldc_arg) != (rows_arg, n_arg) or _partial((op_a, (lda_arg, cols_arg)), (op_c, (ldc_arg, n_arg))):
+            order, rows, cols, lda, ldc = (_size(a) for a in (n_arg, rows_arg, cols_arg, lda_arg, ldc_arg))
+            _apply_promotions()
+            state.add_node(node)
+            _read_view(node, "_A", op_a, _view(op_a, (lda, cols), (1, lda)), f"0:{rows}, 0:{cols}")
+            c_view = _view(op_c, (ldc, order), (1, ldc))
+            _read_view(node, "_Cin", op_c, c_view, f"0:{order}, 0:{order}")
+            _write_view(node, "_Cout", op_c, c_view, f"0:{order}, 0:{order}")
+            return
         _apply_promotions()
         state.add_node(node)
-        _wire_whole(node, ((A, "_A"), (C, "_Cin")), "_Cout", C)
+        _wire_whole(node, ((op_a.name, "_A"), (op_c.name, "_Cin")), "_Cout", op_c.name)
+        return
+
+    lapack_nodes = importlib.import_module("dace.libraries.lapack.nodes")
+
+    def _info(name: str) -> str:
+        if "[" in name:
+            raise NotImplementedError(f"{routine}: INFO as the array element {name!r} has no lowering")
+        return name
+
+    if routine in ("dgetrf", "sgetrf"):
+        a_arg, ipiv_arg, info, m_arg, n_arg, lda_arg = n.call_args
+        op_a = _operand(a_arg)
+        ipiv = _split(ipiv_arg)[0]
+        node = lapack_nodes.Getrf(f"getrf_{builder.nid()}")
+        partial = m_arg != lda_arg or _partial((op_a, (lda_arg, n_arg)))
+        rows, cols, lda = (_size(a) for a in (m_arg, n_arg, lda_arg))
+        op_ipiv = _operand(ipiv_arg) if ipiv in ctx.sdfg.arrays else None
+        _apply_promotions()
+        state.add_node(node)
+        if partial:
+            a_view = _view(op_a, (lda, cols), (1, lda))
+            _read_view(node, "_xin", op_a, a_view, f"0:{rows}, 0:{cols}")
+            _write_view(node, "_xout", op_a, a_view, f"0:{rows}, 0:{cols}")
+        else:
+            _wire_whole(node, ((op_a.name, "_xin"),), "_xout", op_a.name)
+        if op_ipiv is not None and op_ipiv.start is not None:
+            count = dace.symbolic.pystr_to_symbolic(f"Min({rows}, {cols})")
+            ipiv_view = _view(op_ipiv, (count,), (1,), ctx.sdfg.arrays[ipiv].dtype)
+            _write_view(node, "_ipiv", op_ipiv, ipiv_view, f"0:{count}")
+        elif op_ipiv is not None:
+            state.add_edge(node, "_ipiv", state.add_write(ipiv), None, whole_memlet(ctx, ipiv))
+        wire_info(builder, ctx, region, state, node, _info(info))
+        return
+
+    if routine in ("dpotrf", "spotrf"):
+        uplo_l = blas_flag(n.expr)
+        a_arg, info, n_arg, lda_arg = n.call_args
+        op_a = _operand(a_arg)
+        node = lapack_nodes.Potrf(f"potrf_{builder.nid()}", lower=(uplo_l == "L"))
+        if lda_arg != n_arg or _partial((op_a, (lda_arg, n_arg))):
+            order, lda = _size(n_arg), _size(lda_arg)
+            _apply_promotions()
+            state.add_node(node)
+            a_view = _view(op_a, (lda, order), (1, lda))
+            _read_view(node, "_xin", op_a, a_view, f"0:{order}, 0:{order}")
+            _write_view(node, "_xout", op_a, a_view, f"0:{order}, 0:{order}")
+        else:
+            _apply_promotions()
+            state.add_node(node)
+            _wire_whole(node, ((op_a.name, "_xin"),), "_xout", op_a.name)
+        wire_info(builder, ctx, region, state, node, _info(info))
         return
 
 
@@ -2375,37 +2579,8 @@ def wire_info(
 
 
 def emit_lapack(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
-    """Lower ``getrf`` / ``potrf`` to :mod:`dace.libraries.lapack` nodes. Other LAPACK routines are rejected."""
-    lapack_nodes = importlib.import_module("dace.libraries.lapack.nodes")
-    ctx.flush_and_ensure(builder, region)
-    state = ctx.new_state(builder, region)
-    routine = n.callee.lower()
-
-    if routine in ("dgetrf", "sgetrf"):
-        A, ipiv, info, rows, cols, lda = n.call_args
-        refuse_literal_window(routine, A, ctx.sdfg.arrays[A].shape, (lda, cols))
-        refuse_literal_window(routine, A, ctx.sdfg.arrays[A].shape, (rows,))
-        node = lapack_nodes.Getrf(f"getrf_{builder.nid()}")
-        state.add_node(node)
-        state.add_edge(state.add_read(A), None, node, "_xin", whole_memlet(ctx, A))
-        state.add_edge(node, "_xout", state.add_write(A), None, whole_memlet(ctx, A))
-        if ipiv in ctx.sdfg.arrays:
-            state.add_edge(node, "_ipiv", state.add_write(ipiv), None, whole_memlet(ctx, ipiv))
-        wire_info(builder, ctx, region, state, node, info)
-        return
-
-    if routine in ("dpotrf", "spotrf"):
-        uplo_literal = n.expr.strip().strip("'\"").upper()[:1]
-        if not uplo_literal:
-            raise NotImplementedError(f"{routine}: a CHARACTER flag known only at run time has no lowering")
-        A, info, order, lda = n.call_args
-        refuse_literal_window(routine, A, ctx.sdfg.arrays[A].shape, (lda, order))
-        node = lapack_nodes.Potrf(f"potrf_{builder.nid()}", lower=(uplo_literal == "L"))
-        state.add_node(node)
-        state.add_edge(state.add_read(A), None, node, "_xin", whole_memlet(ctx, A))
-        state.add_edge(node, "_xout", state.add_write(A), None, whole_memlet(ctx, A))
-        wire_info(builder, ctx, region, state, node, info)
-        return
+    """Lower ``getrf`` / ``potrf``: they address their operands as the BLAS routines do, so :func:`emit_blas` does."""
+    emit_blas(builder, ctx, n, region)
 
 
 def emit_fft(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
@@ -3020,7 +3195,8 @@ def emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
 def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     from dace_fortran.builder.access import build_memlet_index
 
-    state = ctx.flush_and_ensure(builder, region)
+    [target_subset] = symbolize_subset_indices(builder, ctx, region, [n.target_subset or ""])
+    state = _state_for_whole_write(builder, ctx, region, n.target)
 
     slab = section_alias_slab(builder, ctx, n.reduce_src)
     src_name = slab[0] if slab else n.reduce_src
@@ -3050,7 +3226,9 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
     tgt_access = acc(builder, state, n.target)
 
     write_acc = next((ac for ac in n.accesses if ac.is_write), None) if n.accesses else None
-    if n.target_is_array and write_acc is not None and write_acc.index_exprs:
+    if target_subset:
+        out_memlet = Memlet(f"{n.target}[{target_subset}]")
+    elif n.target_is_array and write_acc is not None and write_acc.index_exprs:
         subset = build_memlet_index(builder, n.target, write_acc, iter_map={})
         out_memlet = Memlet(f"{n.target}[{subset}]")
     else:

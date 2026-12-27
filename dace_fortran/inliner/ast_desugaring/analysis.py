@@ -331,7 +331,7 @@ def search_real_ident_spec(
         return ident_spec(alias_map[k])
     if not in_spec:
         return None
-    return search_real_ident_spec(ident, in_spec[:-1], alias_map)
+    return search_real_ident_spec(ident, in_spec[:-1], alias_map, node_types)
 
 
 def find_real_ident_spec(

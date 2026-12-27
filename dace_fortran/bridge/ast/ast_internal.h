@@ -32,8 +32,17 @@ ASTNode buildCopyNode(hlfir::AssignOp assign);
 ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::string_view callee);
 
 // Resolves a (possibly sliced) libcall operand to {DaCe array name, subset string}; empty subset = whole array.
+/// The declared lower bound a section of ``name`` through ``dg`` counts from: "1" for a struct member, whose
+/// flattened companion starts at 1.
+std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, unsigned dim);
+/// The 0-based DaCe position of the Fortran index ``expr``.
+std::string zeroBasedIndex(const std::string& expr, const std::string& lower);
 std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value operand, llvm::StringRef calleeName,
                                                                 unsigned argIdx);
+
+/// Record a section destination as ``n.target_subset``.  Its designate indices hold (lb, ub, stride) triples, which
+/// the element write access captured before would read as one dimension each.
+void captureSectionTarget(mlir::Value dest, llvm::StringRef callee, ASTNode& n);
 
 ASTNode buildMemsetNode(hlfir::AssignOp assign);
 

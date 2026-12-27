@@ -47,11 +47,13 @@ from dace_fortran.bindings.loop_copy import (
 
 #: gfortran caps identifiers at 63 chars (no flag to lift it); longer generated names must be renamed.
 _FORTRAN_IDENT_LIMIT = 63
+_BIND_NAME_OR_IDENT = re.compile(r"(bind\(c, name='[^']*')|\b[A-Za-z_]\w*")
 
 
-def _shorten_long_idents(src: str, limit: int = _FORTRAN_IDENT_LIMIT) -> str:
+def shorten_long_idents(src: str, limit: int = _FORTRAN_IDENT_LIMIT) -> str:
     """Rename every identifier longer than ``limit`` to a unique ``<=limit`` form, stable across runs.
-    Safe because these names are binding-internal (C ABI is positional, bind(c) names are separate literals)."""
+    Safe because these names are Fortran-internal: the C ABI is positional and ``bind(c, name=...)`` literals,
+    which name the linked symbols, are kept."""
     all_idents = set(re.findall(r"[A-Za-z_]\w*", src))
     long_idents = sorted(i for i in all_idents if len(i) > limit)
     if not long_idents:
@@ -66,9 +68,7 @@ def _shorten_long_idents(src: str, limit: int = _FORTRAN_IDENT_LIMIT) -> str:
             short = f"{name[: limit - 9]}_{digest}"
         rename[name] = short
         used.add(short)
-    for name, short in rename.items():
-        src = re.sub(rf"\b{re.escape(name)}\b", short, src)
-    return src
+    return _BIND_NAME_OR_IDENT.sub(lambda m: m[0] if m[1] else rename.get(m[0], m[0]), src)
 
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
@@ -985,7 +985,7 @@ def assemble_module(
         wrapper_body=wrapper_body,
     )
     # gfortran rejects identifiers over 63 chars; rename any such name uniquely.
-    return _shorten_long_idents(module_src)
+    return shorten_long_idents(module_src)
 
 
 def _shape_references_non_dummy(shape: Sequence[str], dummy_set_lower: set[str]) -> bool:
@@ -1388,7 +1388,12 @@ def _render_aos_copy_in(a: FrozenArg) -> list[str]:
             out.append(f"    if ({mp}) then")
             out.append(f"      allocate({a.sdfg_name}({live_dims})); {a.sdfg_name} = {member}")
             out.append("    else")
-            out.append(f"      allocate({a.sdfg_name}({degen_dims})); {a.sdfg_name} = {zero}")
+            if a.member_alloc_inside:
+                # The kernel allocates it, so the buffer it would write into cannot be sized before the call.
+                state = "associated" if a.aos_member_pointer else "allocated"
+                out.append(f"      error stop '{member} is not {state}: the caller has to allocate it before the call'")
+            else:
+                out.append(f"      allocate({a.sdfg_name}({degen_dims})); {a.sdfg_name} = {zero}")
             out.append("    end if")
         else:
             out.append(f"    {a.sdfg_name} = {zero}")

@@ -231,10 +231,12 @@ static void setDoLoopBounds(ASTNode& n, fir::DoLoopOp doLoop) {
   }
 }
 
+// Numbers the ``__brk_<n>`` / ``__brkc_<n>`` names, from zero in every build.
+static thread_local int kBrkCounter = 0;
+
 std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshots& snapshots) {
   std::vector<ASTNode> out;
   // The break value is snapshotted at body START: re-evaluated after an in-body scf.if it fires one iteration early.
-  static thread_local int kBrkCounter = 0;
   std::string brkSynthName;
   std::optional<ASTNode> deferredSnap;  // break snapshot waiting for the block's switch chain (see below)
   mlir::scf::ConditionOp pendingCondOp;
@@ -572,10 +574,11 @@ static const std::set<std::string>& knownLapackNames() {
 
 /// Lower-cased procedure name of a QE callee, without the ``_QM<mod>P`` / ``_QP`` mangling.
 static std::string qeProcName(const std::string& callee) {
-  std::string low = normaliseCalleeName(callee);
-  auto p = low.find('p');
-  if (p != std::string::npos && low.rfind("_qm", 0) == 0) low = low.substr(p + 1);
-  return low;
+  llvm::StringRef name = callee;
+  name.consume_front("@");
+  // Flang lowercases Fortran names, so only the mangling's own scope letters are uppercase.
+  if (name.starts_with("_QM")) name = name.substr(name.rfind('P') + 1);
+  return normaliseCalleeName(name.str());
 }
 
 // QE's ``fwfft`` / ``invfft`` become one fftcall on the buffer; dfft dims and howmany are not modelled.
@@ -795,8 +798,41 @@ static std::string blasScalarArg(mlir::Value v) {
   return resolveCallArg(v);
 }
 
+/// The 1-based position of the first element ``dg`` (an element, or a contiguous section passed without a copy)
+/// addresses, per dimension of ``name``.  Empty for a section that starts at the array's first element.
+static std::vector<std::string> blasStartIndices(hlfir::DesignateOp dg, const std::string& name) {
+  std::vector<std::string> start;
+  unsigned cursor = 0;
+  unsigned dim = 0;
+  bool section = false;
+  for (bool const triplet : dg.getIsTriplet()) {
+    mlir::Value const first = dg.getIndices()[cursor];
+    cursor += triplet ? 3 : 1;
+    section |= triplet;
+    // The lower bound a full ``:`` of an ALLOCATABLE / assumed-shape array reads from its descriptor.
+    auto box = first.getDefiningOp<fir::BoxDimsOp>();
+    if (triplet && box && first == box.getResult(0)) {
+      start.emplace_back("1");
+      ++dim;
+      continue;
+    }
+    std::string index = buildIndexExpr(first, 0);
+    if (index.empty() || index == "?")
+      throw std::runtime_error("BLAS/LAPACK operand " + name + ": cannot resolve the index it starts at");
+    std::string const lower = rootLowerBound(dg.getMemref(), name, dim++);
+    if (index == lower)
+      index = "1";
+    else if (lower != "1")
+      index = "(" + index + ") - (" + lower + ") + 1";
+    start.push_back(std::move(index));
+  }
+  if (section && llvm::all_of(start, [](const std::string& i) { return i == "1"; })) return {};
+  return start;
+}
+
 /// A BLAS array operand as the array whose storage it addresses, with the 1-based element it starts at when the actual
-/// is an element (``deeq(1, 1, na, spin)`` / ``ps(ofs + 1, 1)``): ``name`` or ``name[i1, i2]``.  Follows an inlined
+/// is an element (``deeq(1, 1, na, spin)`` / ``ps(ofs + 1, 1)``) or a section (``a(:, 2)``): ``name`` or
+/// ``name[i1, i2]``.  Follows an inlined
 /// wrapper's dummies (QE ``mydgemm``'s ``a(lda, *)``) back to the caller's actual, so sequence association across a
 /// type or rank change resolves to the real storage rather than the dummy.
 static std::string blasOperandArg(mlir::Value v) {
@@ -813,10 +849,22 @@ static std::string blasOperandArg(mlir::Value v) {
                hd && hd.getDummyScope() && hd.getMemref().getDefiningOp()) {  // an inlined callee's dummy
       w = hd.getMemref();
     } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d);
-               dg && !dg.getComponentAttr() && !dg.getIndices().empty() &&
-               llvm::none_of(dg.getIsTriplet(), [](bool t) { return t; })) {
-      for (auto idx : dg.getIndices()) start.push_back(buildIndexExpr(idx, 0));
+               dg && !dg.getComponentAttr() && !dg.getIndices().empty()) {
+      start = blasStartIndices(dg, traceToDecl(dg.getMemref()));
       w = dg.getMemref();
+    } else if (dg && dg.getComponentAttr() && !dg.getIndices().empty()) {
+      // A struct member's array has no lower-bound symbol to rebase against: only its own start is taken.
+      unsigned cursor = 0;
+      for (bool const triplet : dg.getIsTriplet()) {
+        mlir::Value const first = dg.getIndices()[cursor];
+        cursor += triplet ? 3 : 1;
+        auto box = first.getDefiningOp<fir::BoxDimsOp>();
+        if (!(triplet && box && first == box.getResult(0)) && traceConstInt(first) != 1)
+          throw std::runtime_error("BLAS/LAPACK operand " + traceToDecl(dg.getResult()) +
+                                   ": a struct member passed from an element or section other than its first is not "
+                                   "supported");
+      }
+      break;
     } else {
       break;
     }
@@ -844,7 +892,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   if (routine == "daxpy" || routine == "saxpy") {
     // axpy(n, alpha, x, incx, y, incy) -- in-place y := alpha*x + y
     if (args.size() < 6) return {};
-    push(args[1]);                                            // alpha
+    n.call_args.push_back(blasScalarArg(args[1]));            // alpha
     n.call_args.push_back(blasOperandArg(args[2]));           // x
     n.call_args.push_back(blasOperandArg(args[4]));           // y (inout)
     for (unsigned const i : {0U, 3U, 5U}) pushSize(args[i]);  // n, incx, incy
@@ -853,7 +901,7 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   if (routine == "dscal" || routine == "sscal") {
     // scal(n, alpha, x, incx) -- in-place x := alpha*x
     if (args.size() < 4) return {};
-    push(args[1]);                                        // alpha
+    n.call_args.push_back(blasScalarArg(args[1]));        // alpha
     n.call_args.push_back(blasOperandArg(args[2]));       // x
     for (unsigned const i : {0U, 3U}) pushSize(args[i]);  // n, incx
     return n;
@@ -886,16 +934,16 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
   if (routine == "dcopy" || routine == "scopy") {
     // copy(n, x, incx, y, incy) -- y := x
     if (args.size() < 5) return {};
-    push(args[1]);                                            // x
-    push(args[3]);                                            // y (out)
+    n.call_args.push_back(blasOperandArg(args[1]));           // x
+    n.call_args.push_back(blasOperandArg(args[3]));           // y (out)
     for (unsigned const i : {0U, 2U, 4U}) pushSize(args[i]);  // n, incx, incy
     return n;
   }
   if (routine == "dswap" || routine == "sswap") {
     // swap(n, x, incx, y, incy) -- x, y := y, x
     if (args.size() < 5) return {};
-    push(args[1]);                                            // x (inout)
-    push(args[3]);                                            // y (inout)
+    n.call_args.push_back(blasOperandArg(args[1]));           // x (inout)
+    n.call_args.push_back(blasOperandArg(args[3]));           // y (inout)
     for (unsigned const i : {0U, 2U, 4U}) pushSize(args[i]);  // n, incx, incy
     return n;
   }
@@ -913,11 +961,11 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
     // symv(uplo, n, alpha, A, lda, x, incx, beta, y, incy)
     if (args.size() < 10) return {};
     n.expr = blasFlagArg(args[0]);                                // uplo
-    push(args[2]);                                                // alpha
-    push(args[3]);                                                // A
-    push(args[5]);                                                // x
-    push(args[7]);                                                // beta
-    push(args[8]);                                                // y (inout)
+    n.call_args.push_back(blasScalarArg(args[2]));                // alpha
+    n.call_args.push_back(blasOperandArg(args[3]));               // A
+    n.call_args.push_back(blasOperandArg(args[5]));               // x
+    n.call_args.push_back(blasScalarArg(args[7]));                // beta
+    n.call_args.push_back(blasOperandArg(args[8]));               // y (inout)
     for (unsigned const i : {1U, 4U, 6U, 9U}) pushSize(args[i]);  // n, lda, incx, incy
     return n;
   }
@@ -925,11 +973,11 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
     // symm(side, uplo, m, n, alpha, A, lda, B, ldb, beta, C, ldc)
     if (args.size() < 12) return {};
     n.expr = blasFlagArg(args[0]) + "," + blasFlagArg(args[1]);
-    push(args[4]);                                                     // alpha
-    push(args[5]);                                                     // A
-    push(args[7]);                                                     // B
-    push(args[9]);                                                     // beta
-    push(args[10]);                                                    // C (inout)
+    n.call_args.push_back(blasScalarArg(args[4]));                     // alpha
+    n.call_args.push_back(blasOperandArg(args[5]));                    // A
+    n.call_args.push_back(blasOperandArg(args[7]));                    // B
+    n.call_args.push_back(blasScalarArg(args[9]));                     // beta
+    n.call_args.push_back(blasOperandArg(args[10]));                   // C (inout)
     for (unsigned const i : {2U, 3U, 6U, 8U, 11U}) pushSize(args[i]);  // m, n, lda, ldb, ldc
     return n;
   }
@@ -937,14 +985,14 @@ static ASTNode buildBlasCallNode(fir::CallOp call, const std::string& routine) {
     // syrk(uplo, trans, n, k, alpha, A, lda, beta, C, ldc)
     if (args.size() < 10) return {};
     n.expr = blasFlagArg(args[0]) + "," + blasFlagArg(args[1]);
-    push(args[4]);                                                // alpha
-    push(args[5]);                                                // A
-    push(args[7]);                                                // beta
-    push(args[8]);                                                // C (inout)
+    n.call_args.push_back(blasScalarArg(args[4]));                // alpha
+    n.call_args.push_back(blasOperandArg(args[5]));               // A
+    n.call_args.push_back(blasScalarArg(args[7]));                // beta
+    n.call_args.push_back(blasOperandArg(args[8]));               // C (inout)
     for (unsigned const i : {2U, 3U, 6U, 9U}) pushSize(args[i]);  // n, k, lda, ldc
     return n;
   }
-  // Scalar-returning routines (dot, nrm2, asum, amax) emit nothing here: the assignment reading them lowers them.
+  // The scalar functions (dot, nrm2, asum, amax) build no node, see dropsNoResult.
   return {};
 }
 
@@ -958,9 +1006,9 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
   if (routine == "dgetrf" || routine == "sgetrf") {
     // getrf(m, n, A, lda, ipiv, info) -- LU factorisation
     if (args.size() < 6) return {};
-    n.call_args.push_back(resolveCallArg(args[2]));                                       // A (inout: factor in place)
-    n.call_args.push_back(resolveCallArg(args[4]));                                       // ipiv (out)
-    n.call_args.push_back(resolveCallArg(args[5]));                                       // info (out)
+    n.call_args.push_back(blasOperandArg(args[2]));                                       // A (inout: factor in place)
+    n.call_args.push_back(blasOperandArg(args[4]));                                       // ipiv (out)
+    n.call_args.push_back(blasOperandArg(args[5]));                                       // info (out)
     for (unsigned const i : {0U, 1U, 3U}) n.call_args.push_back(blasScalarArg(args[i]));  // m, n, lda
     return n;
   }
@@ -968,8 +1016,8 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
     // potrf(uplo, n, A, lda, info) -- Cholesky factorisation
     if (args.size() < 5) return {};
     n.expr = blasFlagArg(args[0]);                                                    // 'U' or 'L'
-    n.call_args.push_back(resolveCallArg(args[2]));                                   // A (inout)
-    n.call_args.push_back(resolveCallArg(args[4]));                                   // info (out)
+    n.call_args.push_back(blasOperandArg(args[2]));                                   // A (inout)
+    n.call_args.push_back(blasOperandArg(args[4]));                                   // info (out)
     for (unsigned const i : {1U, 3U}) n.call_args.push_back(blasScalarArg(args[i]));  // n, lda
     return n;
   }
@@ -1879,6 +1927,54 @@ static void materialiseCondReductions(mlir::Value condVal, std::vector<ASTNode>&
   }
 }
 
+/// ``SUM(a(lo:hi, :), DIM=d)`` with an array result: the section is copied to a transient, which a Reduce node takes
+/// along ``d``.
+static std::vector<ASTNode> buildSectionDimReduce(hlfir::AssignOp assign, hlfir::DesignateOp src, mlir::Operation* sd,
+                                                  std::string_view wcr, std::string_view identity) {
+  // The operands after the source are DIM (an integer) and MASK.
+  // hlfir-lift-reduction-operands folded any MASK= into the source, so the other operand is DIM.
+  if (!traceConstInt(sd->getOperand(1)))
+    throw std::runtime_error("reduction of an array section: a non-constant DIM= is not lowered");
+  std::vector<DesignateDim> dims;
+  std::string const srcName = traceToDecl(src.getMemref());
+  if (srcName.empty() || !parseDesignateDims(src, dims))
+    throw std::runtime_error("DIM= reduction of an array section: cannot resolve the section of " + srcName);
+  unsigned rank = 0;
+  for (auto const& dim : dims) rank += dim.isTriplet ? 1 : 0;
+  std::vector<std::string> const extents = elementalExtents(src.getShape(), rank);
+  if (llvm::is_contained(extents, "?"))
+    throw std::runtime_error("DIM= reduction of an array section: cannot resolve the section's extents of " + srcName);
+
+  std::string const trName = "_redsec_" + std::to_string(kSynthTransientCounter++);
+  std::vector<std::string> iters;
+  for (unsigned i = 0; i < rank; ++i) iters.push_back(trName + "_i" + std::to_string(i));
+  ASTNode copy = elementAssign(trName, iters);
+  copy.expr = srcName;
+  AccessInfo read;
+  read.array_name = srcName;
+  read.is_read = true;
+  unsigned next = 0;
+  for (auto const& dim : dims) {
+    std::string index = dim.scalarIdx;
+    if (dim.isTriplet) {
+      std::string const step = dim.strideExpr.empty() ? std::to_string(dim.strideConst) : dim.strideExpr;
+      index = "((" + dim.lo + ") + (" + iters[next++] + " - 1) * (" + step + "))";
+    }
+    read.index_vars.push_back(index);
+    read.index_exprs.push_back(index);
+  }
+  copy.accesses.push_back(std::move(read));
+
+  ASTNode red = buildReduceNode(assign, sd, wcr, identity);
+  red.reduce_src = trName;
+
+  std::vector<ASTNode> nodes;
+  nodes.push_back(declareTransient(trName, exprDtypeString(sd->getResult(0).getType()), extents));
+  nodes.push_back(wrapInUnitLoops(std::move(copy), iters, extents));
+  nodes.push_back(std::move(red));
+  return nodes;
+}
+
 std::vector<ASTNode> buildReductionAssignNodes(hlfir::AssignOp assign, mlir::Operation* sd, bool& matched) {
   std::vector<ASTNode> nodes;
   matched = false;
@@ -1901,7 +1997,10 @@ std::vector<ASTNode> buildReductionAssignNodes(hlfir::AssignOp assign, mlir::Ope
     if (auto* srcOp = srcVal.getDefiningOp()) {
       if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(srcOp)) {
         if (llvm::is_contained(dg.getIsTriplet(), true)) {
-          auto built = buildSectionReduceAssign(assign, dg, e.pyOp, reductionIdentityForType(e.identity, redElemTy));
+          // Only DIM= on a section of rank above one has an array result.
+          auto const ident = reductionIdentityForType(e.identity, redElemTy);
+          auto built = mlir::isa<hlfir::ExprType>(redElemTy) ? buildSectionDimReduce(assign, dg, sd, e.wcr, ident)
+                                                             : buildSectionReduceAssign(assign, dg, e.pyOp, ident);
           if (!built.empty()) {
             for (auto& bn : built) nodes.push_back(std::move(bn));
             emitted = true;
@@ -1932,6 +2031,17 @@ std::vector<ASTNode> buildReductionAssignNodes(hlfir::AssignOp assign, mlir::Ope
   if (!emitted) nodes.push_back(buildReduceNode(assign, sd, e.wcr, reductionIdentityForType(e.identity, redElemTy)));
   matched = true;
   return nodes;
+}
+
+/// Whether leaving out a BLAS call that builds no node loses nothing: a function acts only through its value, so one
+/// nobody reads, or a ddot / sdot assigned as is, which buildAST lowers from the assignment.
+static bool dropsNoResult(fir::CallOp call, const std::string& blasOp) {
+  if (call.getNumResults() == 0) return false;
+  bool const dot = (blasOp == "ddot" || blasOp == "sdot") && call.getArgOperands().size() >= 5;
+  return llvm::all_of(call.getResult(0).getUsers(), [&](mlir::Operation* user) {
+    auto assign = mlir::dyn_cast<hlfir::AssignOp>(user);
+    return dot && assign && assign.getRhs() == call.getResult(0);
+  });
 }
 
 // A fir.call as ASTNodes, shared by buildAST and the scf.while walker.  io_state / fft_plans carry the multi-call I/O
@@ -1992,16 +2102,16 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
     return;
   }
   std::string const blasOp = blasCalleeTag(n.callee);
-  if (!blasOp.empty()) {
-    auto bn = buildBlasCallNode(call, blasOp);
-    if (!bn.kind.empty()) nodes.push_back(std::move(bn));
-    return;
-  }
-  // LAPACK routine call site (DGETRF / DPOTRF / ...).
-  std::string const lapOp = lapackCalleeTag(n.callee);
-  if (!lapOp.empty()) {
-    auto ln = buildLapackCallNode(call, lapOp);
-    if (!ln.kind.empty()) nodes.push_back(std::move(ln));
+  std::string const lapOp = lapackCalleeTag(n.callee);  // DGETRF / DPOTRF / ...
+  if (!blasOp.empty() || !lapOp.empty()) {
+    auto node = blasOp.empty() ? buildLapackCallNode(call, lapOp) : buildBlasCallNode(call, blasOp);
+    if (node.kind.empty()) {
+      if (dropsNoResult(call, blasOp)) return;
+      node.kind = "unsupported_libcall";
+      node.callee = blasOp.empty() ? lapOp : blasOp;
+      node.expr = blasOp.empty() ? "lapack" : "blas";
+    }
+    nodes.push_back(std::move(node));
     return;
   }
   // Every supported routine returned above.
@@ -2050,6 +2160,27 @@ static void dispatchScfWhileCall(fir::CallOp call, std::vector<ASTNode>& out) {
   dispatchCallOp(call, out, io_state, fft_plans);
 }
 
+// The element ``v`` passes to a BLAS routine (``a(1, k)``), or a null op.
+static hlfir::DesignateOp elementOperand(mlir::Value v) {
+  while (auto cv = v.getDefiningOp<fir::ConvertOp>()) v = cv.getValue();
+  if (auto ba = v.getDefiningOp<fir::BoxAddrOp>()) v = ba.getVal();
+  auto dg = v.getDefiningOp<hlfir::DesignateOp>();
+  if (!dg || dg.getComponentAttr() || dg.getIndices().empty() || llvm::is_contained(dg.getIsTriplet(), true)) return {};
+  return dg;
+}
+
+// The position of the element a ``ddot`` operand starts at, as a memlet subset of ``name``.
+static std::string elementSubset(hlfir::DesignateOp element, const std::string& name) {
+  std::string sub;
+  unsigned dim = 0;
+  for (mlir::Value const idx : element.getIndices()) {
+    std::string const lower = sectionLowerBound(element, name, dim);
+    sub += (dim ? ", " : "") + zeroBasedIndex(buildDesignateIndexExpr(element, dim, idx, 0), lower);
+    ++dim;
+  }
+  return sub;
+}
+
 // ddot over a slice with data-dependent bounds (``a(box_s(ia):box_e(ia), ih)``), which a Dot memlet cannot express, as
 // ``tgt = 0 ; do k = 1, n ; tgt = tgt + x(lo+k-1) * y(k)``.  Empty for other operand shapes (the libcall then fails).
 static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, mlir::Value nVal, mlir::Value xVal,
@@ -2091,6 +2222,17 @@ static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, m
         }
         return true;
       }
+    }
+    if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(peelBoxAddr(v).getDefiningOp());
+        dg && !dg.getComponentAttr() && !dg.getIndices().empty()) {
+      unsigned di = 0;
+      for (mlir::Value const idx : dg.getIndices()) {
+        std::string const at = buildDesignateIndexExpr(dg, di, idx, 0);
+        acc.index_vars.push_back(di == 0 ? K : at);
+        acc.index_exprs.push_back(di == 0 ? "(" + at + ") + " + K + " - 1" : at);
+        ++di;
+      }
+      return true;
     }
     acc.index_vars.push_back(K);
     acc.index_exprs.push_back(K);
@@ -2466,10 +2608,10 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             n.target_is_array = false;
             auto args = call.getArgOperands();
             if (!args.empty()) {
-              auto srcName = traceToDecl(args[0]);
+              auto [srcName, srcSub] = resolveDesignateSliceSubset(args[0], "norm2", 0);
               if (srcName.empty()) throw std::runtime_error("_FortranANorm2: cannot resolve source array name");
               n.call_args.push_back(srcName);
-              n.call_arg_subsets.emplace_back("");
+              n.call_arg_subsets.push_back(srcSub);
             }
             if (args.size() >= 4) {
               if (auto c = traceConstInt(args[3])) {
@@ -2490,13 +2632,23 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             auto [xName, xSub] = resolveDesignateSliceSubset(peelBoxAddr(args[1]), "ddot", 0);
             auto [yName, ySub] = resolveDesignateSliceSubset(peelBoxAddr(args[3]), "ddot", 1);
             std::string const tgt = targetName(dst);
+            if (auto element = elementOperand(args[1])) xSub = elementSubset(element, xName);
+            if (auto element = elementOperand(args[3])) ySub = elementSubset(element, yName);
+            // emit_library cuts each operand to ``n`` elements, ``inc`` apart, from where it starts.
+            std::string const count = blasScalarArg(args[0]);
+            std::string const incX = blasScalarArg(args[2]);
+            std::string const incY = blasScalarArg(args[4]);
             if (!tgt.empty() && !xName.empty() && !yName.empty()) {
               // An array element or position symbol in a bound makes the extent data-dependent, which the libcall
               // cannot size-check: lower as a loop.
               auto const dataDependent = [](const std::string& sub) {
                 return sub.find('[') != std::string::npos || sub.find("__sym_") != std::string::npos;
               };
-              if (dataDependent(xSub) || dataDependent(ySub)) {
+              if (dataDependent(xSub) || dataDependent(ySub) || dataDependent(count)) {
+                if (incX != "1" || incY != "1")
+                  throw std::runtime_error(
+                      "ddot with a data-dependent start or length and an increment other than 1 "
+                      "is not lowered");
                 if (auto dyn = buildDdotDynamicSliceNodes(tgt, args[0], args[1], xName, args[3], yName); !dyn.empty()) {
                   for (auto& nd : dyn) nodes.push_back(std::move(nd));
                   continue;
@@ -2509,6 +2661,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               n.target_is_array = false;
               n.call_args = {xName, yName};
               n.call_arg_subsets = {xSub, ySub};
+              n.options = {{"blas_n", count}, {"blas_incx", incX}, {"blas_incy", incY}};
               nodes.push_back(std::move(n));
               continue;
             }
@@ -2556,7 +2709,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               // The lib node writes straight into dst, whose shape matches the heap result.
               std::string const dstName = targetName(dst);
               if (callee == "_FortranASpread" && rtargs.size() >= 4) {
-                auto srcName = traceToDecl(rtargs[1]);
+                auto [srcName, srcSub] = resolveDesignateSliceSubset(rtargs[1], "broadcast", 0);
                 if (srcName.empty()) throw std::runtime_error("_FortranASpread: cannot resolve source array name");
                 ASTNode n;
                 n.kind = "libcall";
@@ -2564,14 +2717,14 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 n.target = dstName;
                 n.target_is_array = true;
                 n.call_args.push_back(srcName);
-                n.call_arg_subsets.emplace_back("");
+                n.call_arg_subsets.push_back(srcSub);
                 if (auto c = traceConstInt(rtargs[2])) n.reduce_axes.push_back(*c - 1);
                 nodes.push_back(std::move(n));
                 goto runtime_call_handled;
               }
               if ((callee == "_FortranAEoshiftVector" || callee.rfind("_FortranAEoshift", 0) == 0) &&
                   rtargs.size() >= 3) {
-                auto srcName = traceToDecl(rtargs[1]);
+                auto [srcName, srcSub] = resolveDesignateSliceSubset(rtargs[1], "eoshift", 0);
                 if (srcName.empty()) throw std::runtime_error("_FortranAEoshift: cannot resolve source array name");
                 ASTNode n;
                 n.kind = "libcall";
@@ -2579,7 +2732,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 n.target = dstName;
                 n.target_is_array = true;
                 n.call_args.push_back(srcName);
-                n.call_arg_subsets.emplace_back("");
+                n.call_arg_subsets.push_back(srcSub);
                 if (auto c = traceConstInt(rtargs[2])) {
                   n.options["shift"] = std::to_string(*c);
                 } else {
@@ -2723,10 +2876,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           is_arrayctor = (un.find(".tmp.arrayctor") != std::string::npos);
         }
         if (is_arrayctor) {
-          std::string dst_name;
-          if (auto* dd = dst.getDefiningOp())
-            if (auto declOp = mlir::dyn_cast<hlfir::DeclareOp>(dd)) dst_name = extractName(declOp.getUniqName().str());
-          if (dst_name.empty()) dst_name = traceToDecl(dst);
+          std::string dst_name = targetName(dst);
           // A section destination (``mill(:, ng) = (/i, j, k/)``) places element ``k`` at its position along the one
           // triplet dim; its scalar dims keep their subscripts. Any other section shape takes the general path.
           std::vector<DesignateDim> dst_dims;
@@ -2790,6 +2940,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               a.target = dst_name;
               a.target_is_array = true;
               a.expr = val_expr;
+              collectReadAccesses(inner.getOperand(0), a.accesses, 0);
               AccessInfo wa;
               wa.array_name = dst_name;
               wa.is_write = true;
@@ -2866,19 +3017,25 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             if (!tp) continue;
             // matmul folds these into BLAS transA / transB (see buildLibCallNode).
             if ((libName == "matmul" && i < 2) || (libName == "matmul_transpose" && i == 1)) continue;
-            auto srcName = traceToDecl(tp.getOperand());
+            auto [srcName, srcSub] = resolveDesignateSliceSubset(tp.getOperand(), "transpose", 0);
             if (srcName.empty()) continue;
             std::string trName = "_libsrc_t_" + std::to_string(kSynthTransientCounter++);
-            // Dims reversed, from the source's own extents (flang's type says "?" for assumed shape).
-            nodes.push_back(
-                declareTransient(trName, exprDtypeString(tp.getType()), {srcName + "_d1", srcName + "_d0"}));
+            // Dims reversed, from the source's own extents (flang's type says "?" for assumed shape). A section has
+            // its own extents, which only the result type knows.
+            std::vector<std::string> trShape = {srcName + "_d1", srcName + "_d0"};
+            if (!srcSub.empty()) {
+              trShape = exprResultShape(tp.getType(), tp.getOperation());
+              if (llvm::is_contained(trShape, "?"))
+                throw std::runtime_error("TRANSPOSE of a section of " + srcName + " with unknown extents");
+            }
+            nodes.push_back(declareTransient(trName, exprDtypeString(tp.getType()), trShape));
             ASTNode tcall;
             tcall.kind = "libcall";
             tcall.callee = "transpose";
             tcall.target = trName;
             tcall.target_is_array = true;
             tcall.call_args.push_back(srcName);
-            tcall.call_arg_subsets.emplace_back("");
+            tcall.call_arg_subsets.push_back(srcSub);
             nodes.push_back(std::move(tcall));
             elemSubst[i] = std::move(trName);
             needSubst = true;
@@ -3016,6 +3173,7 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
   kUnrenderableOps.clear();
   kPendingSwitchResults.clear();
   kAllocaCounter = 0;
+  kBrkCounter = 0;
   kAllocaMap.clear();
   kHlfirExprToTransient.clear();
   kCondReductionScalars.clear();

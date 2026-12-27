@@ -53,12 +53,14 @@ struct VarInfo {
   /// registers it as a kernel-owned transient sized where it is allocated, never an argument.
   bool kernel_scoped_alloc = false;
   /// Marshalling of a flattened module array-of-structs component (``becxx(ikq)%k``). global_alloc_inside: the kernel
-  /// ALLOCATEs it, so the binding allocates the host and skips copy-in.
+  /// ALLOCATEs it, so the binding allocates the host and skips copy-in. member_alloc_inside: the kernel ALLOCATEs the
+  /// component itself, so a scalar struct's binding cannot size it while the host has not.
   std::string aos_origin_mod;
   std::string aos_origin_struct;
   std::string aos_member_path;
   int aos_outer_rank = 0;
   bool global_alloc_inside = false;
+  bool member_alloc_inside = false;
   /// Fortran POINTER (vs ALLOCATABLE): the binding must use associated(), allocated() is a type error.
   bool aos_struct_pointer = false;
   bool aos_member_pointer = false;

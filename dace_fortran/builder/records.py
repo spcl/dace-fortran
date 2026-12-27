@@ -46,6 +46,7 @@ class SyntheticVar:
     aos_member_path: str = ""
     aos_outer_rank: int = 0
     global_alloc_inside: bool = False
+    member_alloc_inside: bool = False
     aos_struct_pointer: bool = False
     aos_member_pointer: bool = False
 
