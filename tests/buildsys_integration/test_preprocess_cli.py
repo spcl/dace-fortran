@@ -142,9 +142,9 @@ END SUBROUTINE
 # ---------------------------------------------------------------------------
 
 
-def test_all_defaults_applies_merge_strip_kind_powers(tmp_path):
+def test_all_defaults_applies_merge_strip_kind(tmp_path):
     """``--all-defaults`` runs the same canonical mix as ``preprocess_fortran_source``
-    (merge / strip-OpenMP / normalize-kind / rewrite-integer-powers)."""
+    (merge / strip-OpenMP / normalize-kind)."""
     src = tmp_path / "k.f90"
     src.write_text("""\
 SUBROUTINE run(out_val, x)
@@ -152,7 +152,7 @@ SUBROUTINE run(out_val, x)
   REAL(KIND=wp), INTENT(IN) :: x
   REAL(KIND=wp), INTENT(OUT) :: out_val
   !$OMP PARALLEL
-  out_val = x**2.0
+  out_val = x
   !$OMP END PARALLEL
 END SUBROUTINE
 """)
@@ -164,8 +164,6 @@ END SUBROUTINE
     assert "KIND=wp" not in rewritten
     # OpenMP sentinel stripped.
     assert "!$OMP" not in rewritten
-    # x**2.0 -> (x*x).
-    assert "(x*x)" in rewritten or "x*x" in rewritten
 
 
 # ---------------------------------------------------------------------------

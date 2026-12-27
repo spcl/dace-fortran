@@ -98,14 +98,20 @@ class FrozenArg:
     #                            allocates the host global, skips copy-in.
     #   member_alloc_inside   -- kernel ALLOCATEs the component itself: a scalar
     #                            struct's caller has to allocate it first.
+    #   aos_struct_static     -- the struct is neither ALLOCATABLE nor POINTER.
     aos_origin_mod: str = ""
     aos_origin_struct: str = ""
     aos_member_path: str = ""
     aos_outer_rank: int = 0
     global_alloc_inside: bool = False
     member_alloc_inside: bool = False
+    aos_struct_static: bool = False
     aos_struct_pointer: bool = False
     aos_member_pointer: bool = False
+    # Why no wrapper can be generated for this argument, empty when one can.
+    unbindable_reason: str = ""
+    # The lower bounds an in-kernel ALLOCATE gives this caller array, per dimension, "?" where the offset is free.
+    alloc_lower_bounds: tuple[str, ...] = ()
     # Module-origin global storage class: copy-in guarded with allocated()/
     # associated() so an unallocated host isn't read; both false = static.
     module_origin_allocatable: bool = False
@@ -138,14 +144,14 @@ class FrozenArg:
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (``shape`` tuple becomes a list)."""
-        d = tuples_to_lists(asdict(self), "shape")
+        d = tuples_to_lists(asdict(self), "shape", "alloc_lower_bounds")
         d["kind"] = self.kind.value
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> FrozenArg:
         """Rebuild from a :meth:`to_dict` mapping (list back to tuple)."""
-        d = lists_to_tuples(dict(d), "shape")
+        d = lists_to_tuples(dict(d), "shape", "alloc_lower_bounds")
         d["kind"] = FrozenArgKind(d["kind"])
         return cls(**d)
 
@@ -174,7 +180,13 @@ class FrozenSignature:
     # Integer communicator dummy the wrapper feeds (via MPI_Comm_f2c +
     # MPI_Comm_size) into __user_comm/__user_comm_size at dace_init_<entry>
     # time.  None if no runtime MPI comm.
+    # sdfg_name of a ``<name>_out`` array -> the dummy it returns the new value of.
+    symbol_outputs: dict[str, str] = field(default_factory=dict)
     user_comm_source: str | None = None
+    # Why no binding can be written, for what no argument carries: caller state the kernel holds in a local, or frees.
+    unbindable_locals: tuple[str, ...] = field(default_factory=tuple)
+    # Module record arrays the host allocates, whose members the kernel holds flattened from index 1.
+    host_record_arrays: tuple[ModuleOrigin, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-safe dict (every tuple becomes a list).
@@ -190,6 +202,9 @@ class FrozenSignature:
             "module_symbol_origins": {k: list(v) for k, v in self.module_symbol_origins.items()},
             "module_symbol_members": dict(self.module_symbol_members),
             "user_comm_source": self.user_comm_source,
+            "symbol_outputs": dict(self.symbol_outputs),
+            "unbindable_locals": list(self.unbindable_locals),
+            "host_record_arrays": [list(o) for o in self.host_record_arrays],
         }
 
     @classmethod
@@ -205,6 +220,9 @@ class FrozenSignature:
             module_symbol_origins={k: ModuleOrigin(*v) for k, v in d.get("module_symbol_origins", {}).items()},
             module_symbol_members=dict(d.get("module_symbol_members", {})),
             user_comm_source=d.get("user_comm_source"),
+            symbol_outputs=dict(d.get("symbol_outputs", {})),
+            unbindable_locals=tuple(d.get("unbindable_locals", ())),
+            host_record_arrays=tuple(ModuleOrigin(*o) for o in d.get("host_record_arrays", ())),
         )
 
     def to_json(self) -> dict[str, Any]:

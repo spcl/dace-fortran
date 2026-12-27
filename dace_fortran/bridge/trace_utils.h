@@ -81,6 +81,18 @@ inline constexpr const char* kShapeHintAttr = "hlfir_bridge.shape_hint";
 /// flattened dim.
 inline constexpr const char* kLbHintAttr = "hlfir_bridge.lb_hint";
 
+/// StringAttr on a kernel local that stands for state of the caller no binding can hand back: why, for the
+/// variable's ``unbindable_reason``.
+inline constexpr const char* kUnbindableAttr = "hlfir_bridge.unbindable";
+
+/// Module ArrayAttr of StringAttrs: why the bindings refuse a DEALLOCATE or a conditional pointer association of the
+/// caller's that they cannot hand back.
+inline constexpr const char* kCallerDeallocationsAttr = "hlfir_bridge.caller_deallocations";
+
+/// Module ArrayAttr of [module, name] StringAttr pairs: the record arrays the host allocates, whose members
+/// hlfir-flatten-structs holds flattened from index 1. The bindings stop when one has another lower bound.
+inline constexpr const char* kHostRecordArraysAttr = "hlfir_bridge.host_record_arrays";
+
 /// ``t`` without any ``box`` / ``ref`` / ``heap`` / ``ptr`` wrappers.
 mlir::Type peelTypeLayers(mlir::Type t);
 
@@ -218,6 +230,16 @@ struct ShapeOperandInfo {
 /// Single decoder for the AnyShapeOrShiftType shape operand of hlfir.declare/fir.declare; the one source of truth
 /// extent/lower-bound helpers share instead of re-matching ShapeOp/ShapeShiftOp by hand.
 ShapeOperandInfo classifyShapeOperand(mlir::Value shape);
+
+/// The shape operand holding the declared bounds of the component ``dg`` designates.  flang puts it on
+/// ``component_shape`` when the member is subscripted (``s%w(0)``) and on ``shape`` when it is named whole (``s%w``).
+/// Without subscripts ``shape`` is the member's only for one record: over an array of them it is the records' shape.
+inline mlir::Value componentBoundsShape(hlfir::DesignateOp dg) {
+  if (dg.getComponentShape() || !dg.getIndices().empty()) return dg.getComponentShape();
+  mlir::Type base = dg.getMemref().getType();
+  if (auto box = mlir::dyn_cast<fir::BaseBoxType>(base)) base = box.getEleTy();
+  return mlir::isa<fir::RecordType>(fir::unwrapRefType(base)) ? dg.getShape() : mlir::Value();
+}
 
 /// Extract extent SSA values from a fir.shape or fir.shape_shift; empty if neither (or null).
 llvm::SmallVector<mlir::Value, 4> extractExtents(mlir::Value shape);

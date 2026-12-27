@@ -35,10 +35,20 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
 /// The declared lower bound a section of ``name`` through ``dg`` counts from: "1" for a struct member, whose
 /// flattened companion starts at 1.
 std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, unsigned dim);
+/// The same for the whole array ``name`` behind ``memref``: "1", a constant or ``offset_<name>_d<dim>``.
+std::string declaredLowerBound(mlir::Value memref, const std::string& name, unsigned dim);
+/// The Fortran index of the element at the 1-based position ``position`` of a dim whose lower bound is ``lower``.
+std::string positionToIndex(const std::string& position, const std::string& lower);
+/// ``LBOUND`` of a local ALLOCATABLE as its ALLOCATE statements set it, "" when it has none.
+std::string allocatedLowerBound(mlir::Value array, const std::string& arr, unsigned dim);
 /// The 0-based DaCe position of the Fortran index ``expr``.
 std::string zeroBasedIndex(const std::string& expr, const std::string& lower);
 std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value operand, llvm::StringRef calleeName,
                                                                 unsigned argIdx);
+
+/// The ``DIM=`` of ``intrinsic`` over ``array`` as ``n.reduce_axes``.  Throws when it is known only at run time and
+/// ``array`` has more than one dim to choose from.
+void pushConstantDim(mlir::Value dim, mlir::Value array, ASTNode& n, llvm::StringRef intrinsic);
 
 /// Record a section destination as ``n.target_subset``.  Its designate indices hold (lb, ub, stride) triples, which
 /// the element write access captured before would read as one dimension each.
@@ -136,7 +146,7 @@ std::vector<ASTNode> buildMergeLibcall(hlfir::AssignOp assign, hlfir::ElementalO
 
 std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::ElementalOp elem);
 
-std::vector<ASTNode> buildElementalCountLibcall(hlfir::AssignOp assign, hlfir::ElementalOp elem);
+std::vector<ASTNode> buildElementalCountLibcall(hlfir::AssignOp assign, hlfir::ElementalOp elem, mlir::Value dim);
 
 std::vector<ASTNode> buildElementalAnyAllReduce(hlfir::AssignOp assign, hlfir::ElementalOp elem, std::string_view wcr,
                                                 std::string_view identity, std::string_view pyOp);

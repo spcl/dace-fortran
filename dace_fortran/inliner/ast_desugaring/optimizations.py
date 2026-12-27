@@ -323,7 +323,7 @@ def val_2_np_lit(val: Union[str, bool, float, np.generic], type_spec: types.SPEC
         return np.float32(text)
     if type_spec == ("REAL8",):
         return np.float64(text)
-    if type_spec == ("LOGICAL",):
+    if type_spec in (("LOGICAL",), ("LOGICAL4",)):
         assert text in {"true", "false", "0", "1"}
         return np.bool_(text in {"true", "1"})
     raise NotImplementedError(f"{text} cannot be parsed as the target literal type: {type_spec}")

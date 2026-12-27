@@ -140,5 +140,51 @@ def test_nondefault_bounds_exchange_correct_data_on_every_rank(tmp_path: Path):
     assert ierrs[0] == MPI.SUCCESS
 
 
+PART_EXCHANGE = """
+subroutine part_exchange(reqs, me)
+  implicit none
+  integer, intent(inout) :: reqs(4)
+  integer, intent(in) :: me
+  real(8), allocatable :: buf(:)
+  integer :: ierr
+  integer, parameter :: MPI_COMM_WORLD = 0, MPI_DOUBLE_PRECISION = 17, MPI_STATUSES_IGNORE = -1
+  external :: MPI_Send, MPI_Waitall
+  allocate(buf(0:9))
+  buf = 1.0d0
+  call MPI_Send(buf(2:5), 4, MPI_DOUBLE_PRECISION, me, 1, MPI_COMM_WORLD, ierr)
+  call MPI_Waitall(2, reqs(3:4), MPI_STATUSES_IGNORE, ierr)
+  deallocate(buf)
+end subroutine
+"""
+
+
+# Reproducer (never remove): buf(2:5) of buf(0:9) was sent from position 1 and reqs(3:4) waited on reqs(1:2)
+def test_sections_start_where_the_program_says(tmp_path: Path):
+    from dace.libraries.comm.nodes.send import Send
+    from dace.sdfg.nodes import Tasklet
+
+    sdfg = build_sdfg(PART_EXCHANGE, tmp_path, name="part_exchange", entry="part_exchange").build()
+    starts: dict[str, int] = {}
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, Send):
+            (edge,) = state.in_edges_by_connector(node, "_buffer")
+            starts["send"] = int(edge.data.subset.min_element()[0])
+        elif isinstance(node, Tasklet) and "MPI_Request_f2c" in node.code.as_string:
+            (edge,) = state.in_edges(node)
+            starts["wait"] = int(edge.data.subset.min_element()[0])
+    assert starts == {"send": 2, "wait": 2}
+
+
+@pytest.mark.parametrize(
+    "declaration, requests, message",
+    [("reqs(4)", "reqs(1:3:2)", "unit-stride"), ("reqs(2, 2)", "reqs(1:2, 1)", "multi-index")],
+)
+def test_a_request_section_that_cannot_be_waited_on_is_refused(tmp_path: Path, declaration, requests, message):
+    source = PART_EXCHANGE.replace("reqs(4)", declaration).replace("reqs(3:4)", requests)
+
+    with pytest.raises(RuntimeError, match=message):
+        build_sdfg(source, tmp_path, name="part_exchange", entry="part_exchange").build()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

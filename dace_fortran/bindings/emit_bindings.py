@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Turns ``(FrozenSignature, OriginalInterface, FlattenPlan)`` into a ``<entry>_bindings.f90`` file."""
 
+from dataclasses import replace
 from pathlib import Path
 
 from dace_fortran.bindings.acc_transfers import AccTransferPlan, Directive, plan_frozen_transfers
@@ -64,6 +65,20 @@ def emit_bindings(
     ``downcasts`` reads members the host declares polymorphic through their concrete type
     (:func:`block_builders.apply_downcasts`).
     """
+    refused = [*frozen.unbindable_locals, *(a.unbindable_reason for a in frozen.args if a.unbindable_reason)]
+    if refused:
+        raise ValueError(refused[0])
+    # A written symbol leaves in a ``__return_<i>`` array, which is no Fortran name: the wrapper uses ``<name>_out``.
+    returned = {a.sdfg_name: a.fortran_name for a in frozen.args if a.sdfg_name.startswith("__return_")}
+    if returned:
+        frozen = replace(
+            frozen,
+            args=tuple(replace(a, sdfg_name=returned.get(a.sdfg_name, a.sdfg_name)) for a in frozen.args),
+            symbol_outputs={returned.get(k, k): v for k, v in frozen.symbol_outputs.items()},
+            module_symbol_origins={returned.get(k, k): v for k, v in frozen.module_symbol_origins.items()},
+            module_symbol_members={returned.get(k, k): v for k, v in frozen.module_symbol_members.items()},
+        )
+        dace_arglist = tuple(returned.get(n, n) for n in dace_arglist)
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     if acc_residency is None:

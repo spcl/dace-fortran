@@ -60,11 +60,19 @@ def _capture_return_code(tasklet: Tasklet, operation: str) -> Tasklet:
 def _replace_count_argument(tasklet: Tasklet, operation: str, position: int) -> Tasklet:
     """Replace a stock expansion's descriptor-derived count with the explicit ``_count`` connector value."""
     code = tasklet.code.as_string
-    begin = _call_start(code, operation) + len(operation) + 1
-    while position:
-        begin = code.index(",", begin) + 1
-        position -= 1
-    end = code.index(",", begin)
+    # The commas between the call's own arguments: one inside a nested call, as in ``Max(1, n)``, separates none.
+    depth, separators = 0, []
+    first = _call_start(code, operation) + len(operation) + 1
+    for index in range(first, len(code)):
+        if code[index] == "(":
+            depth += 1
+        elif code[index] == ")" and depth == 0:
+            break
+        elif code[index] == ")":
+            depth -= 1
+        elif code[index] == "," and depth == 0:
+            separators.append(index)
+    begin, end = ([first - 1, *separators])[position] + 1, separators[position]
     tasklet.code = CodeBlock(code[:begin] + " int(_count)" + code[end:], tasklet.language)
     return tasklet
 

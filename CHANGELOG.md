@@ -7,6 +7,291 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+## 2.0.0a10 (2026-12-28)
+
+Upgrade notes: this release fixes silent wrong results of 2.0.0a9 (sections of dummies that are sections themselves).
+Constructs the frontend cannot translate correctly now raise at build time or stop the program, as listed below.
+
+- A local array sized by a variable or record member that the kernel assigns first got the size of the call, and was too
+  small for what the kernel wrote. It now has the size it has where the kernel starts to use it.
+- `num_maps` counted the maps in the in-order fallback of a loop versioned at run time, copies of the maps in its parallel
+  version.
+- `MATMUL` of a matrix and a vector failed to compile when both are assumed-shape dummies: their extents have different
+  names, although Fortran requires them to be equal.
+- The bindings gave a one-element buffer to an unallocated module array that the kernel allocates with a size of the
+  call (`allocate(g(n))`), and the kernel wrote past its end. The buffer now has the size of the `ALLOCATE`.
+- An array that a loop allocates in every iteration with the same size no longer fails to build, and neither does a
+  module array that is allocated and freed several times in one call.
+- Writes to a local record array of runtime size that cannot be split into one array per member were lost. It is now
+  an error.
+- A local `ALLOCATE` sized by a variable the kernel changes later was allocated on entry with the old value: a second
+  growth of ICON's request pool wrote past the end of `tmp`. The extent is now the value at the `ALLOCATE`, and the
+  build raises for any other array whose size is assigned while it is allocated.
+- An MPI wait in the same branch or loop body as its `MPI_Isend` / `MPI_Irecv` did not keep their buffers: they could
+  be freed or read while MPI still owned them.
+- A `POINTER` or `ALLOCATABLE` member holding records, passed to a dummy and not split into one array per field, is a
+  compile error when the dummy starts elsewhere than at 1, or when the struct is a local or module variable whose
+  member may. It was read with the dummy's indices.
+- The bindings stop when a record array of a dummy, gathered field by field, has a lower bound other than 1.
+- The bindings stop when the kernel assigns a whole unallocated `ALLOCATABLE` member of a module record (`g%k = ...`)
+  and the caller has not allocated it. The kernel got a one-element buffer.
+- The bindings gathered and scattered a module's array of records from index 1. They use the array's own lower
+  bounds, and a static one no longer fails to compile.
+- The bindings stop when a `POINTER` dummy or a module array, which the kernel allocates only when it is not
+  (`if (.not. allocated(x)) allocate(x(0:n))`), is already allocated from another lower bound. It was indexed from the
+  bound of the `ALLOCATE`. For an `ALLOCATABLE` dummy that the kernel allocates from another bound than 1, generating
+  the bindings raises. A direct call of the SDFG has no way to state a bound: element 0 of the array is the element at
+  the bound of the `ALLOCATE`.
+- The `bind(c)` shim takes a lower bound for each member of a time-level record (`p%v(nnow)%x`), as for other
+  allocatable members, and stops on a time level below 1. It rebuilt both from index 1.
+- Emitting a `bind(c)` shim raises for a scalar that sizes an array, that the kernel writes and that crosses by value: a
+  dummy without `INTENT`, or a member of a record dummy without `INTENT`. The write was lost.
+- A scalar member of a module record that the kernel writes and then reads as a loop bound or an index kept the value
+  it had on entry, inside the kernel. Both now read the current value.
+- A scalar record member that the kernel writes and that is also a bound, an index or a condition never reached the
+  caller. The call now returns it (`__return_<i>`), and the bindings copy it back into the member of the record dummy
+  or module record. Generating the bindings raises where they cannot assign to the member.
+- Generating bindings raises when the kernel deallocates storage the caller owns (a module variable or an
+  `ALLOCATABLE` or `POINTER` dummy, or a component of either) that it does not allocate again, and when it allocates
+  a member in a module array of records the caller allocated (`allocate(p(i)%w(n))`) that it cannot be shown to
+  deallocate before it returns. The caller was silently left as before the call. The SDFG itself builds and runs. A
+  member allocated in an array `p` that the kernel also allocates still makes the build raise.
+- Generating bindings also raises when the last thing the kernel does to the caller's storage on some path is a
+  `DEALLOCATE`. Put a `DEALLOCATE` and its `ALLOCATE` under one `IF`: two `IF`s with the same condition are refused.
+- The bindings stop when the caller has not allocated a module array and only the kernel knows its size, also when the
+  kernel changes the size variable before the `ALLOCATE`. The kernel wrote past the end of a smaller buffer.
+- A size or index that `MPI_Bcast`, `MPI_Recv` or another MPI call writes counts as changed. An inlined argument such as
+  `a(:, k)` was taken with the new `k`.
+- **Wrong results in 2.0.0a9:** a section `x(1:n)` of a dummy that is itself a section or an element of an array
+  (`call step(w(n+1))`) was read from the start of that array, in `SUM`, `DOT_PRODUCT`, `MATMUL` and other uses. Through
+  two such calls, single elements `x(i)` were wrong too.
+- **Wrong results in 2.0.0a9:** `DOT_PRODUCT` and `MATMUL` of a section of a dummy with its own lower bound (`x(0:)`) that is
+  bound to a section read from one element too early.
+- `IF (c) p => a` for a pointer that already has a target overwrote that target with `a`. Each read of an element now
+  takes the target that `p` has at that point. A write through `p`, `ASSOCIATED(p)` or a use of `p` as a whole after it is
+  an error, and the bindings refuse a pointer of the caller that is rebound this way.
+- A procedure called after `s%b => target` read the old target of the pointer component `s%b`, also without an `IF`. It
+  reads the new one. A conditional rebind followed by a read outside that condition is an error, it overwrote the old
+  target.
+- A pointer that takes its target from another pointer (`p => st%rhs`, `q => p`, `p => st%rhs(:, k)`) was a copy of the
+  data, and a write through it was lost. It is an alias now. The bindings refuse a pointer of the caller, or of a module,
+  that the kernel associates this way: the new association would not reach the caller.
+- `NULLIFY(p)` wrote zeros into the target of `p`. It leaves the data alone.
+- `ASSOCIATED(p)` after `p => target` or `NULLIFY(p)` in the kernel has the answer Fortran gives. It was read from the
+  caller's pointer. Where the last association is not certain, it is an error.
+- An `ALLOCATE` of a pointer that the kernel also associates, or of a pointer of the caller that may have a target, is an
+  error: it wrote into that target. `IF (.NOT. ASSOCIATED(p)) ALLOCATE(p(n))` is supported.
+- `a(idx) = 2 * a(3)` reads `a(3)` once, before the first write.
+- `fld%a = fld%a + 1` for a whole member of a single record read an operand that is not there, which could crash the
+  build.
+- An array that several inlined copies of one `ALLOCATE` size with the same value is sized once. DaCe refused it.
+- A kernel that allocates members in a module's array of records which the caller allocated (`allocate(p(i)%w(n))`) can
+  be bound: the wrapper had no source for the size of `p`. It stops when `p` starts elsewhere than at 1, which was
+  silently read from the wrong record.
+- A record member with a lower bound other than 1 that is only used as a whole (`s%w = expr`) is indexed from its bound.
+- A loop to `size(a(i)%w)` that also reads other arrays by its counter, or whose counter is read after it, is an error
+  when the members of the records have different sizes at run time. It ran to the longest one.
+- A record component with a default that the kernel never uses no longer stops the build.
+- The check of a BLAS increment that has to be positive survives `simplify`.
+- `ASSOCIATE` with an expression or an array element keeps the value and the element it had on entry when a `CALL`, a
+  `READ` or an `ALLOCATE` in the block changes its variables. It was evaluated again at each use.
+- The inliner no longer stops on `INT` of a negative constant or on a `LOGICAL(4)` or `LOGICAL(1)` constant.
+- `inline_external` accepts a callee that writes a scalar record member, and returns the new value.
+- `optimize()` ends with the check that no array is allocated from an old size.
+- A reduction of one part of an array into another part copies only what it reads. The copy of the whole array kept the
+  loop around it sequential.
+- `MATMUL` and similar calls between separate parts of one array are no longer refused.
+- An unused local array of size 0 in a loop no longer fails to compile (`float x[0] = {0}`).
+- Known limit, silent: a `DEALLOCATE` of the caller's storage through a local pointer is not detected.
+- Known limit, silent: a module pointer that one arm of an `IF` associates and the other arm allocates. The arm with the
+  `ALLOCATE` writes into the array the caller passes for the pointer.
+- Known limit, silent: `ASSOCIATED(p)` after a `DEALLOCATE(p)` of a pointer of the caller answers as before the call.
+- Known limit, silent: a procedure outside the kernel that gets a whole record is taken not to associate its pointer
+  components with something else.
+- Known limit, silent: a pointer of the caller or of a module, or a pointer component of either, that the kernel
+  associates (`p => a`) or nullifies keeps the caller's old association after the call, where the bindings do not refuse
+  it. Data written through it does reach the target.
+- Known limit, silent: an `ALLOCATABLE` dummy that the kernel allocates only when it is not allocated yet
+  (`if (.not. allocated(x)) allocate(x(n))`) is read from lower bound 1, also when the caller's array starts elsewhere.
+- The offset of an `ALLOCATABLE` or `POINTER` member of a single module record was taken from the copy, so a member
+  that starts elsewhere than at 1 was silently read at the wrong index.
+- A member of each record of an array (`g(i)%k`) that starts elsewhere than at 1 now stops the program with an error
+  that names the member.
+- A static array of records inside a dummy was aliased as one contiguous section, which silently read other
+  components. It is copied record by record.
+- A fixed-shape member of a module record with a lower bound other than 1 (`w(0:2)`) was silently indexed from 1.
+
+Wrong results without an error in 2.0.0a9, now fixed:
+
+- An automatic or explicit-shape array whose bound is a variable the kernel changes (`real :: w(m)`, then
+  `m = m - 2`) took the new value: `SIZE`, `LBOUND` and whole-array statements used it.
+- The bindings declared an extent they had no source for as 1 when it sized an array the caller passes, and the
+  wrapper handed the kernel a one-element view of it. This is now an error when the binding is built.
+- `optimize` could drop the value the program gives a scalar at the start of the kernel (`n = 0`, or a flag read from an
+  argument), when simplification had merged it with an entry value that DaCe adds for undefined variables. A scalar
+  also written elsewhere then started undefined. One without another write failed to compile (ICON `solve_nh`).
+- `COUNT(expression, DIM=d)` ignored `DIM` and wrote the total into the first element.
+- `COUNT(mask, DIM=d)` inside an expression (`2 * COUNT(..)`, or a `REAL` target) did the same.
+- A scalar known only at run time and assigned to a whole assumed-shape or allocatable array (`w = s`) did not fill
+  it. With more than one dimension the build raised.
+- A scalar assigned to a whole array with a lower bound other than 1 was written at shifted positions.
+- `ALLOCATE` with a computed lower bound (`a(-n:n)`), or in the arms of an `IF`, was indexed from 1. Bounds that
+  differ between the `ALLOCATE`s of an array, and a bound the kernel allocates for the caller that is not 1, are now
+  errors.
+- A module variable written only through the dummy of an inlined or external procedure was not written back.
+  Integer scalars passed to an external procedure still count as read only.
+- In a `DO WHILE` or a loop with `EXIT` or `CYCLE`, an array assign ignored sections and copied the whole array.
+- An elemental expression, a section or an array constructor assigned to a whole array with a lower bound other than 1
+  was written at shifted positions, as was a whole flattened member.
+- One value read from the target array (`a(:) = a(1) * 2`) was read again for every element.
+- `a(:, 2) = a(1, :)` was copied in place and read elements it had overwritten.
+- `LBOUND` of a local `ALLOCATABLE` read as 1 after `allocate(a(0:n))`.
+- A `DIM` held in a variable was ignored by `CSHIFT`, `SPREAD`, `SUM`, `PRODUCT`, `MINVAL`, `MAXVAL`, `ANY` and `ALL`.
+  It is now an error.
+- An element written after a statement that had written the whole array (`y = w; y(2) = v(2)`), or written twice in a
+  loop body, could keep the first value.
+- An array read before and after a kept external call was read before the call both times.
+- A pointer and its target did not see each other's writes: a read through the pointer after a write of the target,
+  a read of the target after a whole-array assignment into the pointer, and an `IF` that repeats a condition after a
+  write through the pointer.
+- A section extent read from an array element (`a(1:ngk(1))`) was read again from the first element of an array with a
+  lower bound other than 1.
+- A default of an array component (`w(3) = 5.0d0`), and every default in an array of records, was lost.
+- A whole use of an allocatable member of one record of an array (`sum(a(i)%w)`) read the members of all records.
+- `size(a(i)%w)` of such a member returned the length of the longest one. In a dummy it is now an error, except as the
+  bound of a `DO` that writes only that member at its own index.
+- A guarded block that reads a `POINTER` record member of a dummy could be removed from the kernel.
+- Two time levels taken from one index array (`s%p(n(1))%x` and `s%p(n(2))%x`) were bound to one argument.
+- A pointer member of a record in an allocatable array, pointer-assigned twice or in both arms of an `IF`, read one of
+  the targets at every access. This is now an error.
+- In an array of pointer records, `q(1)%x => v(4:6)` pointed at the start of `v`. A target that is not a whole array
+  with lower bounds 1 is now an error.
+- MPI calls whose `count` is smaller than a buffer of rank 2 or higher moved the whole buffer.
+- A `VALUE` dummy of the entry was missing from the generated wrapper and from the `bind(c)` shim, so a caller of
+  either interface gave the kernel 0 for it.
+- The `bind(c)` shim did not return what the kernel wrote into the members of a derived-type dummy without `INTENT`.
+  A scalar dummy without `INTENT` that sizes no array is now a pointer in the shim's C signature, as an output is.
+- An array function result with a lower bound other than 1 was read at shifted positions in an expression
+  (`y = f(x) * 2`).
+- A vector-subscript assignment read its right-hand side while overwriting it (`a(wr) = a`, `a(wr) = b + a`), and a
+  source with a lower bound other than 1 (`a(wr) = b` with `b(0:2)`) was read from index 1.
+- A scalar that sized an `ALLOCATE` and was reassigned kept its first value inside a later loop or `IF`.
+- A dummy or `ASSOCIATE` name bound to an element, a section or a pointer target followed a later change of the
+  subscript (`call bump(a(i), i)`).
+- A pointer rebound under a condition and passed to a `POINTER` dummy was always rebound. This is now an error.
+- A time-level index reassigned under a run-time condition or in an inner loop lost the condition. This is now an
+  error.
+- A module variable in the extent of a dummy that starts at an array element was read as its initial value.
+- A dummy of rank 2 or more that starts at an array element (`call f(a(1, k))`) read the wrong elements. It is an
+  error behind a strided section or a member of an array of records.
+- A write through a view of a view did not reach the array.
+- A write to an array could be left unordered against an earlier write through a view of another size.
+- `optimize` could turn a loop over a call with an array element actual into a map although the calls write the same
+  elements.
+- The Fortran bindings dropped what the kernel wrote into a copied member (arrays of records) of a derived-type dummy
+  without `INTENT`. Only `INTENT(IN)` skips the copy back.
+- `ALLOCATE` of a scalar record dropped the defaults of its components. This is now an error.
+- The `bind(c)` shim indexed a member of a value record from 1. A member such as `w(0:2)` is assigned as a whole.
+- A second build into the same `out_dir` took a module from the source the previous build wrote there, or from an
+  input it staged, and compiled the old body. The bridge writes `<name>.dace_tu.F90` and never reads it back.
+- `x**2.0` was rewritten in the source to a product: `a (i)**2.0` read `a(i*i)`, `k**2.0` lost the conversion to real
+  and `x**2.0**3` was computed as `x**6`. The rewrite (`rewrite_integer_powers`, `--rewrite-integer-powers`) is
+  removed. The SDFG still computes whole real exponents as integer powers.
+- Keeping a procedure external also emptied every procedure whose name starts with its name and `_`. Only that name and
+  the specifics of a generic of that name are stubbed.
+- `real(dp)` of a variable `dp`, and a kind the source defines (`wp => real32`, `rp = sp`,
+  `SELECTED_REAL_KIND(6)`), were rewritten to the default width. The default table now fills in only names the source
+  never declares, imports or uses as a value. `kind_map` entries still apply to any kind position.
+- `real(4)` values converted to `real(8)` were combined in single precision (`dble(s) * dble(t)`).
+- A `real(4)` base of a `real(8)` power (`s**2.0d0`, `dble(s)**2`) was taken in single precision by the SDFG, with and
+  without the source rewrite. The base is converted to double first.
+- In the single TU, an `ASSOCIATE` selector that is an expression lost its parentheses, and `v => a(2:5)`, `v(1)` read
+  `a(3)`. A construct that assigns a variable its selector reads is now an error.
+- The `GOTO` rewrite moved the labelled last statement of a `DO` behind the loop, joined a condition with `.or.` to
+  its guard without parentheses, and let the new `DO WHILE` take an `EXIT` or `CYCLE` of the loop around it.
+- `DATA` became assignments that ran on every call, ignored repeat counts and assumed lower bound 1, and `DATA` of a
+  module was dropped. The statements now stay as they are.
+- A type-bound call ignored `PASS(name)` and `NOPASS`. A call on a `CLASS` object went to the procedure of the
+  declared type although an extension overrides it. This is now an error that names `monomorphize=`.
+- `specialize_at_source` lost the parentheses around an expression argument, let a `RETURN` of the callee leave the
+  caller, and moved a function call out of the loop or branch it stood in. A call it cannot inline is left as it is.
+- Constant propagation ignored the type of the assigned variable (`x = 7; x / 2`), kept a module variable across a
+  call that changes it and the initial value of a saved local, and evaluated `EPSILON`, `REAL` and `ANINT` unlike
+  Fortran.
+- Pruning removed components that only a structure constructor fills, which shifted the others.
+- `consolidate_global_data` left a global that is the subscript of another global unchanged. A `DATA` or `BIND(C)`
+  module variable is now an error there.
+- The single TU dropped `BIND(C)` of derived types and module variables.
+- `patch_mpi_sizeof` guessed 4 or 8 bytes from the name of the argument.
+- A written module integer that is also a bound, an index or a condition never reached the caller, who kept the
+  old value. The call now returns it (`__return_<i>`, no argument a caller has to pass), and the bindings copy it
+  back into the module variable.
+- `g(i)%a = x` for a module array of records `g` wrote every record.
+- `z%re = v` and `z%im = v` replaced the whole complex element by `v`.
+- The C shim left a record pointer it takes no argument for undefined (`p_patch%comm_pat_c`), so the binding could read
+  through it and crash.
+- A returned value on a path that assigns nothing is the value on entry, 0 for an `INTENT(OUT)` dummy. It stays
+  unset only for a module variable that the caller of the SDFG does not pass at all.
+- A module array or record member that the kernel allocates with a lower bound other than 1 no longer stops the SDFG
+  build. The member of a single record also works through the bindings. Where the wrapper would have to allocate it
+  itself, generating the bindings raises.
+- An in-kernel `ALLOCATE` that gives a caller-owned array or module record member another lower bound than the
+  caller's buffer has now aborts with both bounds.
+- An in-kernel `ALLOCATE` or `DEALLOCATE` of a member of a module record could fail the build with a `KeyError`. An
+  `ALLOCATE` of such a member now keeps the caller's extents and aborts when it needs more storage than they give, as
+  for a caller-owned array.
+- An in-kernel `ALLOCATE` of a caller-owned array with an extent read from an array element (`allocate(x(n(1)))`)
+  stopped the program even when the caller's storage fitted. The extent or lower bound is now read there and compared.
+- `inline_external` connects a returned dummy of the callee to the actual argument of the call, and refuses a callee
+  that returns a written module variable.
+- A `VALUE` dummy named like a SymPy constant (`s`, `e`, `pi`) reached the kernel as 0.
+- A written integer dummy that is also an extent, a bound or an index (`n = n - 1` with `a(n)`) never reached the
+  caller. The call now returns it the same way, and the bindings copy it back into the dummy.
+- The monomorphization of `ALLOCATE(arm :: a, b, stat=s)` allocated `a` only and never set `s`.
+- Constant propagation kept the old value of a variable that `STAT=` or `IOSTAT=` writes.
+
+Failed to build or raised in 2.0.0a9, now work:
+
+- `SUM`, `ANY` and `ALL` of an expression with `DIM` assigned to a section.
+- One value of `SUM`, `PRODUCT`, `MINVAL`, `MAXVAL`, `COUNT`, `ANY`, `ALL` or `DOT_PRODUCT` assigned to an array or
+  a section.
+- `COUNT(mask, DIM=d)` passed straight to another array intrinsic.
+- A `ddot` increment held in a variable. An increment below 1 stops the run.
+- `optimize` on ICON's full `solve_nh`: a loop of constant length zero is removed before loops become maps.
+- An MPI count for a buffer whose generated count or address contains a comma (`Max(1, n)`) gave invalid C++.
+- The bindings of a dummy whose record array does not include index 1 queried an element outside it.
+- A reduction stored into the array it reduces (`x(1) = sum(x)`), and a library call whose operand reaches the target
+  through a pointer.
+- `ddot` and `sdot` of complex arrays read as reals (`ddot(2*n, cx, 1, cx, 1)`). Elements that are not consecutive are an
+  error.
+- Lower bounds of `allocate(a(i)%w(0:2))` in an array of records, of a local array of records `a(0:2)`, and of
+  `allocate(s%p(0:3))` for records were dropped, which gave an invalid SDFG.
+- `%re` and `%im` of a member of a record array.
+- An MPI tag, color or key given as an array element (`tags(k)`) gave C++ that does not compile.
+- `inline_external` raised when a call passed the callee's extent as another variable than the callee names it, or an
+  array longer than the callee's dummy. Each call site now nests its own copy of `callee_sdfg`, which stays unchanged.
+- The `bind(c)` shim of a scalar output, or of a member that is a fixed-size array of records, did not compile. A
+  fixed-size array of records with allocatable members is an error.
+- An element of an array member passed to an array dummy (`call f(s%v(3), 2)`).
+- The multi-file pipeline (`SDFGBuilder.from_files`) runs the passes of the single-file one, so `SELECT CASE`,
+  `ALLOCATE` with `SOURCE=` and reductions inside expressions work there too.
+- `real(kind=8) function f` and other typed function results with `=` or nested parentheses as the entry, and
+  `x * 2.0_8**2.0`.
+- In the single TU: `MAX` or `MIN` of constants, a parameter defined by `KIND(1.0d0)`, a `DO WHILE` made from a
+  `GOTO` inside a loop, a `GOTO` inside `SELECT CASE`, and a global array of records with `consolidate_global_data`.
+- `replace_external_with_modules` put its `USE` inside a `SUBROUTINE` statement that continues over lines.
+- In the single TU, `v(1)%x` of an `ASSOCIATE` name `v` of an array.
+
+A `DIM` held in a variable, unless the array has one dimension, and a reduction into a section of a struct member that
+the bridge cannot flatten, are errors.
+
+Also errors now, naming the variable: one pointer on a local record and on another target (one of them was read at
+every access), access through an associated `POINTER` member of a local record (failed in 2.0.0a9 with an unrelated
+message), array defaults whose elements differ, defaults of a record that cannot be flattened, time levels also indexed
+by an expression, and a rebound pointer member of an allocatable record array used as a whole or as a section.
+
 ## 2.0.0a9 (2026-12-27)
 
 - Relative `out_dir`, output, source and include paths work in the three flang drivers, and relative

@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: ICON Atmosphere solve_nh integration
 
-# Replaces ICON's solve_nh dycore with the DaCe-generated binding and runs a short EXCLAIM aquaplanet R02B04
-# experiment against stock ICON (llvm22). Manual until it has passed once.
+# Replaces ICON's solve_nh dycore with the DaCe-generated binding and runs a short R02B04 experiment against stock ICON
+# (llvm22): the EXCLAIM aquaplanet by default, or a mountain test (input exp). Manual until it has passed once.
 on:
   workflow_dispatch:
     inputs:
+      exp:
+        description: "ICON experiment: exclaim_ape_R02B04 (flat) or testcase_jabw (run as jabw_m, over a mountain)"
+        required: false
+        default: "exclaim_ape_R02B04"
       transform:
         description: "MODULE:FUNCTION applied to the solve_nh SDFG before the binding (build --transform)"
         required: false
@@ -15,6 +19,18 @@ on:
         description: "Extra pip requirements installed over the locked environment (e.g. the transform's package)"
         required: false
         default: ""
+      nranks:
+        description: "MPI ranks of both ICON runs, one of them does the output"
+        required: false
+        default: "3"
+      end_seconds:
+        description: "Model time of both runs in seconds (the time step is 2 s)"
+        required: false
+        default: "10"
+      output_seconds:
+        description: "Model time between two compared outputs in seconds"
+        required: false
+        default: "2"
 
 permissions:
   contents: read
@@ -42,7 +58,7 @@ jobs:
         grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
         # The runner's Open MPI 4.1 (apt) has no osc/ucx path for ICON's MPI_THREAD_MULTIPLE grid-reading window
         # (MPI_ERR_WIN): osc/rdma over vader with CMA single copy creates it (checked on ubuntu:24.04, non-root), but
-        # not on a one-rank communicator (self has no RDMA), hence --nranks 3 below: two work ranks and one I/O rank.
+        # not on a one-rank communicator (self has no RDMA), hence 3 ranks by default: two work ranks and one I/O rank.
         {
           echo "OMPI_MCA_osc=rdma"
           echo "OMPI_MCA_btl_vader_single_copy_mechanism=cma"
@@ -65,12 +81,19 @@ jobs:
 
     - name: Run solve_nh ICON atmosphere e2e
       env:
+        EXP: ${{ inputs.exp }}
         TRANSFORM: ${{ inputs.transform }}
+        NRANKS: ${{ inputs.nranks }}
+        END_SECONDS: ${{ inputs.end_seconds }}
+        OUTPUT_SECONDS: ${{ inputs.output_seconds }}
       run: |
         python -m scripts.run_icon_solve_nh_atmosphere_e2e \
           --icon-src tests/icon/full/icon-model \
           --work-dir "${RUNNER_TEMP}/solve_nh_atmosphere_e2e" \
-          --nranks 3 \
+          --exp "$EXP" \
+          --nranks "$NRANKS" \
+          --end-seconds "$END_SECONDS" \
+          --output-seconds "$OUTPUT_SECONDS" \
           --jobs 2 \
           ${TRANSFORM:+--transform "$TRANSFORM"}
 

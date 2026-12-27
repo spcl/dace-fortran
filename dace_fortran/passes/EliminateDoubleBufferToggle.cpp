@@ -45,6 +45,31 @@ bool isStoreTo(mlir::Operation* op, mlir::Value slot) {
   return false;
 }
 
+/// The value a ``fir.store`` or ``hlfir.assign`` writes to, null for any other op.
+mlir::Value writtenAddress(mlir::Operation* op) {
+  if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) return st.getMemref();
+  if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) return as.getLhs();
+  return {};
+}
+
+/// The slot of ``slots`` that ``v`` names, through the declares of inlined dummies, null when there is none.
+mlir::Value slotBehind(mlir::Value v, const llvm::DenseSet<mlir::Value>& slots) {
+  while (v) {
+    if (slots.contains(v)) return v;
+    auto* def = v.getDefiningOp();
+    if (auto d = mlir::dyn_cast_or_null<hlfir::DeclareOp>(def)) {
+      for (mlir::Value const r : d->getResults())
+        if (slots.contains(r)) return r;
+      v = d.getMemref();
+    } else if (auto c = mlir::dyn_cast_or_null<fir::ConvertOp>(def)) {
+      v = c.getValue();
+    } else {
+      break;
+    }
+  }
+  return {};
+}
+
 /// Unrolls one constant-trip ``fir.do_loop``: forwards the tracked scalar slots (induction mirror and toggle) to their
 /// loads and folds constant ``fir.if``.  ``mem`` holds the current value of each tracked slot.
 struct UnrollCloner {
@@ -52,8 +77,8 @@ struct UnrollCloner {
   mlir::IRMapping& vmap;
   llvm::DenseMap<mlir::Value, mlir::Value>& mem;
   const llvm::DenseSet<mlir::Value>& tracked;
-
-  bool isTracked(mlir::Value slot) const { return tracked.contains(slot); }
+  const llvm::DenseSet<mlir::Value>& toggles;
+  bool failed = false;
 
   void processBlock(mlir::Block& body) {
     for (mlir::Operation& op : llvm::make_early_inc_range(body)) {
@@ -64,20 +89,13 @@ struct UnrollCloner {
 
   void processOp(mlir::Operation* op) {
     // Tracked stores are dropped, their value recorded in ``mem``.
-    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
-      if (isTracked(st.getMemref())) {
-        mem[st.getMemref()] = vmap.lookupOrDefault(st.getValue());
-        return;
-      }
-    }
-    if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) {
-      if (isTracked(as.getLhs())) {
-        mem[as.getLhs()] = vmap.lookupOrDefault(as.getRhs());
-        return;
-      }
+    if (mlir::Value const slot = slotBehind(writtenAddress(op), tracked)) {
+      auto st = mlir::dyn_cast<fir::StoreOp>(op);
+      mem[slot] = vmap.lookupOrDefault(st ? st.getValue() : mlir::cast<hlfir::AssignOp>(op).getRhs());
+      return;
     }
     if (auto ld = mlir::dyn_cast<fir::LoadOp>(op)) {
-      auto it = mem.find(ld.getMemref());
+      auto it = mem.find(slotBehind(ld.getMemref(), tracked));
       if (it != mem.end()) {
         vmap.map(ld.getResult(), it->second);
         return;
@@ -97,6 +115,13 @@ struct UnrollCloner {
         }
         return;
       }
+    }
+    // A toggle written under a runtime condition or an inner loop has no value to substitute.
+    if (op->getNumRegions() > 0 && writesToggle(op)) {
+      failed = true;
+      return;
+    }
+    if (mlir::isa<fir::IfOp>(op)) {
       // A bulk clone copies nested loads of tracked slots verbatim, but their stores were dropped, so they would read
       // never-written slots (a free symbol, e.g. ``istep`` in ICON ``solve_nh``).  Write the values back first.
       spillTrackedSlots(op->getLoc());
@@ -107,6 +132,22 @@ struct UnrollCloner {
       return;
     }
     b.clone(*op, vmap);
+  }
+
+  /// Report the first write to a toggle inside ``op``.
+  bool writesToggle(mlir::Operation* op) const {
+    return op
+        ->walk([&](mlir::Operation* inner) {
+          mlir::Value const slot = slotBehind(writtenAddress(inner), toggles);
+          if (!slot) return mlir::WalkResult::advance();
+          auto decl = slot.getDefiningOp<hlfir::DeclareOp>();
+          std::string const uniq = decl ? decl.getUniqName().str() : std::string();
+          inner->emitError("hlfir-eliminate-double-buffer-toggle: the time-level index ``")
+              << uniq.substr(uniq.rfind('E') + 1)
+              << "`` is reassigned under a runtime condition or in an inner loop, which is not supported";
+          return mlir::WalkResult::interrupt();
+        })
+        .wasInterrupted();
   }
 
   void cloneNestedLoop(fir::DoLoopOp loop) {
@@ -280,8 +321,12 @@ struct EliminateDoubleBufferTogglePass
       for (unsigned k = 0; k < numIters; ++k) vmap.map(body.getArgument(k + 1), iterVals[k]);
 
       llvm::DenseMap<mlir::Value, mlir::Value> mem;
-      UnrollCloner cloner{b, vmap, mem, tracked};
+      UnrollCloner cloner{b, vmap, mem, tracked, toggleSlots};
       cloner.processBlock(body);
+      if (cloner.failed) {
+        signalPassFailure();
+        return;
+      }
       auto* term = body.getTerminator();
       llvm::SmallVector<mlir::Value> yields;
       for (auto v : term->getOperands()) yields.push_back(vmap.lookupOrDefault(v));

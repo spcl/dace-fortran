@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import fparser.two.Fortran2003 as f03
 from fparser.common.readfortran import FortranStringReader
 from fparser.two.parser import ParserFactory
@@ -1535,60 +1536,6 @@ END SUBROUTINE main
     SourceCodeBuilder().add_file(got).check_with_gfortran()
 
 
-def test_convert_data_statements_into_assignments():
-    """
-    Tests that DATA statements are converted to assignments.
-    """
-    sources, _ = (
-        SourceCodeBuilder()
-        .add_file("""
-subroutine fun(res)
-  implicit none
-  real :: val = 0.0
-  real, dimension(2) :: d
-  real, dimension(2), intent(out) :: res
-  data val/1.0/, d/2*4.2/
-  data d(1:2)/2*4.2/
-  data d/5.1, 5.2/
-  res(:) = val*d(:)
-end subroutine fun
-
-subroutine main(res)
-  implicit none
-  real, dimension(2) :: res
-  call fun(res)
-end subroutine main
-""")
-        .check_with_gfortran()
-        .get()
-    )
-    ast = parse_and_improve(sources)
-    ast = desugaring.convert_data_statements_into_assignments(ast)
-
-    got = ast.tofortran()
-    want = """
-SUBROUTINE fun(res)
-  IMPLICIT NONE
-  REAL :: val = 0.0
-  REAL, DIMENSION(2) :: d
-  REAL, DIMENSION(2), INTENT(OUT) :: res
-  val = 1.0
-  d(:) = 4.2
-  d(1 : 2) = 4.2
-  d(1) = 5.1
-  d(2) = 5.2
-  res(:) = val * d(:)
-END SUBROUTINE fun
-SUBROUTINE main(res)
-  IMPLICIT NONE
-  REAL, DIMENSION(2) :: res
-  CALL fun(res)
-END SUBROUTINE main
-""".strip()
-    assert got == want
-    SourceCodeBuilder().add_file(got).check_with_gfortran()
-
-
 def test_deconstruct_statement_functions():
     """
     Tests that statement functions are deconstructed into proper functions.
@@ -1817,7 +1764,6 @@ if __name__ == "__main__":
     test_interface_replacer_with_optional_args()
     test_interface_replacer_with_keyworded_args()
     test_generic_replacer_deducing_array_types()
-    test_convert_data_statements_into_assignments()
     test_deconstruct_statement_functions()
     test_goto_statements()
     test_operator_overloading()

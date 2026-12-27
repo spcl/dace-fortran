@@ -35,7 +35,27 @@ namespace hlfir_bridge {
 /// ``__sym_<array>_<index>``, the symbol of a runtime-indexed element used as a value (index made an identifier).
 static std::string valueSymbolName(const std::string& array, const std::string& index) {
   std::string s = "__sym_" + array + "_";
-  for (char const c : index) s += (std::isalnum(static_cast<unsigned char>(c)) || c == '_') ? c : '_';
+  // Names are lower case (flang), so the upper-case letters standing for operators cannot collide with them.
+  for (char const c : index) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
+      s += c;
+    else if (c == ',')
+      s += '_';
+    else if (c == '+')
+      s += 'P';
+    else if (c == '-')
+      s += 'M';
+    else if (c == '*')
+      s += 'X';
+    else if (c == '/')
+      s += 'D';
+    else if (c == '(')
+      s += 'L';
+    else if (c == ')')
+      s += 'R';
+    else if (c != ' ')
+      s += "Q" + std::to_string(static_cast<unsigned char>(c));
+  }
   return s;
 }
 
@@ -348,51 +368,6 @@ static std::vector<std::string> shapeFromAllocSite(fir::AllocMemOp alloc) {
   return syms;
 }
 
-/// Per-dim lower bounds of ``ALLOCATE(arr(lb:ub))``, read from the ``fir.shape_shift`` of the embox consuming the
-/// allocmem: literal, traced name or "?". Empty when there is no such shape.
-static std::vector<std::string> lowerBoundsFromAllocSite(fir::AllocMemOp alloc) {
-  std::vector<std::string> lbs;
-
-  // Find the embox, possibly behind ``fir.convert``.
-  auto peelToEmbox = [](mlir::Value v) -> fir::EmboxOp {
-    for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
-      for (auto* u : v.getUsers()) {
-        if (auto eb = mlir::dyn_cast<fir::EmboxOp>(u)) return eb;
-      }
-      // ``fir.convert`` produces a fresh value -- check its users.
-      mlir::Value next;
-      for (auto* u : v.getUsers()) {
-        if (auto cv = mlir::dyn_cast<fir::ConvertOp>(u)) {
-          next = cv.getResult();
-          break;
-        }
-      }
-      if (!next) break;
-      v = next;
-    }
-    return nullptr;
-  };
-  auto embox = peelToEmbox(alloc.getResult());
-  if (!embox) return lbs;
-
-  auto shape = embox.getShape();
-  if (!shape) return lbs;
-  auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shape.getDefiningOp());
-  if (!ss) return lbs;
-
-  // ShapeShift operand layout: (lb_d0, ext_d0, lb_d1, ext_d1, ...).
-  auto ops = ss->getOperands();
-  for (unsigned i = 0; i < ops.size(); i += 2) {
-    if (auto c = traceConstInt(ops[i])) {
-      lbs.push_back(std::to_string(*c));
-    } else {
-      auto n = traceToDecl(ops[i]);
-      lbs.push_back(n.empty() ? "?" : n);
-    }
-  }
-  return lbs;
-}
-
 /// Short names with an ``ALLOCATED`` / ``ASSOCIATED`` reader (both lower to ``box_addr(load box)``).
 std::set<std::string> buildAllocatedReaderNames(mlir::ModuleOp module) {
   std::set<std::string> names;
@@ -458,13 +433,63 @@ static std::vector<std::string> renderShapeLowerBounds(mlir::Value shape, std::v
     if (auto c = traceConstInt(lb)) {
       lbs.push_back(std::to_string(*c));
     } else {
+      // The expression before the name: traceToDecl drops the arithmetic of ``-n`` and names an element's array.
       std::string n = element ? element(lb) : "";
-      if (n.empty()) n = traceToDecl(lb);
       if (n.empty()) n = traceExtentExpr(lb, element);
+      if (n.empty()) n = traceToDecl(lb);
       lbs.push_back(n.empty() ? "?" : n);
     }
   }
   return lbs;
+}
+
+/// The ``fir.shape_shift`` (or ``fir.shape``) of the embox consuming ``alloc``, null when there is none.
+static mlir::Value allocSiteShape(fir::AllocMemOp alloc) {
+  mlir::Value v = alloc.getResult();
+  for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
+    mlir::Value next;
+    for (auto* u : v.getUsers()) {
+      if (auto eb = mlir::dyn_cast<fir::EmboxOp>(u)) return eb.getShape();
+      if (auto cv = mlir::dyn_cast<fir::ConvertOp>(u)) next = cv.getResult();
+    }
+    v = next;
+  }
+  return {};
+}
+
+/// Per-dim lower bounds that every ``ALLOCATE`` of one buffer class gives, "?" where they differ or cannot be
+/// rendered. Empty when no site has a shape.
+static std::vector<std::string> allocLowerBoundsOf(const std::vector<fir::AllocMemOp>& sites,
+                                                   std::vector<ValueSymbol>* valueSyms) {
+  std::vector<std::string> lbs;
+  for (auto site : sites) {
+    auto const one = renderShapeLowerBounds(allocSiteShape(site), valueSyms);
+    if (lbs.empty())
+      lbs = one;
+    else
+      for (size_t d = 0; d < lbs.size() && d < one.size(); ++d)
+        if (lbs[d] != one[d]) lbs[d] = "?";
+  }
+  return lbs;
+}
+
+/// The offsets of an array are fixed for the whole kernel, so a bound that is not one expression has no translation.
+static void requireRenderedLowerBounds(const std::vector<std::string>& lbs, const std::string& name) {
+  for (size_t d = 0; d < lbs.size(); ++d)
+    if (lbs[d] == "?")
+      throw std::runtime_error("ALLOCATE of '" + name + "': the lower bound of dimension " + std::to_string(d + 1) +
+                               " differs between the ALLOCATE statements or cannot be expressed, which is unsupported");
+}
+
+/// What the kernel ALLOCATEs for the caller, the bindings ALLOCATE from 1: the reason they cannot hand back ``shape``,
+/// empty when it starts at 1. The SDFG itself indexes with the real bound.
+static std::string handBackRefusal(mlir::Value shape, const std::string& name) {
+  auto const lbs = renderShapeLowerBounds(shape, nullptr);
+  for (size_t d = 0; d < lbs.size(); ++d)
+    if (lbs[d] != "1")
+      return "ALLOCATE of '" + name + "' with lower bound " + lbs[d] + " in dimension " + std::to_string(d + 1) +
+             ": the bindings hand it to the caller with lower bound 1, which is unsupported";
+  return "";
 }
 
 static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl, std::vector<ValueSymbol>* valueSyms) {
@@ -476,28 +501,6 @@ static std::vector<std::string> resolveLowerBounds(hlfir::DeclareOp decl, std::v
     return lbs;
   }
   return renderShapeLowerBounds(decl.getShape(), valueSyms);
-}
-
-/// True iff ``dg``'s memref chain reaches ``decl``, through inlined-callee alias declares and nested designates.
-static bool designateRootedAt(hlfir::DesignateOp dg, hlfir::DeclareOp decl) {
-  mlir::Value v = dg.getMemref();
-  for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
-    v = peelBoxReinterpret(v);  // shared storage-transparent peel
-    auto* d = v.getDefiningOp();
-    if (!d) return false;
-    if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-      if (dc == decl) return true;
-      // An inlined-callee alias derives from the root storage: keep walking.
-      v = dc.getMemref();
-      continue;
-    }
-    if (auto inner = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
-      v = inner.getMemref();
-      continue;
-    }
-    break;
-  }
-  return false;
 }
 
 /// Peel ``fir.convert``, integer width casts and ``hlfir.no_reassoc``.
@@ -851,35 +854,70 @@ static std::set<std::string> buildWrittenGlobals(mlir::ModuleOp module) {
     globalDecls.push_back({d, sym});
   });
   std::set<std::string> written;
+  // Back to the global through element and component selectors and the declares of inlined dummies.
   auto markWrite = [&](mlir::Value dest) {
-    auto it = symByResult.find(dest);
-    if (it != symByResult.end()) {
-      written.insert(it->second);
-      return;
+    for (int i = 0; i < limits::kSsaBackWalkDepth && dest; ++i) {
+      if (auto it = symByResult.find(dest); it != symByResult.end()) {
+        written.insert(it->second);
+        return;
+      }
+      if (mlir::Value const peeled = peelBoxReinterpret(dest); peeled != dest) {
+        dest = peeled;
+        continue;
+      }
+      auto* d = dest.getDefiningOp();
+      if (!d) return;
+      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d))
+        dest = dg.getMemref();
+      else if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d))
+        dest = dc.getMemref();
+      else
+        return;
     }
-    if (auto* dd = dest.getDefiningOp())
-      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(dd))
-        for (auto& [d, sym] : globalDecls)
-          if (designateRootedAt(dg, d)) {
-            written.insert(sym);
-            break;
-          }
   };
   module.walk([&](mlir::Operation* op) {
-    if (auto st = mlir::dyn_cast<fir::StoreOp>(op))
+    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
       markWrite(st.getMemref());
-    else if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op))
+    } else if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) {
       markWrite(as.getLhs());
+    } else if (auto call = mlir::dyn_cast<fir::CallOp>(op)) {
+      // A callee left outside the kernel may write what it gets by reference. Integer scalars stay inputs: they are
+      // the sizes, tags and communicators that shape other arrays.
+      auto callee = call.getCallee();
+      if (callee && callee->getRootReference().getValue().starts_with("_FortranAio")) return;
+      for (auto arg : call.getArgs()) {
+        mlir::Type const ty = arg.getType();
+        if (!mlir::isa<fir::ReferenceType, fir::BaseBoxType>(ty)) continue;
+        if (auto ref = mlir::dyn_cast<fir::ReferenceType>(ty); ref && mlir::isa<mlir::IntegerType>(ref.getEleTy()))
+          continue;
+        markWrite(arg);
+      }
+    }
   });
   return written;
 }
 
+/// The lower bounds a fixed-shape array component declares (``w(0:2)``): flang puts them on the designate, not in the
+/// type. Written into ``lowerBounds`` from position ``at``, after the record dims.
+static void staticComponentLowerBounds(hlfir::DesignateOp dg, size_t at, std::vector<std::string>& lowerBounds) {
+  mlir::Value const shape = componentBoundsShape(dg);
+  auto shift = shape ? shape.getDefiningOp<fir::ShapeShiftOp>() : fir::ShapeShiftOp();
+  if (!shift) return;
+  auto ops = shift->getOperands();
+  for (size_t i = 0; i + 1 < ops.size() && at < lowerBounds.size(); i += 2, ++at) {
+    // A deferred component has its bounds in the descriptor ("?"), not here.
+    if (auto lb = traceConstInt(ops[i]); lb && lowerBounds[at] != "?") lowerBounds[at] = std::to_string(*lb);
+  }
+}
+
 /// ``<global symbol>%<component path>`` of every module-global component the kernel ALLOCATEs: its box takes a
-/// ``fir.allocmem`` or goes to an allocate runtime call. Flang names the allocmem after the type, one name for every
-/// instance, so the box's designate chain is what tells them apart.
-static std::set<std::string> buildAllocatedMembers(mlir::ModuleOp module) {
-  std::set<std::string> allocated;
-  auto record = [&](mlir::Value box) {
+/// ``fir.allocmem``, goes to an allocate runtime call, or is assigned as a whole (which allocates it when unallocated).
+/// Flang names the allocmem after the type, one name for every instance, so the box's designate chain is what tells
+/// them apart.
+static std::map<std::string, std::vector<mlir::Value>> buildAllocatedMembers(mlir::ModuleOp module) {
+  // The value is the shapes of the ``fir.allocmem`` sites, which carry the lower bounds.
+  std::map<std::string, std::vector<mlir::Value>> allocated;
+  auto record = [&](mlir::Value box, mlir::Value shape) {
     std::string path;
     for (int i = 0; i < limits::kSsaBackWalkDepth && box; ++i) {
       auto* d = box.getDefiningOp();
@@ -894,21 +932,26 @@ static std::set<std::string> buildAllocatedMembers(mlir::ModuleOp module) {
       } else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
         box = ld.getMemref();
       } else {
-        if (auto ad = mlir::dyn_cast<fir::AddrOfOp>(d); ad && !path.empty())
-          allocated.insert(ad.getSymbol().getRootReference().str() + path);
+        if (auto ad = mlir::dyn_cast<fir::AddrOfOp>(d); ad && !path.empty()) {
+          auto& shapes = allocated[ad.getSymbol().getRootReference().str() + path];
+          if (shape) shapes.push_back(shape);
+        }
         return;
       }
     }
   };
   module.walk([&](fir::StoreOp st) {
     auto embox = st.getValue().getDefiningOp<fir::EmboxOp>();
-    if (embox && embox.getMemref().getDefiningOp<fir::AllocMemOp>()) record(st.getMemref());
+    if (embox && embox.getMemref().getDefiningOp<fir::AllocMemOp>()) record(st.getMemref(), embox.getShape());
   });
   module.walk([&](fir::CallOp call) {
     auto callee = call.getCallee();
     if (!callee || call.getArgs().empty()) return;
     llvm::StringRef const name = callee->getRootReference().getValue();
-    if (isAllocationRuntimeCall(name) && !name.contains("Deallocate")) record(call.getArgs()[0]);
+    if (isAllocationRuntimeCall(name) && !name.contains("Deallocate")) record(call.getArgs()[0], {});
+  });
+  module.walk([&](hlfir::AssignOp assign) {
+    if (assign.getRealloc()) record(assign.getLhs(), {});
   });
   return allocated;
 }
@@ -987,10 +1030,10 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
     std::string lower;
     lower.reserve(shortName.size());
     for (char const c : shortName) lower.push_back(static_cast<char>(std::tolower(c)));
-    // A dummy is a variable with an intent: callers bind it by name, so it is never renamed.
-    bool const isDummy = hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::intent_in |
-                                                                    fir::FortranVariableFlagsEnum::intent_out |
-                                                                    fir::FortranVariableFlagsEnum::intent_inout);
+    // A dummy has an intent or VALUE: callers bind it by name, so it is never renamed.
+    bool const isDummy = hasFortranAttr(
+        decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::intent_in | fir::FortranVariableFlagsEnum::intent_out |
+                                    fir::FortranVariableFlagsEnum::intent_inout | fir::FortranVariableFlagsEnum::value);
     if (rejected.count(lower)) {
       // Flang declares the name only when it is used as a variable, and the override rewrites only references through
       // this declare, so real ``max(...)`` calls are unaffected.
@@ -1606,7 +1649,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   // Indices built once: per-variable module walks are O(variables x module). Extraction does not mutate the IR.
   const AllocSitesIndex allocIdx = buildAllocSitesIndex(module);
   const std::set<std::string> writtenGlobals = buildWrittenGlobals(module);
-  const std::set<std::string> allocatedMembers = buildAllocatedMembers(module);
+  const auto allocatedMembers = buildAllocatedMembers(module);
   const std::set<std::string> allocatedReaderNames = buildAllocatedReaderNames(module);
   // Declares deallocated then allocated again: their extent belongs to the caller, not to the re-ALLOCATE.
   const std::set<std::string> reallocatedNames = buildReallocatedNames(module);
@@ -1665,18 +1708,15 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     auto lb = traceToDecl(lp.getLowerBound());
     if (!lb.empty()) symbolNames.insert(lb);
   });
-  // ALLOCATE extents are symbols even when nothing else uses them (``allocate(s%w(n))``).
+  // ALLOCATE extents are symbols even when nothing else uses them (``allocate(s%w(n))``), and so are the scalars
+  // of the lower bounds.
   module.walk([&](fir::AllocMemOp am) {
+    for (auto lb : classifyShapeOperand(allocSiteShape(am)).lbs) collectExtentExprScalars(lb, symbolNames);
     for (auto sz : am.getShape()) {
       auto n = traceToDecl(sz);
       if (!n.empty()) symbolNames.insert(n);
     }
   });
-
-  // Size/extent uses so far. 2c/2d add index and condition uses, which a flattened struct MEMBER must not follow: a
-  // member used only as a subscript stays a scalar for the indirect gather (else ``KeyError: g_idx``). Members
-  // therefore use this snapshot, ordinary declares the full set.
-  std::set<std::string> shapeSymbolNames = symbolNames;
 
   // Pass 2c: scalars used as array indices, also covers DO WHILE / EXIT loops that have no fir.do_loop.
   module.walk([&](hlfir::DesignateOp dg) {
@@ -1706,7 +1746,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   module.walk([&](fir::IfOp ifOp) { collectIntegerScalarReads(ifOp.getCondition(), symbolNames); });
   module.walk([&](mlir::scf::ConditionOp condOp) { collectIntegerScalarReads(condOp.getCondition(), symbolNames); });
 
-  // Designates per declare along the root chain (same chain as designateRootedAt), built once.
+  // Designates per declare their memref chain reaches, through inlined-callee aliases and nested designates.
   llvm::DenseMap<mlir::Operation*, llvm::SmallVector<hlfir::DesignateOp, 4>> designatesByDecl;
   module.walk([&](hlfir::DesignateOp dg) {
     mlir::Value v = dg.getMemref();
@@ -1733,6 +1773,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     VarInfo v;
     v.mangled_name = op.getUniqName().str();
     v.fortran_name = extractName(v.mangled_name);
+    if (auto why = op->getAttrOfType<mlir::StringAttr>(kUnbindableAttr)) v.unbindable_reason = why.str();
 
     auto const attrs = op.getFortranAttrs();
     v.intent = intentOf(attrs);
@@ -1915,11 +1956,11 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                     }
                   }
                   mv.rank = mv.shape_symbols.size();
-                  // Rank-0 members used as extents must be symbols, else a scalar and a shape symbol share a name (QE
-                  // ``dfftt_ngm``).
+                  // A rank-0 member is a symbol where a module integer is one: used as an extent, a bound, an index or
+                  // in a condition.
                   if (mv.rank > 0)
                     mv.role = "array";
-                  else if (shapeSymbolNames.count(newFlat))
+                  else if (symbolNames.count(newFlat))
                     mv.role = "symbol";
                   else
                     mv.role = "scalar";
@@ -1929,6 +1970,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                     bool const staticExtent = !ext.empty() && ext.find_first_not_of("0123456789") == std::string::npos;
                     mv.lower_bounds.emplace_back(staticExtent ? "1" : "?");
                   }
+                  staticComponentLowerBounds(childDg, seqExtents.size(), mv.lower_bounds);
                   // Record dims take the struct declare's own lower bounds (``g(-2:1)``).
                   {
                     size_t k = 0;
@@ -1963,6 +2005,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                   {
                     auto org = decodeModuleGlobalSymbol(globalSym);
                     if (!org.first.empty()) {
+                      setCallerOwnedAllocatable(newFlat);  // the lower bound of an ALLOCATE of it is checked
                       mv.aos_origin_mod = org.first;
                       mv.aos_origin_struct = org.second;
                       if (memberPath.empty()) {
@@ -1977,11 +2020,24 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                       mv.aos_member_pointer = memberIsPointer;
                       // Struct global POINTER vs ALLOCATABLE picks the outer guard.
                       mv.aos_struct_pointer = isPointerAttr;
+                      mv.aos_struct_static = !isAllocatableAttr && !isPointerAttr;
                       // ALLOCATEd by the kernel: the binding must allocate the host before copy-out.
                       mv.global_alloc_inside = !collectAllocSites(globalSym, module, &allocIdx).empty();
-                      mv.member_alloc_inside = allocatedMembers.count(globalSym + "%" + mv.aos_member_path) > 0;
+                      auto const memberSites = allocatedMembers.find(globalSym + "%" + mv.aos_member_path);
+                      mv.member_alloc_inside = memberSites != allocatedMembers.end();
                       // Written: the binding copies the SoA buffer back on exit.
                       mv.is_written = writtenGlobals.count(globalSym) > 0;
+                      // Only the records of an array the kernel creates are allocated by the bindings. The member of a
+                      // single record is the caller's to allocate, with the bounds it then has.
+                      if (mv.is_written && mv.global_alloc_inside && mv.aos_outer_rank > 0) {
+                        std::string const name = mv.aos_origin_struct + "%" + mv.aos_member_path;
+                        if (mv.member_alloc_inside)
+                          for (auto shape : memberSites->second)
+                            if (mv.unbindable_reason.empty()) mv.unbindable_reason = handBackRefusal(shape, name);
+                        for (auto site : collectAllocSites(globalSym, module, &allocIdx))
+                          if (mv.unbindable_reason.empty())
+                            mv.unbindable_reason = handBackRefusal(allocSiteShape(site), mv.aos_origin_struct);
+                      }
                       // A scalar member of a scalar struct global is host module state like a module scalar: the
                       // binding copies it in, and back out when the kernel writes it.
                       if (mv.rank == 0 && seqExtents.empty()) mv.intent = mv.is_written ? "inout" : "in";
@@ -2031,19 +2087,21 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     // Caller storage: an in-kernel ALLOCATE must not become the shape. ``<name>_d<i>`` stays the ABI extent.
     bool const callerStorage =
         isAllocatable && reallocatedNames.count(op.getUniqName().str()) > 0 && hasCallerStorage(op);
-    if (!baseCondAlloc && !callerStorage && !allocSites.empty() &&
+    if (!callerStorage && !allocSites.empty() &&
         (v.shape_symbols.empty() ||
          std::all_of(v.shape_symbols.begin(), v.shape_symbols.end(), [](const std::string& s) { return s == "?"; }))) {
-      auto from_alloc = shapeFromAllocSite(allocSites.front());
-      if (!from_alloc.empty()) {
-        v.shape_symbols = std::move(from_alloc);
-        if (v.lower_bounds.size() != v.shape_symbols.size()) v.lower_bounds.assign(v.shape_symbols.size(), "1");
+      if (!baseCondAlloc) {
+        auto from_alloc = shapeFromAllocSite(allocSites.front());
+        if (!from_alloc.empty()) v.shape_symbols = std::move(from_alloc);
       }
       // The embox shape_shift gives the runtime ``ALLOCATE(arr(lb:ub))`` bounds.
-      allocLowerBounds = lowerBoundsFromAllocSite(allocSites.front());
-      for (size_t d = 0; d < allocLowerBounds.size() && d < v.lower_bounds.size(); ++d) {
-        if (allocLowerBounds[d] != "?") v.lower_bounds[d] = allocLowerBounds[d];
-      }
+      allocLowerBounds = allocLowerBoundsOf(allocClasses.front(), value_symbols);
+      if (isAllocatable && hasCallerStorage(op)) v.alloc_lower_bounds = allocLowerBounds;
+      // A dummy's unresolved bound stays free below, the caller binds it.
+      if (!isFunctionArgument(op.getMemref())) requireRenderedLowerBounds(allocLowerBounds, v.fortran_name);
+      v.lower_bounds.resize(v.rank, "1");
+      for (size_t d = 0; d < allocLowerBounds.size() && d < v.lower_bounds.size(); ++d)
+        v.lower_bounds[d] = allocLowerBounds[d];
     }
     // Caller-owned storage always takes the synthetic ABI extent ``<name>_d<i>``: bindAllocSite's guard compares a
     // re-ALLOCATE against exactly that symbol, so it must exist and mean the caller's buffer extent.
@@ -2546,10 +2604,11 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       registerExtentSyms(baseExtentSyms);
     }
 
+    std::string sym = traceToGlobalSymbol(op.getMemref());
+    const bool ownedGlobal = !sym.empty() && isModuleScopeSymbol(sym) && allocatedAndFreedWithinCall(sym, module);
     // One transient per non-base buffer class (``a_alloc<N>``).
     for (unsigned g = 1; g < allocClasses.size(); ++g) {
       const auto& cls = allocClasses[g];
-      fir::AllocMemOp const site0 = cls.front();
       VarInfo av;
       av.fortran_name = allocAliasName(v.fortran_name, g);
       av.mangled_name = v.mangled_name + "_alloc" + std::to_string(g);
@@ -2557,19 +2616,20 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       av.rank = v.rank;
       av.is_dynamic = v.is_dynamic;
       av.role = "array";
+      av.kernel_scoped_alloc = ownedGlobal;
       // No caller binds a versioned buffer, so its extent symbols are always assigned at the ALLOCATE site(s).
       for (int d = 0; d < v.rank; ++d) av.shape_symbols.push_back(av.fortran_name + "_d" + std::to_string(d));
       av.lower_bounds.assign(av.shape_symbols.size(), "1");
       // Non-default bounds of a re-ALLOCATE (``ALLOCATE(arr(0:10))``).
-      auto lb_from_alloc = lowerBoundsFromAllocSite(site0);
+      auto lb_from_alloc = allocLowerBoundsOf(cls, value_symbols);
+      requireRenderedLowerBounds(lb_from_alloc, av.fortran_name);
       for (size_t d = 0; d < lb_from_alloc.size() && d < av.lower_bounds.size(); ++d)
-        if (lb_from_alloc[d] != "?") av.lower_bounds[d] = lb_from_alloc[d];
+        av.lower_bounds[d] = lb_from_alloc[d];
       registerExtentSyms(av.shape_symbols);
       vars.push_back(std::move(av));
     }
 
     // Initial values of constant-pool and initialised module globals. Writes to the variable still apply.
-    std::string sym = traceToGlobalSymbol(op.getMemref());
     if (!sym.empty()) {
       auto gop = module.lookupSymbol<fir::GlobalOp>(sym);
       v.const_data = extractGlobalInitData(gop);
@@ -2610,7 +2670,11 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
           v.const_data.clear();
           recordModuleOrigin();
           // Kernel-ALLOCATEd: the host has nothing to copy in (reading it unallocated is UB).
-          v.global_alloc_inside = !collectAllocSites(sym, module, &allocIdx).empty();
+          auto const sites = collectAllocSites(sym, module, &allocIdx);
+          v.global_alloc_inside = !sites.empty();
+          for (auto site : sites)
+            if (v.unbindable_reason.empty())
+              v.unbindable_reason = handBackRefusal(allocSiteShape(site), v.fortran_name);
         }
         // A written SAVE-local keeps ``const_data`` and is seeded as a writable transient.
       } else {
@@ -2849,6 +2913,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       std::string root_dummy;
       std::vector<std::string> names;
       std::vector<bool> is_pointer;
+      // Neither POINTER nor ALLOCATABLE, so it cannot be tested for presence.
+      std::vector<bool> is_static;
       std::vector<int> record_dims;
       // True when every record subscript of the segment is constant (``p_patch_2d(1)``). The access memlet folds such a
       // hop away, so it must not shape the flat companion.
@@ -2876,6 +2942,9 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       }
       return true;
     };
+    auto isStaticComponent = [](hlfir::DesignateOp dg) -> bool {
+      return !mlir::isa<fir::BaseBoxType>(fir::unwrapRefType(dg.getResult().getType()));
+    };
     auto walkMemberChain = [&](hlfir::DesignateOp leaf) -> MemberChain {
       MemberChain mc;
       auto leafComp = leaf.getComponentAttr();
@@ -2883,6 +2952,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       // Collected leaf->root, reversed before return.
       std::vector<std::string> namesR{leafComp.getValue().str()};
       std::vector<bool> ptrR{boxIsPointer(leaf.getResult().getType())};
+      std::vector<bool> staticR{isStaticComponent(leaf)};
       std::vector<int> recR{0};
       std::vector<bool> recConstR{true};
       mlir::Value v = leaf.getMemref();
@@ -2944,6 +3014,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
             // it carries directly) index THIS segment.
             namesR.push_back(comp.getValue().str());
             ptrR.push_back(boxIsPointer(dg2.getResult().getType()));
+            staticR.push_back(isStaticComponent(dg2));
             recR.push_back(pendingRec + static_cast<int>(dg2.getIndices().size()));
             recConstR.push_back(pendingConst && allConstIdx(dg2.getIndices()));
             pendingRec = 0;
@@ -2963,6 +3034,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       for (int i = static_cast<int>(namesR.size()) - 1; i >= 0; --i) {
         mc.names.push_back(namesR[i]);
         mc.is_pointer.push_back(ptrR[i]);
+        mc.is_static.push_back(staticR[i]);
         mc.record_dims.push_back(recR[i]);
         mc.record_const.push_back(recConstR[i]);
         mc.outer_rank += recR[i];
@@ -3081,6 +3153,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
             mv.lower_bounds.emplace_back("1");
           }
         }
+        staticComponentLowerBounds(kv.second, recDims, mv.lower_bounds);
         mv.rank = static_cast<int>(mv.shape_symbols.size());
         if (recDims >= 1) {
           // aos_origin_struct is the host expression through the record segment, aos_member_path the rest. No module: a
@@ -3100,6 +3173,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
           mv.aos_member_path = memberPath;
           mv.aos_outer_rank = recDims;
           mv.aos_struct_pointer = mc.is_pointer[recIdx];
+          mv.aos_struct_static = mc.is_static[recIdx];
           mv.aos_member_pointer = mc.is_pointer.back();
         }
         vars.push_back(std::move(mv));
@@ -3117,8 +3191,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     }
 
     // ``ASSOCIATED(x % member)`` renders as ``<flat>_allocated``, which has no declare: mint an int32 symbol the
-    // binding seeds from the host's associated()/allocated(). Keyed on the status-read shape, for members rooted at a
-    // struct dummy or a module-global record (flatten plan has the provenance).
+    // binding seeds from the host's associated()/allocated(). The kernel's ALLOCATE and DEALLOCATE of the member
+    // assign the same symbol. For members rooted at a struct dummy or a module-global record.
     auto rootedAtModuleRecord = [](hlfir::DesignateOp dg) -> bool {
       mlir::Value v = dg.getMemref();
       for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
@@ -3139,6 +3213,27 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
       }
       return false;
     };
+    auto mintMemberStatus = [&](mlir::Value src) {
+      auto* sd = src ? src.getDefiningOp() : nullptr;
+      auto dg = sd ? mlir::dyn_cast<hlfir::DesignateOp>(sd) : nullptr;
+      if (!dg || !dg.getComponentAttr()) return;  // must be a member designate
+      // rooted at a caller struct DUMMY, or at a module-global record
+      if (!rootedAtStructDummy(dg) && !rootedAtModuleRecord(dg)) return;
+      std::string const flat = traceToDecl(src);
+      if (flat.empty() || flat.find('_') == std::string::npos) return;
+      std::string const sym = flat + "_allocated";
+      if (existingNames.count(sym)) return;
+      VarInfo av = symbolVar(sym, sym, "int32", "in");
+      symbolNames.insert(sym);
+      vars.push_back(std::move(av));
+      existingNames.insert(sym);
+    };
+    module.walk([&](fir::FreeMemOp fm) { mintMemberStatus(peelToDescriptorRef(fm.getHeapref())); });
+    module.walk([&](fir::StoreOp store) {
+      auto embox = mlir::dyn_cast_or_null<fir::EmboxOp>(store.getValue().getDefiningOp());
+      if (embox && mlir::isa_and_nonnull<fir::AllocMemOp>(embox.getMemref().getDefiningOp()))
+        mintMemberStatus(store.getMemref());
+    });
     module.walk([&](mlir::arith::CmpIOp cmp) {
       bool negated = false;
       mlir::Value const src = matchAssociatedStatusBoxRef(cmp, &negated);
@@ -3161,19 +3256,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         existingNames.insert(sym);
         return;
       }
-      auto* sd = src.getDefiningOp();
-      auto dg = sd ? mlir::dyn_cast<hlfir::DesignateOp>(sd) : nullptr;
-      if (!dg || !dg.getComponentAttr()) return;  // must be a member designate
-      // rooted at a caller struct DUMMY, or at a module-global record
-      if (!rootedAtStructDummy(dg) && !rootedAtModuleRecord(dg)) return;
-      std::string const flat = traceToDecl(src);
-      if (flat.empty() || flat.find('_') == std::string::npos) return;
-      std::string const sym = flat + "_allocated";
-      if (existingNames.count(sym)) return;
-      VarInfo av = symbolVar(sym, sym, "int32", "in");
-      symbolNames.insert(sym);
-      vars.push_back(std::move(av));
-      existingNames.insert(sym);
+      mintMemberStatus(src);
     });
   }
 
@@ -3305,17 +3388,26 @@ FortranInterfaceInfo extractFortranInterface(mlir::ModuleOp module, const std::s
 
   auto& block = fn.getBody().front();
   for (auto barg : block.getArguments()) {
-    hlfir::DeclareOp decl;
-    for (auto* u : barg.getUsers())
-      if (auto d = mlir::dyn_cast<hlfir::DeclareOp>(u)) {
-        decl = d;
-        break;
-      }
+    auto declareOf = [](mlir::Value v) -> hlfir::DeclareOp {
+      for (auto* u : v.getUsers())
+        if (auto d = mlir::dyn_cast<hlfir::DeclareOp>(u)) return d;
+      return {};
+    };
+    hlfir::DeclareOp decl = declareOf(barg);
+    // A VALUE dummy arrives by value: flang stores it into a local and declares that.
+    if (!decl)
+      for (auto* u : barg.getUsers())
+        if (auto st = mlir::dyn_cast<fir::StoreOp>(u); st && st.getValue() == barg)
+          if (auto local = st.getMemref().getDefiningOp<fir::AllocaOp>())
+            if ((decl = declareOf(local.getResult()))) break;
     if (!decl) continue;
 
     FortranArgInfo a;
     a.name = extractName(decl.getUniqName().str());
     a.intent = intentOf(decl.getFortranAttrs());
+    // VALUE is a by-value copy: without an INTENT the caller's actual is read only.
+    if (a.intent.empty() && hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::value))
+      a.intent = "in";
     a.optional = hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::optional);
 
     // Peel box / ref / heap / pointer wrappers, then a SequenceType for

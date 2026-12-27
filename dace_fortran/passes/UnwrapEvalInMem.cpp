@@ -13,6 +13,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 #include "passes/Passes.h"
+#include "passes/lower_bounds.h"
 
 namespace hlfir_bridge {
 
@@ -48,6 +49,26 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
       return {};
     }
     return {};
+  }
+
+  /// Point the element reads of a result buffer, subscripted from 1, at ``source``: the callee's result variable,
+  /// which may have other lower bounds.
+  static bool rebaseElements(mlir::Value buffer, mlir::Value source) {
+    llvm::SmallVector<hlfir::DesignateOp, 4> reads;
+    for (auto* user : buffer.getUsers())
+      if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(user)) reads.push_back(dg);
+    for (auto dg : reads) {
+      bool const section = llvm::is_contained(dg.getIsTriplet(), true);
+      if (section || dg.getComponent()) {
+        auto const lbs = shiftLowerBounds(source.getDefiningOp<hlfir::DeclareOp>().getShape());
+        if (lbs && llvm::any_of(*lbs, [](mlir::Value lb) { return foldConstIntMinimal(lb) != 1; })) return false;
+        continue;
+      }
+      mlir::OpBuilder b(dg);
+      auto const subs = subscriptsAt(b, dg.getLoc(), source, dg.getIndices());
+      dg.getIndicesMutable().assign(subs);
+    }
+    return true;
   }
 
   /// When the body ends in ``load(r); save_result to buf`` (the inlined callee's result declare), use ``r`` in place
@@ -107,7 +128,7 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
         auto elemTy = a.getResult().getType();
         auto eltRefTy = fir::ReferenceType::get(elemTy);
         auto designate = ab.create<hlfir::DesignateOp>(a.getLoc(), eltRefTy, /*memref=*/cloned,
-                                                       /*indices=*/a.getIndices(),
+                                                       /*indices=*/subscriptsAt(ab, a.getLoc(), cloned, a.getIndices()),
                                                        /*typeparams=*/mlir::ValueRange{},
                                                        /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
         auto loaded = ab.create<fir::LoadOp>(a.getLoc(), designate.getResult());
@@ -144,7 +165,7 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
   /// flang returns a derived type by value through a ``.result`` alloca + ``hlfir.as_expr`` (no eval_in_mem).  After
   /// inlining, use the callee's result declare instead and drop the buffer, so that the assignment is a plain
   /// whole-struct copy that flatten-structs splits per member.
-  static void rewriteResultBuffers(mlir::ModuleOp module) {
+  static mlir::LogicalResult rewriteResultBuffers(mlir::ModuleOp module) {
     llvm::SmallVector<fir::AllocaOp, 8> bufs;
     module.walk([&](fir::AllocaOp op) {
       auto bn = op.getBindcName();
@@ -182,6 +203,11 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
           ae.getResult().replaceAllUsesWith(srcDecl);
           ae.erase();
         }
+        for (mlir::Value buffer : bufDecl->getResults())
+          if (!rebaseElements(buffer, srcDecl))
+            return bufDecl.emitError("hlfir-unwrap-eval-in-mem: a section or component of an array result with a ")
+                   << "lower bound other than 1 (``" << srcDecl.getDefiningOp<hlfir::DeclareOp>().getUniqName()
+                   << "``) is not supported";
         bufDecl.getResult(0).replaceAllUsesWith(srcDecl);
         if (!bufDecl.getResult(1).use_empty()) bufDecl.getResult(1).replaceAllUsesWith(srcDecl);
         bufDecl.erase();
@@ -192,6 +218,7 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
 
       if (buf.getResult().use_empty()) buf.erase();
     }
+    return mlir::success();
   }
 
   void runOnOperation() override {
@@ -206,7 +233,7 @@ struct UnwrapEvalInMemPass : public mlir::PassWrapper<UnwrapEvalInMemPass, mlir:
     }
 
     // After the above, which may expose a save_result.
-    rewriteResultBuffers(module);
+    if (mlir::failed(rewriteResultBuffers(module))) signalPassFailure();
   }
 };
 

@@ -57,8 +57,9 @@ def test_an_optional_dummy_bound_to_a_pointer_and_to_locals_keeps_each_actual(tm
     x = np.zeros(n, order="F")
     y = np.zeros(n, order="F")
     z = np.arange(n, dtype=np.float64)
-    # p_allocated is ASSOCIATED(p), which the binding passes.
-    sdfg(n=np.int32(n), x=x, y=y, z=z, p_allocated=1)
+    # ``p => z`` answers ASSOCIATED(p): there is no status for the caller to pass.
+    assert "p_allocated" not in sdfg.arglist()
+    sdfg(n=np.int32(n), x=x, y=y, z=z)
     np.testing.assert_array_equal(x, np.full(n, 3.0))
     np.testing.assert_array_equal(z, np.arange(n) + 2.0)
     np.testing.assert_array_equal(y, np.full(n, 2.0 + 12.0))

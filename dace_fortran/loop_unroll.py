@@ -27,7 +27,24 @@ def trip_count(loop: LoopRegion, sdfg: SDFG) -> int | None:
         return None
     step = int(symbolic.evaluate(stride, sdfg.constants))
     extent = int(symbolic.evaluate(end - start + 1, sdfg.constants))
-    return len(range(0, extent, step)) if step > 0 and extent > 0 else None
+    return len(range(0, extent, step)) if step > 0 else None
+
+
+def remove_empty_loop(loop: LoopRegion) -> None:
+    """Replace ``loop``, which runs no iteration, by an empty state that leaves the start value in its variable."""
+    parent = loop.parent_graph
+    is_start = parent.start_block is loop
+    empty = parent.add_state(f"{loop.label}_empty", is_start_block=is_start)
+    after = parent.add_state_after(empty, f"{loop.label}_after", assignments={loop.loop_variable: start_value(loop)})
+    for edge in parent.in_edges(loop):
+        parent.add_edge(edge.src, empty, edge.data)
+    for edge in parent.out_edges(loop):
+        parent.add_edge(after, edge.dst, edge.data)
+    parent.remove_node(loop)
+
+
+def start_value(loop: LoopRegion) -> str:
+    return symbolic.symstr(loop_analysis.get_init_assignment(loop))
 
 
 def depth(loop: LoopRegion) -> int:
@@ -58,7 +75,8 @@ def fuse_states_in(sdfg: SDFG, region: ControlFlowRegion) -> None:
 
 
 class ShortLoopUnroll(ppl.Pass):
-    """Unroll every constant-trip loop of at most ``unroll_limit`` iterations, deepest first.
+    """Unroll every constant-trip loop of at most ``unroll_limit`` iterations, deepest first. One without an iteration
+    goes away.
 
     Each unrolled region is fused right away, so an enclosing loop copies a compact body.
     """
@@ -81,6 +99,11 @@ class ShortLoopUnroll(ppl.Pass):
             loops = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
             for loop in sorted(loops, key=depth, reverse=True):
                 trip = trip_count(loop, sdfg)
+                if trip == 0:
+                    remove_empty_loop(loop)
+                    unrolled += 1
+                    changed = True
+                    break
                 if (
                     trip is None
                     or trip > self.unroll_limit

@@ -16,7 +16,7 @@ the binding can spell (nested records are descended).  Anything else raises
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -139,6 +139,11 @@ def _validate_struct_layout_recursive(iface: OriginalInterface, st: DerivedType,
                     f"should have populated this; check that the bridge "
                     f"build is current."
                 )
+            if m.rank and not _is_value_record(iface, m.struct_name) and not any(d in ("?", "*", ":") for d in m.shape):
+                raise UnsupportedShimInterfaceError(
+                    f"bind(c) shim: argument {arg_name!r} has member {path}%{m.name}, a fixed-size array of the "
+                    f"container record {m.struct_name!r}: the shim passes one element of such an array only."
+                )
             _validate_struct_layout_recursive(iface, nested, arg_name, f"{path}%{m.name}")
             continue
         if m.fortran_type is None:
@@ -173,11 +178,28 @@ def _struct_module_use(iface: OriginalInterface, struct_name: str) -> str:
     return ""
 
 
-def _emit_flat_arg(a: OriginalArg, parts: _ShimParts) -> None:
-    """Non-struct dummy: scalar inputs by value, scalar outputs and arrays as ``c_ptr`` + ``c_f_pointer`` alias.
+def _extent_names(iface: OriginalInterface) -> frozenset[str]:
+    """Identifiers in the static shapes of the flat array dummies."""
+    return frozenset(
+        ident
+        for a in iface.args
+        if a.struct_type is None and a.rank > 0
+        for entry in a.shape
+        for ident in _SHAPE_IDENT_RE.findall(str(entry))
+    )
+
+
+def _emit_flat_arg(a: OriginalArg, parts: _ShimParts, extents: frozenset[str], written: frozenset[str]) -> None:
+    """Non-struct dummy: scalar inputs by value, arrays and the scalars the kernel may write (any INTENT but IN, so
+    also none) as ``c_ptr`` + ``c_f_pointer`` alias.  A scalar without INTENT that sizes an array stays by value.
     Dynamic extents arrive as ``<name>_d<i>`` by-value args declared BEFORE the pointer (same order as
     :func:`_emit_struct_members_recursive`)."""
-    if a.rank == 0 and a.intent in ("in", ""):
+    if a.rank == 0 and (a.intent == "in" or (not a.intent and a.name in extents)):
+        if a.name.lower() in written:
+            raise UnsupportedShimInterfaceError(
+                f"bind(c) shim: the kernel writes {a.name!r}, which sizes an array and has no INTENT, so it crosses by "
+                "value and the new value would be lost. That is unsupported."
+            )
         parts.value_arg(a.name, a.fortran_type)
         parts.call_args.append(a.name)
         return
@@ -193,10 +215,11 @@ def _emit_flat_arg(a: OriginalArg, parts: _ShimParts) -> None:
         # A scalar output travels as a length-1 array alias.
         parts.decls_local.append(f"  {a.fortran_type}, pointer :: {a.name}(:)")
         parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, [1])")
-    else:
-        parts.decls_local.append(f"  {a.fortran_type}, pointer :: {a.name}{deferred_dims(len(a.shape))}")
-        shape_tok = "[" + ", ".join(ext_names) + "]" if is_dynamic else _shape_literal(a.shape)
-        parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, {shape_tok})")
+        parts.call_args.append(f"{a.name}(1)")
+        return
+    parts.decls_local.append(f"  {a.fortran_type}, pointer :: {a.name}{deferred_dims(len(a.shape))}")
+    shape_tok = "[" + ", ".join(ext_names) + "]" if is_dynamic else _shape_literal(a.shape)
+    parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, {shape_tok})")
     parts.call_args.append(a.name)
 
 
@@ -208,12 +231,14 @@ def _emit_value_record_array(
     flat_prefix: str,
     intent: str,
     parts: _ShimParts,
+    fixed: bool = False,
 ) -> None:
     """Reconstruct an ARRAY of a value record (:func:`_is_value_record`) element-wise into ``inst_path``.
 
     Member ``v`` rides the flat slot ``<flat>_<v>`` with the ``outer_rank`` record dims first.  C-ABI order: each
     field's extents ``<flat>_<v>_d<i>`` immediately precede its pointer, which must match ``emit_library``'s
-    per-leaf extents.  The one allocate is sized from the FIRST field's extents (all are equal at run time)."""
+    per-leaf extents.  The one allocate is sized from the FIRST field's extents (all are equal at run time).  A
+    ``fixed``-size member is not allocated, and is indexed from its own lower bounds."""
     st = iface.struct_types[vt_name]
     alloc_ext_names = None
     for v in st.members:
@@ -223,28 +248,33 @@ def _emit_value_record_array(
             parts.value_arg(en)
         if alloc_ext_names is None:
             alloc_ext_names = ext_names
-            parts.copy_in.append(f"  allocate({inst_path}({', '.join(ext_names)}))")
+            if not fixed:
+                parts.copy_in.append(f"  allocate({inst_path}({', '.join(ext_names)}))")
         ptr_name = f"{flat_name}_p"
         parts.pointer_arg(ptr_name)
         total_rank = outer_rank + v.rank
         shape_toks = list(ext_names) + [str(s) for s in v.shape]
         parts.decls_local.append(f"  {v.fortran_type}, pointer :: {flat_name}{deferred_dims(total_rank)}")
         parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {flat_name}, [{', '.join(shape_toks)}])")
-        idx = [f"{flat_name}_i{k}" for k in range(total_rank)]
+        idx = [f"{flat_name}_i{k}" for k in range(outer_rank)]
         parts.decls_local.append(f"  integer :: {', '.join(idx)}")
-        outer_idx, inner_idx = idx[:outer_rank], idx[outer_rank:]
+        outer_idx = idx
+        # The member is assigned as a section, by position: its lower bounds need not be 1.
+        section = [":"] * v.rank
+        if fixed:
+            outer_idx = [f"lbound({inst_path}, {k + 1}) + {i} - 1" for k, i in enumerate(outer_idx)]
         lhs = f"{inst_path}({', '.join(outer_idx)})%{v.name}"
-        if inner_idx:
-            lhs += f"({', '.join(inner_idx)})"
-        rhs = f"{flat_name}({', '.join(idx)})"
-        opens = ["  " + "  " * k + f"do {idx[k]} = 1, {shape_toks[k]}" for k in range(total_rank)]
-        closes = ["  " + "  " * (total_rank - 1 - k) + "end do" for k in range(total_rank)]
-        body = "  " + "  " * total_rank
+        if section:
+            lhs += f"({', '.join(section)})"
+        rhs = f"{flat_name}({', '.join(idx + section)})"
+        opens = ["  " + "  " * k + f"do {idx[k]} = 1, {shape_toks[k]}" for k in range(outer_rank)]
+        closes = ["  " + "  " * (outer_rank - 1 - k) + "end do" for k in range(outer_rank)]
+        body = "  " + "  " * outer_rank
         if intent in ("in", "inout", ""):
             parts.copy_in.extend(opens)
             parts.copy_in.append(f"{body}{lhs} = {rhs}")
             parts.copy_in.extend(closes)
-        if intent in ("out", "inout"):
+        if intent != "in":
             parts.copy_out.extend(opens)
             parts.copy_out.append(f"{body}{rhs} = {lhs}")
             parts.copy_out.extend(closes)
@@ -290,23 +320,31 @@ def _emit_double_buffer_member(inst_path: str, aor: str, syms: dict, parts: _Shi
     maps index symbol -> leaf buffers."""
     sym_names = sorted(syms)
     max_expr = sym_names[0] if len(sym_names) == 1 else "max(" + ", ".join(sym_names) + ")"
+    # The records are rebuilt from 1, so a level below it would be written out of bounds.
+    min_expr = sym_names[0] if len(sym_names) == 1 else "min(" + ", ".join(sym_names) + ")"
+    parts.copy_in.append(f"  if ({min_expr} < 1) then")
+    parts.copy_in.append(f"    error stop '{inst_path}%{aor}: a time level below 1 is not supported'")
+    parts.copy_in.append("  end if")
     parts.copy_in.append(f"  allocate({inst_path}%{aor}({max_expr}))")
     for sym in sym_names:
         for info in syms[sym]:
             flat, leaf, rank = info["flat"], info["leaf"], info["rank"]
             ftype = fortran_c_type(info["dtype"])
+            # Per dim the lower bound, then the extent, as for any other allocatable member: the caller passes both.
+            lb_names = [f"{flat}_lb{i}" for i in range(rank)]
             ext_names = [f"{flat}_d{i}" for i in range(rank)]
-            for en in ext_names:
+            for lb, en in zip(lb_names, ext_names, strict=True):
+                parts.value_arg(lb)
                 parts.value_arg(en)
             ptr = f"{flat}_p"
             parts.pointer_arg(ptr)
             parts.decls_local.append(f"  {ftype}, pointer :: {flat}({', '.join([':'] * rank)})")
             parts.c_f_calls.append(f"  call c_f_pointer({ptr}, {flat}, [{', '.join(ext_names)}])")
-            extents = "(" + ", ".join(ext_names) + ")"
-            parts.copy_in.append(f"  allocate({inst_path}%{aor}({sym})%{leaf}{extents})")
+            bounds = ", ".join(f"{lb} : {lb} + {en} - 1" for lb, en in zip(lb_names, ext_names, strict=True))
+            parts.copy_in.append(f"  allocate({inst_path}%{aor}({sym})%{leaf}({bounds}))")
             if info["intent"] in ("", "in", "inout"):
                 parts.copy_in.append(f"  {inst_path}%{aor}({sym})%{leaf} = {flat}")
-            if info["intent"] in ("out", "inout"):
+            if info["intent"] != "in":
                 parts.copy_out.append(f"  {flat} = {inst_path}%{aor}({sym})%{leaf}")
 
 
@@ -319,12 +357,16 @@ def _emit_struct_members_recursive(
     parts: _ShimParts,
     shape_syms: Sequence[str],
     dbuf_map: dict | None = None,
+    written: frozenset[str] = frozenset(),
 ) -> None:
     """One C-ABI slot, ``c_f_pointer`` alias and copy per leaf of ``st``, descending into nested records.
     ``inst_path`` is the Fortran access path, ``flat_prefix`` the C-ABI naming root, ``intent`` the outer dummy's.
 
     A scalar member whose flat name is also a shape extent (``shape_syms``) is forwarded ONCE, by value: a length-1
     pointer would declare the name twice and give the array shapes a pointer."""
+    # The caller has no slot for a pointer to a record. Without a default initialiser its status is undefined, and the
+    # binding asks for it (``associated(p_patch%comm_pat_c)``).
+    parts.copy_in.extend(f"  nullify({inst_path}%{h.name})" for h in st.handles if h.alloc == "pointer")
     for m in st.members:
         if m.struct_name:
             if m.rank == 0:
@@ -339,6 +381,7 @@ def _emit_struct_members_recursive(
                     parts,
                     shape_syms,
                     dbuf_map,
+                    written,
                 )
             elif _is_value_record(iface, m.struct_name):
                 # Array of a value record: scatter element-wise.
@@ -350,6 +393,7 @@ def _emit_struct_members_recursive(
                     f"{flat_prefix}_{m.name}",
                     intent,
                     parts,
+                    fixed=not any(s in ("?", "*", ":") for s in m.shape),
                 )
             elif dbuf_map and (inst_path, m.name) in dbuf_map:
                 # ICON double-buffer AoR: bridge split into per-time-level lanes.
@@ -373,11 +417,17 @@ def _emit_struct_members_recursive(
                     parts,
                     shape_syms,
                     dbuf_map,
+                    written,
                 )
             continue
         flat_name = f"{flat_prefix}_{m.name}"
         if m.rank == 0 and intent in ("in", "") and flat_name in shape_syms:
             # Also a flat-array-dummy extent: one shared by-value arg.
+            if not intent and flat_name.lower() in written:
+                raise UnsupportedShimInterfaceError(
+                    f"bind(c) shim: the kernel writes {inst_path + '%' + m.name!r}, which sizes an array and whose "
+                    "dummy has no INTENT, so it crosses by value and the new value would be lost. That is unsupported."
+                )
             parts.value_arg(flat_name, cast(str, m.fortran_type))
             parts.copy_in.append(f"  {inst_path}%{m.name} = {flat_name}")
             continue
@@ -411,13 +461,13 @@ def _emit_struct_members_recursive(
             parts.copy_in.append(f"  allocate({inst_path}%{m.name}{bounds_tok})")
             if intent in ("in", "inout", ""):
                 parts.copy_in.append(f"  {inst_path}%{m.name} = {flat_name}")
-            if intent in ("out", "inout"):
+            if intent != "in":
                 parts.copy_out.append(f"  {flat_name} = {inst_path}%{m.name}")
             continue
         element = f"{flat_name}(1)" if m.rank == 0 else flat_name
         if intent in ("in", "inout", ""):
             parts.copy_in.append(f"  {inst_path}%{m.name} = {element}")
-        if intent in ("out", "inout"):
+        if intent != "in":
             parts.copy_out.append(f"  {element} = {inst_path}%{m.name}")
 
 
@@ -428,6 +478,7 @@ def _emit_struct_arg(
     parts: _ShimParts,
     shape_syms: Sequence[str],
     dbuf_map: dict | None = None,
+    written: frozenset[str] = frozenset(),
 ) -> None:
     """Derived-type dummy: a local ``type(<struct>), target :: <name>`` assembled from one C-ABI slot per leaf
     (transitively).  Static-shape leaves copy element-wise per :attr:`OriginalArg.intent`, dynamic-shape leaves are
@@ -444,7 +495,7 @@ def _emit_struct_arg(
         _emit_value_record_array(iface, a.struct_type, a.rank, a.name, a.name, a.intent, parts)
         parts.decls_local.append(f"  {a.fortran_type}, allocatable, target :: {a.name}{deferred_dims(a.rank)}")
     else:
-        _emit_struct_members_recursive(iface, st, a.name, a.name, a.intent, parts, shape_syms, dbuf_map)
+        _emit_struct_members_recursive(iface, st, a.name, a.name, a.intent, parts, shape_syms, dbuf_map, written)
         parts.decls_local.append(f"  {a.fortran_type}, target :: {a.name}")
     parts.call_args.append(a.name)
 
@@ -520,11 +571,12 @@ def emit_bind_c_shim(
     debug_prints: bool = False,
     module_symbol_forward: Sequence[tuple[str, str, str, int]] = (),
     plan: FlattenPlan | None = None,
+    written_scalars: Collection[str] = (),
 ) -> Path:
     """Emit ``<entry>_c.f90`` -- a thin ``bind(c)`` wrapper that calls the binding module's ``<entry>_dace`` and
     then ``<entry>_dace_finalize()``.
 
-    Scalar inputs cross by value, scalar outputs as ``c_ptr`` to a length-1 array, arrays as ``c_ptr`` after their
+    Scalar inputs cross by value, the other scalars as ``c_ptr`` to a length-1 array, arrays as ``c_ptr`` after their
     extents, a derived-type dummy as one slot per leaf member.
 
     :param iface: the caller-facing interface.
@@ -532,7 +584,8 @@ def emit_bind_c_shim(
     :param debug_prints: trace each step of the shim on stderr.
     :param module_symbol_forward: ``(module, member, dtype, rank)`` module variables the caller passes in.
     :param plan: flatten plan, needed to rebuild double-buffer members.
-    :raises UnsupportedShimInterfaceError: on a struct shape the shim can't handle.
+    :param written_scalars: names the kernel writes, of scalar dummies and of flat record members (``s_n``).
+    :raises UnsupportedShimInterfaceError: on a struct shape the shim can't handle, or a written by-value dummy.
     """
     # Validate every struct dummy (transitively) has only handleable leaves.
     for a in iface.args:
@@ -556,12 +609,14 @@ def emit_bind_c_shim(
     struct_use_lines: list[str] = []
     shape_syms = _free_shape_symbols(iface)
     dbuf_map = _build_dbuf_map(plan)
+    extents = _extent_names(iface)
+    written = frozenset(name.lower() for name in written_scalars)
     for a in iface.args:
         if a.struct_type is None:
-            _emit_flat_arg(a, parts)
+            _emit_flat_arg(a, parts, extents, written)
             continue
         st = iface.struct_types[a.struct_type]
-        _emit_struct_arg(a, st, iface, parts, shape_syms, dbuf_map)
+        _emit_struct_arg(a, st, iface, parts, shape_syms, dbuf_map, written)
         for type_name in (a.struct_type, *_nested_struct_names(iface, st)):
             struct_use_lines.append(_struct_module_use(iface, type_name))
     struct_use_lines = [u for u in dict.fromkeys(struct_use_lines) if u]

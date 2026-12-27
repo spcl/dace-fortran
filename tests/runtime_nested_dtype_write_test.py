@@ -11,6 +11,7 @@ already took the nested flattening path.
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from tests._util import build_sdfg
 
@@ -68,3 +69,32 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_runtime_sized_record_that_cannot_be_flattened_raises(tmp_path: Path):
+    """The pointer array ``q`` has no local companion, so the records stay whole: a write through ``a%x`` has no
+    storage and the build refuses it."""
+    src = """
+subroutine unflattened(n, d)
+  implicit none
+  type inner_t
+    real(8) :: x
+    real(8), pointer :: q(:)
+  end type
+  type outer_t
+    type(inner_t) :: a
+  end type
+  integer, intent(in) :: n
+  real(8), intent(out) :: d(n)
+  type(outer_t) :: s(n)
+  integer :: i
+  do i = 1, n
+    s(i)%a%x = i
+  end do
+  do i = 1, n
+    d(i) = s(i)%a%x
+  end do
+end subroutine
+"""
+    with pytest.raises(Exception, match="would be lost"):
+        build_sdfg(src, tmp_path, name="unflattened", entry="unflattened").build()

@@ -3,7 +3,7 @@
 """CLI wrapper over the Fortran preprocess passes, for build-system steps.
 
 Passes run in the same order as ``preprocess_fortran_source`` (merge ->
-strip-openmp -> normalize-kind -> rewrite-integer-powers -> extras);
+strip-openmp -> normalize-kind -> extras);
 keep defaults in sync with it.
 
 Exit codes: 0 success, 2 argument error.
@@ -27,7 +27,6 @@ from dace_fortran.preprocess import (
     normalize_kind_parameters,
     preprocess_fortran,
     replace_external_with_modules,
-    rewrite_integer_powers,
     rewrite_string_enum_to_integer,
     strip_openmp_directives,
 )
@@ -100,7 +99,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "ignored by the regex engine.",
     )
     p.add_argument("--strip-openmp", action="store_true", help="Drop OpenMP / OpenACC sentinel directives.")
-    p.add_argument("--rewrite-integer-powers", action="store_true", help="Expand ``x**2.0`` to ``x*x``.")
     p.add_argument(
         "--normalize-kind",
         action="store_true",
@@ -131,9 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--all-defaults",
         action="store_true",
-        help="Apply the same default mix as ``preprocess_"
-        "fortran_source``: merge + strip-OpenMP + "
-        "normalize-kind + rewrite-integer-powers.",
+        help="Apply the same default mix as ``preprocess_fortran_source``: merge + strip-OpenMP + normalize-kind.",
     )
     return p
 
@@ -161,7 +157,6 @@ def _apply_passes(source: str, args: argparse.Namespace) -> PassResult:
         args.merge_modules = True
         args.strip_openmp = True
         args.normalize_kind = True
-        args.rewrite_integer_powers = True
     if args.merge_modules:
         if args.merge_engine is MergeEngine.FPARSER:
             source = fparser_merge(source, search_dirs=args.search_dirs, entry=args.merge_entry)
@@ -171,8 +166,6 @@ def _apply_passes(source: str, args: argparse.Namespace) -> PassResult:
         source = strip_openmp_directives(source)
     if args.normalize_kind and not args.kind_passthrough:
         source = normalize_kind_parameters(source, kind_map=_parse_kind_map(args.kind_map))
-    if args.rewrite_integer_powers:
-        source = rewrite_integer_powers(source)
     if args.rewrite_external:
         source = replace_external_with_modules(source, search_dirs=args.search_dirs)
     if args.rewrite_if_intvar:

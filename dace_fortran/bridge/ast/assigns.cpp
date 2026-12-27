@@ -85,6 +85,22 @@ static bool mayBeWritten(mlir::Value ref) {
   return mayWriteThrough(ref);
 }
 
+bool isModuleRecordScalarMember(hlfir::DesignateOp dg) {
+  for (mlir::Value v = dg.getResult(); v;) {
+    v = peelBoxReinterpret(v);
+    auto* d = v.getDefiningOp();
+    if (auto member = mlir::dyn_cast_or_null<hlfir::DesignateOp>(d)) {
+      if (!member.getComponentAttr() || !member.getIndices().empty()) return false;
+      v = member.getMemref();
+    } else if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
+      v = decl.getMemref();
+    } else {
+      return mlir::isa_and_nonnull<fir::AddrOfOp>(d);
+    }
+  }
+  return false;
+}
+
 std::string buildIndexExpr(mlir::Value v, int d) {
   if (d > limits::kBuildIndexExprDepth || !v) return "?";
 
@@ -135,12 +151,12 @@ std::string buildIndexExpr(mlir::Value v, int d) {
     auto mem = ld.getMemref();
     if (auto* md = mem.getDefiningOp()) {
       if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(md)) {
-        // A struct-field index (``arr(g % idx)``) becomes an entry-time position symbol: the raw ``g_idx`` scalar in a
-        // memlet subset is an unresolved free symbol for DaCe.
+        // Any other struct-field index (``arr(g % idx)``) becomes an entry-time position symbol: the raw ``g_idx``
+        // scalar in a memlet subset is an unresolved free symbol for DaCe.
         if (dg.getComponentAttr() && dg.getIndices().empty()) {
           auto flatName = traceToDecl(dg.getResult());
           if (flatName.empty()) return "?";
-          return internPosSymbol(flatName, 1);
+          return isModuleRecordScalarMember(dg) ? flatName : internPosSymbol(flatName, 1);
         }
         // ``s % lb(1)`` carries the component and the index in one designate: name the member, not the record.
         auto arrName = dg.getComponentAttr() ? traceToDecl(dg.getResult()) : resolveIndex(dg.getMemref());
@@ -233,15 +249,17 @@ std::string buildIndexExpr(mlir::Value v, int d) {
           }
         }
       }
+      if (resIdx == 0 && allocmemCount > 0) {
+        auto const lower = allocatedLowerBound(arrayVal, arrName, static_cast<unsigned>(*dimC));
+        return lower.empty() ? "1" : lower;
+      }
       // Conditional ALLOCATE keeps one buffer with a branch-dependent extent: any single site's operand would over-run
       // the other branch, so use the merged ``<arr>_d<dim>`` symbol (a sequential re-ALLOCATE gets a new name).
       if (allocmemCount > 1) {
-        if (resIdx == 0) return "1";  // default-shape ALLOCATE -> lb 1
         if (resIdx == 1) return arrName + "_d" + std::to_string(*dimC);
       }
-      // Single ALLOCATE: default lower bound 1 (explicit ``lo:hi`` is not handled), extent from its operand.
+      // Single ALLOCATE: extent from its operand.
       if (allocOp) {
-        if (resIdx == 0) return "1";
         if (resIdx == 1) {
           auto shp = allocOp.getShape();
           auto const udim = static_cast<unsigned>(*dimC);
@@ -369,7 +387,8 @@ ASTNode buildAssignNode(hlfir::AssignOp assign) {
   if (auto dd = dest.getDefiningOp()) {
     if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(dd)) {
       // Struct field write (``g % y = ...``): the target is the flat ``g_y``, not the record ``g``.
-      if (dg.getComponentAttr() && dg.getIndices().empty()) {
+      bool const member = dg.getComponentAttr() && dg.getIndices().empty();
+      if (member && recordElementDims(dg).empty()) {
         node.target = traceToDecl(dg.getResult());
       } else {
         auto [arr, dims] = expandDesignateChain(dg);
@@ -393,6 +412,19 @@ ASTNode buildAssignNode(hlfir::AssignOp assign) {
 
   auto src = assign.getOperand(0);
   node.expr = buildExpr(src, 0);
+
+  // ``z%re = v`` / ``z%im = v`` stores the whole element: ``v`` beside the other part, which is read back.
+  auto partDg = dest.getDefiningOp<hlfir::DesignateOp>();
+  auto const part = partDg ? partDg.getComplexPart() : std::optional<bool>();
+  auto readTarget = [&node] {
+    if (node.accesses.empty() || !node.accesses.front().is_write) return;
+    AccessInfo other = node.accesses.front();
+    other.is_write = false;
+    other.is_read = true;
+    node.accesses.push_back(std::move(other));
+  };
+  // Accesses follow the order of the names in ``expr``: ``.real()`` of the target comes before ``v``.
+  if (part && *part) readTarget();
 
   // One AccessInfo per designate OCCURRENCE, not per unique op: emit_tasklet wires one connector per occurrence of the
   // name in ``expr`` (``g * g`` shares one load).
@@ -442,6 +474,11 @@ ASTNode buildAssignNode(hlfir::AssignOp assign) {
   };
   collectReads(src, 0);
 
+  if (part) {
+    if (!*part) readTarget();
+    node.expr = *part ? "((" + node.target + ").real() + 1j*(" + node.expr + "))"
+                      : "((" + node.expr + ") + 1j*(" + node.target + ").imag())";
+  }
   return node;
 }
 
@@ -809,13 +846,15 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
                              "whole-array copy would read or write outside the section");
   };
 
-  // ``(:)`` per dim.  Only ``lo`` is used (source shift): the loop bounds come from the other side.
-  auto fullExtent = [](unsigned rank) {
-    DesignateDim d;
-    d.isTriplet = true;
-    d.lo = "1";
-    d.hi = "1";
-    return std::vector<DesignateDim>(rank, d);
+  // ``(:)`` per dim.  Only ``lo`` is used (the index shift): the loop bounds come from the other side.
+  auto fullExtent = [](mlir::Value array, const std::string& name, unsigned rank) {
+    std::vector<DesignateDim> dims(rank);
+    for (unsigned i = 0; i < rank; ++i) {
+      dims[i].isTriplet = true;
+      dims[i].lo = declaredLowerBound(array, name, i);
+      dims[i].hi = "1";
+    }
+    return dims;
   };
 
   std::string srcName;
@@ -835,7 +874,7 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
     if (srcName.empty()) return {};
     srcTC = declaredRank(srcDecl);
     if (srcTC == 0) return {};
-    srcDims = fullExtent(srcTC);
+    srcDims = fullExtent(srcVal, srcName, srcTC);
   }
 
   if (dstTC != srcTC)
@@ -850,7 +889,7 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
       return {};
     }
   } else {
-    dstDims = fullExtent(dstTC);
+    dstDims = fullExtent(dst, dstName, dstTC);
   }
 
   // Only stride 1: flattening another stride would touch the wrong elements.
@@ -952,9 +991,18 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
     }
     return current;
   };
-  // Fortran evaluates the RHS first: shifted sections of one array go through a buffer. Equal lower bounds hit the same
-  // element or a disjoint one, either of which is safe in place.
-  if (srcName != dstName || srcLoExprs == dstLoExprs) return {nest(std::move(inner))};
+  // Fortran evaluates the RHS first.  In place is safe only when each iteration reads the element it writes or one of a
+  // part no iteration writes: both sides run the same dims from the same lower bounds.
+  auto sameIterations = [&]() {
+    auto const& write = inner.accesses[0];
+    if (srcReadDims.size() != write.index_exprs.size() || dstDims.size() != write.index_exprs.size()) return false;
+    for (size_t i = 0; i < srcReadDims.size(); ++i) {
+      if (srcReadDims[i].sliced != dstDims[i].isTriplet) return false;
+      if (dstDims[i].isTriplet && srcReadDims[i].expr != write.index_exprs[i]) return false;
+    }
+    return true;
+  };
+  if (srcName != dstName || sameIterations()) return {nest(std::move(inner))};
 
   std::string const buffer = "_rhs_buffer_" + std::to_string(kSynthTransientCounter++);
   AccessInfo extent;
@@ -1007,6 +1055,13 @@ std::vector<ASTNode> buildWholeArrayScalarBroadcast(hlfir::AssignOp assign) {
 
   ASTNode inner = elementAssign(traceToDecl(dst), iter_names);
   inner.expr = buildExpr(assign.getOperand(0), 0);
+  // The loops count from 1, the elements from the declared lower bounds.
+  auto& write = inner.accesses.back();
+  for (unsigned i = 0; i < rank; ++i) {
+    auto const index = positionToIndex(iter_names[i], declaredLowerBound(dst, inner.target, i));
+    write.index_vars[i] = index;
+    write.index_exprs[i] = index;
+  }
   return {wrapInUnitLoops(std::move(inner), iter_names, bounds)};
 }
 
@@ -1019,8 +1074,11 @@ ASTNode buildMemsetNode(hlfir::AssignOp assign) {
 }
 
 std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, unsigned dim) {
-  if (dg.getComponentAttr()) return "1";
-  mlir::Value v = dg.getMemref();
+  return dg.getComponentAttr() ? "1" : declaredLowerBound(dg.getMemref(), name, dim);
+}
+
+std::string declaredLowerBound(mlir::Value memref, const std::string& name, unsigned dim) {
+  mlir::Value v = memref;
   for (int hop = 0; hop < limits::kSsaBackWalkDepth && v; ++hop) {
     auto* d = v.getDefiningOp();
     if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(d)) {
@@ -1028,7 +1086,7 @@ std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, un
       continue;
     }
     if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
-      std::string lower = rootLowerBound(dg.getMemref(), name, dim);
+      std::string lower = rootLowerBound(memref, name, dim);
       // An assumed-shape dummy has no shape operand and starts at 1. An inlined one has no offset symbol at all.
       bool const boundLater = decl.getFortranAttrs() &&
                               bitEnumContainsAny(*decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::allocatable |
@@ -1041,6 +1099,10 @@ std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, un
     v = parent.getMemref();
   }
   return "1";
+}
+
+std::string positionToIndex(const std::string& position, const std::string& lower) {
+  return lower == "1" ? position : "(" + position + " + " + lower + " - 1)";
 }
 
 std::string zeroBasedIndex(const std::string& expr, const std::string& lower) {
@@ -1244,9 +1306,23 @@ static std::string renderSectionDimsSubset(hlfir::DesignateOp dg, llvm::ArrayRef
   return sub;
 }
 
+void pushConstantDim(mlir::Value dim, mlir::Value array, ASTNode& n, llvm::StringRef intrinsic) {
+  if (auto c = traceConstInt(dim)) {
+    n.reduce_axes.push_back(*c - 1);  // Fortran 1-based, DaCe 0-based
+    return;
+  }
+  auto seq = mlir::dyn_cast<fir::SequenceType>(hlfir::getFortranElementOrSequenceType(array.getType()));
+  if (seq && seq.getDimension() > 1)
+    throw std::runtime_error(intrinsic.str() + " of '" + traceToDecl(array) +
+                             "': a DIM known only at run time is not lowered");
+}
+
 void captureSectionTarget(mlir::Value dest, llvm::StringRef callee, ASTNode& n) {
   auto dg = dest.getDefiningOp<hlfir::DesignateOp>();
-  if (!dg || !llvm::is_contained(dg.getIsTriplet(), true) || dg.getComponentAttr()) return;
+  if (!dg || !llvm::is_contained(dg.getIsTriplet(), true)) return;
+  if (dg.getComponentAttr())
+    throw std::runtime_error(callee.str() + " into a section of the struct member " + traceToDecl(dg.getResult()) +
+                             " is not supported");
   // Fall back to the plain rendering when the chain adds no dims.
   auto const chainDims = composeSectionChainDims(dg);
   bool const rankReduced = !chainDims.empty() && chainDims.size() > dg.getIsTriplet().size();
@@ -1276,21 +1352,13 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
     }
-    if (srcOp->getNumOperands() >= 2) {
-      auto dim_val = srcOp->getOperand(1);
-      if (auto c = traceConstInt(dim_val)) n.reduce_axes.push_back(*c - 1);  // Fortran 1-based -> 0-based
-    }
+    if (srcOp->getNumOperands() >= 2) pushConstantDim(srcOp->getOperand(1), srcOp->getOperand(0), n, "COUNT");
   } else if (is_minloc || is_maxloc) {
     // Typed accessors: the optional DIM / MASK / BACK shift operand positions.
     auto pushMask = [&](mlir::Value mask) {
       auto [nm, sub] = resolveDesignateSliceSubset(mask, callee, 1);
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
-    };
-    auto pushDim = [&](mlir::Value dim_val) {
-      auto c = traceConstInt(dim_val);
-      if (!c) throw std::runtime_error("MINLOC/MAXLOC: a non-constant DIM is not lowered");
-      n.reduce_axes.push_back(*c - 1);
     };
     auto pushBack = [&](mlir::Value back_val) {
       auto c = traceConstInt(back_val);
@@ -1301,7 +1369,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
       auto [nm, sub] = resolveDesignateSliceSubset(op.getArray(), callee, 0);
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
-      if (auto dim = op.getDim()) pushDim(dim);
+      if (auto dim = op.getDim()) pushConstantDim(dim, op.getArray(), n, "MINLOC/MAXLOC");
       if (auto mask = op.getMask()) pushMask(mask);
       if (auto back = op.getBack()) pushBack(back);
     };
@@ -1323,9 +1391,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
         if (sExpr.empty() || sExpr == "?") throw std::runtime_error("hlfir.cshift: cannot resolve shift expression");
         n.options["shift"] = sExpr;
       }
-      if (auto dim = cshOp.getDim()) {
-        if (auto c = traceConstInt(dim)) n.reduce_axes.push_back(*c - 1);
-      }
+      if (auto dim = cshOp.getDim()) pushConstantDim(dim, cshOp.getArray(), n, "CSHIFT");
     }
   } else {
     unsigned argIdx = 0;

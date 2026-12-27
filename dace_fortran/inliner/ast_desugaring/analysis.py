@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import operator
-import sys
 from collections.abc import Callable, Iterable, Iterator
 from copy import copy
 from dataclasses import dataclass
@@ -415,6 +415,17 @@ def _cdiv(x: types.NUMPY_TYPES, y: types.NUMPY_TYPES) -> types.NUMPY_TYPES:
     return quotient
 
 
+def _anint(x: types.NUMPY_REALS_TYPES) -> types.NUMPY_REALS_TYPES:
+    """Fortran ``ANINT``: the nearest whole number, halves away from zero."""
+    whole = np.trunc(x)
+    return whole + np.copysign(1.0, x) if np.abs(x - whole) >= 0.5 else whole
+
+
+def _kind_of(value: types.NUMPY_TYPES) -> np.int32:
+    """Fortran ``KIND`` of an evaluated constant."""
+    return np.int32(4 if isinstance(value, np.bool_) else value.dtype.itemsize)
+
+
 UNARY_OPS: dict[str, Callable[..., Any]] = {
     ".NOT.": np.logical_not,
     "-": operator.neg,
@@ -445,7 +456,7 @@ INTR_FNS: dict[str, Callable[..., Any]] = {
     "AIMAG": np.imag,
     "AINT": np.trunc,
     "AND": np.logical_and,
-    "ANINT": np.round,
+    "ANINT": _anint,
     "ASIN": np.arcsin,
     "ATAN": np.arctan,
     "ATAN2": np.arctan2,
@@ -457,14 +468,13 @@ INTR_FNS: dict[str, Callable[..., Any]] = {
     "IMAGPART": np.imag,
     "LOG": np.log,
     "LOG10": np.log10,
-    "MAX": np.max,
-    "MIN": np.min,
+    "MAX": lambda *x: functools.reduce(np.maximum, x),
+    "MIN": lambda *x: functools.reduce(np.minimum, x),
     # MOD truncates (sign of the dividend), MODULO floors (sign of the divisor).
     "MOD": np.fmod,
     "MODULO": np.mod,
     "NOT": np.logical_not,
     "OR": np.logical_or,
-    "REAL": np.real,
     "REALPART": np.real,
     "SIGN": np.copysign,
     "SIN": np.sin,
@@ -581,6 +591,9 @@ def const_eval_basic_type(expr: Base, alias_map: types.SPEC_TABLE) -> types.NUMP
             # compile-time constant.
             assert OPTIONS.tolerate_external_uses
             return None
+        # A literal cannot carry a non-default LOGICAL kind, so such a constant stays a name.
+        if typ.spec[0].startswith("LOGICAL") and typ.spec not in (("LOGICAL",), ("LOGICAL4",)):
+            return None
         return optimizations.val_2_np_lit(val, typ.spec)
     if isinstance(expr, f03.Intrinsic_Function_Reference):
         intr, raw_args = expr.children
@@ -589,7 +602,12 @@ def const_eval_basic_type(expr: Base, alias_map: types.SPEC_TABLE) -> types.NUMP
             (a,) = args
             a = const_eval_basic_type(a, alias_map)
             if types.is_numpy_real(a):
-                return type(a)(sys.float_info.epsilon)
+                return type(a)(np.finfo(type(a)).eps)
+        elif intr.string == "KIND":
+            (a,) = args
+            a = const_eval_basic_type(a, alias_map)
+            if a is not None:
+                return _kind_of(a)
         elif intr.string in INTR_FNS:
             avals = tuple(const_eval_basic_type(a, alias_map) for a in args)
             if all(types.is_numpy_real(a) for a in avals) or (
@@ -616,21 +634,16 @@ def const_eval_basic_type(expr: Base, alias_map: types.SPEC_TABLE) -> types.NUMP
             if kind_arg:
                 kind = const_eval_basic_type(kind_arg[0], alias_map)
             num = const_eval_basic_type(value_arg, alias_map)
-            if num is None or kind is None:
+            if num is None or kind is None or int(kind) not in types.INT_KIND_TYPES:
                 return None
-            return _eval_int_literal(f03.Int_Literal_Constant(f"{int(num)}_{int(kind)}"), alias_map)
+            return types.INT_KIND_TYPES[int(kind)](int(num))
         elif intr.string == "REAL":
-            kind = types.DEFAULT_KIND
             value_arg, *kind_arg = args
-            if kind_arg:
-                kind = const_eval_basic_type(kind_arg[0], alias_map)
+            kind = const_eval_basic_type(kind_arg[0], alias_map) if kind_arg else types.DEFAULT_KIND
             num = const_eval_basic_type(value_arg, alias_map)
-            if num is None or kind is None:
+            if num is None or kind is None or int(kind) not in types.REAL_KIND_TYPES:
                 return None
-            valstr = str(num)
-            if kind == types.DOUBLE_KIND:
-                valstr = valstr.replace("e", "D") if "e" in valstr else f"{valstr}D0"
-            return _eval_real_literal(f03.Real_Literal_Constant(valstr), alias_map)
+            return types.REAL_KIND_TYPES[int(kind)](num)
     elif isinstance(expr, (f03.Int_Literal_Constant, f03.Signed_Int_Literal_Constant)):
         return _eval_int_literal(expr, alias_map)
     elif isinstance(expr, f03.Logical_Literal_Constant):
@@ -1307,12 +1320,52 @@ class LocalConsts(NamedTuple):
     minus: set[ConstKey]
 
 
+#: Nodes that run a procedure.
+_CALLS = (f03.Call_Stmt, f03.Function_Reference)
+
+
+def has_attr(decl: f03.Entity_Decl, attr: str) -> bool:
+    """Whether the declaration statement of ``decl`` lists the attribute ``attr``."""
+    attrs = decl.parent.parent.children[1]
+    return attrs is not None and attr in attrs.tofortran().upper()
+
+
+def _shared_variables(expart: f03.Execution_Part, alias_map: types.SPEC_TABLE) -> frozenset[types.SPEC]:
+    """Variables set in ``expart`` that a procedure called from it can write without getting them as
+    arguments: module and host variables, ``TARGET``s, and those an internal procedure writes."""
+    unit = expart.parent
+    if not walk(unit, _CALLS):
+        return frozenset()
+    scope = search_scope_spec(expart)
+
+    def _specs(nodes: Iterable[Base]) -> Iterator[types.SPEC]:
+        for node in nodes:
+            for name in walk(node, f03.Name)[:1]:
+                loc = search_real_local_alias_spec(name, alias_map)
+                if loc and isinstance(alias_map[loc], f03.Entity_Decl):
+                    yield ident_spec(alias_map[loc])
+
+    written = [a.children[0] for a in walk(expart, (f03.Assignment_Stmt, f03.Pointer_Assignment_Stmt))]
+    # A pointer's subscripts are read at its use, so a write to one of them matters too.
+    for bound in walk(expart, f03.Pointer_Assignment_Stmt):
+        written.extend(walk(walk(bound.children[2], f03.Section_Subscript_List), f03.Name))
+    shared = {spec for spec in _specs(written) if spec[:-1] != scope or has_attr(alias_map[spec], "TARGET")}
+    for internal in walk(unit, f03.Internal_Subprogram_Part):
+        inside = [a.children[0] for a in walk(internal, (f03.Assignment_Stmt, f03.Pointer_Assignment_Stmt))]
+        for call in walk(internal, _CALLS):
+            inside.extend(walk(call.children[1], f03.Name) if call.children[1] else [])
+        shared.update(spec for spec in _specs(inside) if spec[:-1] == scope)
+    return frozenset(shared)
+
+
 def track_local_consts(
     node: Union[Base, list[Base]],
     alias_map: types.SPEC_TABLE,
     plus_init: dict[ConstKey, types.LITERAL_TYPES] | None = None,
     minus_init: set[ConstKey] | None = None,
+    shared: frozenset[types.SPEC] = frozenset(),
 ) -> LocalConsts:
+    recurse = functools.partial(track_local_consts, shared=shared)
     plus: dict[ConstKey, types.LITERAL_TYPES] = copy(plus_init) if plus_init else {}
     minus: set[ConstKey] = copy(minus_init) if minus_init else set()
 
@@ -1405,6 +1458,18 @@ def track_local_consts(
             search_real_local_alias_spec(n, alias_map) for n in walk(walk(value, f03.Section_Subscript_List), f03.Name)
         ]
         return {ident_spec(alias_map[loc]) for loc in locs if loc}
+
+    def _written_statuses(stmt: Base) -> set[ConstKey]:
+        """Variables that ``stmt`` writes through ``STAT=`` or ``IOSTAT=``. The other specifiers that write
+        (``ERRMSG=``, ``IOMSG=``, an internal file) are CHARACTER, which is never tracked."""
+        written: set[ConstKey] = set()
+        for spec in walk(stmt, (f03.Alloc_Opt, f03.Dealloc_Opt, f03.Io_Control_Spec, f03.Close_Spec)):
+            keyword, target = spec.children
+            if str(keyword).upper() in {"STAT", "IOSTAT"}:
+                loc = search_real_local_alias_spec(walk(target, f03.Name)[0], alias_map)
+                if loc:
+                    written.add(ident_spec(alias_map[loc]))
+        return written
 
     def _integrate_subresults(tp: dict[ConstKey, types.LITERAL_TYPES], tm: set[ConstKey]) -> None:
         assert not (tm & tp.keys())
@@ -1542,28 +1607,15 @@ def track_local_consts(
 
     if isinstance(node, list):
         for c in node:
-            tp, tm = track_local_consts(c, alias_map, plus, minus)
+            tp, tm = recurse(c, alias_map, plus, minus)
             _integrate_subresults(tp, tm)
     elif isinstance(node, f03.Execution_Part):
-        scpart = ast_utils.atmost_one(ast_utils.children_of_type(node.parent, f03.Specification_Part))
-        knowns: dict[ConstKey, types.LITERAL_TYPES] = {}
-        if scpart:
-            for tdcls in scpart.children:
-                if not isinstance(tdcls, f03.Type_Declaration_Stmt):
-                    continue
-                _, _, edcls = tdcls.children
-                edcls = edcls.children if edcls else tuple()
-                for var in edcls:
-                    _, _, _, init = var.children
-                    if init:
-                        _, init = init.children
-                    if init and isinstance(init, types.LITERAL_CLASSES):
-                        knowns[ident_spec(var)] = init
-        _integrate_subresults(knowns, set())
+        shared = _shared_variables(node, alias_map)
+        recurse = functools.partial(track_local_consts, shared=shared)
         for op in node.children:
             # TODO: We wouldn't need the exception handling once we implement for all node types.
             try:
-                tp, tm = track_local_consts(op, alias_map, plus, minus)
+                tp, tm = recurse(op, alias_map, plus, minus)
                 _integrate_subresults(tp, tm)
             except NotImplementedError:
                 plus, minus = {}, set()
@@ -1596,7 +1648,16 @@ def track_local_consts(
             ltyp = find_type_dataref(lv, scope_spec, alias_map)
         if lspec and ltyp:
             rval = const_eval_basic_type(rv, alias_map)
-            value = types.numpy_type_to_literal(rval) if rval is not None else None
+            value = None
+            if rval is not None:
+                # Assignment converts to the type of the variable: ``x = 7`` stores a real in a real ``x``.
+                spec = ("LOGICAL",) if ltyp.spec[0].startswith("LOGICAL") else ltyp.spec
+                if spec[0].startswith("INTEGER") and types.is_numpy_real(rval):
+                    rval = np.int64(int(rval))  # The conversion truncates toward zero.
+                try:
+                    value = types.numpy_type_to_literal(optimizations.val_2_np_lit(rval, spec))
+                except (NotImplementedError, ValueError):
+                    value = None
             # Only a key naming one scalar is tracked and folded. A broadcast or whole array is recorded as a
             # write with wildcards.
             write = (
@@ -1620,7 +1681,7 @@ def track_local_consts(
             written = _written_path(lv)
             if written is not None:
                 _integrate_subresults({}, {written})
-        tp, tm = track_local_consts(rv, alias_map)
+        tp, tm = recurse(rv, alias_map)
         _integrate_subresults(tp, tm)
     elif isinstance(node, f03.Pointer_Assignment_Stmt):
         lv, _, rv = node.children
@@ -1644,16 +1705,16 @@ def track_local_consts(
             plus[lspec] = rv
             if lspec in minus:
                 minus.remove(lspec)
-        tp, tm = track_local_consts(rv, alias_map)
+        tp, tm = recurse(rv, alias_map)
         _integrate_subresults(tp, tm)
     elif isinstance(node, f03.If_Stmt):
         cond, body = node.children
         _inject_knowns(cond)
         _inject_knowns(body)
         cond, body = node.children
-        tp, tm = track_local_consts(cond, alias_map)
+        tp, tm = recurse(cond, alias_map)
         _integrate_subresults(tp, tm)
-        tp, tm = track_local_consts(body, alias_map)
+        tp, tm = recurse(body, alias_map)
         _integrate_subresults({}, tm | tp.keys())
     elif isinstance(node, f03.If_Construct):
         for c in ast_utils.children_of_type(node, (f03.If_Then_Stmt, f03.Else_If_Stmt)):
@@ -1680,7 +1741,7 @@ def track_local_consts(
         tp_net: dict[ConstKey, types.LITERAL_TYPES] | None = None
         tm_net: set[ConstKey] = set()
         for b in blocks:
-            tp, tm = track_local_consts(b, alias_map, plus, minus)
+            tp, tm = recurse(b, alias_map, plus, minus)
             if tp_net is None:
                 tp_net = tp
             else:
@@ -1700,11 +1761,11 @@ def track_local_consts(
 
         # Everything updated anywhere in the body is not constant outside the loop.
         net_tpm: set[ConstKey] = set()
-        tp, tm = track_local_consts(do_ops, alias_map, {}, set())
+        tp, tm = recurse(do_ops, alias_map, {}, set())
         net_tpm.update(tp.keys())
         net_tpm.update(tm)
         loop_control = ast_utils.singular(ast_utils.children_of_type(do_stmt, f03.Loop_Control))
-        _, cntexpr, _, _ = loop_control.children
+        cntexpr = loop_control.children[1]
         if cntexpr:
             loopvar, _ = cntexpr
             loopvar_loc = search_real_local_alias_spec(loopvar, alias_map)
@@ -1717,11 +1778,9 @@ def track_local_consts(
             if not has_pointer_asgns:
                 # We're assuming that all the non-literals in the dictionary are pointers.
                 pointers = {k: v for k, v in plus.items() if not isinstance(v, types.LITERAL_CLASSES)}
-                tp, tm = track_local_consts(op, alias_map, pointers, set())
+                tp, tm = recurse(op, alias_map, pointers, set())
                 _integrate_subresults(tp, tm)
-            tp, tm = track_local_consts(
-                op, alias_map, {k: v for k, v in plus.items() if k not in net_tpm}, net_tpm | minus
-            )
+            tp, tm = recurse(op, alias_map, {k: v for k, v in plus.items() if k not in net_tpm}, net_tpm | minus)
             _integrate_subresults(tp, tm)
         # A zero-trip loop keeps the old values, so the body's writes and the iterator are unknown here.
         _integrate_subresults({}, net_tpm)
@@ -1734,11 +1793,9 @@ def track_local_consts(
             f03.Data_Ref,
             f03.Part_Ref,
             f03.Return_Stmt,
-            f03.Write_Stmt,
             f08.Error_Stop_Stmt,
             f03.Exit_Stmt,
             f03.Actual_Arg_Spec,
-            f03.Close_Stmt,
             f03.Goto_Stmt,
             f03.Continue_Stmt,
             f03.Format_Stmt,
@@ -1747,6 +1804,8 @@ def track_local_consts(
     ):
         # These don't modify variables or give any new information.
         pass
+    elif isinstance(node, (f03.Write_Stmt, f03.Close_Stmt)):
+        _integrate_subresults({}, _written_statuses(node))
     elif isinstance(node, f03.Allocate_Stmt):
         _, allocs, _ = node.children
         allocs = allocs.children if allocs else tuple()
@@ -1760,13 +1819,13 @@ def track_local_consts(
                 shape_bounds.extend(sb for sb in shape.children)
         for sb in shape_bounds:
             _inject_knowns(sb)
+        _integrate_subresults({}, _written_statuses(node))
     elif isinstance(node, f03.Deallocate_Stmt):
-        # These are not expected to exist in the pruned AST, so don't bother tracking them.
-        pass
+        _integrate_subresults({}, _written_statuses(node))
     elif isinstance(node, UnaryOpBase):
         _inject_knowns(node)
         op, val = node.children
-        tp, tm = track_local_consts(val, alias_map)
+        tp, tm = recurse(val, alias_map)
         _integrate_subresults(tp, tm)
     elif isinstance(node, BinaryOpBase):
         assert not isinstance(node, f03.Assignment_Stmt)
@@ -1774,13 +1833,13 @@ def track_local_consts(
         _inject_knowns(lv)
         _inject_knowns(rv)
         lv, op, rv = node.children
-        tp, tm = track_local_consts(lv, alias_map)
+        tp, tm = recurse(lv, alias_map)
         _integrate_subresults(tp, tm)
-        tp, tm = track_local_consts(rv, alias_map)
+        tp, tm = recurse(rv, alias_map)
         _integrate_subresults(tp, tm)
     elif isinstance(node, f03.Parenthesis):
         _, val, _ = node.children
-        tp, tm = track_local_consts(val, alias_map)
+        tp, tm = recurse(val, alias_map)
         _integrate_subresults(tp, tm)
     elif isinstance(node, (f03.Function_Reference, f03.Call_Stmt, f03.Intrinsic_Function_Reference)):
         _, args = node.children
@@ -1795,7 +1854,7 @@ def track_local_consts(
         _, args = node.children
         args = args.children if args else tuple()
         for a in args:
-            tp, tm = track_local_consts(a, alias_map)
+            tp, tm = recurse(a, alias_map)
             loc = search_real_local_alias_spec(a, alias_map) if isinstance(a, f03.Name) else None
             if loc and not isinstance(node, f03.Intrinsic_Function_Reference):
                 tm.add(ident_spec(alias_map[loc]))  # The callee may write its actual
@@ -1810,5 +1869,12 @@ def track_local_consts(
             _integrate_subresults({}, tm | tp.keys())
     else:
         raise NotImplementedError(f"cannot handle {node} | {type(node)}")
+
+    if shared and isinstance(node, Base) and not isinstance(node, f03.Execution_Part) and walk(node, _CALLS):
+        # The called procedure may write these. A component reached through a pointer may be one of them.
+        through_pointer = {
+            k for k in plus if isinstance(k, (RootComponent, IndexedKey)) and has_attr(alias_map[k.root], "POINTER")
+        }
+        _integrate_subresults({}, set(shared) | through_pointer)
 
     return LocalConsts(plus, minus)

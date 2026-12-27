@@ -4,7 +4,7 @@
 
 Builds a callee SDFG, a caller that CALLs it as a registered external, then
 inlines the callee into the caller.  Verifies the ExternalCall node is
-replaced by a :class:`dace.sdfg.nodes.NestedSDFG` and the inlined caller
+replaced by a :class:`dace.sdfg.nodes.NestedSDFG` of a copy of the callee and the inlined caller
 matches a gfortran/f2py reference numerically.
 """
 
@@ -109,7 +109,7 @@ end module caller_mod
         n
         for state in caller_sdfg.states()
         for n in state.nodes()
-        if isinstance(n, NestedSDFG) and n.sdfg is callee_sdfg
+        if isinstance(n, NestedSDFG) and n.sdfg.name == callee_sdfg.name  # each call site nests a copy
     ]
     assert len(nested_sites) == 1
 
@@ -215,7 +215,7 @@ end module caller_mod
         n
         for state in caller_sdfg.states()
         for n in state.nodes()
-        if isinstance(n, NestedSDFG) and n.sdfg is callee_sdfg
+        if isinstance(n, NestedSDFG) and n.sdfg.name == callee_sdfg.name  # each call site nests a copy
     ]
     assert len(nested_after) == 1
 

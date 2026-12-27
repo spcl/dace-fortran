@@ -35,9 +35,14 @@ import dace_fortran
 from dace_fortran.bindings import FlattenPlan, build_fortran_library
 from dace_fortran.bindings.fortran_interface import build_auto_interface
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
+from scripts.icon_checkpoint_switches import check_switches_read_from_icon
 from scripts.icon_dirs import icon_mod_dirs, icon_search_dirs
 from tests._util import build_sdfg, have_flang
-from tests.icon.full._icon_solve_nh_patch import SOLVE_NH_FINALIZE_NAME, SOLVE_NH_WRAPPER_NAME
+from tests.icon.full._icon_solve_nh_patch import (
+    SOLVE_NH_FINALIZE_NAME,
+    SOLVE_NH_RAN_MARKER,
+    SOLVE_NH_WRAPPER_NAME,
+)
 from tests.icon.full.test_dycore_from_icon_source import (
     _ICON_DEFINES_FALLBACK,
     _ICON_EXTERNAL_STUBS,
@@ -122,6 +127,7 @@ def render_icon_wrapper() -> str:
         "                                  lprep_adv, lclean_mflx, &",
         "                                  idyn_timestep, jstep, dtime, lacc)",
         "  USE iso_c_binding,     ONLY: c_int, c_double",
+        "  USE iso_fortran_env,   ONLY: error_unit",
         "  USE solve_nh_dace_bindings, ONLY: solve_nh_dace",
         "  USE mo_model_domain,   ONLY: t_patch",
         "  USE mo_intp_data_strc, ONLY: t_int_state",
@@ -141,11 +147,17 @@ def render_icon_wrapper() -> str:
         "  INTEGER(c_int),              INTENT(IN)    :: jstep",
         "  REAL(c_double),              INTENT(IN)    :: dtime",
         "  LOGICAL,                     INTENT(IN)    :: lacc",
+        "  LOGICAL, SAVE :: reported = .FALSE.",
         "  CALL solve_nh_dace(p_nh, p_patch, p_int, prep_adv, &",
         "                   nnow, nnew, &",
         "                   l_init, l_recompute, lsave_mflx, &",
         "                   lprep_adv, lclean_mflx, &",
         "                   idyn_timestep, jstep, dtime, lacc)",
+        "  IF (.NOT. reported) THEN",
+        f"    WRITE (error_unit, '(A)') '{SOLVE_NH_RAN_MARKER}'",
+        "    FLUSH (error_unit)",
+        "    reported = .TRUE.",
+        "  END IF",
         f"END SUBROUTINE {name}",
         "",
         "! Frees the DaCe state and writes its instrumentation reports; ICON calls it once after the time loop.",
@@ -284,6 +296,10 @@ def build_solve_nh_binding(
         )
     finally:
         dace.Config.set("compiler", "cpu", "args", value=orig_cxx_args)
+
+    # --real-source lowers ICON's own modules, so only the checkpoint's stand-ins can go wrong here.
+    if single_tu:
+        check_switches_read_from_icon(_SINGLE_TU.read_text(), (out_dir / "solve_nh_bindings.f90").read_text())
 
     print(f"[build_icon_solve_nh_libs] artifact: {lib.so_path}", flush=True)
     return lib

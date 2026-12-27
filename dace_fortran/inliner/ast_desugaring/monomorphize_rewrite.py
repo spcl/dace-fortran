@@ -9,7 +9,7 @@ arm."""
 import hashlib
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from typing import NamedTuple
@@ -126,15 +126,39 @@ def _expanded_decls(var: str, plan: MonomorphizationPlan, stack_slots: bool = Fa
 
 
 def _allocation_rewrite(
-    var: str, alloc_type: str, plan: MonomorphizationPlan, stack_slots: bool = False
-) -> list[f03.Base]:
-    """``allocate(concrete :: v)`` -> ``v__tag = <tag>`` + ``allocate(v__<arm>)``.
-    With ``stack_slots`` the slot is a stack object, so only the tag is set (no
-    ``allocate``)."""
-    tag, arm = _find_arm(plan, alloc_type)
-    if stack_slots:
-        return _parse_exec(f"{_tag_var(var)} = {tag}")
-    return _parse_exec(f"{_tag_var(var)} = {tag}\nallocate({_arm_slot(var, arm)})")
+    alloc: f03.Allocate_Stmt,
+    slot_of: Callable[[f03.Base], tuple[str, str] | None],
+    plan: MonomorphizationPlan,
+    stack_slots: bool = False,
+) -> list[f03.Base] | None:
+    """``allocate(concrete :: v, w, stat=s)`` -> ``v__tag = <tag>`` per object, and one ``ALLOCATE`` of the arm slots
+    that keeps ``stat=`` and ``errmsg=``. ``slot_of`` gives the ``(prefix, name)`` of an object to rewrite, None for
+    one that stays in the ``ALLOCATE``. With ``stack_slots`` a slot is a stack object, so only the other objects are
+    allocated, and a ``stat=`` that no ``ALLOCATE`` sets anymore is set to 0. None if no object is rewritten."""
+    alloc_type, alloc_list, options = alloc.children
+    tags: list[str] = []
+    objects: list[str] = []
+    stays = False
+    for obj in alloc_list.children:
+        found = slot_of(obj)
+        if found is None:
+            objects.append(str(obj))
+            stays = True
+            continue
+        prefix, name = found
+        tag, arm = _find_arm(plan, str(alloc_type))
+        tags.append(f"{prefix}{_tag_var(name)} = {tag}")
+        if not stack_slots:
+            objects.append(f"{prefix}{_arm_slot(name, arm)}")
+    if not tags:
+        return None
+    if objects:
+        typed = f"{alloc_type} :: " if stays else ""
+        tail = f", {options}" if options else ""
+        tags.append(f"allocate({typed}{', '.join(objects)}{tail})")
+    elif options:
+        tags += [f"{o.children[1]} = 0" for o in options.children if str(o.children[0]).upper() == "STAT"]
+    return _parse_exec("\n".join(tags))
 
 
 def _tag_ladder(tag_ref: str, bodies: list[str]) -> list[f03.Base]:
@@ -251,12 +275,19 @@ def monomorphize_local_dispatch(program: f03.Program, plan: MonomorphizationPlan
             expanded = [d for v in decl_names for d in _expanded_decls(v, plan, stack_slots)]
             replace_node(decl, expanded)
 
-        for var in names:
-            for alloc in walk(scope, f03.Allocate_Stmt):
-                alloc_type, alloc_list, _ = alloc.children
-                if alloc_type is not None and var.lower() in {str(n).lower() for n in walk(alloc_list, f03.Name)}:
-                    replace_node(alloc, _allocation_rewrite(var, str(alloc_type), plan, stack_slots))
+        lowered = {n.lower() for n in names}
 
+        def _local(obj: f03.Base, lowered: set[str] = lowered) -> tuple[str, str] | None:
+            return ("", str(obj)) if isinstance(obj, f03.Name) and str(obj).lower() in lowered else None
+
+        for alloc in walk(scope, f03.Allocate_Stmt):
+            if alloc.children[0] is None:
+                continue
+            rewrite = _allocation_rewrite(alloc, _local, plan, stack_slots)
+            if rewrite is not None:
+                replace_node(alloc, rewrite)
+
+        for var in names:
             for call in walk(scope, f03.Call_Stmt):
                 designator = call.children[0]
                 if not isinstance(designator, f03.Procedure_Designator):
@@ -505,21 +536,18 @@ def monomorphize_component_dispatch(program: f03.Program, plan: Monomorphization
 
     # 2. factory ALLOCATE(concrete :: prefix%slot) -> set the tag + allocate the
     #    matching concrete slot.  Only a full slot is ALLOCATE-constructed.
+    def _component(obj: f03.Base) -> tuple[str, str] | None:
+        if not isinstance(obj, f03.Data_Ref):
+            return None
+        prefix, tail = _ref_prefix_and_tail(obj)
+        return (f"{prefix}%", tail) if tail.lower() in full_names else None
+
     for alloc in walk(program, f03.Allocate_Stmt):
-        alloc_type, alloc_list, _ = alloc.children
-        if alloc_type is None:
+        if alloc.children[0] is None:
             continue
-        for obj in alloc_list.children:
-            if not isinstance(obj, f03.Data_Ref):
-                continue
-            prefix, tail = _ref_prefix_and_tail(obj)
-            if tail.lower() not in full_names:
-                continue
-            tag, arm = _find_arm(plan, str(alloc_type))
-            set_tag = f"{prefix}%{_tag_var(tail)} = {tag}"
-            rewrite = set_tag if stack_slots else f"{set_tag}\nallocate({prefix}%{_arm_slot(tail, arm)})"
-            replace_node(alloc, _parse_exec(rewrite))
-            break
+        rewritten = _allocation_rewrite(alloc, _component, plan, stack_slots)
+        if rewritten is not None:
+            replace_node(alloc, rewritten)
 
     # 2b. ALLOCATED(prefix%slot) init guards -> the tag check (full slots only; a
     #     kept hybrid slot retains its own association status).

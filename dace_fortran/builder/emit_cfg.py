@@ -29,6 +29,7 @@ from dace_fortran.builder.access import (
     resolve_object_member,
     resolve_object_member_expr,
     sdfg_is_len1_array,
+    storage_names,
 )
 from dace_fortran.builder.context import Ctx
 from dace_fortran.builder.descriptors import auto_declare_synth, declare_synth_array, is_character_data
@@ -278,17 +279,48 @@ def emit_assign(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     ctx.pending.append((n.target, n.expr))
 
 
+def _guard_value(builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion, n: NodeLike, expr: str) -> str:
+    """``expr`` as a guard tasklet can read it. The tasklet has no inputs, so it only sees symbols: an expression with
+    anything else (a scalar, an array element) is read here, on an interstate edge, into a symbol of its own.
+    """
+    if all(name in ctx.sdfg.symbols or name in ("max", "min") for name in re.findall(r"[A-Za-z_]\w*", expr)):
+        return expr
+    sym = f"__req_{builder.nid()}"
+    emit_assign(builder, ctx, SyntheticNode(kind="assign", target=sym, expr=expr, accesses=list(n.accesses)), region)
+    return sym
+
+
 def emit_guard(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
     """Trap with a message when an in-kernel re-ALLOCATE needs more than the caller's buffer holds, instead of writing
     out of bounds.
     """
     ctx.flush(builder, region)
     ctx.ensure(region)
+    condition = _guard_value(builder, ctx, region, n, n.condition)
     msg = n.expr.replace("\\", "\\\\").replace("'", "\\'")
     # fflush before abort: abort does not flush stdio, so the message would be lost on a pipe (the
     # subprocess test reads it) without it.
-    code = f"if {n.condition}:\n    printf('{msg}\\n')\n    fflush(0)\n    abort()\n"
-    ctx.cur.add_tasklet(f"guard_{builder.nid()}", {}, {}, code)
+    code = f"if {condition}:\n    printf('{msg}\\n')\n    fflush(0)\n    abort()\n"
+    ctx.cur.add_tasklet(f"guard_{builder.nid()}", {}, {}, code).side_effects = True
+
+
+def emit_lbound_guard(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
+    """Trap where an in-kernel ALLOCATE of a caller-owned array gives another lower bound than the offset in use:
+    ``n.condition`` is the bound, ``n.target`` the offset symbol.
+    """
+    if n.target not in ctx.sdfg.symbols:  # the array is not part of the SDFG
+        return
+    known = builder.offset_values.get(n.target)
+    offset = n.target if known is None else str(known)
+    if n.condition == offset:
+        return
+    ctx.flush(builder, region)
+    ctx.ensure(region)
+    lower = _guard_value(builder, ctx, region, n, n.condition)
+    msg = n.expr.replace("\\", "\\\\").replace("'", "\\'")
+    msg += "gives lower bound %d, the caller buffer starts at %d, which is unsupported; aborting\\n"
+    code = f"if {lower} != {offset}:\n    printf('{msg}', int({lower}), int({offset}))\n"
+    ctx.cur.add_tasklet(f"guard_{builder.nid()}", {}, {}, code + "    fflush(0)\n    abort()\n").side_effects = True
 
 
 def emit_symbol_init(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
@@ -369,12 +401,12 @@ def routine_write_set(builder: SDFGBuilder) -> set:
     under-approximating would license a wrong reuse.
     """
     if builder.write_set is None:
-        builder.write_set = written_names(builder.ast)
+        builder.write_set = written_names(builder, builder.ast)
     return builder.write_set
 
 
-def written_names(nodes: Sequence[NodeLike]) -> set:
-    """Every name ``nodes`` may store into; see :func:`routine_write_set`."""
+def written_names(builder: SDFGBuilder, nodes: Sequence[NodeLike]) -> set:
+    """Every name ``nodes`` may store into, the storage behind it included; see :func:`routine_write_set`."""
     written: set = set()
     for c in nodes:
         if c.target:
@@ -386,8 +418,8 @@ def written_names(nodes: Sequence[NodeLike]) -> set:
                 written.add(a.array_name)
         for arg in c.call_args or []:
             written.add(str(arg).split("[", 1)[0].strip())
-        written |= written_names(c.children) | written_names(c.else_children)
-    return written
+        written |= written_names(builder, c.children) | written_names(builder, c.else_children)
+    return {storage for name in written for storage in storage_names(builder, name)}
 
 
 def cond_reuse_key(builder: SDFGBuilder, cond: str) -> str | None:
@@ -401,7 +433,7 @@ def cond_reuse_key(builder: SDFGBuilder, cond: str) -> str | None:
         return None
     written = routine_write_set(builder)
     for nm in names:
-        if nm in written:
+        if not written.isdisjoint(storage_names(builder, nm)):
             return None
         if nm not in builder.scalars and nm not in builder.arrays:
             return None
@@ -450,7 +482,7 @@ def _hoist_bound_to_symbol(
     :param body_writes: names the body may store into. Fortran fixes the trip count at entry, so these are hoisted too.
     :returns: the symbol name, or ``None`` for a trivial bound.
     """
-    if _is_trivial_bound(expr_str, builder) and expr_str.strip() not in body_writes:
+    if _is_trivial_bound(expr_str, builder) and set(body_writes).isdisjoint(storage_names(builder, expr_str.strip())):
         return None
     sym = f"{prefix}_{builder.nid()}"
     if sym not in ctx.sdfg.symbols:
@@ -535,7 +567,7 @@ def emit_loop(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
     lower = lower_expr or (n.loop_lower if n.loop_lower >= 0 else 1)
 
     # Hoist non-trivial bounds, and any the body writes, onto symbols set before the LoopRegion.
-    body_writes = written_names(n.children)
+    body_writes = written_names(builder, n.children)
     _b = _hoist_bound_to_symbol(ctx, region, builder, str(bound), "loopend", body_writes)
     if _b is not None:
         bound = _b

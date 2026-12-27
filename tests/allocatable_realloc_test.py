@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from dace.sdfg import SDFG
-from dace.sdfg.nodes import Tasklet
+from dace.sdfg.nodes import AccessNode, Tasklet
 
 from tests._util import build_sdfg
 
@@ -187,7 +187,7 @@ def test_realloc_of_a_caller_owned_dummy_is_guarded(tmp_path: Path):
     assert any("x_d0 < n" in code for code in guards)
 
 
-def test_first_caller_owned_alloc_with_element_extent_is_conservatively_guarded(tmp_path: Path):
+def test_first_caller_owned_alloc_with_element_extent_is_checked_against_the_element(tmp_path: Path):
     """An unrendered first ALLOCATE must not silently use the caller buffer without a capacity check."""
     src = """
 subroutine main(n, x, out)
@@ -209,8 +209,19 @@ end subroutine main
     guards = [code for code in _tasklet_codes(sdfg) if "caller-owned allocatable 'x'" in code]
     assert len(guards) == 2, f"both ALLOCATE sites need capacity protection; got {guards}"
     for code in guards:
-        assert "runtime extent that cannot be checked" in code
+        assert "needs more storage than the caller provided" in code
         assert "abort()" in code
+    # Each guard tests a symbol the element is read into at its own ALLOCATE.
+    checks = [v for e in sdfg.all_interstate_edges() for k, v in e.data.assignments.items() if k.startswith("__req_")]
+    # ``n(1)`` is read directly or through the scalar it is staged into.
+    staged = {
+        edge.dst.data
+        for state in sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.src, AccessNode) and edge.src.data == "n" and isinstance(edge.dst, AccessNode)
+    }
+    read = tuple(f"x_d0 < max({name}, 0)" for name in staged)
+    assert len(checks) == 2 and all("x_d0 < n[" in check or check in read for check in checks), (checks, staged)
 
 
 def test_realloc_inside_kernel_runs_within_the_caller_extent(tmp_path: Path):

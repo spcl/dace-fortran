@@ -223,7 +223,7 @@ END MODULE mo_lib_interpolation_scalar
 MODULE mo_math_types
   USE iso_c_binding, ONLY: c_int64_t
   IMPLICIT NONE
-  TYPE :: t_tangent_vectors
+  TYPE, BIND(C) :: t_tangent_vectors
     REAL(KIND = 8) :: v1
     REAL(KIND = 8) :: v2
   END TYPE t_tangent_vectors

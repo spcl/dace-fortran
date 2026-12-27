@@ -25,10 +25,11 @@ from dace_fortran.bindings.acc_transfers import Directive
 from dace_fortran.bindings.bind_c_shim import emit_bind_c_shim
 from dace_fortran.bindings.block_builders import Downcasts
 from dace_fortran.bindings.emit_bindings import emit_bindings
-from dace_fortran.bindings.flatten_plan import FlattenPlan
+from dace_fortran.bindings.flatten_plan import FlattenPlan, member_flat_names
 from dace_fortran.bindings.fortran_interface import OriginalInterface, build_auto_interface
-from dace_fortran.bindings.frozen_signature import get_frozen_signature
+from dace_fortran.bindings.frozen_signature import FrozenSignature, get_frozen_signature
 from dace_fortran.preprocess import MODULE_OPEN_RE, scan_code_lines
+from dace_fortran.symbol_writeback import assigned_symbols
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -168,6 +169,13 @@ class FortranLibrary:
         return ctypes.CDLL(str(self.so_path))
 
 
+def written_scalar_names(frozen: FrozenSignature, plan: FlattenPlan, sdfg: SDFG) -> tuple[str, ...]:
+    """Flat names of the scalars the kernel writes, as ``emit_bind_c_shim`` compares them."""
+    # A record member that is a symbol is listed by its path ``s%n``, the shim knows its leaf ``s_n``.
+    flats = member_flat_names(plan)
+    return (*(flats.get(name, name) for name in frozen.symbol_outputs.values()), *assigned_symbols(sdfg))
+
+
 def build_fortran_library(
     sdfg: SDFG,
     iface: OriginalInterface | None = None,
@@ -287,6 +295,7 @@ def build_fortran_library(
             debug_prints=bind_c_shim_debug_prints,
             module_symbol_forward=bind_c_shim_module_symbol_forward,
             plan=plan,
+            written_scalars=written_scalar_names(frozen, plan, sdfg),
         )
 
     so_path = out_dir_path / f"lib{name}.so"

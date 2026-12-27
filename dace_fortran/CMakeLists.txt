@@ -407,6 +407,7 @@ add_library(hlfir_bridge_passes STATIC
     passes/EraseComponentNullInit.cpp
     passes/FlattenStructs.cpp
     passes/RaggedAos.cpp
+    passes/RecordCallerDeallocations.cpp
     passes/FlattenGlobalScalarReads.cpp
     passes/EliminateDoubleBufferToggle.cpp
     passes/DefaultIntent.cpp

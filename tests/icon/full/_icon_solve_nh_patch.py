@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrites ICON's mo_solve_nonhydro::solve_nh into either a DaCe-only driver or a differential driver.
 
 * DaCe-only: the original body is kept as ``solve_nh_ref`` (unused) and ``solve_nh`` forwards to the
@@ -11,6 +13,10 @@ from pathlib import Path
 
 #: Free-standing wrapper symbol the SDFG-generated library exports.
 SOLVE_NH_WRAPPER_NAME = "solve_nh_dace_icon"
+
+#: Line the SDFG wrapper writes to stderr once its first call into the SDFG has returned: the run's own proof that it
+#: went through the DaCe solve_nh.
+SOLVE_NH_RAN_MARKER = "[dace-fortran] solve_nh ran through the SDFG"
 
 #: USE statements inserted after the SUBROUTINE header, before IMPLICIT NONE.
 _DIFF_USE = [

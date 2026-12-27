@@ -27,7 +27,11 @@ end subroutine
 """
     sdfg = build_sdfg(src, tmp_path, name="shrink", entry="shrink").build()
     a = np.zeros((4, 3), order="F")
-    sdfg(n=np.int32(4), a=a)
+    # A dummy that sizes no array of the SDFG is data: INTENT(INOUT) comes back.
+    n = np.array([4], dtype=np.int32) if "n" in sdfg.arrays else np.int32(4)
+    sdfg(n=n, a=a)
+    if "n" in sdfg.arrays:
+        assert n[0] == 3
     assert a[3, 1] == 5.0 and np.count_nonzero(a) == 1
 
 
