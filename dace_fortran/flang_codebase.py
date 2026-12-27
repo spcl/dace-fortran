@@ -449,7 +449,8 @@ def emit_hlfir_from_codebase(
     :raises subprocess.CalledProcessError: if flang's exit code is
         non-zero (its stderr is forwarded so the failure is visible).
     """
-    out_path = Path(out_path)
+    # flang runs with ``cwd=out_path.parent``, so a relative path would nest under itself
+    out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tu_source, flang_flags = prepare_flang_translation_unit(
         entry_source,

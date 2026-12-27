@@ -23,6 +23,7 @@
 
 // Flang FIR + HLFIR
 #include "flang/Optimizer/Dialect/FIRDialect.h"
+#include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIRDialect.h"
 
 // DialectInlinerInterface registration required -- without it mlir::inlineCall segfaults in
@@ -104,6 +105,13 @@ class HLFIRModule {
       if (auto a = op->getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName())) return a.getValue();
       return {};
     };
+    // A user of another file's procedure or module variable holds a body-less declaration of it.
+    auto isDefinition = [](mlir::Operation* op) {
+      if (auto fn = mlir::dyn_cast<mlir::func::FuncOp>(op)) return !fn.isDeclaration();
+      if (auto global = mlir::dyn_cast<fir::GlobalOp>(op))
+        return global.getInitValAttr() != nullptr || !global.getRegion().empty();
+      return false;
+    };
 
     for (size_t i = 1; i < paths.size(); ++i) {
       auto extra = mlir::parseSourceFile<mlir::ModuleOp>(llvm::StringRef(paths[i]), &ctx_);
@@ -115,10 +123,8 @@ class HLFIRModule {
         auto nm = symName(&op);
         if (!nm.empty()) {
           if (auto* existing = baseTab.lookup(nm)) {
-            auto existingFn = mlir::dyn_cast<mlir::func::FuncOp>(existing);
-            auto newFn = mlir::dyn_cast<mlir::func::FuncOp>(&op);
-            if (existingFn && newFn && existingFn.isDeclaration() && !newFn.isDeclaration()) {
-              baseTab.erase(existingFn);  // replace decl with def
+            if (!isDefinition(existing) && isDefinition(&op)) {
+              baseTab.erase(existing);  // replace decl with def
             } else {
               op.erase();  // keep base's version
               continue;
@@ -509,6 +515,7 @@ NB_MODULE(hlfir_bridge, m) {
       .def_ro("aos_member_path", &VarInfo::aos_member_path)
       .def_ro("aos_outer_rank", &VarInfo::aos_outer_rank)
       .def_ro("global_alloc_inside", &VarInfo::global_alloc_inside)
+      .def_ro("member_alloc_inside", &VarInfo::member_alloc_inside)
       .def_ro("aos_struct_pointer", &VarInfo::aos_struct_pointer)
       .def_ro("aos_member_pointer", &VarInfo::aos_member_pointer)
       .def("__repr__", [](const VarInfo& v) {

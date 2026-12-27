@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dace_fortran.bindings.block_builders import shorten_long_idents
 from dace_fortran.bindings.fortran_interface import (
     DerivedType,
     Member,
@@ -417,6 +418,7 @@ def _emit_struct_members_recursive(
                     copy_in,
                     copy_out,
                     shape_syms,
+                    dbuf_map,
                 )
             elif _is_value_record(iface, m.struct_name):
                 # Array of a value record: scatter element-wise.
@@ -684,7 +686,8 @@ def scalar_pointer_members(iface: OriginalInterface) -> frozenset:
         for m in st.members:
             flat_name = f"{flat_prefix}_{m.name}"
             if m.struct_name:
-                if m.rank == 0:
+                # Scalar records and arrays of container records, as the emitter descends.
+                if m.rank == 0 or not _is_value_record(iface, m.struct_name):
                     walk(iface.struct_types[m.struct_name], flat_name, intent)
                 continue
             if m.rank == 0 and not (intent in ("in", "") and flat_name in shape_syms):
@@ -868,5 +871,6 @@ def emit_bind_c_shim(
 
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text("\n".join(lines))
+    # Same renaming as the binding module, so a long ``use``d name still matches.
+    out_file.write_text(shorten_long_idents("\n".join(lines)))
     return out_file

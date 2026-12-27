@@ -86,11 +86,14 @@ class FrozenArg:
     #   aos_outer_rank        -- leading record-array (element) dim count.
     #   global_alloc_inside   -- kernel ALLOCATEs the component: binding
     #                            allocates the host global, skips copy-in.
+    #   member_alloc_inside   -- kernel ALLOCATEs the component itself: a scalar
+    #                            struct's caller has to allocate it first.
     aos_origin_mod: str = ""
     aos_origin_struct: str = ""
     aos_member_path: str = ""
     aos_outer_rank: int = 0
     global_alloc_inside: bool = False
+    member_alloc_inside: bool = False
     aos_struct_pointer: bool = False
     aos_member_pointer: bool = False
     # Module-origin global storage class: copy-in guarded with allocated()/

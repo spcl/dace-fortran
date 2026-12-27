@@ -27,6 +27,7 @@ from dace_fortran.bindings.emit_bindings import emit_bindings
 from dace_fortran.bindings.flatten_plan import FlattenPlan
 from dace_fortran.bindings.fortran_interface import OriginalInterface, build_auto_interface
 from dace_fortran.bindings.frozen_signature import get_frozen_signature
+from dace_fortran.preprocess import MODULE_OPEN_RE, scan_code_lines
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -97,8 +98,8 @@ def _ensure_target_on_module_deferred_arrays(text: str) -> str:
     in_spec = True
     in_type = False
     out: list[str] = []
-    for raw in lines:
-        if re.match(r"^\s*MODULE\s+\w+", raw, re.IGNORECASE):
+    for raw, code in zip(lines, scan_code_lines(text), strict=True):
+        if MODULE_OPEN_RE.match(code):
             in_module = True
             in_spec = True
             in_type = False
