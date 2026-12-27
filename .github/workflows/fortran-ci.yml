@@ -58,7 +58,7 @@ jobs:
     name: test-fortran (llvm${{ matrix.llvm }}, ${{ matrix.lane }})
     runs-on: ubuntu-24.04
     # heavy-qe: test_h_psi_numerical_correctness's own pytest timeout is 120 minutes.
-    timeout-minutes: ${{ matrix.lane == 'heavy-qe' && 150 || matrix.lane == 'e2e-graupel' && 30 || 75 }}
+    timeout-minutes: ${{ matrix.lane == 'heavy-qe' && 150 || matrix.lane == 'heavy-atmo' && 110 || matrix.lane == 'e2e-graupel' && 30 || 75 }}
     env:
       LLVM_VERSION: ${{ matrix.llvm }}
       PYTEST_OPTS: --maxfail=20 -p no:cacheprovider --tb=short --durations=30
@@ -103,19 +103,28 @@ jobs:
 
     - name: fast
       if: ${{ matrix.lane == 'fast' }}
+      # The stack dump of faulthandler can crash a running worker, so it comes after the longest test limit (1200 s).
       run: |
         ulimit -s 65536
         pytest -n auto --dist loadgroup --max-worker-restart=0 $PYTEST_OPTS \
           -m "not mpi and not long and not integration and not e2e and not gpu" \
           --ignore=tests/cloudsc/full --ignore=tests/cloudsc/variants --ignore=tests/qe/h_psi \
           --ignore=tests/icon/graupel \
-          --timeout=300 --timeout-method=thread -o faulthandler_timeout=420 \
+          --timeout=300 --timeout-method=thread -o faulthandler_timeout=1260 \
           --cov-report=xml --cov=dace_fortran tests/
         curl -Os https://uploader.codecov.io/latest/linux/codecov && chmod +x codecov && ./codecov || true
 
-    - name: e2e -- multi-rank mpi tests
+    - name: e2e -- multi-rank mpi tests (2 ranks)
       if: ${{ matrix.lane == 'e2e' }}
-      run: mpirun --oversubscribe -n 4 python -m pytest -m mpi $PYTEST_OPTS tests/
+      # Tests whose required COMM_WORLD size is <= 2 (the two-rank pairwise regressions
+      # assert ``Get_size() == 2``; the >= 2 and "2 or 4" tests only need >= 2).
+      run: mpirun --oversubscribe -n 2 python -m pytest -p no:mpi -m "mpi and not mpi_needs_extra_ranks" $PYTEST_OPTS tests/
+
+    - name: e2e -- multi-rank mpi tests (4 ranks)
+      if: ${{ matrix.lane == 'e2e' }}
+      # Tests needing > 2 ranks (user-comm split e2e needs >= 4; the ICON halo
+      # exchanges need >= 3).
+      run: mpirun --oversubscribe -n 4 python -m pytest -p no:mpi -m "mpi and mpi_needs_extra_ranks" $PYTEST_OPTS tests/
 
     - name: e2e -- integration tests
       if: ${{ matrix.lane == 'e2e' }}

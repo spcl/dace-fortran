@@ -269,7 +269,8 @@ def test_inlined_pointer_aor_array_member_flattens_to_dynamic_soa(tmp_path):
     c_e_x = np.zeros((d0, d1, 3), order="F", dtype=np.float64)
     c_e_x[1, 0, :] = [3.0, 4.0, 12.0]  # c%e(2,1)%x -> 0-based (1,0,:)
     out = np.zeros(1, dtype=np.float64)
-    sdfg(c_e_x=c_e_x, out=out, c_e_x_d0=d0, c_e_x_d1=d1)
+    # ``c%e`` is a POINTER, so the caller passes its lower bounds.
+    sdfg(c_e_x=c_e_x, out=out, c_e_x_d0=d0, c_e_x_d1=d1, offset_c_e_x_d0=1, offset_c_e_x_d1=1)
     assert abs(out[0] - 169.0) < 1e-12, out[0]
 
 

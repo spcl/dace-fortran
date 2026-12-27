@@ -218,9 +218,15 @@ std::string castForConvert(mlir::Type inT, mlir::Type outT, std::string inner) {
   auto outF = mlir::dyn_cast<mlir::FloatType>(outT);
   if (inF && outI) return (outI == 64 ? "int64(" : "int32(") + inner + ")";
   if (inI && outF) return (outF.getWidth() == 32 ? "float32(" : "float64(") + inner + ")";
-  // Between float kinds the value rounds in the narrower one, on either side of the convert.
-  if (inF && outF && inF.getWidth() != outF.getWidth())
-    return (std::min(inF.getWidth(), outF.getWidth()) == 32 ? "float32(" : "float64(") + inner + ")";
+  // Between float kinds the value rounds in the narrower one. A widened value is then converted, so that what is
+  // computed from it is computed in the wider kind: ``dble(s) * dble(t)`` must not multiply in 32 bits.
+  if (inF && outF && inF.getWidth() != outF.getWidth()) {
+    auto cast = [](unsigned width, const std::string& text) {
+      return "float" + std::to_string(width) + "(" + text + ")";
+    };
+    if (outF.getWidth() < inF.getWidth()) return cast(outF.getWidth(), inner);
+    return cast(outF.getWidth(), cast(inF.getWidth(), inner));
+  }
   // ``int(a, 8) * int(b, 8)`` must not multiply in 32 bits.
   if (inI && outI >= 32 && outI > inI) return (outI == 64 ? "int64(" : "int32(") + inner + ")";
   return inner;
@@ -359,14 +365,62 @@ std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned 
       memref = eb.getMemref();
     else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d))
       memref = cv.getValue();
+    else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d))
+      memref = ld.getMemref();
     else if (!decl)
       break;
   }
-  if (!decl) return "1";
-  if (auto outer = asAssumedShapeAlias(decl)) decl = outer;
+  std::string const offset = "offset_" + arr + "_d" + std::to_string(dim);
+  if (!decl) return offset;
+  // The lower bounds an inlined dummy declares (``x(0:)``) hold for its own name, not those of the actual.
+  auto const kind = classifyShapeOperand(decl.getShape()).kind;
+  bool const ownBounds = (kind == ShapeOperandInfo::Shift || kind == ShapeOperandInfo::ShapeShift) &&
+                         traceToDecl(decl.getResult(0)) == arr;
+  if (auto outer = asAssumedShapeAlias(decl); outer && !ownBounds) decl = outer;
+  // ALLOCATE and pointer association set the lower bounds after the declare: only the offset symbol has them.
+  if (auto attrs = decl.getFortranAttrs()) {
+    if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable) ||
+        bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer))
+      return offset;
+  }
+  // A flattened member has a plain shape: its real lower bounds are on the hint ``hlfir-flatten-structs`` left.
+  if (auto hint = decl->getAttrOfType<mlir::ArrayAttr>(kLbHintAttr); hint && dim < hint.size()) {
+    llvm::StringRef const lb = mlir::cast<mlir::StringAttr>(hint[dim]).getValue();
+    int64_t value = 0;
+    return lb.getAsInteger(10, value) ? offset : lb.str();
+  }
   auto lbs = declareLowerBounds(decl);
-  if (dim >= lbs.size()) return "1";
-  return lbs[dim] ? std::to_string(*lbs[dim]) : "offset_" + arr + "_d" + std::to_string(dim);
+  return dim < lbs.size() && lbs[dim] ? std::to_string(*lbs[dim]) : offset;
+}
+
+std::string allocatedLowerBound(mlir::Value array, const std::string& arr, unsigned dim) {
+  auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(array.getDefiningOp());
+  if (!decl) return {};
+  // The allocmem uniq_name is keyed on the outer scope of an inlined alias.
+  if (auto outer = asAssumedShapeAlias(decl)) decl = outer;
+  auto mod = decl->getParentOfType<mlir::ModuleOp>();
+  if (!mod) return {};
+  std::string const allocName = decl.getUniqName().str() + ".alloc";
+  std::string lower;
+  bool differ = false;
+  mod.walk([&](fir::AllocMemOp a) {
+    if (auto un = a.getUniqName(); !un || un->str() != allocName) return;
+    for (auto* user : a->getUsers()) {
+      auto eb = mlir::dyn_cast<fir::EmboxOp>(user);
+      if (!eb) continue;
+      auto const lbs = classifyShapeOperand(eb.getShape()).lbs;
+      std::string bound = "1";
+      if (dim < lbs.size()) {
+        auto const c = traceConstInt(lbs[dim]);
+        bound = c ? std::to_string(*c) : buildIndexExpr(lbs[dim], 0);
+      }
+      differ = differ || (!lower.empty() && bound != lower);
+      lower = std::move(bound);
+    }
+  });
+  // Sites that disagree leave the bound the memlets subtract.
+  if (differ || lower == "?") return "offset_" + arr + "_d" + std::to_string(dim);
+  return lower;
 }
 
 std::string subscriptedElement(hlfir::DesignateOp dg, const std::string& arr) {
@@ -551,7 +605,7 @@ void captureElementDesignateWrite(mlir::Value dest, ASTNode& node) {
       // field that downstream emit_assign treats by its own
       // descriptor classification).  ``traceToDecl(dg.getMemref())``
       // would return the struct base ``g`` and leak it as the target.
-      if (dg.getComponentAttr() && dg.getIndices().empty()) {
+      if (dg.getComponentAttr() && dg.getIndices().empty() && recordElementDims(dg).empty()) {
         node.target = traceToDecl(dg.getResult());
         // Whole-field write -- target_is_array reflects the field's
         // OWN shape, which downstream descriptor classification
@@ -563,12 +617,23 @@ void captureElementDesignateWrite(mlir::Value dest, ASTNode& node) {
         AccessInfo wa;
         wa.array_name = node.target;
         wa.is_write = true;
-        unsigned di = 0;
-        for (auto idx : dg.getIndices()) {
-          auto resolved = resolveIndex(idx);
-          wa.index_vars.push_back(resolved.empty() ? "?" : resolved);
-          wa.index_exprs.push_back(buildDesignateIndexExpr(dg, di, idx, 0));
-          ++di;
+        auto [root, chainDims] = expandDesignateChain(dg);
+        if (!root.empty() && !chainDims.empty()) {
+          // out(i,j) with out passed as q(:,:,k) must retain k.
+          node.target = root;
+          wa.array_name = root;
+          for (auto const& dim : chainDims) {
+            wa.index_vars.push_back(dim.var.empty() ? "?" : dim.var);
+            wa.index_exprs.push_back(dim.expr);
+          }
+        } else {
+          unsigned di = 0;
+          for (auto idx : dg.getIndices()) {
+            auto resolved = resolveIndex(idx);
+            wa.index_vars.push_back(resolved.empty() ? "?" : resolved);
+            wa.index_exprs.push_back(buildDesignateIndexExpr(dg, di, idx, 0));
+            ++di;
+          }
         }
         node.accesses.push_back(std::move(wa));
       }
@@ -1038,7 +1103,8 @@ std::string buildExpr(mlir::Value val, int d) {
         if (lbIdx < ops.size())
           if (auto c = traceConstInt(ops[lbIdx])) return std::to_string(*c);
       }
-      return "1";
+      auto const lower = allocatedLowerBound(arrayVal, arrName, dim);
+      return lower.empty() ? "1" : lower;
     }
     // Extent (#1):
     if (resIdx == 1) {
@@ -1143,6 +1209,10 @@ std::string buildExpr(mlir::Value val, int d) {
               if (auto a0 = mlir::dyn_cast<mlir::IntegerAttr>(innerCoords[0]))
                 if (a0.getInt() == 0)
                   if (mlir::isa_and_nonnull<fir::UndefOp>(inner.getAdt().getDefiningOp())) {
+                    // Plain DaCe takes ``1j * im`` for complex128, which does not mix with single-precision operands.
+                    if (auto z = mlir::dyn_cast<mlir::ComplexType>(ins.getType()); z && z.getElementType().isF32())
+                      return "dace.complex64(" + buildExpr(inner.getVal(), d + 1) + ", " +
+                             buildExpr(ins.getVal(), d + 1) + ")";
                     // Use the ``re + 1j*im`` form
                     // rather than ``complex(re, im)``:
                     // DaCe's tasklet C++ codegen
@@ -1324,6 +1394,10 @@ std::string buildExpr(mlir::Value val, int d) {
       // results land in timing-report bookkeeping arrays -- never read back into physics. The SDFG
       // cannot call the external timer, so render 0.0: timing stays inert, numerics are unaffected.
       if (cname == "_QPf_tcpu" || cname == "_QPf_wall") return "0.0";
+      // STAT= ALLOCATE / DEALLOCATE stay runtime calls; no failure path is modelled, so the status reads 0.
+      if (cname.starts_with("_FortranAAllocatableAllocate") || cname.starts_with("_FortranAAllocatableDeallocate") ||
+          cname.starts_with("_FortranAPointerAllocate") || cname.starts_with("_FortranAPointerDeallocate"))
+        return "0";
       // Single-arg pass-through to a Python identifier (math /
       // bare runtime calls).
       static const std::map<llvm::StringRef, std::string> unary_calls = {

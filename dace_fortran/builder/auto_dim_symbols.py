@@ -12,9 +12,12 @@ signature itself is unchanged.
 from __future__ import annotations
 
 import re
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import dace
+import numpy as np
+
+from dace_fortran.bindings.frozen_signature import get_frozen_signature
 
 
 @runtime_checkable
@@ -37,11 +40,12 @@ class AutoDimSDFG(dace.SDFG):
 
     The annotated attributes are the sidecars ``SDFGBuilder.build`` stashes for the binding emitter."""
 
-    _fortran_offset_values: dict[str, int]
+    _fortran_offset_values: dict[str, int | str | None]
     _fortran_interface_raw: Any
     _flatten_plan_raw: Any
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._check_lower_bounds(kwargs)
         for sym in (str(s) for s in self.free_symbols):
             if sym in kwargs:
                 continue
@@ -55,10 +59,19 @@ class AutoDimSDFG(dace.SDFG):
             if not is_offset and shape is not None and idx < len(shape):
                 kwargs[sym] = int(shape[idx])  # always the correct extent
             elif is_offset:
-                # Defaults to Fortran's 1-based lower bound (access lowers to
-                # ``arr[idx - offset]``); non-default bounds (e.g. ICON's
-                # ``end_block(min_rl:)``) are passed explicitly by the bindings
-                # emitter via ``lbound``.  A default of 0 would read every such array off by one.
+                # A free offset (unknown caller bound, e.g. ICON's
+                # ``end_block(min_rl:)``) must be bound explicitly via the
+                # bindings emitter (``lbound``) or an ``offset_=`` argument.
+                # Silently defaulting to 1 reads every such array off by
+                # (true_lb - 1) -- wrong at any rank count whose allocation
+                # bound differs (issue #26). Refuse loudly instead; only an
+                # offset whose array no state touches keeps the harmless default.
+                arr = m.group("arr")
+                if arr in self._touched_arrays():
+                    raise ValueError(
+                        f"offset symbol {sym!r} is unbound: pass {sym}=<lower bound> explicitly "
+                        "(usually lbound(array, dim)); refusing to default it"
+                    )
                 kwargs[sym] = 1
             else:
                 arr = m.group("arr")
@@ -69,6 +82,38 @@ class AutoDimSDFG(dace.SDFG):
                     )
                 kwargs[sym] = 1  # extent of an array no state reads or writes: its size is never observed
         return super().__call__(*args, **kwargs)
+
+    def _check_lower_bounds(self, kwargs: dict[str, Any]) -> None:
+        """A passed ``offset_<arr>_d<i>`` must be the bound the kernel ALLOCATEs ``arr`` from: the offsets are baked
+        into the SDFG, so another value would be ignored. A saved and loaded SDFG is a plain ``SDFG``
+        without this check.
+
+        :raises ValueError: the two differ, or the bound cannot be evaluated from the scalar arguments.
+        """
+        frozen = get_frozen_signature(self)
+        for arg in frozen.args if frozen is not None else ():
+            for dim, bound in enumerate(arg.alloc_lower_bounds):
+                name = f"offset_{arg.sdfg_name}_d{dim}"
+                if bound == "?" or name not in kwargs:
+                    continue
+                expr = dace.symbolic.pystr_to_symbolic(bound)
+                values = {
+                    symbol: int(kwargs[str(symbol)])
+                    for symbol in expr.free_symbols
+                    if isinstance(kwargs.get(str(symbol)), (int, np.integer))
+                }
+                value = cast(Any, expr).subs(values)
+                where = f"{arg.sdfg_name!r}, dimension {dim + 1}"
+                if value.free_symbols:
+                    raise ValueError(
+                        f"{where}: the kernel ALLOCATEs it from lower bound {bound!r}, which the scalar arguments of "
+                        f"the call do not determine, so {name}={kwargs[name]} cannot be checked"
+                    )
+                if int(value) != int(kwargs[name]):
+                    raise ValueError(
+                        f"{where}: {name} gives lower bound {int(kwargs[name])}, the kernel ALLOCATEs it from "
+                        f"{int(value)}"
+                    )
 
     def _touched_arrays(self) -> set[str]:
         """Names of the arrays some state of this SDFG reads or writes through an access node."""

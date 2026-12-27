@@ -144,9 +144,12 @@ def correct_for_function_calls(ast: f03.Program) -> f03.Program:
     return ast
 
 
-def remove_access_and_bind_statements(ast: f03.Program) -> f03.Program:
+def remove_access_and_bind_statements(ast: f03.Program, keep_data_bindings: bool = False) -> f03.Program:
     """Removes access-control (`PUBLIC`/`PRIVATE`/`Private_Components_Stmt`) and
-    `BIND(C, ...)` statements -- irrelevant to dataflow analysis and codegen."""
+    `BIND(C, ...)` statements -- irrelevant to dataflow analysis and codegen.
+
+    :param keep_data_bindings: keep ``BIND(C)`` on derived types and variables, for a tree that a Fortran
+        compiler reads. A procedure's suffix is removed either way, see ``restore_proc_bindings``."""
     # TODO: This can get us into ambiguity and unintended shadowing.
 
     # Also removes access statements on interfaces.
@@ -167,7 +170,7 @@ def remove_access_and_bind_statements(ast: f03.Program) -> f03.Program:
         if isinstance(bind.parent, (f03.Suffix, f03.Subroutine_Stmt, f03.Function_Stmt)):
             # Part of a tuple -- replace with None to keep tuple structure.
             utils.replace_node(bind, None)
-        else:
+        elif not keep_data_bindings:
             par = bind.parent
             utils.remove_self(bind)
             if not par.children:
@@ -175,7 +178,7 @@ def remove_access_and_bind_statements(ast: f03.Program) -> f03.Program:
                 utils.replace_node(par, None)
     for bind in walk(ast, f03.Type_Attr_Spec):
         b, _c = bind.children
-        if b == "BIND":
+        if b == "BIND" and not keep_data_bindings:
             par = bind.parent
             utils.remove_self(bind)
             if not par.children:
@@ -566,17 +569,28 @@ def consolidate_global_data_into_arg(ast: f03.Program, always_add_global_data_ar
         spart = ast_utils.atmost_one(ast_utils.children_of_type(m, f03.Specification_Part))
         if not spart:
             continue
+        if data := next(iter(walk(spart, f03.Data_Stmt)), None):
+            raise NotImplementedError(
+                f"consolidate_global_data: `{data.tofortran()}` initialises a module variable with DATA, "
+                "give the value in its declaration instead"
+            )
         for tdecl in ast_utils.children_of_type(spart, f03.Type_Declaration_Stmt):
             _typ, attr, _ = tdecl.children
             if "PARAMETER" in f"{attr}":
                 # PARAMETERs are not global data: they and their references stay in place.
                 continue
+            if walk(tdecl, f03.Language_Binding_Spec):
+                raise ValueError(
+                    f"consolidate_global_data is unsupported with `{tdecl.tofortran()}`: a component of the "
+                    "consolidated type cannot be BIND(C)"
+                )
             global_var_lines.append(tdecl.tofortran())
     all_derived_types = "\n".join(derived_type_lines)
     all_global_vars = "\n".join(global_var_lines)
 
-    # Replace references to global variables with data-refs.
-    for nm in walk(ast, f03.Name):
+    # Replace references to global variables with data-refs. Innermost first: replacing ``a(n)`` rebuilds it
+    # from its text, which has to name the consolidated ``n`` already.
+    for nm in reversed(walk(ast, f03.Name)):
         par = nm.parent
         if isinstance(par, (f03.Entity_Decl, f03.Use_Stmt, f03.Rename, f03.Only_List)):
             continue

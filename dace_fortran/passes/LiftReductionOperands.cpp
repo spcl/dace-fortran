@@ -44,6 +44,10 @@
 //           sees only a scalar load  --  the existing buildExpr arith.maxnumf
 //           handler renders it correctly.
 //
+//     The same temp holds a value assigned to a whole array or a section
+//     that must be evaluated once: a reduction, ``count`` or linear algebra
+//     result, or a scalar expression that reads an element of the target.
+//
 // Pipeline position:
 //     After ``hlfir-flatten-structs`` (so designate chains on flattened
 //     companions are already rewritten) and BEFORE the AST extractor's
@@ -52,9 +56,6 @@
 //     ``hlfir-default-intent`` is fine.
 //
 // Out of scope:
-//     * ``hlfir.count``  --  already routed through a libcall in the dispatch
-//       table; that codepath supports inline use via the libcall's emit
-//       path.  If it ever surfaces as a problem, fold in here.
 //     * Reductions whose source is an ``hlfir.elemental`` (a compound
 //       boolean expression).  The dispatcher's Mode-C path already
 //       materialises a transient mask before calling the reduce; that
@@ -80,9 +81,7 @@ namespace hlfir_bridge {
 namespace {
 
 /// True iff ``op`` is one of the array-reducing intrinsics that
-/// ``buildExpr`` cannot render inline.  ``hlfir.count`` is excluded  --
-/// the dispatcher routes it through ``CountLibraryNode`` which handles
-/// inline use via the libcall emit path.
+/// ``buildExpr`` cannot render inline.
 bool isReductionOp(mlir::Operation* op) {
   if (!op) return false;
   return mlir::isa<hlfir::SumOp, hlfir::ProductOp, hlfir::MinvalOp, hlfir::MaxvalOp, hlfir::AnyOp, hlfir::AllOp>(op);
@@ -115,9 +114,10 @@ bool isLiftableLinalgOp(mlir::Operation* op) {
   return mlir::isa<hlfir::MatmulOp, hlfir::MatmulTransposeOp, hlfir::TransposeOp, hlfir::DotProductOp>(op);
 }
 
-/// True iff ``op`` is an op the pass should lift -- reduction or
-/// liftable linalg.
-bool isLiftableOp(mlir::Operation* op) { return isReductionOp(op) || isLiftableLinalgOp(op); }
+/// ``hlfir.count`` is lifted like the others and lowers to ``CountLibraryNode``.
+bool isLiftableOp(mlir::Operation* op) {
+  return isReductionOp(op) || isLiftableLinalgOp(op) || mlir::isa<hlfir::CountOp>(op);
+}
 
 /// Find every liftable op transitively used by ``rootOp`` (the RHS of
 /// an assign) -- except the rootOp itself.  "Liftable" covers both
@@ -168,6 +168,50 @@ void collectNestedLiftable(mlir::Operation* rootOp, llvm::SmallVectorImpl<mlir::
     if (isLiftableOp(op)) out.push_back(op);
     pushFeeders(op);
   }
+}
+
+/// Where the storage behind ``ref`` starts, through sections, descriptors and inlined dummies.  A global is its symbol.
+std::pair<void*, mlir::Attribute> storageRoot(mlir::Value ref) {
+  while (auto* def = ref.getDefiningOp()) {
+    if (auto global = mlir::dyn_cast<fir::AddrOfOp>(def)) return {nullptr, global.getSymbol()};
+    if (!mlir::isa<hlfir::DesignateOp, hlfir::DeclareOp, fir::LoadOp, fir::ConvertOp, fir::BoxAddrOp, fir::ReboxOp,
+                   fir::EmboxOp>(def))
+      break;
+    ref = def->getOperand(0);
+  }
+  return {ref.getAsOpaquePointer(), {}};
+}
+
+/// True iff the scalar ``assign`` spreads over its array target must be computed before the first element is written:
+/// it reads an element of the target, or any element when the target is a whole array, which has no loop to read it in.
+bool mustEvaluateOnce(hlfir::AssignOp assign) {
+  hlfir::Entity const lhs{assign.getLhs()};
+  hlfir::Entity const rhs{assign.getRhs()};
+  if (!lhs.isArray() || rhs.isArray() || !fir::isa_trivial(rhs.getFortranElementType())) return false;
+  bool const whole = !assign.getLhs().getDefiningOp<hlfir::DesignateOp>();
+  auto const target = storageRoot(assign.getLhs());
+  llvm::SmallVector<mlir::Value, 8> stack{assign.getRhs()};
+  llvm::SmallPtrSet<mlir::Operation*, 16> seen;
+  while (!stack.empty()) {
+    auto* def = stack.pop_back_val().getDefiningOp();
+    if (!def || !seen.insert(def).second) continue;
+    if (auto element = mlir::dyn_cast<hlfir::DesignateOp>(def); element && !element.getIndices().empty())
+      if (whole || storageRoot(element.getMemref()) == target) return true;
+    stack.append(def->operand_begin(), def->operand_end());
+  }
+  return false;
+}
+
+/// A scalar local of ``func``, hoisted to the entry block as flang emits locals.
+hlfir::DeclareOp declareScalarTemp(mlir::func::FuncOp func, mlir::Location loc, mlir::Type type, unsigned id) {
+  auto* ctx = func.getContext();
+  mlir::OpBuilder b(&func.front(), func.front().begin());
+  auto refTy = fir::ReferenceType::get(type);
+  auto alloca = b.create<fir::AllocaOp>(loc, type);
+  mlir::NamedAttrList attrs;
+  attrs.append("uniq_name", mlir::StringAttr::get(ctx, "_QQred_lift_" + std::to_string(id)));
+  attrs.append(hlfir_bridge::declareSegments(b, /*hasShape=*/false));
+  return b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{refTy, refTy}, mlir::ValueRange{alloca.getResult()}, attrs);
 }
 
 /// The value a masked-out element contributes: the reduction's identity, HUGE of the kind for MINVAL / MAXVAL.
@@ -255,12 +299,36 @@ struct LiftReductionOperandsPass
       if (!rhsOp) return;
       // If the RHS itself is a liftable op, the dispatcher already
       // handles it  --  leave alone.  Only lift NESTED ones.
+      // Its Reduce or library node writes one element, so one value for a whole
+      // array or a section is lifted too and then spread as a scalar.
       llvm::SmallVector<mlir::Operation*, 4> nested;
       collectNestedLiftable(rhsOp, nested);
+      auto exprTy = mlir::dyn_cast<hlfir::ExprType>(rhs.getType());
+      if (isLiftableOp(rhsOp) && !exprTy && hlfir::Entity{assign.getLhs()}.isArray()) nested.push_back(rhsOp);
       for (auto* r : nested) jobs.push_back({assign, r});
     });
 
     for (auto& job : jobs) lift(job.consumer, job.redOp, liftCounter);
+
+    // After the lifts above, which leave a reduction of the target as a scalar load.
+    llvm::SmallVector<hlfir::AssignOp, 8> spreads;
+    getOperation().walk([&](hlfir::AssignOp assign) {
+      if (mustEvaluateOnce(assign)) spreads.push_back(assign);
+    });
+    for (auto assign : spreads) evaluateOnce(assign, liftCounter);
+  }
+
+  /// Store the value ``assign`` spreads in a temp local and spread that.
+  static void evaluateOnce(hlfir::AssignOp assign, llvm::DenseMap<mlir::func::FuncOp, unsigned>& liftCounter) {
+    auto func = assign->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return;
+    auto loc = assign.getLoc();
+    mlir::Type const type = hlfir::Entity{assign.getRhs()}.getFortranElementType();
+    auto decl = declareScalarTemp(func, loc, type, liftCounter[func]++);
+    mlir::OpBuilder b(assign);
+    b.create<hlfir::AssignOp>(loc, assign.getRhs(), decl.getResult(0));
+    auto load = b.create<fir::LoadOp>(loc, decl.getResult(0));
+    assign.getRhsMutable().assign(load.getResult());
   }
 
   /// Materialise a temp local for the liftable op's result, emit
@@ -345,7 +413,7 @@ struct LiftReductionOperandsPass
       bool needsMaterialise = false;
       bool anyArithInline = false;
       for (auto* user : redOp->getResult(0).getUsers()) {
-        if (isReductionOp(user)) {
+        if (isReductionOp(user) || mlir::isa<hlfir::CountOp>(user)) {
           needsMaterialise = true;
         } else if (isLiftableLinalgOp(user)) {
           bool const fusedTranspose =
@@ -379,23 +447,8 @@ struct LiftReductionOperandsPass
       return;
     }
 
-    unsigned const gid = liftCounter[func]++;
     auto loc = redOp->getLoc();
-    auto* ctx = func.getContext();
-
-    // Create the temp local at the function entry block  --  putting
-    // it inline at the consuming assign's location works too, but
-    // hoisting to entry keeps the pattern uniform with how flang
-    // emits other Fortran-source ``REAL :: tmp`` locals.
-    mlir::OpBuilder b(&func.front(), func.front().begin());
-    auto allocaTy = fir::ReferenceType::get(resTy);
-    auto alloca = b.create<fir::AllocaOp>(loc, resTy);
-    std::string const uniqName = "_QQred_lift_" + std::to_string(gid);
-    mlir::NamedAttrList attrs;
-    attrs.append("uniq_name", mlir::StringAttr::get(ctx, uniqName));
-    attrs.append(hlfir_bridge::declareSegments(b, /*hasShape=*/false));
-    auto decl = b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{allocaTy, allocaTy},
-                                           mlir::ValueRange{alloca.getResult()}, attrs);
+    auto decl = declareScalarTemp(func, loc, resTy, liftCounter[func]++);
 
     // Emit the lifted assign and load IMMEDIATELY AFTER the
     // reduction op  --  placing them at the consumer's location would
@@ -410,6 +463,7 @@ struct LiftReductionOperandsPass
     // lifted assign as a top-level ``temp = REDUCTION(...)`` and
     // routes through the existing reduce-emit machinery; consuming
     // sites read the scalar load uniformly.
+    mlir::OpBuilder b(redOp->getContext());
     b.setInsertionPointAfter(redOp);
     auto liftedAssign = b.create<hlfir::AssignOp>(loc, redOp->getResult(0), decl.getResult(0));
     auto load = b.create<fir::LoadOp>(loc, decl.getResult(0));

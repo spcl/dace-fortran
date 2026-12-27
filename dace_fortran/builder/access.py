@@ -11,17 +11,23 @@ in a state connect through one graph. ``build_memlet_index`` converts a bridge
 from __future__ import annotations
 
 import itertools
+import math
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
+
+import dace
+from dace import Memlet
+from dace.subsets import Range
 
 from dace_fortran.builder.names import DACE_NAME_PREFIX, SYMPY_RESERVED_NAMES
-from dace_fortran.builder.records import AccessLike, ComplexAliasSpec, NodeLike, SyntheticAccess, SyntheticVar
+from dace_fortran.builder.records import AccessLike, ComplexAliasSpec, NodeLike, SyntheticAccess, SyntheticVar, VarLike
 
 if TYPE_CHECKING:
     from dace import SDFG
     from dace.sdfg.nodes import AccessNode
     from dace.sdfg.state import SDFGState
+    from dace.subsets import Subset
 
     from dace_fortran.builder import SDFGBuilder
 
@@ -213,108 +219,189 @@ def cc_alias_view_spec(builder: SDFGBuilder, name: str) -> ComplexAliasSpec:
     )
 
 
-def acc(builder: SDFGBuilder, state: SDFGState, name: str) -> AccessNode:
-    """Single access node for ``name`` in ``state``, reused across reads /
-    writes.  Without this, every tasklet in the same state would fabricate
-    its own disconnected access node, so a later read could not see the
-    value produced by an earlier write in the same state.
+class ViewLink(NamedTuple):
+    source: str
+    source_subset: str
+    view_subset: str
 
-    View-alias entries (Fortran storage-association reshape  --  see
-    ``extract_vars::view_source`` / ``view_subset``) get an additional
-    source->view linking memlet auto-installed the first time they're
-    accessed in a state.  The link tells DaCe codegen which slab of
-    the source array the view points at; subsequent reads / writes
-    of the view in the same state pass through to the source.
+
+def element_region(offsets: Sequence[str], shape: Sequence[Any], count: Any) -> str | None:
+    """The subset of ``shape`` that starts at the element ``offsets`` and holds it and the ``count - 1`` elements after it
+    in Fortran order.  ``None`` when they are no rectangle: the element is inside a column or a slab.
     """
-    # Trivial section-slice dummies (``role == 'section_alias'``) have
-    # no SDFG descriptor  --  every access routes through the source array
-    # with indices spliced via ``view_dim_map``.  Redirect the access-
-    # node lookup to the source.
-    v_alias = builder.arrays.get(name)
-    if v_alias is not None and v_alias.role == "section_alias":
-        return acc(builder, state, v_alias.view_source)
-    # Whole-object rebind member: route the access node onto the real flattened
-    # descriptor of the aliased object (``params_oce_a_veloc_v`` has no
-    # descriptor of its own; ``p_phys_param_a_veloc_v`` is the real storage).
-    obj_real = resolve_object_member(builder, name)
-    if obj_real is not None:
-        return acc(builder, state, obj_real)
-    cache = builder.access_caches.get(state)
-    if cache is None:
-        cache = {}
-        builder.access_caches[state] = cache
+    *leading, last = (dace.symbolic.pystr_to_symbolic(offset) for offset in offsets)
+    if any(offset != 0 for offset in leading):
+        return None
+    slab = math.prod(shape[:-1])
+    if slab == 0:
+        slabs = 0  # an empty array has no element to count from
+    else:
+        slabs = cast(Any, dace.symbolic.pystr_to_symbolic(count)) / slab
+        if slabs.as_numer_denom()[1] != 1:
+            slabs = dace.symbolic.int_ceil(count, dace.symbolic.pystr_to_symbolic(f"Max(1, {slab})"))
+    return ", ".join([*(f"0:{d}" for d in shape[:-1]), f"{last}:{cast(Any, last) + slabs}"])
+
+
+def element_storage_name(target: str) -> str:
+    """The rank-1 view of the whole source through which ``target`` starts inside a column of it."""
+    return f"{target}__storage"
+
+
+def view_link_spec(builder: SDFGBuilder, state: SDFGState, target: str) -> ViewLink | None:
+    """``(src, src_subset, view_subset)`` of the linking memlet of View ``target``, or ``None``. Shared by the read-link
+    and write-back paths so they agree.
+    """
+    v: VarLike | None
+    if target in builder.complex_component_aliases:
+        v = cc_alias_view_spec(builder, target)
+    else:
+        v = builder.arrays.get(target)
+    if v is None:
+        return None
+    if v.bounds_remap_view and v.bounds_remap_source and v.bounds_remap_source in state.parent.arrays:
+        v = SyntheticVar(
+            role="view_alias",
+            view_source=v.bounds_remap_source,
+            view_subset=list(v.bounds_remap_source_subset) or [""],
+            fortran_name=v.fortran_name,
+        )
+    if v.role != "view_alias":
+        return None
+    if not v.view_source or v.view_source not in state.parent.arrays:
+        return None
+    src = v.view_source
+    if len(v.view_subset) == 1 and v.view_subset[0] == "":
+        src_dims = [str(d) for d in state.parent.arrays[src].shape]
+        src_subset = ", ".join(f"0:{d}" for d in src_dims)
+    else:
+        src_shape = [str(d) for d in state.parent.arrays[src].shape]
+        parts = resolve_full_dim_markers(v.view_subset, src_shape)
+        src_subset = ", ".join(parts)
+        count = math.prod(state.parent.arrays[target].shape)
+        if count != 1 and len(parts) == len(src_shape) and all(part and ":" not in part for part in parts):
+            # An array element as actual. The subset names every element the view reaches: loop and fusion analyses
+            # decide from it. The view still starts at its first one.
+            shape = state.parent.arrays[src].shape
+            region = element_region(parts, shape, count)
+            storage = element_storage_name(target)
+            if region is not None:
+                src_subset = region
+            elif storage in state.parent.arrays:
+                strides = itertools.accumulate(shape[:-1], lambda a, b: a * b, initial=1)
+                offset = sum(
+                    cast(Any, dace.symbolic.pystr_to_symbolic(part)) * step
+                    for part, step in zip(parts, strides, strict=True)
+                )
+                src, src_subset = storage, f"{offset}:{offset + count}"
+    view_dims = [str(d) for d in state.parent.arrays[target].shape]
+    view_subset = ", ".join(f"0:{d}" for d in view_dims)
+    return ViewLink(src, src_subset, view_subset)
+
+
+def storage_names(builder: SDFGBuilder, name: str) -> list[str]:
+    """``name`` and every name whose storage it shares down to the container: a pointer's target, a section dummy's
+    source, a rebind member's object.
+    """
+    names: list[str] = []
+    step: str | None = name
+    while step and step not in names:
+        names.append(step)
+        v = builder.arrays.get(step)
+        step = resolve_object_member(builder, step) or (v.view_source or v.bounds_remap_source if v else None)
+    return names
+
+
+def shares_storage(builder: SDFGBuilder, name: str, other: str) -> bool:
+    """Whether ``name`` and ``other`` can reach the same elements."""
+    return not set(storage_names(builder, name)).isdisjoint(storage_names(builder, other))
+
+
+def linear_span(builder: SDFGBuilder, state: SDFGState, name: str, subset: str) -> tuple[str, Any, Any] | None:
+    """``(container, first, last)``: the linear element offsets ``name[subset]`` (``""``: all of it) lies within,
+    or ``None`` when they cannot be told. A view is taken as everything its link reaches.
+    """
+    link = view_link_spec(builder, state, name)
+    if link is not None:
+        if link.source.endswith("__storage"):  # its subset is linear in the container already
+            storage = view_link_spec(builder, state, link.source)
+            if storage is None:
+                return None
+            low, high, _ = Range.from_string(link.source_subset).ranges[0]
+            return storage.source, low, high
+        return linear_span(builder, state, link.source, link.source_subset)
+    desc = state.parent.arrays.get(name)
+    if desc is None or isinstance(desc, dace.data.View) or "[" in subset:
+        return None
+    ranges = Range.from_string(subset).ranges if subset else [(0, extent - 1, 1) for extent in desc.shape]
+    if len(ranges) != len(desc.strides):
+        return None
+    first: Any = 0
+    last: Any = 0
+    for (begin, end, step), stride in zip(ranges, desc.strides, strict=True):
+        if not dace.symbolic.pystr_to_symbolic(step).is_positive:
+            return None
+        first += cast(Any, begin) * stride
+        last += cast(Any, end) * stride
+    return name, first, last
+
+
+def may_overlap(builder: SDFGBuilder, state: SDFGState, name: str, subset: str, other: str, other_subset: str) -> bool:
+    """Whether ``name[subset]`` and ``other[other_subset]`` can have an element in common."""
+    if not shares_storage(builder, name, other):
+        return False
+    span = linear_span(builder, state, name, subset)
+    other_span = linear_span(builder, state, other, other_subset)
+    if span is None or other_span is None or span[0] != other_span[0]:
+        return True
+    (_, first, last), (_, other_first, other_last) = span, other_span
+    gaps = [cast(Any, dace.symbolic.simplify(gap)) for gap in (other_first - last, first - other_last)]
+    return not any(gap.is_Integer and gap > 0 for gap in gaps)
+
+
+def _descriptor_name(builder: SDFGBuilder, name: str) -> str:
+    """The container behind ``name``: section dummies and whole-object rebind members have no descriptor."""
+    v = builder.arrays.get(name)
+    if v is not None and v.role == "section_alias":
+        return _descriptor_name(builder, v.view_source)
+    real = resolve_object_member(builder, name)
+    return name if real is None else _descriptor_name(builder, real)
+
+
+def _view_is_stale(builder: SDFGBuilder, state: SDFGState, node: AccessNode) -> bool:
+    """Whether ``node`` is a view linked to a node of its source that a later write has replaced."""
+    current = builder.access_caches[state]
+    return any(
+        edge.dst_conn == "views"
+        and (edge.src is not current.get(edge.src.data) or _view_is_stale(builder, state, edge.src))
+        for edge in state.in_edges(node)
+    )
+
+
+# The rule for data inside a state: a read takes the container's current node (``acc``), a write goes into a node
+# nothing has read and no overlapping write has filled (``write_node``), which becomes the current one. Two writers
+# of one node run in no order. ``statement_order`` orders distinct nodes of a container afterwards.
+
+
+def acc(builder: SDFGBuilder, state: SDFGState, name: str) -> AccessNode:
+    """The current access node of ``name`` in ``state``, which every read takes, so it sees the writes made before.
+    A view also gets its source link, and a new node once its source has one.
+    """
+    name = _descriptor_name(builder, name)
+    cache = builder.access_caches.setdefault(state, {})
     node = cache.get(name)
-    if node is None:
+    if node is None or _view_is_stale(builder, state, node):
         node = state.add_access(name)
         cache[name] = node
         v = builder.arrays.get(name)
-        # Complex-as-2-reals component alias: re-cast the bridge's invalid
-        # float-of-complex ``view_alias`` as a SAME-dtype COMPLEX view of the
-        # spanned source slab, then fall through to the shared view-link code
-        # (mirrors the ``bounds_remap_view`` synthesis below).
+        # The bridge surfaces a complex-as-2-reals component alias as an inexpressible float-of-complex view:
+        # it is recast as a same-dtype COMPLEX view of the spanned source slab.
         if name in builder.complex_component_aliases:
             v = cc_alias_view_spec(builder, name)
-        # ``bounds_remap_view`` (multi-D POINTER remap of a 1D target,
-        # e.g. ``p(1:M, 1:K) => arr1d``) needs the same source ->
-        # view linking edge the rank-reinterpret ``view_alias`` path
-        # uses.  Synthesise an equivalent VarInfo on the spot so the
-        # shared code below handles both shapes uniformly.
-        if (
-            v is not None
-            and v.bounds_remap_view
-            and v.bounds_remap_source
-            and v.bounds_remap_source in state.parent.arrays
-        ):
-            # Prefer the surfaced source-SECTION subset (carries the
-            # column offset, e.g. ``a[0:nrows, (c0)-1:c1]``) so the
-            # original -> view linking memlet covers exactly the aliased
-            # slab.  Fall back to the whole-array sentinel for the
-            # rank-increasing embox case (``p(1:M, 1:K) => arr1d``) where
-            # the view's own strides encode the reshape and there is no
-            # source section to carry.
-            src_subset = list(v.bounds_remap_source_subset) or [""]
-            v = SyntheticVar(
-                role="view_alias",
-                view_source=v.bounds_remap_source,
-                view_subset=src_subset,
-                fortran_name=v.fortran_name,
-            )
-        if v is not None and v.role == "view_alias" and v.view_source and v.view_source in state.parent.arrays:
-            from dace import Memlet
-
-            src = v.view_source
-            src_node = cache.get(src) or state.add_access(src)
-            cache.setdefault(src, src_node)
-            # Canonical DaCe view linking: source AccessNode ->
-            # view ViewAccessNode via the ``views`` connector
-            # (see DaCe's tests/numpy/reshape_test.py).  The view's
-            # own descriptor (shape + strides set in
-            # ``descriptors.py``) handles the reinterpretation;
-            # the linking memlet just carries the source name with
-            # no explicit subset (defaults to full extent on both
-            # sides, matching the view's storage span).
-            if len(v.view_subset) == 1 and v.view_subset[0] == "":
-                # Whole-array rank reinterpretation
-                # (``ssor_tv(N)`` 1D -> ``buts_tv(5, M, K)`` 3D).
-                # Build src_subset spanning the source's full flat
-                # storage and other_subset spanning the view's
-                # full multi-D shape.  Element counts match
-                # (5445 == 5*33*33) so DaCe's dimensionality
-                # check is satisfied even with the rank difference.
-                src_dims = [str(d) for d in state.parent.arrays[src].shape]
-                src_slab = ", ".join(f"0:{d}" for d in src_dims)
-                view_dims = [str(d) for d in state.parent.arrays[name].shape]
-                view_slab = ", ".join(f"0:{d}" for d in view_dims)
-                state.add_edge(src_node, None, node, "views", Memlet(data=src, subset=src_slab, other_subset=view_slab))
-            else:
-                # Section-reshape view: source-side subset
-                # describes which slab of ``src`` the view covers;
-                # view-side subset spans the view's own shape.
-                src_shape = [str(d) for d in state.parent.arrays[src].shape]
-                src_slab = ", ".join(resolve_full_dim_markers(v.view_subset, src_shape))
-                view_dims = [str(d) for d in state.parent.arrays[name].shape]
-                view_slab = ", ".join(f"0:{d}" for d in view_dims)
-                state.add_edge(src_node, None, node, "views", Memlet(data=src, subset=src_slab, other_subset=view_slab))
+        link = view_link_spec(builder, state, name)
+        if link is not None:
+            src_node = acc(builder, state, link.source)
+            memlet = Memlet(data=link.source, subset=link.source_subset, other_subset=link.view_subset)
+            state.add_edge(src_node, None, node, "views", memlet)
         elif v is not None and v.role == "view_alias":
             # A view with no resolvable source would be emitted as a bare
             # AccessNode and only fail much later, at SDFG validation, as an
@@ -331,6 +418,60 @@ def acc(builder: SDFGBuilder, state: SDFGState, name: str) -> AccessNode:
                 f"pointer-view source walk."
             )
     return node
+
+
+def _apart(written: Memlet, name: str, subset: Subset | None) -> bool:
+    """Whether ``written``, into a node of ``name``, and ``subset`` share no element: in some dimension each names one
+    index, and the two are a nonzero number apart.
+    """
+    if subset is None or written.data != name or written.subset is None:
+        return False
+    # A view link of another size (an array element seen as a matrix) names only where the view starts.
+    if (
+        written.other_subset is not None
+        and cast(Range, written.subset).num_elements() != cast(Range, written.other_subset).num_elements()
+    ):
+        return False
+    ranges: Iterable[tuple[tuple[Any, Any, Any], tuple[Any, Any, Any]]]
+    ranges = zip(cast(Range, written.subset).ndrange(), cast(Range, subset).ndrange(), strict=True)
+    for (begin, end, _), (other_begin, other_end, _) in ranges:
+        if begin == end and other_begin == other_end:
+            gap = dace.symbolic.pystr_to_symbolic(cast(Any, begin) - other_begin)
+            if gap.is_number and gap != 0:
+                return True
+    return False
+
+
+def write_node(builder: SDFGBuilder, state: SDFGState, name: str, subset: Subset | None = None) -> AccessNode:
+    """The access node a write of ``name[subset]`` (``None``: any element) in ``state`` goes into, which later reads
+    take. Call it once the write's inputs are wired. A view is linked back to its source.
+    """
+    name = _descriptor_name(builder, name)
+    cache = builder.access_caches.setdefault(state, {})
+    node = cache.get(name)
+    if node is None or state.out_degree(node) or not all(_apart(e.data, name, subset) for e in state.in_edges(node)):
+        node = state.add_access(name)
+        cache[name] = node
+    ensure_view_writeback_link(builder, state, node, name)
+    return node
+
+
+def ensure_view_writeback_link(builder: SDFGBuilder, state: SDFGState, view_node: AccessNode, target: str) -> None:
+    """Link a written node of a view alias back to its source, and a source that is a view on to its own, down to the
+    container. ``get_view_edge`` fails validation otherwise, and the write never arrives. Each source node is new (the
+    current one would form a cycle), and each view leaves the state cache so a later read links anew. Does nothing for a
+    container that is no view.
+    """
+    linked: set[str] = set()
+    while target not in linked and (spec := view_link_spec(builder, state, target)) is not None:
+        linked.add(target)
+        src, src_subset, view_subset = spec
+        src_node = state.add_access(src)
+        cache = builder.access_caches.setdefault(state, {})
+        cache[src] = src_node
+        cache.pop(target, None)
+        state.add_edge(view_node, None, src_node, None, Memlet(data=src, subset=src_subset, other_subset=view_subset))
+        view_node, target = src_node, src
 
 
 def get_access(accesses: Sequence[AccessLike], array_name: str, is_read: bool) -> AccessLike | None:

@@ -81,6 +81,7 @@ end module mo_mt2
 """
 
 
+# Reproducer: erase do_not_emit calls early; fold multi-triplet copy_in; reject the rest (c3b0d0f)
 def test_two_triplet_trailing_scalar_section(tmp_path: Path):
     """``v3(:, :, b)`` -- two triplets plus a trailing scalar. Writes must reach the member."""
     sdfg = build_sdfg(_SRC_TRAILING, tmp_path / "sdfg", name="run", entry="mo_mt::run").build()
@@ -89,7 +90,16 @@ def test_two_triplet_trailing_scalar_section(tmp_path: Path):
 
     n1, n2, nb = 3, 4, 2
     v3 = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
-    sdfg(st_p_diag_v3=v3, n1=np.int32(n1), n2=np.int32(n2), nb=np.int32(nb))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_v3=v3,
+        n1=np.int32(n1),
+        n2=np.int32(n2),
+        nb=np.int32(nb),
+        offset_st_p_diag_v3_d0=np.int64(1),
+        offset_st_p_diag_v3_d1=np.int64(1),
+        offset_st_p_diag_v3_d2=np.int64(1),
+    )
 
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None, None]
     j = np.arange(1, n2 + 1, dtype=np.float64)[None, :, None]
@@ -97,6 +107,7 @@ def test_two_triplet_trailing_scalar_section(tmp_path: Path):
     np.testing.assert_array_equal(v3, 1000.0 * b + i + 100.0 * j)
 
 
+# Reproducer: erase do_not_emit calls early; fold multi-triplet copy_in; reject the rest (c3b0d0f)
 def test_two_triplet_middle_scalar_section(tmp_path: Path):
     """``v3(:, 1, :)`` -- scalar BETWEEN the triplets. A prefix-then-triplet rebuild would write
     plane ``v3(1, :, :)`` instead, so the untouched planes double as the transposition check."""
@@ -106,7 +117,15 @@ def test_two_triplet_middle_scalar_section(tmp_path: Path):
 
     n1, n2, nb = 3, 4, 2
     v3 = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
-    sdfg(st_p_diag_v3=v3, n1=np.int32(n1), nb=np.int32(nb))
+    # Deferred-shape member: lower bounds bind explicitly (1-based here).
+    sdfg(
+        st_p_diag_v3=v3,
+        n1=np.int32(n1),
+        nb=np.int32(nb),
+        offset_st_p_diag_v3_d0=np.int64(1),
+        offset_st_p_diag_v3_d1=np.int64(1),
+        offset_st_p_diag_v3_d2=np.int64(1),
+    )
 
     expected = np.zeros((n1, n2, nb), dtype=np.float64, order="F")
     i = np.arange(1, n1 + 1, dtype=np.float64)[:, None]

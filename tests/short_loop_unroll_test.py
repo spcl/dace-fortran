@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.parallelization_prep.ShortLoopUnroll`.
 SDFGs are produced through the DaCe Python frontend."""
 
@@ -100,6 +101,35 @@ def test_short_loop_unroll_branchy_and_straightline_value_preserving() -> None:
     assert out[0] == expected
 
 
+# Reproducer (never remove): ICON's full solve_nh could not be optimized: LoopToMap took a loop of no iteration that
+# carries a sum in a symbol, and declared the symbol with two types (dace-extended 1.2.0, loop_unroll.py)
+def test_a_loop_without_an_iteration_goes_away():
+    sdfg = dace.SDFG("empty_loop")
+    sdfg.add_array("out", [2], dace.int32)
+    for name in ("n", "total"):
+        sdfg.add_symbol(name, dace.int32)
+    loop = LoopRegion("loop", "n < 1", "n", "n = 1", "n = n + 1")
+    before = sdfg.add_state("before", is_start_block=True)
+    sdfg.add_node(loop)
+    sdfg.add_edge(before, loop, dace.InterstateEdge(assignments={"total": "5"}))
+    body = loop.add_state("body", is_start_block=True)
+    loop.add_state_after(body, "carry", assignments={"total": "total + n"})
+    after = sdfg.add_state_after(loop, "after")
+    write = after.add_access("out")
+    for index, value in enumerate(("total", "n")):
+        tasklet = after.add_tasklet(value, {}, {"o"}, f"o = {value}")
+        after.add_edge(tasklet, "o", write, None, dace.Memlet(f"out[{index}]"))
+
+    assert ShortLoopUnroll().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert _num_loops(sdfg) == 0
+    out = np.zeros(2, dtype=np.int32)
+    sdfg(out=out)
+    # A DO loop leaves its start value in the variable.
+    assert out.tolist() == [5, 1]
+
+
 if __name__ == "__main__":
     test_short_loop_unroll_gate_on_trip_count()
+    test_a_loop_without_an_iteration_goes_away()
     test_short_loop_unroll_branchy_and_straightline_value_preserving()

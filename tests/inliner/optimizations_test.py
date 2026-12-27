@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace_fortran.inliner.ast_desugaring import optimizations, types
 from tests.inliner.fortran_test_helper import SourceCodeBuilder, parse_and_improve
 
@@ -188,7 +189,7 @@ MODULE main
     n1 = 3000000000_8
     n2 = 7
     n3 = nested(3)
-    b1 = flags(1)
+    b1 = .TRUE.
   END SUBROUTINE foo
 END MODULE main
 """.strip()
@@ -739,10 +740,13 @@ def test_exploit_locally_constant_variables():
         .add_file("""
 subroutine main()
   implicit none
-  logical :: cond = .true.
-  real :: out = 0.
+  logical :: cond
+  real :: out
   integer :: i
-  logical :: arr(5) = .true.
+  logical :: arr(5)
+  cond = .true.
+  out = 0.
+  arr = .true.
 
   ! `cond` is known in this block and doesn't change. `out` is unknown`, since it changes conditionally.
   if (cond) out = out + 1.
@@ -832,11 +836,14 @@ end subroutine main
     want = """
 SUBROUTINE main
   IMPLICIT NONE
-  LOGICAL :: cond = .TRUE.
-  REAL :: out = 0.
+  LOGICAL :: cond
+  REAL :: out
   INTEGER :: i
-  LOGICAL :: arr(5) = .TRUE.
-  IF (.TRUE.) out = 0. + 1.
+  LOGICAL :: arr(5)
+  cond = .TRUE.
+  out = 0.
+  arr = .TRUE.
+  IF (.TRUE.) out = 0.0 + 1.
   out = out * 2
   IF (.TRUE.) THEN
     out = out + 1.
@@ -911,7 +918,8 @@ subroutine main()
     logical :: cond = .true.
   end type config
   type(config) :: cond
-  real :: out = 0.
+  real :: out
+  out = 0.
 
   cond % cond = .true.
   if (cond % cond) out = out + 1.
@@ -956,9 +964,10 @@ SUBROUTINE main
     LOGICAL :: cond = .TRUE.
   END TYPE config
   TYPE(config) :: cond
-  REAL :: out = 0.
+  REAL :: out
+  out = 0.
   cond % cond = .TRUE.
-  IF (.TRUE.) out = 0. + 1.
+  IF (.TRUE.) out = 0.0 + 1.
   out = out * 2
   IF (.TRUE.) THEN
     out = out + 1.

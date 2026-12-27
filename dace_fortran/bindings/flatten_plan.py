@@ -254,3 +254,12 @@ def strip_index_args(expr: str) -> str:
     """
     m = re.match(r"^(.+?)\(\s*\$i\d+(?:\s*,\s*\$i\d+)*\s*\)\s*$", expr)
     return m.group(1) if m else expr
+
+
+def member_flat_names(plan: FlattenPlan) -> dict[str, str]:
+    """Record member read expression (``s%n``) -> the flat leaf that holds it (``s_n``)."""
+    return {
+        read: flat
+        for entry in plan.entries
+        for flat, read in zip(entry.recipe.flat_names, entry.recipe.read_exprs, strict=False)
+    }

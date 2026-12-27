@@ -74,6 +74,7 @@ void clearManglingOverrides() {
 }
 
 void setEntryScope(const std::string& scope) { kEntryScope = scope; }
+std::string getEntryScope() { return kEntryScope; }
 
 void setShortNameCollisions(const std::set<std::string>& collisions) { kShortNameCollisions = collisions; }
 
@@ -260,11 +261,14 @@ mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl) {
   auto attrs = decl.getFortranAttrs();
   if (!attrs || !bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return {};
   if (decl.getDummyScope()) return {};
-  // Gate 2: the pointee is a whole DERIVED-TYPE OBJECT (box<ptr|heap<record>>), not scalar/array -- a scalar/array
-  // pointer VIEW is lowered by view_alias and must keep its own name.
+  // Gate 2: the pointee is a whole DERIVED-TYPE OBJECT -- either a scalar record (box<ptr|heap<record>>) or an
+  // ARRAY of records (box<ptr|heap<array<?..xrecord>>>), the rank-N ``TYPE(t), POINTER :: p(:,:,:)`` shape. A
+  // scalar/array pointer to a NON-record VIEW is lowered by view_alias and must keep its own name.
   mlir::Type pointee = decl.getResult(0).getType();
   if (auto ref = mlir::dyn_cast<fir::ReferenceType>(pointee)) pointee = ref.getEleTy();
-  if (!pointerToRecordMember(pointee)) return {};
+  fir::RecordType const recElem = pointerToRecordMember(pointee);
+  bool const isRecordArray = !recElem && static_cast<bool>(allocOrPtrArrayOfRecordsMember(pointee));
+  if (!recElem && !isRecordArray) return {};
   // Gate 3: exactly ONE non-nullify rebind store fir.store <box> to decl#0; the initial embox(zero_bits) nullify is
   // skipped, and more than one live rebind is ambiguous -> refuse.
   mlir::Value stored;
@@ -284,7 +288,20 @@ mlir::Value traceLocalPointerRebindSource(hlfir::DeclareOp decl) {
   // Gate 4: the source must root at a struct DUMMY (component designate or struct-dummy declare, incl. multi-hop dummy
   // chains). A rebind onto a whole named object (p => g) is left to the object_aliases mechanism instead -- following
   // it here would rename the rebind's own store target and drop the alias edge.
+  //
+  // For a pointer to an ARRAY of records the target is a rank-REDUCED SECTION of a struct component
+  // (``p => s%c(:,:,:,3)``): the section designate carries no componentAttr itself, so the component-selector test
+  // below rejects it. Accept it when the section's BASE reaches a component designate -- same storage-rooting rule,
+  // one hop further out (``sectionBaseReachesComponent``). Downstream the section is preserved as the alias's
+  // view_subset, so the record element type stays reachable; a whole-array rebind onto a bare named object still
+  // returns {} here.
   auto* sd = src.getDefiningOp();
+  if (isRecordArray) {
+    if (auto sec = asSectionOverComponent(src)) return sec.getResult();
+    if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(sd))
+      return dg.getComponentAttr() && sectionBaseReachesComponent(dg.getMemref()) ? src : mlir::Value{};
+    return {};
+  }
   if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(sd)) return dg.getComponentAttr() ? src : mlir::Value{};
   if (auto dc = mlir::dyn_cast_or_null<hlfir::DeclareOp>(sd)) return dc.getDummyScope() ? src : mlir::Value{};
   return {};
@@ -815,44 +832,118 @@ void collectExtentExprScalars(mlir::Value v, std::set<std::string>& out) {
   collectExtentExprScalarsRec(v, out, visited);
 }
 
+// ``t`` without its ``ref`` / ``box`` / ``heap`` / ``ptr`` wrappers.
+static mlir::Type peelTypeLayers(mlir::Type t) {
+  for (int i = 0; i < limits::kTypeWrapperPeelDepth; ++i) {
+    if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(t))
+      t = refTy.getEleTy();
+    else if (auto bx = mlir::dyn_cast<fir::BoxType>(t))
+      t = bx.getEleTy();
+    else if (auto hp = mlir::dyn_cast<fir::HeapType>(t))
+      t = hp.getEleTy();
+    else if (auto pt = mlir::dyn_cast<fir::PointerType>(t))
+      t = pt.getEleTy();
+    else
+      break;
+  }
+  return t;
+}
+
+// Array rank of a value's type under those wrappers, 0 for a non-array.
+static int arrayRankOf(mlir::Value v) {
+  if (auto seq = mlir::dyn_cast<fir::SequenceType>(peelTypeLayers(v.getType()))) return seq.getDimension();
+  return 0;
+}
+
+// Boxed once ``fir.ref`` is peeled. ``ptr``/``heap`` of box stay unrecognised on purpose: the static type test then
+// fails, which is the conservative side.
+static bool isBoxedValue(mlir::Value v) {
+  mlir::Type t = v.getType();
+  for (int i = 0; i < limits::kTypeWrapperPeelDepth; ++i) {
+    if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(t)) {
+      t = refTy.getEleTy();
+      continue;
+    }
+    break;
+  }
+  return mlir::isa<fir::BoxType>(t);
+}
+
+// True iff ``sec`` is ``arr(:,:,:)`` spelled out: same actual argument as ``arr``, so it must lower the same, else a
+// dummy aliases another dummy's section and view_source names no descriptor. A static array must keep the identical
+// type. A box has ``?`` types, so compare bounds: stride 1, lo 1 or own lbound, hi the same box's extent.
+static bool isWholeArraySection(hlfir::DesignateOp sec) {
+  if (!sec || static_cast<bool>(sec.getComponentAttr())) return false;
+  auto trips = sec.getIsTriplet();
+  auto idx = sec.getIndices();
+  if (trips.empty()) return false;  // element/vector subscript -- not a whole-array selection
+  // Every dim must be a triplet (3 operands); a scalar subscript drops a dim, which is a real section.
+  if (idx.size() != trips.size() * 3) return false;
+
+  auto const secRank = static_cast<int64_t>(trips.size());
+  mlir::Value const memref = sec.getMemref();
+  // A rank change is a storage-association reshape (its own view path), never a plain whole-array selection.
+  if (arrayRankOf(memref) != secRank || arrayRankOf(sec.getResult()) != secRank) return false;
+
+  // ``box<...>`` base (assumed-shape dummy / allocatable / pointer): the type is ``?x?x...`` whatever the section, so
+  // bounds must be compared structurally instead of by type identity.  Everything else is a static ``array<...>``.
+  bool const boxedBase = isBoxedValue(memref);
+
+  if (!boxedBase) {
+    // A section's type has the section's shape, so an identical element type proves every dim is full.
+    if (peelTypeLayers(memref.getType()) != peelTypeLayers(sec.getResult().getType())) return false;
+    for (size_t d = 0; d < trips.size(); ++d) {
+      auto stC = traceConstInt(idx[d * 3 + 2]);
+      if (!stC || *stC != 1) return false;
+    }
+    return true;
+  }
+
+  // Boxed base: each dim must select the box's own full span.  ``%x#0`` (the designate's memref) and ``%x#1`` (the
+  // ``box_dims`` operand) are two results of ONE declare, so identity of the defining op identifies the same storage.
+  auto sameStorage = [&](mlir::Value v) -> bool {
+    if (v == memref) return true;
+    return v && memref && v.getDefiningOp() && v.getDefiningOp() == memref.getDefiningOp();
+  };
+  // The bound must read this box and this dim (dim compared by value, not SSA identity).
+  auto boxDimsAt = [&](mlir::Value v, unsigned resultNo, size_t d) -> fir::BoxDimsOp {
+    auto bd = mlir::dyn_cast_or_null<fir::BoxDimsOp>(v.getDefiningOp());
+    if (!bd || v != bd.getResult(resultNo) || !sameStorage(bd.getVal())) return {};
+    auto const dimC = traceConstInt(bd.getDim());
+    if (!dimC || *dimC != static_cast<int64_t>(d)) return {};
+    return bd;
+  };
+  for (size_t d = 0; d < trips.size(); ++d) {
+    mlir::Value const lo = idx[d * 3];
+    mlir::Value const hi = idx[d * 3 + 1];
+    auto stC = traceConstInt(idx[d * 3 + 2]);
+    if (!stC || *stC != 1) return false;
+    // hi must be THIS dim's EXTENT of this box.
+    if (!boxDimsAt(hi, /*resultNo=*/1, d)) return false;
+    // The lbound form only occurs with ``hi = lbound + extent - 1``, which fails the extent test above, so non-unit-lb
+    // allocatables are not peeled (correct, only not collapsed).
+    if (auto loC = traceConstInt(lo)) {
+      if (*loC != 1) return false;
+      continue;
+    }
+    if (!boxDimsAt(lo, /*resultNo=*/0, d)) return false;
+  }
+  return true;
+}
+
 hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
   // Detects Flang's post-hlfir-inline-all callee dummy_scope declare aliasing the caller's outer declare (memref traces
   // to another hlfir.declare, possibly through fir.convert/rebox); either assumed- or fixed-shape, storage is shared.
   // Exception: rank-promotion/reduction (Fortran sequence association can pass a 1D array to a multi-D dummy) -- refuse
   // the alias collapse when ranks differ, or a 3D designate would resolve to a 1D source name and emit an unresolved
-  // memlet subset. rankOfDeclResult below strips fir.ref/box/heap/ptr layers to read the declare's array rank (0 for
-  // scalars/non-arrays).
-  auto rankOfDeclResult = [](mlir::Value v) -> int {
-    mlir::Type t = v.getType();
-    for (int i = 0; i < 8; ++i) {
-      if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(t)) {
-        t = refTy.getEleTy();
-        continue;
-      }
-      if (auto bx = mlir::dyn_cast<fir::BoxType>(t)) {
-        t = bx.getEleTy();
-        continue;
-      }
-      if (auto hp = mlir::dyn_cast<fir::HeapType>(t)) {
-        t = hp.getEleTy();
-        continue;
-      }
-      if (auto pt = mlir::dyn_cast<fir::PointerType>(t)) {
-        t = pt.getEleTy();
-        continue;
-      }
-      break;
-    }
-    if (auto seq = mlir::dyn_cast<fir::SequenceType>(t)) return seq.getDimension();
-    return 0;
-  };
-  int const innerRank = rankOfDeclResult(decl.getResult(0));
+  // memlet subset.
+  int const innerRank = arrayRankOf(decl.getResult(0));
   auto mr = decl.getMemref();
   for (int i = 0; i < limits::kAliasMemrefWalkDepth && mr; ++i) {
     auto* d = mr.getDefiningOp();
     if (!d) break;
     if (auto outer = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-      int const outerRank = rankOfDeclResult(outer.getResult(0));
+      int const outerRank = arrayRankOf(outer.getResult(0));
       if (innerRank > 0 && outerRank > 0 && innerRank != outerRank) return {};
       return outer;
     }
@@ -876,6 +967,14 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
     if (auto rb = mlir::dyn_cast<fir::ReboxOp>(d)) {
       mr = rb.getBox();
       continue;
+    }
+    // A whole-array section actual is peeled, only for a bound dummy: a local declare never binds an actual.
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
+      if (decl.getDummyScope() && isWholeArraySection(dg)) {
+        mr = dg.getMemref();
+        continue;
+      }
+      break;
     }
     // Explicit-shape array dummy bound to a POINTER/VIEW actual: FoldCopyInOut rewrites the inlined declare to
     // hlfir.declare(convert(box_addr(load(p_box)))), dropping the no-op copy_in/copy_out; peel box_addr so the walk

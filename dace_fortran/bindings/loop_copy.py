@@ -17,8 +17,43 @@ from dace_fortran.bindings.flatten_plan import (
     substitute_indices,
 )
 
-# A read of one field of each record of an array: ``<records>($i1, ...)%<field>``.
-_RECORD_LEAF_RE = re.compile(r"\(\$i1(?:, \$i\d+)*\)%")
+# A trailing ``($i2, $i3)``: the subscripts of the array the copy reads elements of.
+_TRAILING_RE = re.compile(r"\((\$i\d+(?:, \$i\d+)*)\)$")
+# A record subscript: a placeholder group followed by a component.
+_RECORD_GROUP_RE = re.compile(r"\((\$i\d+(?:, \$i\d+)*)\)(?=%)")
+
+
+def record_arrays(read_expr: str) -> list[tuple[str, int]]:
+    """The arrays of records ``read_expr`` subscripts, outermost first, as ``(expression, rank)``.  Inner ones are
+    named through the first record of the outer ones."""
+    found = []
+    for m in _RECORD_GROUP_RE.finditer(read_expr):
+        head = _RECORD_GROUP_RE.sub(
+            lambda g: "(" + ", ".join("1" for _ in g[1].split(", ")) + ")", read_expr[: m.start()]
+        )
+        found.append((head, len(m[1].split(", "))))
+    return found
+
+
+def _from_lbound(read_expr: str) -> str:
+    """``read_expr`` with its trailing loop indices counted from the array's own lower bounds, as the kernel does."""
+    m = _TRAILING_RE.search(read_expr)
+    if not m or "%" not in read_expr[: m.start()]:
+        return read_expr
+    base = read_expr[: m.start()]
+    subscripts = [f"lbound({base}, {k + 1}) + {it} - 1" for k, it in enumerate(m[1].split(", "))]
+    return f"{base}({', '.join(subscripts)})"
+
+
+def _record_lbound_checks(read_expr: str) -> list[str]:
+    """A run-time stop for each array of records whose lower bound is not 1: the loops and the
+    offset_<flat>_d<i> symbols of its records count from 1."""
+    out: list[str] = []
+    for records, _rank in record_arrays(read_expr):
+        out.append(f"    if (any(lbound({records}) /= 1)) then")
+        out.append(f"      error stop '{records}: a lower bound other than 1 is not supported'")
+        out.append("    end if")
+    return out
 
 
 def _loop_index_names(rank: int) -> tuple[str, ...]:
@@ -66,14 +101,7 @@ def render_copy_in_loop(recipe: FlattenRecipe) -> list[str]:
     """
     if recipe.aliasable:
         raise ValueError("render_copy_in_loop called on aliasable recipe  --  use render_alias_calls")
-    out: list[str] = []
-    # The loops and the offset_<flat>_d<i> symbols of a record-array leaf both count from 1.
-    leaf = _RECORD_LEAF_RE.search(recipe.read_exprs[0])
-    if leaf:
-        records = recipe.read_exprs[0][: leaf.start()]
-        out.append(f"    if (any(lbound({records}) /= 1)) then")
-        out.append(f"      error stop '{records}: a lower bound other than 1 is not supported'")
-        out.append("    end if")
+    out: list[str] = _record_lbound_checks(recipe.read_exprs[0])
     for flat in recipe.flat_names:
         out.append(f"    allocate({flat}({', '.join(recipe.shape_exprs)}))")
 
@@ -89,7 +117,7 @@ def render_copy_in_loop(recipe: FlattenRecipe) -> list[str]:
     body_indent = " " * (recipe.rank * 2)
     idx_tuple = ", ".join(idx_names)
     for flat, read_expr in zip(recipe.flat_names, recipe.read_exprs, strict=False):
-        rhs = substitute_indices(read_expr, idx_names)
+        rhs = substitute_indices(_from_lbound(read_expr), idx_names)
         out.append(f"    {body_indent}{flat}({idx_tuple}) = {rhs}")
 
     # Closing markers, innermost-first.
@@ -131,7 +159,7 @@ def render_copy_out_loop(recipe: FlattenRecipe, outer_expr: str) -> list[str]:
     else:
         if len(recipe.flat_names) != 1 or not recipe.read_exprs:
             raise ValueError("render_copy_out_loop: empty write_expr needs a single flat + read_expr")
-        lhs = substitute_indices(recipe.read_exprs[0], idx_names)
+        lhs = substitute_indices(_from_lbound(recipe.read_exprs[0]), idx_names)
         rhs = f"{recipe.flat_names[0]}({idx_tuple})"
     out.append(f"    {body_indent}{lhs} = {rhs}")
 
@@ -177,11 +205,16 @@ def render_aos_alloc_pack_in(recipe: FlattenRecipe, outer_expr: str) -> list[str
     cap = recipe.cap_symbol
     n_extent = recipe.shape_exprs[0] if recipe.shape_exprs else "size(" + outer_expr + ")"
     member_at_i = _aos_alloc_member_at_i(recipe)
+    member = member_at_i.replace("(i1)%", "%")
     return [
+        *_record_lbound_checks(recipe.read_exprs[0]),
         f"    ! ----- AoS+allocatable pack-in: {outer_expr} -> {flat} (cap = {cap}) -----",
         f"    {cap} = 0",
         f"    do i1 = 1, {n_extent}",
         f"      if (allocated({member_at_i})) then",
+        f"        if (size({member_at_i}) > 0 .and. any(lbound({member_at_i}) /= 1)) then",
+        f"          error stop '{member}: a lower bound other than 1 is not supported'",
+        "        end if",
         f"        if (size({member_at_i}) > {cap}) {cap} = size({member_at_i})",
         "      end if",
         "    end do",

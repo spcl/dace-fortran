@@ -9,7 +9,7 @@ protocols mirror the bound fields and methods the emitter reads; the emitter-sid
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 
@@ -109,10 +109,19 @@ class VarRecord(Protocol):
     def member_alloc_inside(self) -> bool: ...
 
     @property
+    def aos_struct_static(self) -> bool: ...
+
+    @property
     def aos_struct_pointer(self) -> bool: ...
 
     @property
     def aos_member_pointer(self) -> bool: ...
+
+    @property
+    def unbindable_reason(self) -> str: ...
+
+    @property
+    def alloc_lower_bounds(self) -> Sequence[str]: ...
 
 
 class AccessRecord(Protocol):
@@ -238,6 +247,14 @@ class HlfirModule(Protocol):
 
     def set_stub_symbols(self, names: Sequence[str]) -> None: ...
 
+    def set_external_read_only(self, arguments: Mapping[str, Sequence[bool]]) -> None: ...
+
+    def set_character_values(self, values: Mapping[str, str]) -> None: ...
+
     def get_fortran_interface(self, entry: str) -> Any: ...
 
     def get_flatten_plan(self) -> Any: ...
+
+    def get_caller_deallocations(self) -> list[str]: ...
+
+    def get_host_record_arrays(self) -> list[tuple[str, str]]: ...

@@ -55,7 +55,7 @@
 #     custom commands so they regenerate alongside the source.
 #
 # Pass names recognised in PASSES (match the CLI flags):
-#   merge_modules, strip_openmp, rewrite_integer_powers,
+#   merge_modules, strip_openmp,
 #   normalize_kind, rewrite_external, rewrite_string_enum,
 #   rewrite_if_intvar, all_defaults
 #

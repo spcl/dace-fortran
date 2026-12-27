@@ -38,7 +38,7 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Union
 
@@ -60,7 +60,12 @@ from dace_fortran.external import (
     registered_names,
 )
 from dace_fortran.llvm_toolchain import intrinsic_modules_path, require_flang
-from dace_fortran.preprocess import MergeEngine, preprocess_fortran_source
+from dace_fortran.preprocess import (
+    GENERATED_TU_SUFFIX,
+    SOURCE_SUFFIXES,
+    MergeEngine,
+    preprocess_fortran_source,
+)
 
 __all__ = [
     "Arg",
@@ -109,10 +114,10 @@ def _emit_hlfir(
     defines: Sequence[str] = (),
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
+    search_paths: Sequence[Path] | None = None,
 ) -> Path:
-    """Write ``source`` to ``<out_dir>/<name>.F90``, preprocess
-    (module-merge + opt-in rewrites), ``flang -fc1 -cpp -emit-hlfir``
-    it, and return the ``.hlfir`` path.
+    """Write the merged and preprocessed ``source`` into ``out_dir``, run
+    ``flang -fc1 -cpp -emit-hlfir`` on it, and return the ``.hlfir`` path.
 
     The module-merge keeps every procedure registered as external (via
     ``keep_external`` / ``apply_external_functions``) OUT of the inlined TU:
@@ -124,9 +129,8 @@ def _emit_hlfir(
     longer relies on the post-merge bridge pass alone to keep externals
     external.
 
-    ``out_dir`` is the merge search path -- ``merge_used_modules``
-    inlines any ``.f90`` staged there by ``build_sdfg_from_files`` so
-    flang sees one self-contained TU.  For codebases too large /
+    The merge searches ``search_paths``, by default ``out_dir``, and
+    inlines the modules it finds there so flang sees one self-contained TU.  For codebases too large /
     dep-tangled for the text-merge to handle cleanly, use
     :func:`build_sdfg_from_hlfir` instead and let the project's own
     build system emit the ``.hlfir``.
@@ -149,11 +153,11 @@ def _emit_hlfir(
     # ``.F90`` routes through flang's built-in preprocessor by extension
     # convention; combined with ``-cpp`` this stays consistent if a
     # future flang changes its default.
-    src = out_dir / f"{name}.F90"
+    src = out_dir / f"{name}{GENERATED_TU_SUFFIX}"
     src.write_text(
         preprocess_fortran_source(
             source,
-            search_dirs=[out_dir],
+            search_dirs=[out_dir] if search_paths is None else search_paths,
             merge=merge,
             merge_engine=merge_engine,
             merge_entry=merge_entry,
@@ -193,6 +197,8 @@ def make_builder(
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
+    search_paths: Sequence[Path] | None = None,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFGBuilder:
     """Resolve the entry, lower ``source`` to HLFIR, and return a
     configured (not yet built) :class:`SDFGBuilder`.
@@ -230,8 +236,9 @@ def make_builder(
             defines=defines,
             kind_map=kind_map,
             kind_passthrough=kind_passthrough,
+            search_paths=search_paths,
         )
-        builder = SDFGBuilder(str(hlfir), pipeline=pipeline, entry=fwd)
+        builder = SDFGBuilder(str(hlfir), pipeline=pipeline, entry=fwd, character_values=character_values)
     builder.fortran_source = source
     return builder
 
@@ -248,6 +255,7 @@ def build_sdfg(
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a single inline Fortran source.
 
@@ -280,6 +288,9 @@ def build_sdfg(
     :param merge_engine: ``MergeEngine.REGEX`` (default) or ``MergeEngine.FPARSER`` -- which
         ``USE``-merge engine preprocesses the source (see
         :func:`build_sdfg_from_files`).
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     :raises ValueError: if ``entry`` is ``None`` and the source has no
         procedure or is ambiguous (more than one).
@@ -295,6 +306,7 @@ def build_sdfg(
         kind_map=kind_map,
         kind_passthrough=kind_passthrough,
         merge_engine=merge_engine,
+        character_values=character_values,
     ).build()
 
 
@@ -352,7 +364,11 @@ def _resolve_hlfir_for_entry(root: Path, entry: str) -> Path:
 
 
 def build_sdfg_from_hlfir(
-    hlfir_path: Union[str, Path], *, entry: str | None = None, pipeline: str | None = None
+    hlfir_path: Union[str, Path],
+    *,
+    entry: str | None = None,
+    pipeline: str | None = None,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a pre-emitted ``.hlfir`` file
     produced by the project's own build system (the tier-3 path; see
@@ -379,6 +395,9 @@ def build_sdfg_from_hlfir(
         (it selects which ``.hlfir`` to load).
     :param pipeline: MLIR pass pipeline; defaults to
         ``DEFAULT_PIPELINE``.
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     :raises FileNotFoundError: directory has no ``.hlfir`` containing
         ``func.func @<entry>``.
@@ -395,7 +414,7 @@ def build_sdfg_from_hlfir(
                 "build_sdfg_from_hlfir requires entry= when given a directory (it selects which .hlfir to load)"
             )
         p = _resolve_hlfir_for_entry(p, entry)
-    return SDFGBuilder(str(p), pipeline=pipeline, entry=entry).build()
+    return SDFGBuilder(str(p), pipeline=pipeline, entry=entry, character_values=character_values).build()
 
 
 def build_sdfg_from_project(
@@ -406,6 +425,7 @@ def build_sdfg_from_project(
     out_dir: Union[str, Path] | None = None,
     pipeline: str | None = None,
     flang: str | None = None,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a built project's
     ``compile_commands.json`` in one call -- tier 3.
@@ -438,6 +458,9 @@ def build_sdfg_from_project(
     :param pipeline: MLIR pass pipeline; defaults to ``DEFAULT_PIPELINE``.
     :param flang: flang binary to drive (default: the first supported
         LLVM flang on ``PATH``).
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     """
     from dace_fortran.emit_hlfir import emit
@@ -453,7 +476,7 @@ def build_sdfg_from_project(
             entry=entry,
             flang=flang,
         )
-        return build_sdfg_from_hlfir(d, entry=entry, pipeline=pipeline)
+        return build_sdfg_from_hlfir(d, entry=entry, pipeline=pipeline, character_values=character_values)
 
 
 def build_sdfg_from_files(
@@ -465,6 +488,7 @@ def build_sdfg_from_files(
     out_dir: Union[str, Path] | None = None,
     preprocess: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
+    character_values: Mapping[str, str] | None = None,
 ) -> SDFG:
     """Build a :class:`dace.SDFG` from a multi-file Fortran project.
 
@@ -489,6 +513,9 @@ def build_sdfg_from_files(
         with the text-splicer (:func:`merge_used_modules`); ``MergeEngine.FPARSER``
         uses the fparser AST engine, which resolves ``ONLY:`` / ``=>``
         renames the splicer cannot see.  Needs ``fparser > 0.2``.
+    :param character_values: value of every ``CHARACTER`` dummy the entry
+        tests, e.g. ``{"flag": "c"}``.  The SDFG computes the arms of these
+        values only; a tested dummy without a value is an error.
     :returns: a built, validated SDFG.
     :raises ValueError: ``entry`` missing, or no file defines its
         procedure.
@@ -511,14 +538,18 @@ def build_sdfg_from_files(
 
     with _scratch_dir(out_dir, f"hlfir_{name}_") as d:
         d.mkdir(parents=True, exist_ok=True)
-        for p in paths:
-            (d / p.name).write_text(p.read_text())
-        return build_sdfg(
+        staged = [d / p.name for p in paths]
+        for p, copy in zip(paths, staged, strict=True):
+            copy.write_text(p.read_text())
+        # Only this call's inputs: an earlier build into the same ``out_dir`` left its own behind.
+        return make_builder(
             roots[0].read_text(),
+            character_values=character_values,
             entry=entry,
             name=name,
             pipeline=pipeline,
             out_dir=d,
             preprocess=preprocess,
             merge_engine=merge_engine,
-        )
+            search_paths=[f for f in staged if f.suffix in SOURCE_SUFFIXES],
+        ).build()

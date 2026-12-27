@@ -7,6 +7,7 @@ Each case is one that occurs in bridge output: a producer-less transient read, a
 """
 
 import dace
+import numpy as np
 import pytest
 
 from dace_fortran.builder.diagnostics import diagnose_unresolved_access_nodes, diagnose_unresolved_free_symbols
@@ -61,6 +62,27 @@ def test_zero_init_marks_an_empty_array_with_setzero() -> None:
     zero_init_unwritten_transients(sdfg, {})
     reads = [n for s in sdfg.states() for n in s.nodes() if isinstance(n, dace.nodes.AccessNode) and n.data == "tmp"]
     assert reads and all(n.setzero for n in reads)
+
+
+# Reproducer: ICON's dycore stopped building: its unused single-precision receive buffer is a loop-local array of size
+# 0, which was placed on the stack as ``float x[0] = {0}``
+def test_an_empty_array_on_the_stack_compiles(tmp_path) -> None:
+    sdfg = dace.SDFG("empty_on_the_stack")
+    sdfg.build_folder = str(tmp_path)
+    sdfg.add_transient("tmp", [0], dace.float32, storage=dace.StorageType.Register(force=True))
+    sdfg.add_array("out", [1], dace.float32)
+    sdfg.add_state().add_mapped_tasklet(
+        "reads",
+        {"i": "0:0"},
+        {"_in": dace.Memlet("tmp[i]")},
+        "_out = _in",
+        {"_out": dace.Memlet("out[0]")},
+        external_edges=True,
+    )
+    zero_init_unwritten_transients(sdfg, {})
+    out = np.full(1, 3.0, dtype=np.float32)
+    sdfg(out=out)
+    assert out[0] == 3.0
 
 
 def test_diagnose_unresolved_access_node_names_the_array() -> None:

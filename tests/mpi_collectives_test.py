@@ -124,9 +124,9 @@ def test_collectives_lower_to_mpi_libnodes(tmp_path: Path):
     assert nodes[Allreduce][0].op == "MPI_SUM"
     # The Fortran communicator is threaded into every collective via a CommF2c
     # dataflow node feeding a ``_comm`` connector (bridge feature 93cc5f2).
-    assert set(nodes[Allreduce][0].in_connectors) == {"_inbuffer", "_comm"}
-    assert set(nodes[Bcast][0].in_connectors) == {"_inbuffer", "_root", "_comm"}
-    assert set(nodes[Barrier][0].in_connectors) == {"_comm"}  # only the communicator
+    assert set(nodes[Allreduce][0].in_connectors) == {"_inbuffer", "_comm", "_mpi_order_in"}
+    assert set(nodes[Bcast][0].in_connectors) == {"_inbuffer", "_root", "_comm", "_mpi_order_in"}
+    assert set(nodes[Barrier][0].in_connectors) == {"_comm", "_mpi_order_in"}  # the communicator and the order token
 
     assert "call" not in [getattr(n, "kind", None) for n, _ in sdfg.all_nodes_recursive()]
     sdfg.validate()
@@ -140,8 +140,6 @@ def test_collectives_lower_to_mpi_libnodes(tmp_path: Path):
         ("mpi_min", "MPI_MIN"),
         ("mpi_prod", "MPI_PROD"),  # old heuristic: silently MPI_SUM (wrong)
         ("mpi_land", "MPI_LAND"),  # old heuristic: silently MPI_SUM (wrong)
-        ("mpi_maxloc", "MPI_MAXLOC"),  # old heuristic: MPI_MAX via 'max' substring (wrong)
-        ("mpi_minloc", "MPI_MINLOC"),  # old heuristic: MPI_MIN via 'min' substring (wrong)
     ],
 )
 def test_allreduce_op_not_coerced(tmp_path: Path, op_ref: str, expected: str):
@@ -155,6 +153,12 @@ def test_allreduce_op_not_coerced(tmp_path: Path, op_ref: str, expected: str):
     sdfg = build_sdfg(_allreduce_src(op_ref), sdfg_dir, name="areduce", entry="areduce").build()
     assert _first(sdfg, Allreduce).op == expected
     sdfg.validate()
+
+
+@pytest.mark.parametrize("op_ref", ["mpi_maxloc", "mpi_minloc"])
+def test_pair_reduction_without_a_pair_datatype_is_rejected(tmp_path: Path, op_ref: str):
+    with pytest.raises(NotImplementedError, match="pair datatype"):
+        build_sdfg(_allreduce_src(op_ref), tmp_path / "sdfg", name="areduce_pair", entry="areduce").build()
 
 
 def test_allreduce_unrecognised_op_raises(tmp_path: Path):

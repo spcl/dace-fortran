@@ -48,7 +48,6 @@ if TYPE_CHECKING:
         preprocess_fortran,
         preprocess_fortran_source,
         replace_external_with_modules,
-        rewrite_integer_powers,
         rewrite_string_enum_to_integer,
     )
 
@@ -81,7 +80,6 @@ _LAZY = {
     "inline_to_single_tu": "dace_fortran.fparser_inliner",
     "inline_to_ast": "dace_fortran.fparser_inliner",
     "preprocess_fortran": "dace_fortran.preprocess",
-    "rewrite_integer_powers": "dace_fortran.preprocess",
     "normalize_kind_parameters": "dace_fortran.preprocess",
     "replace_external_with_modules": "dace_fortran.preprocess",
     "rewrite_string_enum_to_integer": "dace_fortran.preprocess",
@@ -134,7 +132,6 @@ __all__ = [
     "preprocess_fortran_source",
     "register_external",
     "replace_external_with_modules",
-    "rewrite_integer_powers",
     "rewrite_string_enum_to_integer",
     "vendor_netcdf_fortran",
     "write_acc_residency_sidecar",

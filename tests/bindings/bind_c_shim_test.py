@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Auto-generated ``bind(c)`` shim correctness.
 
 Covers: (1) emitter text-output structural checks (no compile), (2)
@@ -228,8 +230,8 @@ def test_emit_shim_value_record_array_scatters_elementwise(tmp_path: Path):
     # Shared allocate uses the first (only) field's extents.
     assert "allocate(p(p_x_d0, p_x_d1))" in text
     # Element-wise scatter (copy-in) then gather (copy-out, inout).
-    assert "p(p_x_i0, p_x_i1)%x(p_x_i2) = p_x(p_x_i0, p_x_i1, p_x_i2)" in text
-    assert "p_x(p_x_i0, p_x_i1, p_x_i2) = p(p_x_i0, p_x_i1)%x(p_x_i2)" in text
+    assert "p(p_x_i0, p_x_i1)%x(:) = p_x(p_x_i0, p_x_i1, :)" in text
+    assert "p_x(p_x_i0, p_x_i1, :) = p(p_x_i0, p_x_i1)%x(:)" in text
     # struct array, not flat slots, passed to _dace.
     assert "call kern_dace(p)" in text
 
@@ -592,7 +594,10 @@ def test_snapshot_skips_pointer_to_record_handle_member(tmp_path):
     )
     assert {"nblks_e", "area"} <= member_names, f"real data members missing: {sorted(member_names)}"
     text = emit_bind_c_shim(iface, str(tmp_path / "kern_c.f90")).read_text()
-    assert "comm_pat_c" not in text, "shim reconstructed the pointer-to-record handle"
+    handle_lines = [line.strip() for line in text.splitlines() if "comm_pat_c" in line]
+    assert len(handle_lines) == 1 and handle_lines[0].startswith("nullify("), (
+        f"the shim may only nullify the pointer-to-record handle: {handle_lines}"
+    )
     assert "area" in text and "nblks_e" in text
 
 

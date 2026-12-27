@@ -58,7 +58,9 @@ def test_allocatable_buffer_column_unpack(tmp_path: Path):
     n1, nb = 5, 3
     h = np.zeros((n1, nb), dtype=np.float64, order="F")
     h[:, 0] = np.arange(1, n1 + 1, dtype=np.float64) * 10.0
-    sdfg(st_p_diag_h=h)
+    # Deferred-shape POINTER member: lower bounds bind explicitly (the member
+    # is used 1-based here, so both offsets are 1).
+    sdfg(st_p_diag_h=h, offset_st_p_diag_h_d0=np.int64(1), offset_st_p_diag_h_d1=np.int64(1))
 
     expected = np.zeros((n1, nb), dtype=np.float64, order="F")
     expected[:, 0] = np.arange(1, n1 + 1, dtype=np.float64) * 10.0

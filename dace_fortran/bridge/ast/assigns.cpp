@@ -78,6 +78,22 @@ static bool mayBeWritten(mlir::Value ref) {
 //     loop-synthesis for arr(lo:hi) = scalar and section-reduce.
 //   * Type / value helpers: peelWrappers, isArrayRef,
 //     isConstantZero, traceLB, asSectionDesignate.
+bool isModuleRecordScalarMember(hlfir::DesignateOp dg) {
+  for (mlir::Value v = dg.getResult(); v;) {
+    v = peelBoxReinterpret(v);
+    auto* d = v.getDefiningOp();
+    if (auto member = mlir::dyn_cast_or_null<hlfir::DesignateOp>(d)) {
+      if (!member.getComponentAttr() || !member.getIndices().empty()) return false;
+      v = member.getMemref();
+    } else if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
+      v = decl.getMemref();
+    } else {
+      return mlir::isa_and_nonnull<fir::AddrOfOp>(d);
+    }
+  }
+  return false;
+}
+
 std::string buildIndexExpr(mlir::Value v, int d) {
   if (d > limits::kBuildIndexExprDepth || !v) return "?";
 
@@ -160,7 +176,7 @@ std::string buildIndexExpr(mlir::Value v, int d) {
     auto mem = ld.getMemref();
     if (auto* md = mem.getDefiningOp()) {
       if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(md)) {
-        // Struct field load used as an index (``arr(g % idx)``):
+        // Any other struct field load used as an index (``arr(g % idx)``):
         // the designate has a component attribute and no
         // subscripts.  Resolve to the flattened scalar name
         // (``g_idx``) via the component-aware ``traceToDecl`` walk
@@ -177,7 +193,7 @@ std::string buildIndexExpr(mlir::Value v, int d) {
         if (dg.getComponentAttr() && dg.getIndices().empty()) {
           auto flatName = traceToDecl(dg.getResult());
           if (flatName.empty()) return "?";
-          return internPosSymbol(flatName, 1);
+          return isModuleRecordScalarMember(dg) ? flatName : internPosSymbol(flatName, 1);
         }
         // ``s % lb(1)`` carries the component and the index in one designate: name the member, not the record.
         auto arrName = dg.getComponentAttr() ? traceToDecl(dg.getResult()) : resolveIndex(dg.getMemref());
@@ -384,6 +400,10 @@ std::string buildIndexExpr(mlir::Value v, int d) {
           }
         }
       }
+      if (resIdx == 0 && allocmemCount > 0) {
+        auto const lower = allocatedLowerBound(arrayVal, arrName, static_cast<unsigned>(*dimC));
+        return lower.empty() ? "1" : lower;
+      }
       // Conditional / multi-site ALLOCATE of the SAME allocatable
       // (``IF (c) ALLOCATE(a(n)) ELSE ALLOCATE(a(m))``) keeps ONE buffer
       // whose extent is branch-dependent; flang emits one ``fir.allocmem``
@@ -398,23 +418,18 @@ std::string buildIndexExpr(mlir::Value v, int d) {
       // sequential re-ALLOCATE gets a fresh versioned buffer name upstream,
       // so its allocmem ops do NOT share a uniq_name and never land here.)
       if (allocmemCount > 1) {
-        if (resIdx == 0) return "1";  // default-shape ALLOCATE -> lb 1
         if (resIdx == 1) return arrName + "_d" + std::to_string(*dimC);
       }
       // Local allocatable (``ALLOCATE(arr(e0, e1, ...))``) used in a
       // SECTION-bound context (``arr(:, ii)``).  ``box_dims`` reads the
       // runtime descriptor; resolve it from the ALLOCATE itself rather
       // than leaking ``?``:
-      //   * lower bound (resIdx 0)  --  Fortran default-shape ALLOCATE
-      //     gives lbound 1 (``ALLOCATE(arr(0:n))`` lo:hi form is rare
-      //     and would carry an explicit shift; not handled here).
       //   * extent (resIdx 1)  --  the ALLOCATE's per-dim extent
       //     operand, rendered through ``buildIndexExpr`` (e.g. ``nkb``).
       // Without this the QE deexx / temppsic / aux section bounds
       // (``deexx(:, ii)`` with ``deexx`` a local allocatable) bottomed
       // out at ``?`` in the memlet subset.
       if (hasAllocmem && allocOp) {
-        if (resIdx == 0) return "1";
         if (resIdx == 1) {
           auto shp = allocOp.getShape();
           auto const udim = static_cast<unsigned>(*dimC);
@@ -618,7 +633,7 @@ ASTNode buildAssignNode(hlfir::AssignOp assign) {
       // array write.  ``expandDesignateChain`` +
       // ``traceToDecl(dg.getMemref())`` would return the struct base
       // ``g`` and leak it as the target name.
-      if (dg.getComponentAttr() && dg.getIndices().empty()) {
+      if (dg.getComponentAttr() && dg.getIndices().empty() && recordElementDims(dg).empty()) {
         node.target = traceToDecl(dg.getResult());
       } else {
         auto [arr, dims] = expandDesignateChain(dg);
@@ -656,6 +671,19 @@ ASTNode buildAssignNode(hlfir::AssignOp assign) {
       }
     }
   }
+
+  // ``z%re = v`` / ``z%im = v`` stores the whole element: ``v`` beside the other part, which is read back.
+  auto partDg = dest.getDefiningOp<hlfir::DesignateOp>();
+  auto const part = partDg ? partDg.getComplexPart() : std::optional<bool>();
+  auto readTarget = [&node] {
+    if (node.accesses.empty() || !node.accesses.front().is_write) return;
+    AccessInfo other = node.accesses.front();
+    other.is_write = false;
+    other.is_read = true;
+    node.accesses.push_back(std::move(other));
+  };
+  // Accesses follow the order of the names in ``expr``: ``.real()`` of the target comes before ``v``.
+  if (part && *part) readTarget();
 
   // --- Collect RHS array reads ---
   // We emit one AccessInfo per designate *occurrence* in the expression
@@ -745,6 +773,11 @@ ASTNode buildAssignNode(hlfir::AssignOp assign) {
   };
   collectReads(src, 0);
 
+  if (part) {
+    if (!*part) readTarget();
+    node.expr = *part ? "((" + node.target + ").real() + 1j*(" + node.expr + "))"
+                      : "((" + node.expr + ") + 1j*(" + node.target + ").imag())";
+  }
   return node;
 }
 
@@ -917,6 +950,32 @@ bool parseDesignateDims(hlfir::DesignateOp dg, std::vector<DesignateDim>& out) {
   return true;
 }
 
+/// Calls ``compose(pdg, pdims)`` on every parent section of an inlined dummy above ``pv``, innermost first.
+template <typename Compose>
+static void walkParentSections(mlir::Value pv, Compose compose) {
+  for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
+    if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
+      pv = peeled;
+      continue;
+    }
+    auto* def = pv.getDefiningOp();
+    if (!def) break;
+    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) {
+      if (decl.getDummyScope()) break;  // a real dummy scope: the section base bottoms out here
+      pv = decl.getMemref();
+      continue;
+    }
+    auto pdg = mlir::dyn_cast<hlfir::DesignateOp>(def);
+    if (!pdg) break;
+    if (!pdg.getIsTriplet().empty()) {  // component / element hops have no dims to compose
+      std::vector<DesignateDim> pdims;
+      if (!parseDesignateDims(pdg, pdims)) break;
+      compose(pdg, pdims);
+    }
+    pv = pdg.getMemref();
+  }
+}
+
 /// Lower ``<section_designate> = <scalar>`` as a rank-N nested
 /// ``kind="loop"`` wrapper around an inner ``kind="assign"``.  The
 /// designate may mix triplet and scalar dims  --  a triplet dim drives
@@ -970,43 +1029,18 @@ std::vector<ASTNode> buildSectionScalarAssign(hlfir::AssignOp assign, hlfir::Des
   // element-write path -- without it the fill writes a rank-deficient memlet
   // (``z_div_c[as_0, as_1]`` on a rank-3 array).  A direct (non-dummy) target
   // has no parent section, so the walk is a no-op and the index is unchanged.
-  {
-    mlir::Value pv = dst.getMemref();
-    for (int hop = 0; hop < limits::kSsaBackWalkDepth && pv; ++hop) {
-      if (mlir::Value const peeled = peelBoxReinterpret(pv); peeled != pv) {
-        pv = peeled;
-        continue;
-      }
-      auto* pdop = pv.getDefiningOp();
-      if (!pdop) break;
-      if (auto pdecl = mlir::dyn_cast<hlfir::DeclareOp>(pdop)) {
-        if (!pdecl.getDummyScope()) {  // inlined alias -- keep walking to the section
-          pv = pdecl.getMemref();
-          continue;
-        }
-        break;  // a real dummy scope: the section base bottoms out here
-      }
-      auto pdg = mlir::dyn_cast<hlfir::DesignateOp>(pdop);
-      if (!pdg) break;
-      if (pdg.getIsTriplet().empty()) {  // component / element hop, no dims to compose
-        pv = pdg.getMemref();
-        continue;
-      }
-      std::vector<DesignateDim> pdims;
-      if (!parseDesignateDims(pdg, pdims)) break;
-      std::vector<std::string> composed;
-      size_t cur = 0;
-      for (auto& pd : pdims) {
-        if (pd.isTriplet)
-          composed.push_back(cur < srcIdx.size() ? srcIdx[cur++] : std::string("?"));
-        else
-          composed.push_back(pd.scalarIdx);
-      }
-      for (; cur < srcIdx.size(); ++cur) composed.push_back(srcIdx[cur]);
-      srcIdx = std::move(composed);
-      pv = pdg.getMemref();
+  walkParentSections(dst.getMemref(), [&](hlfir::DesignateOp, llvm::ArrayRef<DesignateDim> pdims) {
+    std::vector<std::string> composed;
+    size_t cur = 0;
+    for (auto& pd : pdims) {
+      if (pd.isTriplet)
+        composed.push_back(cur < srcIdx.size() ? srcIdx[cur++] : std::string("?"));
+      else
+        composed.push_back(pd.scalarIdx);
     }
-  }
+    for (; cur < srcIdx.size(); ++cur) composed.push_back(srcIdx[cur]);
+    srcIdx = std::move(composed);
+  });
 
   AccessInfo wa;
   wa.array_name = dstName;
@@ -1120,6 +1154,68 @@ static mlir::Type peelToSequence(mlir::Type ty) {
   return ty;
 }
 
+/// Compose a section's per-dim index entries (``inner``, in source-dim order) onto its PARENT section ``pdims``,
+/// giving one entry per source dim.  ``inner`` either spans every parent slot (dense: zipped by position) or only the
+/// parent's sliced dims (sparse: triplet slot ``k`` takes ``inner[k]``).  A parent scalar slot contributes its own
+/// index, extra inner entries (component tails) are appended.  Unlike ``applySectionHop`` this throws on a rank
+/// mismatch instead of yielding ``?`` placeholders.  ``what`` names the statement for the message.
+static std::vector<DimEntry> composeParentSection(llvm::ArrayRef<DesignateDim> pdims, llvm::ArrayRef<DimEntry> inner,
+                                                  const std::string& what) {
+  size_t innerSliced = 0;
+  for (auto const& e : inner) {
+    if (e.var == "?" || e.expr == "?")
+      throw std::runtime_error("section \"" + what + "\": unresolved inner index while composing the parent section");
+    if (e.sliced) ++innerSliced;
+  }
+  auto const parentSliced =
+      static_cast<size_t>(llvm::count_if(pdims, [](const DesignateDim& d) { return d.isTriplet; }));
+  if (innerSliced > parentSliced)
+    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(innerSliced) +
+                             " sliced dim(s) but its parent section slices only " + std::to_string(parentSliced) +
+                             " (rank mismatch while composing the full-rank subset)");
+  if (inner.size() < parentSliced)
+    throw std::runtime_error("section \"" + what + "\": inner section has " + std::to_string(inner.size()) +
+                             " dim(s) but its parent section slices " + std::to_string(parentSliced) +
+                             " (rank mismatch while composing the full-rank subset)");
+
+  bool const dense = inner.size() >= pdims.size();
+  std::vector<DimEntry> composed;
+  composed.reserve(pdims.size() + inner.size());
+  size_t k = 0;  // cursor over `inner` in SPARSE mode (one step per parent TRIPLET slot)
+  for (size_t d = 0; d < pdims.size(); ++d) {
+    auto const& pd = pdims[d];
+    if (!pd.isTriplet) {
+      composed.push_back({pd.scalarIdx, pd.scalarIdx});
+      continue;
+    }
+    size_t const pick = dense ? d : k;
+    if (pick >= inner.size())
+      throw std::runtime_error("section \"" + what + "\": parent section slices a dim the inner section does not " +
+                               "cover (the composed subset would out-rank the loop nest)");
+    DimEntry e = inner[pick];
+    if (!dense) ++k;
+    composed.push_back(e);
+    // A collapsed index outside literal slice bounds is provably out of bounds.
+    if (!e.sliced && !pd.lo.empty() && !pd.hi.empty()) {
+      std::size_t posLo = 0, posHi = 0, posIdx = 0;
+      try {
+        int64_t const lo = std::stoll(pd.lo, &posLo);
+        int64_t const hi = std::stoll(pd.hi, &posHi);
+        int64_t const idx = std::stoll(e.expr, &posIdx);
+        if (posLo == pd.lo.size() && posHi == pd.hi.size() && posIdx == e.expr.size() && (idx < lo || idx > hi))
+          throw std::runtime_error("section \"" + what + "\": parent section slices a dim to " + pd.lo + ":" + pd.hi +
+                                   " but the inner section collapses it to " + e.expr +
+                                   " (out of bounds while composing the parent section)");
+      } catch (std::logic_error const&) {
+        // stoll: non-literal bounds or index are not provably inconsistent.
+      }
+    }
+  }
+  size_t const consumed = dense ? pdims.size() : k;
+  composed.insert(composed.end(), inner.begin() + static_cast<std::ptrdiff_t>(consumed), inner.end());
+  return composed;
+}
+
 std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::Value dst) {
   auto srcVal = assign.getOperand(0);
   auto* srcDef = srcVal.getDefiningOp();
@@ -1229,7 +1325,7 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
     for (unsigned i = 0; i < rank; ++i) {
       DesignateDim d;
       d.isTriplet = true;
-      d.lo = "1";
+      d.lo = declaredLowerBound(srcVal, srcName, i);
       d.hi = "1";  // unused; loop bounds come from LHS
       srcDims.push_back(std::move(d));
     }
@@ -1255,13 +1351,13 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
   } else {
     // Bare decl: synthesise full-extent triplets per dim, mirroring
     // the bare-source path above.  Loop bounds come from the src
-    // section (see boundsSide selection later); the lo="1" here
+    // section (see boundsSide selection later); the declared lower bound here
     // just feeds the per-dim source-shift formula and keeps the
     // memlet index expression Fortran 1-based.
     for (unsigned i = 0; i < dstTC; ++i) {
       DesignateDim d;
       d.isTriplet = true;
-      d.lo = "1";
+      d.lo = declaredLowerBound(dst, dstName, i);
       d.hi = "1";  // unused; loop bounds come from RHS
       dstDims.push_back(std::move(d));
     }
@@ -1348,25 +1444,30 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
   AccessInfo ra;
   ra.array_name = srcName;
   ra.is_read = true;
+  std::vector<DimEntry> srcReadDims;
   {
     unsigned tDim = 0;
     for (auto& d : srcDims) {
       if (d.isTriplet) {
         const std::string& blo = boundsFromDst ? dstLoExprs[tDim] : d.lo;
-        std::string ix;
-        if (d.lo == blo) {
-          ix = iter_names[tDim];
-        } else {
-          ix = "(" + iter_names[tDim] + " + " + d.lo + " - " + blo + ")";
-        }
-        ra.index_vars.push_back(iter_names[tDim]);
-        ra.index_exprs.push_back(std::move(ix));
+        std::string ix = d.lo == blo ? iter_names[tDim] : "(" + iter_names[tDim] + " + " + d.lo + " - " + blo + ")";
+        srcReadDims.push_back({iter_names[tDim], std::move(ix), /*sliced=*/true});
         tDim++;
       } else {
-        ra.index_vars.push_back(d.scalarIdx);
-        ra.index_exprs.push_back(d.scalarIdx);
+        srcReadDims.push_back({d.scalarIdx, d.scalarIdx});
       }
     }
+  }
+
+  // An inlined dummy read can bind straight to the actual section (``z = opt_q`` with ``opt_q => q(:,jt,:)``): compose
+  // the parents so the read addresses the root's full rank.
+  if (srcDg)
+    walkParentSections(srcDg.getMemref(), [&](hlfir::DesignateOp, llvm::ArrayRef<DesignateDim> pdims) {
+      srcReadDims = composeParentSection(pdims, srcReadDims, dstName + " = " + srcName);
+    });
+  for (auto& de : srcReadDims) {
+    ra.index_vars.push_back(de.var);
+    ra.index_exprs.push_back(de.expr);
   }
 
   // ``inner.expr`` is just the bare source name  --  emit_tasklet's regex
@@ -1404,9 +1505,19 @@ std::vector<ASTNode> buildSectionToSectionAssign(hlfir::AssignOp assign, mlir::V
     }
     return current;
   };
-  // Fortran evaluates the RHS first: shifted sections of one array go through a buffer. Equal lower bounds hit the same
-  // element or a disjoint one, either of which is safe in place.
-  if (srcName != dstName || srcLoExprs == dstLoExprs) return {nest(std::move(inner))};
+  // Fortran evaluates the RHS first.  In place is safe only when each iteration reads the element it writes or one of a
+  // part no iteration writes: both sides run the same dims from the same lower bounds.
+  auto sameIterations = [&]() {
+    auto const& write = inner.accesses[0];
+    auto const& read = inner.accesses[1];
+    if (srcDims.size() != write.index_exprs.size() || dstDims.size() != write.index_exprs.size()) return false;
+    for (size_t i = 0; i < srcDims.size(); ++i) {
+      if (srcDims[i].isTriplet != dstDims[i].isTriplet) return false;
+      if (dstDims[i].isTriplet && read.index_exprs[i] != write.index_exprs[i]) return false;
+    }
+    return true;
+  };
+  if (srcName != dstName || sameIterations()) return {nest(std::move(inner))};
 
   std::string const buffer = "_rhs_buffer_" + std::to_string(kSynthTransientCounter++);
   AccessInfo extent;
@@ -1494,8 +1605,10 @@ std::vector<ASTNode> buildWholeArrayScalarBroadcast(hlfir::AssignOp assign) {
   wa.array_name = inner.target;
   wa.is_write = true;
   for (unsigned i = 0; i < rank; ++i) {
-    wa.index_vars.push_back(iter_names[i]);
-    wa.index_exprs.push_back(iter_names[i]);
+    // The loops count from 1, the elements from the declared lower bounds.
+    auto const index = positionToIndex(iter_names[i], declaredLowerBound(dst, inner.target, i));
+    wa.index_vars.push_back(index);
+    wa.index_exprs.push_back(index);
   }
   inner.accesses.push_back(std::move(wa));
 
@@ -1525,8 +1638,11 @@ ASTNode buildMemsetNode(hlfir::AssignOp assign) {
 }
 
 std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, unsigned dim) {
-  if (dg.getComponentAttr()) return "1";
-  mlir::Value v = dg.getMemref();
+  return dg.getComponentAttr() ? "1" : declaredLowerBound(dg.getMemref(), name, dim);
+}
+
+std::string declaredLowerBound(mlir::Value memref, const std::string& name, unsigned dim) {
+  mlir::Value v = memref;
   for (int hop = 0; hop < limits::kSsaBackWalkDepth && v; ++hop) {
     auto* d = v.getDefiningOp();
     if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(d)) {
@@ -1539,13 +1655,20 @@ std::string sectionLowerBound(hlfir::DesignateOp dg, const std::string& name, un
           bitEnumContainsAny(*decl.getFortranAttrs(),
                              fir::FortranVariableFlagsEnum::allocatable | fir::FortranVariableFlagsEnum::pointer))
         return "offset_" + name + "_d" + std::to_string(dim);
-      return rootLowerBound(dg.getMemref(), name, dim);
+      std::string const lower = rootLowerBound(memref, name, dim);
+      // An assumed-shape dummy has no shape operand and starts at 1. An inlined one has no offset symbol at all.
+      if (!decl.getShape() && llvm::StringRef(lower).starts_with("offset_")) return "1";
+      return lower;
     }
     auto parent = mlir::dyn_cast_or_null<hlfir::DesignateOp>(d);
     if (!parent || parent.getComponentAttr()) break;
     v = parent.getMemref();
   }
   return "1";
+}
+
+std::string positionToIndex(const std::string& position, const std::string& lower) {
+  return lower == "1" ? position : "(" + position + " + " + lower + " - 1)";
 }
 
 std::string zeroBasedIndex(const std::string& expr, const std::string& lower) {
@@ -1707,10 +1830,99 @@ std::pair<std::string, std::string> resolveDesignateSliceSubset(mlir::Value oper
   return {name, sub};
 }
 
+/// ``dg``'s dims composed onto the full rank of the chain root that ``captureElementDesignateWrite`` names: ``out(:,
+/// :)`` bound to ``q(:, :, k)`` must regain ``k`` or the write memlet is rank-deficient.
+static std::vector<DesignateDim> composeSectionChainDims(hlfir::DesignateOp dg) {
+  std::vector<DesignateDim> dims;
+  if (!parseDesignateDims(dg, dims)) return {};
+  walkParentSections(dg.getMemref(), [&](hlfir::DesignateOp pdg, llvm::ArrayRef<DesignateDim> pdims) {
+    size_t parentSliced = 0;
+    for (auto const& pd : pdims)
+      if (pd.isTriplet) ++parentSliced;
+    std::vector<DesignateDim> sliced;
+    std::vector<std::pair<size_t, DesignateDim>> fixed;
+    for (auto const& d : dims) {
+      if (d.isTriplet)
+        sliced.push_back(d);
+      else
+        fixed.emplace_back(sliced.size(), d);
+    }
+    std::vector<DesignateDim> composed;
+    composed.reserve(pdims.size() + fixed.size());
+    // A fixed entry flushes once, at its boundary; a parent SCALAR does not advance the sliced position.
+    size_t ti = 0;
+    auto flushFixedAt = [&](size_t slotPos) {
+      for (auto const& [at, entry] : fixed)
+        if (at == slotPos) composed.push_back(entry);
+    };
+    flushFixedAt(0);
+    for (auto const& pd : pdims) {
+      if (!pd.isTriplet) {
+        composed.push_back(pd);
+        continue;
+      }
+      if (ti >= sliced.size()) {
+        std::string const innerName = traceToDecl(dg.getMemref());
+        std::string const parentName = traceToDecl(pdg.getMemref());
+        throw std::runtime_error("section chain \"" + (innerName.empty() ? std::string("?") : innerName) + "\" -> \"" +
+                                 (parentName.empty() ? std::string("?") : parentName) + "\": inner sliced rank " +
+                                 std::to_string(sliced.size()) + " does not cover parent sliced rank " +
+                                 std::to_string(parentSliced) +
+                                 " while composing the full-rank libcall destination subset");
+      }
+      composed.push_back(sliced[ti]);
+      ++ti;
+      flushFixedAt(ti);
+    }
+    composed.insert(composed.end(), sliced.begin() + static_cast<std::ptrdiff_t>(ti), sliced.end());
+    dims = std::move(composed);
+  });
+  return dims;
+}
+
+/// Composed dims in ``resolveDesignateSliceSubset``'s subset spelling.
+static std::string renderSectionDimsSubset(hlfir::DesignateOp dg, llvm::ArrayRef<DesignateDim> dims,
+                                           llvm::StringRef calleeName, unsigned argIdx) {
+  std::string const name = traceToDecl(dg.getMemref());
+  std::string sub;
+  unsigned dimNo = 0;
+  for (auto const& dim : dims) {
+    if (!sub.empty()) sub += ", ";
+    std::string const lower = sectionLowerBound(dg, name, dimNo++);
+    if (dim.isTriplet) {
+      if (!dim.strideExpr.empty() || dim.strideConst != 1)
+        throw std::runtime_error("libcall \"" + std::string(calleeName) + "\" arg " + std::to_string(argIdx) +
+                                 ": non-unit stride in a rank-reduced destination section");
+      sub += zeroBasedIndex(dim.lo, lower) + ":" + exclusiveEnd(dim.hi, lower);
+    } else {
+      sub += zeroBasedIndex(dim.scalarIdx, lower);
+    }
+  }
+  return sub;
+}
+
+void pushConstantDim(mlir::Value dim, mlir::Value array, ASTNode& n, llvm::StringRef intrinsic) {
+  if (auto c = traceConstInt(dim)) {
+    n.reduce_axes.push_back(*c - 1);  // Fortran 1-based, DaCe 0-based
+    return;
+  }
+  auto seq = mlir::dyn_cast<fir::SequenceType>(hlfir::getFortranElementOrSequenceType(array.getType()));
+  if (seq && seq.getDimension() > 1)
+    throw std::runtime_error(intrinsic.str() + " of '" + traceToDecl(array) +
+                             "': a DIM known only at run time is not lowered");
+}
+
 void captureSectionTarget(mlir::Value dest, llvm::StringRef callee, ASTNode& n) {
   auto dg = dest.getDefiningOp<hlfir::DesignateOp>();
-  if (!dg || !llvm::is_contained(dg.getIsTriplet(), true) || dg.getComponentAttr()) return;
-  n.target_subset = resolveDesignateSliceSubset(dest, callee, 0).second;
+  if (!dg || !llvm::is_contained(dg.getIsTriplet(), true)) return;
+  if (dg.getComponentAttr())
+    throw std::runtime_error(callee.str() + " into a section of the struct member " + traceToDecl(dg.getResult()) +
+                             " is not supported");
+  // Fall back to the plain rendering when the chain adds no dims.
+  auto const chainDims = composeSectionChainDims(dg);
+  bool const rankReduced = !chainDims.empty() && chainDims.size() > dg.getIsTriplet().size();
+  n.target_subset = rankReduced ? renderSectionDimsSubset(dg, chainDims, callee, 0)
+                                : resolveDesignateSliceSubset(dest, callee, 0).second;
   if (!n.accesses.empty() && n.accesses.back().is_write) n.accesses.pop_back();
 }
 
@@ -1739,10 +1951,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
     }
-    if (srcOp->getNumOperands() >= 2) {
-      auto dim_val = srcOp->getOperand(1);
-      if (auto c = traceConstInt(dim_val)) n.reduce_axes.push_back(*c - 1);  // Fortran 1-based -> 0-based
-    }
+    if (srcOp->getNumOperands() >= 2) pushConstantDim(srcOp->getOperand(1), srcOp->getOperand(0), n, "COUNT");
   } else if (is_minloc || is_maxloc) {
     // ``hlfir.minloc`` / ``hlfir.maxloc`` operand spec (see
     // HLFIROps.td l470-498):
@@ -1756,11 +1965,6 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
     };
-    auto pushDim = [&](mlir::Value dim_val) {
-      auto c = traceConstInt(dim_val);
-      if (!c) throw std::runtime_error("MINLOC/MAXLOC: a non-constant DIM is not lowered");
-      n.reduce_axes.push_back(*c - 1);
-    };
     auto pushBack = [&](mlir::Value back_val) {
       auto c = traceConstInt(back_val);
       if (!c) throw std::runtime_error("MINLOC/MAXLOC: a non-constant BACK is not lowered");
@@ -1770,14 +1974,14 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
       auto [nm, sub] = resolveDesignateSliceSubset(minOp.getArray(), callee, 0);
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
-      if (auto dim = minOp.getDim()) pushDim(dim);
+      if (auto dim = minOp.getDim()) pushConstantDim(dim, minOp.getArray(), n, "MINLOC/MAXLOC");
       if (auto mask = minOp.getMask()) pushMask(mask);
       if (auto back = minOp.getBack()) pushBack(back);
     } else if (auto maxOp = mlir::dyn_cast<hlfir::MaxlocOp>(srcOp)) {
       auto [nm, sub] = resolveDesignateSliceSubset(maxOp.getArray(), callee, 0);
       n.call_args.push_back(nm);
       n.call_arg_subsets.push_back(sub);
-      if (auto dim = maxOp.getDim()) pushDim(dim);
+      if (auto dim = maxOp.getDim()) pushConstantDim(dim, maxOp.getArray(), n, "MINLOC/MAXLOC");
       if (auto mask = maxOp.getMask()) pushMask(mask);
       if (auto back = maxOp.getBack()) pushBack(back);
     }
@@ -1798,9 +2002,7 @@ ASTNode buildLibCallNode(hlfir::AssignOp assign, mlir::Operation* srcOp, std::st
         if (sExpr.empty() || sExpr == "?") throw std::runtime_error("hlfir.cshift: cannot resolve shift expression");
         n.options["shift"] = sExpr;
       }
-      if (auto dim = cshOp.getDim()) {
-        if (auto c = traceConstInt(dim)) n.reduce_axes.push_back(*c - 1);
-      }
+      if (auto dim = cshOp.getDim()) pushConstantDim(dim, cshOp.getArray(), n, "CSHIFT");
     }
   } else {
     unsigned argIdx = 0;

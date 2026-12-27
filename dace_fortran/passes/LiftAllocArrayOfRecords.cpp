@@ -344,6 +344,23 @@ std::pair<hlfir::DeclareOp, hlfir::DesignateOp> parseEmboxSource(mlir::Value emb
 // Phase 2  --  Rebind tracking
 // ---------------------------------------------------------------------------
 
+/// True for the box of a disassociated pointer, as ``=> null()`` and NULLIFY store it.
+bool isNullBox(mlir::Value v) {
+  for (int hops = 0; hops < limits::kConvertChainDepth && v; ++hops) {
+    auto* def = v.getDefiningOp();
+    if (auto rb = mlir::dyn_cast_or_null<fir::ReboxOp>(def)) {
+      v = rb.getBox();
+    } else if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(def)) {
+      v = cv.getValue();
+    } else if (auto bx = mlir::dyn_cast_or_null<fir::EmboxOp>(def)) {
+      v = bx.getMemref();
+    } else {
+      return mlir::isa_and_nonnull<fir::ZeroOp>(def);
+    }
+  }
+  return false;
+}
+
 /// Walk a value back through ``fir.convert`` / ``fir.load`` peels and
 /// return the underlying ``hlfir.declare`` (or ``fir.alloca``) memref
 /// if the chain bottoms out at one, else null.  Used to identify when
@@ -365,17 +382,25 @@ mlir::Value traceToCounterAlloca(mlir::Value v) {
   return {};
 }
 
-/// True iff ``op`` has a ``fir.do_loop`` ancestor anywhere up the
-/// region tree.
-fir::DoLoopOp findEnclosingDoLoop(mlir::Operation* op) {
-  for (auto* p = op->getParentOp(); p; p = p->getParentOp())
-    if (auto dl = mlir::dyn_cast<fir::DoLoopOp>(p)) return dl;
-  return {};
+/// True if ``storage`` is the DO variable of a loop around ``op``.
+bool isLoopVariable(mlir::Operation* op, mlir::Value storage) {
+  for (auto loop = op->getParentOfType<fir::DoLoopOp>(); loop; loop = loop->getParentOfType<fir::DoLoopOp>())
+    for (auto store : loop.getBody()->getOps<fir::StoreOp>()) {
+      if (store.getMemref() != storage) continue;
+      mlir::Value value = store.getValue();
+      if (auto cv = value.getDefiningOp<fir::ConvertOp>()) value = cv.getValue();
+      auto arg = mlir::dyn_cast<mlir::BlockArgument>(value);
+      if (arg && arg.getOwner() == loop.getBody()) return true;
+    }
+  return false;
 }
 
 /// Walk a function and collect every rebind store targeting an
 /// inner-pointer-member of ``target.parent``'s alloc-array-of-records.
-void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& out) {
+/// ``unknown`` collects the members that are also pointed somewhere this pass
+/// cannot follow.
+void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& out,
+                    llvm::SmallVectorImpl<std::string>& unknown) {
   func.walk([&](fir::StoreOp store) {
     // The dest must be the inner-member designate.
     auto destDg = matchInnerMember(store.getMemref());
@@ -387,7 +412,10 @@ void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
 
     // The stored value must be an embox of a slice / declare.
     auto [storageDecl, sliceDg] = parseEmboxSource(store.getValue());
-    if (!storageDecl) return;
+    if (!storageDecl) {
+      if (!isNullBox(store.getValue())) unknown.push_back(destDg.getComponentAttr().str());
+      return;
+    }
 
     RebindInfo info;
     info.storeOp = store;
@@ -396,16 +424,12 @@ void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
     info.storageDecl = storageDecl;
     info.sliceOp = sliceDg;
 
-    // Detect loop-iter rebind: store is inside a ``fir.do_loop``
-    // AND the elemIdx traces back through ``convert/load`` to a
-    // counter alloca that is itself written by the loop's iter
-    // arg.  When this holds, the rebind is a TEMPLATE valid for
-    // any element index.
-    if (findEnclosingDoLoop(store)) {
-      if (auto counter = traceToCounterAlloca(em.elemIdx)) {
-        info.isLoopIter = true;
-        info.loopIterStorage = counter;
-      }
+    // Detect loop-iter rebind: the elemIdx traces back through
+    // ``convert/load`` to the DO variable of a loop around the store.  Only
+    // then is the rebind a TEMPLATE valid for any element index.
+    if (auto counter = traceToCounterAlloca(em.elemIdx); counter && isLoopVariable(store, counter)) {
+      info.isLoopIter = true;
+      info.loopIterStorage = counter;
     }
     out.push_back(std::move(info));
   });
@@ -414,6 +438,63 @@ void collectRebinds(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVect
 // ---------------------------------------------------------------------------
 // Phase 3  --  Access rewrite
 // ---------------------------------------------------------------------------
+
+/// An element access through an inner member: which element of the records, and which member.
+struct AccessMatch {
+  mlir::Value elemIdx;
+  std::string innerMemberName;
+};
+
+/// The value of an integer ``arith.constant``.
+std::optional<int64_t> constantIndex(mlir::Value v) {
+  if (auto cst = v.getDefiningOp<mlir::arith::ConstantOp>())
+    if (auto ia = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue())) return ia.getInt();
+  return std::nullopt;
+}
+
+/// ``h%f(:)%p``, for diagnostics.
+std::string spelling(const LiftTarget& target, llvm::StringRef innerMemberName) {
+  hlfir::DeclareOp parent = target.parent;
+  return "'" + extractName(parent.getUniqName().str()) + "%" + target.memberName + "(:)%" + innerMemberName.str() + "'";
+}
+
+/// Accesses are matched to a rebind by element and member name, not by control flow. So each member needs one rebind
+/// per constant element, or a single one in a loop over the elements. Emits an error otherwise.
+bool checkRebinds(const LiftTarget& target, llvm::ArrayRef<RebindInfo> rebinds, llvm::ArrayRef<std::string> unknown) {
+  for (size_t i = 0; i < rebinds.size(); ++i) {
+    const RebindInfo& r = rebinds[i];
+    fir::StoreOp store = r.storeOp;
+    if (llvm::is_contained(unknown, r.innerMemberName)) {
+      store.emitError() << "hlfir-lift-alloc-array-of-records: " << spelling(target, r.innerMemberName)
+                        << " is also pointed at a target this pass cannot follow";
+      return false;
+    }
+    auto const elem = constantIndex(r.elemIdx);
+    for (const RebindInfo& other : rebinds.take_front(i)) {
+      if (other.innerMemberName != r.innerMemberName) continue;
+      auto const otherElem = constantIndex(other.elemIdx);
+      if (!r.loopIterStorage && !other.loopIterStorage && elem && otherElem && *elem != *otherElem) continue;
+      store.emitError() << "hlfir-lift-alloc-array-of-records: " << spelling(target, r.innerMemberName)
+                        << " is pointer-assigned several times for what may be one element, which is unsupported: "
+                           "assign each element once, at a constant index, or all of them in one loop";
+      return false;
+    }
+    if (!r.loopIterStorage || !r.sliceOp) continue;
+    hlfir::DesignateOp slice = r.sliceOp;
+    auto sliceIdxs = slice.getIndices();
+    unsigned cursor = 0;
+    for (bool const triplet : slice.getIsTriplet()) {
+      if (!triplet && !constantIndex(sliceIdxs[cursor]) &&
+          traceToCounterAlloca(sliceIdxs[cursor]) != r.loopIterStorage) {
+        store.emitError() << "hlfir-lift-alloc-array-of-records: the target of " << spelling(target, r.innerMemberName)
+                          << " has a subscript that is neither a constant nor the loop variable, which is unsupported";
+        return false;
+      }
+      cursor += triplet ? 3 : 1;
+    }
+  }
+  return true;
+}
 
 /// Try to look up a rebind matching ``(elemIdx, innerMemberName)``.
 /// Idx matching is structural: same SSA value, OR same constant.
@@ -510,6 +591,8 @@ mlir::Value buildLiftedAccess(mlir::OpBuilder& b, hlfir::DesignateOp accessDg, R
         return accessElemIdx;
       }
     }
+    // A constant defined inside the rebind's loop does not dominate the access.
+    if (auto cst = sliceScalar.getDefiningOp<mlir::arith::ConstantOp>()) return b.clone(*cst)->getResult(0);
     return sliceScalar;
   };
 
@@ -562,7 +645,9 @@ mlir::Value buildLiftedAccess(mlir::OpBuilder& b, hlfir::DesignateOp accessDg, R
 }
 
 /// Walk a function for every access through the lifted chain and
-/// rewrite each one.  Returns true if any rewrite happened.
+/// rewrite each one.  Emits an error for an access to a rebound member that
+/// cannot be rewritten, since ``cleanup`` erases the rebind it would read
+/// through.
 bool rewriteAccesses(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVectorImpl<RebindInfo>& rebinds) {
   // Pattern to match the access shape:
   //   ``%addr = hlfir.designate %inner_box (<access_indices>)``
@@ -570,16 +655,9 @@ bool rewriteAccesses(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVec
   //   where ``%field_addr = hlfir.designate %elem{"<inner>"}``
   //   where ``%elem = hlfir.designate (load (designate %parent{"<member>"}))
   //   (%idx)``
-  bool changed = false;
   mlir::OpBuilder b(func.getContext());
 
-  struct Job {
-    hlfir::DesignateOp accessDg;
-    RebindInfo* rebind;
-    mlir::Value accessElemIdx;
-  };
-  llvm::SmallVector<Job, 8> jobs;
-
+  llvm::SmallVector<std::pair<hlfir::DesignateOp, AccessMatch>, 8> jobs;
   func.walk([&](hlfir::DesignateOp accessDg) {
     // Element-access designate: no component, has indices.
     if (accessDg.getComponentAttr()) return;
@@ -594,32 +672,51 @@ bool rewriteAccesses(mlir::func::FuncOp func, LiftTarget& target, llvm::SmallVec
     auto em = matchElementSelect(innerDg.getMemref(), target.parent, target.memberName);
     if (!em.elemDg) return;
 
-    // Find the matching rebind.
-    RebindInfo* r = findRebind(rebinds, em.elemIdx, innerDg.getComponentAttr().str());
-    if (!r) return;
-
-    jobs.push_back({accessDg, r, em.elemIdx});
+    // Only the members this pass rebinds are its business.
+    std::string const innerName = innerDg.getComponentAttr().str();
+    if (llvm::any_of(rebinds, [&](const RebindInfo& r) { return r.innerMemberName == innerName; }))
+      jobs.push_back({accessDg, {em.elemIdx, innerName}});
   });
 
   mlir::DominanceInfo const dom(func);
-  for (auto& job : jobs) {
-    // The rewrite roots the access at the rebind's backing-storage declare, so
-    // that declare must dominate the access.  An access is matched to a rebind
-    // by (element index, inner-member name) only; when the same pointer member
-    // is rebound at several program points (e.g. a prognostic field rebound per
-    // time level inside a loop), the matched rebind's storage may be defined
-    // after -- or off the dominating path of -- this access.  Rewriting anyway
-    // would produce ``operand does not dominate this use``; skip it instead and
-    // leave the original pointer-chain access for
-    // hlfir-rewrite-pointer-assigns.
-    if (!dom.dominates(job.rebind->storageDecl.getOperation(), job.accessDg.getOperation())) continue;
-    auto newVal = buildLiftedAccess(b, job.accessDg, *job.rebind, job.accessElemIdx);
-    if (!newVal) continue;
-    job.accessDg.getResult().replaceAllUsesWith(newVal);
-    job.accessDg.erase();
-    changed = true;
+  for (auto& [accessDg, access] : jobs) {
+    RebindInfo* rebind = findRebind(rebinds, access.elemIdx, access.innerMemberName);
+    mlir::Value newVal;
+    bool const isSection = llvm::is_contained(accessDg.getIsTriplet(), true);
+    if (rebind && !isSection && dom.dominates(rebind->storageDecl.getOperation(), accessDg.getOperation()))
+      newVal = buildLiftedAccess(b, accessDg, *rebind, access.elemIdx);
+    if (!newVal) {
+      accessDg.emitError() << "hlfir-lift-alloc-array-of-records: cannot resolve this access to "
+                           << spelling(target, access.innerMemberName)
+                           << ": it takes a section, its element has no pointer assignment at a matching index, or the "
+                              "target section has a lower bound other than 1";
+      return false;
+    }
+    accessDg.getResult().replaceAllUsesWith(newVal);
+    accessDg.erase();
   }
-  return changed;
+  return true;
+}
+
+/// After the element accesses are rewritten, any other use of a rebound member would read a pointer that ``cleanup``
+/// leaves unassociated. Emits an error for one.
+bool checkNoWholeUses(mlir::func::FuncOp func, const LiftTarget& target, llvm::ArrayRef<RebindInfo> rebinds) {
+  auto const walk = func.walk([&](hlfir::DesignateOp innerDg) {
+    auto component = innerDg.getComponentAttr();
+    if (!component || llvm::none_of(rebinds, [&](const RebindInfo& r) { return r.innerMemberName == component.str(); }))
+      return mlir::WalkResult::advance();
+    if (!matchElementSelect(innerDg.getMemref(), target.parent, target.memberName).elemDg)
+      return mlir::WalkResult::advance();
+    for (mlir::Operation* user : innerDg.getResult().getUsers()) {
+      if (mlir::isa<fir::StoreOp>(user)) continue;
+      if (auto load = mlir::dyn_cast<fir::LoadOp>(user); load && load.getResult().use_empty()) continue;
+      user->emitError() << "hlfir-lift-alloc-array-of-records: " << spelling(target, component.getValue())
+                        << " is used as a whole. Only element accesses are supported";
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return !walk.wasInterrupted();
 }
 
 // ---------------------------------------------------------------------------
@@ -839,9 +936,14 @@ struct LiftAllocArrayOfRecordsPass
       discoverLiftTargets(func, targets);
       for (auto& t : targets) {
         llvm::SmallVector<RebindInfo, 4> rebinds;
-        collectRebinds(func, t, rebinds);
+        llvm::SmallVector<std::string, 4> unknown;
+        collectRebinds(func, t, rebinds, unknown);
         if (!rebinds.empty()) {
-          rewriteAccesses(func, t, rebinds);
+          if (!checkRebinds(t, rebinds, unknown) || !rewriteAccesses(func, t, rebinds) ||
+              !checkNoWholeUses(func, t, rebinds)) {
+            signalPassFailure();
+            return;
+          }
           cleanup(func, t, rebinds);
           continue;
         }

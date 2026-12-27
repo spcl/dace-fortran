@@ -33,6 +33,7 @@ void registerAllBridgePasses() {
 
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createPropagateShapesPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createVersionShapeScalarsPass(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createSnapshotDeclaredBoundsPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createInlineAllPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createLowerFirSelectCasePass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createLowerFirLogicalOpsPass(); });
@@ -60,6 +61,7 @@ void registerAllBridgePasses() {
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createMarshalExternalStructsPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createUnwrapEvalInMemPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createStripErrorHelpersPass(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createRecordCallerDeallocationsPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createStripRuntimeIoPass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createStripCharacterRuntimePass(); });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> { return createPreserveMutableGlobalsPass(); });

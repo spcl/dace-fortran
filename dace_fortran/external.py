@@ -30,6 +30,7 @@ treats every entry uniformly.
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -40,11 +41,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 import dace
 import dace.library
 import dace.properties
+import dace.sdfg.dealias
 import dace.sdfg.nodes
 from dace import SDFGState
 from dace.sdfg.nodes import LibraryNode
 from dace.transformation.transformation import ExpandTransformation
 
+from dace_fortran.bindings.flatten_plan import FlattenPlan, member_flat_names
+from dace_fortran.bindings.frozen_signature import get_frozen_signature
 from dace_fortran.dace_types import connectors, library_node
 
 if TYPE_CHECKING:
@@ -528,28 +532,70 @@ def registered_names() -> list[str]:
     return list(_STATE.signatures)
 
 
+def positional_arguments(callee_sdfg: dace.SDFG) -> list[str]:
+    """Every argument of the callee in Fortran call order, the order of ``ExternalCall.arguments`` and of its ``_aI``
+    connectors: each dummy of the entry's interface, a flattened derived-type dummy as its flat leaves in
+    flatten-plan order.  A dummy the callee SDFG does not use is listed too."""
+    plan_raw = callee_sdfg.__dict__.get("_flatten_plan_raw")  # sidecar set by SDFGBuilder.build()
+    iface_raw = callee_sdfg.__dict__.get("_fortran_interface_raw")
+    if plan_raw is None or iface_raw is None:
+        raise ValueError(
+            f"inline_external: {callee_sdfg.name!r} carries no Fortran interface or flatten plan "
+            "(build it via SDFGBuilder), so its call order is unknown"
+        )
+    leaves: dict[str, list[str]] = {}
+    for entry in FlattenPlan.from_dict(plan_raw).entries:
+        leaves.setdefault(entry.outer_expr.split("%")[0].lower(), []).extend(entry.recipe.flat_names)
+    return [leaf for arg in iface_raw["args"] for leaf in leaves.get(arg["name"].lower(), [arg["name"]])]
+
+
+def returned_dummies(callee_sdfg: dace.SDFG) -> dict[str, str]:
+    """``__return_<i>`` array of the callee -> the dummy, or flat record leaf, whose new value it returns.
+
+    :raises ValueError: an array returns something else, a module variable, which no argument of the call receives.
+    """
+    frozen = get_frozen_signature(callee_sdfg)
+    dummies: dict[str, str] = {}
+    if frozen is not None:
+        flats = member_flat_names(FlattenPlan.from_dict(callee_sdfg.__dict__["_flatten_plan_raw"]))
+        dummies = {array: flats.get(name, name) for array, name in frozen.symbol_outputs.items()}
+    others = sorted(a for a in callee_sdfg.arrays if a.startswith("__return") and a not in dummies)
+    if others:
+        names = {a.sdfg_name: a.fortran_name for a in (frozen.args if frozen else ())}
+        raise ValueError(
+            f"inline_external: {callee_sdfg.name!r} returns {[names.get(a, a) for a in others]}, a written module "
+            "variable or other value that no argument of the call receives, which is unsupported"
+        )
+    return dummies
+
+
+def promote_to_symbol(sdfg: dace.SDFG, state: SDFGState, edge: Any, dtype: Any) -> str:
+    """A new symbol holding the caller's scalar that ``edge`` reads, assigned on the way into ``state``."""
+    data = edge.data.data
+    desc = sdfg.arrays[data]
+    if state.in_degree(edge.src) != 0 or desc.total_size != 1:
+        raise ValueError(
+            f"inline_external: {data!r} sizes the callee, so it has to be a scalar that is set before the state "
+            f"{state.label!r} of the call"
+        )
+    symbol = sdfg.add_symbol(f"inlined_{data}", dtype, find_new_name=True)
+    value = data if isinstance(desc, dace.data.Scalar) else f"{data}[0]"
+    state.parent_graph.add_state_before(state, f"{symbol}_assign", assignments={symbol: value})
+    return symbol
+
+
 def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
-    """Swap every ``ExternalCall`` library node for ``name`` in ``sdfg``
-    with a :class:`dace.sdfg.nodes.NestedSDFG` wrapping ``callee_sdfg``.
-
-    Both kernels (caller + callee) must have gone through the SAME
-    ``hlfir-flatten-structs`` pipeline on the SAME merged source, so the
-    flat-leaf signatures agree by position: the ExternalCall's connector
-    layout (``_a0``, ``_a1``, ...) matches ``callee_sdfg.arglist()`` in
-    order.  The lookup is by ``c_name`` (the Fortran procedure name
-    appearing in the ``CALL`` site, normalised by ``emit_call``).
-
-    No bind(c) shim is generated and no ``.mod`` files are needed --
-    the callee is embedded directly into the caller's SDFG.  This is
-    the recommended path for the in-tree ICON
-    ``solve_nh -> velocity_tendencies`` case.  Standalone-``.so``
-    deployment uses the shim-generation path instead.
+    """Swap every ``ExternalCall`` node for ``name`` in ``sdfg`` with a NestedSDFG of a copy of ``callee_sdfg``,
+    no shim or ``.mod`` needed.  Both must come from the same ``hlfir-flatten-structs`` pipeline on the same merged
+    source, so the call's I-th argument is the callee's I-th of :func:`positional_arguments`.  A callee symbol that
+    is a dummy takes the actual argument of the call, any other keeps its name.
 
     :param sdfg: The caller SDFG that holds the ExternalCall(s).
     :param name: The Fortran procedure name (matches ``ExternalCall.c_name``
         after the registry's ``c_name or name`` defaulting).
     :param callee_sdfg: The callee's pre-built SDFG.
     :returns: The number of ExternalCall sites replaced.
+    :raises ValueError: the call and the callee differ in their arguments, or an actual argument cannot be bound.
     """
 
     sig = lookup_external(name)
@@ -566,28 +612,51 @@ def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
                 targets.append((state, node))
     if not targets:
         return 0
-    callee_args = list(callee_sdfg.arglist().keys())
+    callee_args = positional_arguments(callee_sdfg)
+    returned = returned_dummies(callee_sdfg)
+    callee_symbols = {str(s) for s in callee_sdfg.free_symbols}
+    replaced = 0
     for state, node in targets:
-        in_edges = list(state.in_edges(node))
-        out_edges = list(state.out_edges(node))
-        # ExternalCall connectors are ``_aI`` (in) and ``_aI_o`` (out);
-        # map them to the matching arglist entry by I.
+        if len(node.arguments) != len(callee_args):
+            raise ValueError(
+                f"inline_external: the call to {name!r} in {state.label!r} passes {len(node.arguments)} arguments, "
+                f"but {callee_sdfg.name!r} takes {len(callee_args)}: {callee_args}"
+            )
+        edges = list(state.in_edges(node)) + list(state.out_edges(node))
+        # ExternalCall connectors are ``_aI`` (in) and ``_aI_o`` (out).
+        incoming = {int(e.dst_conn[2:]): e for e in state.in_edges(node)}
+        outgoing = {int(e.src_conn[2:].removesuffix("_o")): e for e in state.out_edges(node)}
         in_map: dict = {}
         out_map: dict = {}
-        for e in in_edges:
-            i = int(e.dst_conn[2:])  # strip ``_a``
-            in_map.setdefault(callee_args[i], e)
-        for e in out_edges:
-            # ``_a{i}_o`` -> strip ``_a`` prefix and the trailing ``_o``.
-            tail = e.src_conn[2:]
-            tail = tail.removesuffix("_o")
-            i = int(tail)
-            out_map.setdefault(callee_args[i], e)
-        # Symbol mapping: every callee free symbol that's also live in
-        # the caller passes through identity-named.
-        symbol_mapping = {s: s for s in callee_sdfg.free_symbols if s in sdfg.symbols or s in sdfg.arrays}
+        # Module variables and extents of assumed shapes, which no argument of the call stands for.
+        symbol_mapping = {s: s for s in callee_symbols - set(callee_args) if s in sdfg.symbols or s in sdfg.arrays}
+        for index, (dummy, actual) in enumerate(zip(callee_args, node.arguments, strict=True)):
+            read, written = incoming.get(index), outgoing.get(index)
+            if dummy in callee_sdfg.arrays:
+                if read is None and written is None:
+                    raise ValueError(
+                        f"inline_external: {name!r} takes {dummy!r} as data, but the call passes {actual!r}, which "
+                        "is a symbol or a constant of the caller"
+                    )
+                if read is not None:
+                    in_map[dummy] = read
+                if written is not None:
+                    out_map[dummy] = written
+            elif dummy in callee_symbols:
+                symbol_mapping[dummy] = (
+                    actual if read is None else promote_to_symbol(sdfg, state, read, callee_sdfg.symbols[dummy])
+                )
+        for array, dummy in returned.items():
+            index = callee_args.index(dummy)
+            if index not in outgoing:
+                raise ValueError(
+                    f"inline_external: {name!r} assigns {dummy!r}, but the call passes {node.arguments[index]!r}, "
+                    "which cannot receive the new value"
+                )
+            out_map[array] = outgoing[index]
+        inner = copy.deepcopy(callee_sdfg)  # each call site restates it in its own containers
         nested = state.add_nested_sdfg(
-            callee_sdfg,
+            inner,
             inputs=connectors(in_map),
             outputs=connectors(out_map),
             symbol_mapping=symbol_mapping,
@@ -597,9 +666,15 @@ def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
             state.add_memlet_path(e.src, nested, dst_conn=conn, memlet=e.data)
         for conn, e in out_map.items():
             state.add_memlet_path(nested, e.dst, src_conn=conn, memlet=e.data)
-        for e in in_edges + out_edges:
+        for e in edges:
             state.remove_edge(e)
         state.remove_node(node)
+        # A scalar that became a symbol, or a dummy the callee does not use, leaves its access node behind.
+        for end in dict.fromkeys(end for e in edges for end in (e.src, e.dst) if end is not node):
+            if state.degree(end) == 0:
+                state.remove_node(end)
+        # An explicit-shape dummy may be shorter than its actual: the connector becomes a view of the caller's array.
+        dace.sdfg.dealias.integrate_nested_sdfg(inner)
         replaced += 1
     return replaced
 
@@ -670,6 +745,8 @@ class ExternalCall(dace.sdfg.nodes.LibraryNode):
     c_decl = dace.properties.Property(dtype=str, default="")
     #: The CPP statement(s) the expanded tasklet runs (the call line).
     body = dace.properties.Property(dtype=str, default="")
+    #: The Fortran call's actual arguments in call order, a derived-type one as its members: ``_aI`` is the I-th.
+    arguments = dace.properties.ListProperty(element_type=str, default=[])
     #: SDFG symbol names the ``body`` forwards to the callee (dynamic-member
     #: extents + lower bounds).  Reported through :attr:`free_symbols` so a
     #: PASS-THROUGH array's ``offset_<arr>_d<i>`` / ``<arr>_d<i>`` -- referenced
@@ -686,6 +763,7 @@ class ExternalCall(dace.sdfg.nodes.LibraryNode):
         c_decl: str = "",
         body: str = "",
         symbol_deps: Iterable[str] | None = None,
+        arguments: Iterable[str] | None = None,
         inputs: Collection[str] | Mapping[str, Any] | None = None,
         outputs: Collection[str] | Mapping[str, Any] | None = None,
         **kwargs: Any,
@@ -695,6 +773,7 @@ class ExternalCall(dace.sdfg.nodes.LibraryNode):
         self.c_decl = c_decl
         self.body = body
         self.symbol_deps = list(symbol_deps or [])
+        self.arguments = list(arguments or [])
 
     @property
     def free_symbols(self) -> set:

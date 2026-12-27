@@ -35,7 +35,7 @@ from collections.abc import Iterable
 from typing import NamedTuple, Union
 
 from fparser.two import Fortran2003 as f03
-from fparser.two.utils import walk
+from fparser.two.utils import BlockBase, StmtBase, walk
 
 from dace_fortran.inliner import ast_utils
 from dace_fortran.inliner.ast_desugaring import analysis, pruning, types, utils
@@ -142,6 +142,27 @@ def _optional_dummy_names(callee_spec: f03.Base | None, dummies: set[str]) -> se
     return opt
 
 
+#: Actuals that stay one operand wherever the dummy stood. Any other expression is parenthesised.
+_PRIMARIES = (
+    f03.Name,
+    f03.Data_Ref,
+    f03.Part_Ref,
+    f03.Array_Element,
+    f03.Array_Section,
+    f03.Function_Reference,
+    f03.Intrinsic_Function_Reference,
+    f03.Structure_Constructor,
+    f03.Array_Constructor,
+    f03.Parenthesis,
+    f03.Char_Literal_Constant,
+    *types.LITERAL_CLASSES,
+)
+
+
+def _actual_text(actual: f03.Base | str) -> str:
+    return str(actual) if isinstance(actual, (str, *_PRIMARIES)) else f"({actual})"
+
+
 class DummyBinding(NamedTuple):
     present: dict[str, str]
     absent: set[str]
@@ -164,11 +185,11 @@ def _bind_actuals_to_dummies(call: f03.Call_Stmt, dummies: list[str], optionals:
     for a in actuals:
         if isinstance(a, f03.Actual_Arg_Spec):
             kw, val = a.children
-            present[str(kw).lower()] = str(val)
+            present[str(kw).lower()] = _actual_text(val)
         else:
             if pos >= len(dummies):
                 return None
-            present[dummies[pos].lower()] = str(a)
+            present[dummies[pos].lower()] = _actual_text(a)
             pos += 1
     absent: set[str] = set()
     for d in dummies:
@@ -380,6 +401,14 @@ def _reparse_fragment(uses: list[str], decls: list[str], exec_text: str) -> Repa
     return ReparsedFragment(spec_children, exec_children)
 
 
+def _returns_early(frag_exec: list[f03.Base]) -> bool:
+    """Drop a ``RETURN`` that ends the body. True when a live ``RETURN`` remains: spliced into the caller it
+    would leave the caller."""
+    if frag_exec and isinstance(frag_exec[-1], f03.Return_Stmt):
+        frag_exec.pop()
+    return any(walk(c, f03.Return_Stmt) for c in frag_exec)
+
+
 def _fragment_has_absent(frag_spec: list[f03.Base], frag_exec: list[f03.Base]) -> bool:
     """True when the ``_ABSENT`` marker survives the (already dead-branch-pruned)
     fragment -- a genuine use of an omitted optional in LIVE code that this
@@ -490,7 +519,7 @@ def _inline_one_call(call: f03.Call_Stmt, callee_sub: f03.Base, counter: int) ->
     # STILL survives is a use of an omitted optional in live code we cannot express:
     # abandon the inline rather than emit an undeclared name.
     frag_spec, frag_exec = _reparse_fragment(uses, decl_texts, exec_text)
-    if _fragment_has_absent(frag_spec, frag_exec):
+    if _returns_early(frag_exec) or _fragment_has_absent(frag_spec, frag_exec):
         return False
     if not frag_exec:
         utils.remove_self(call)
@@ -507,13 +536,29 @@ def _function_result_name(func_stmt: f03.Function_Stmt) -> str:
     return ast_utils.function_result_name(func_stmt, on_missing="empty")
 
 
-def _enclosing_exec_stmt(node: f03.Base) -> f03.Base | None:
-    """The ancestor of ``node`` that is a direct statement of an Execution_Part
-    (so the inlined function body can be spliced in just before it)."""
-    cur = node
-    while cur is not None and not isinstance(cur.parent, f03.Execution_Part):
-        cur = cur.parent
-    return cur
+def _hoist_point(ref: f03.Base) -> f03.Base | None:
+    """The statement or construct that the body of the function referenced by ``ref`` goes in front of.
+    None unless the reference is evaluated exactly once each time control reaches that point, which excludes
+    ``DO WHILE`` and ``ELSE IF`` conditions, the action of a one-line ``IF`` and ``WHERE``/``FORALL``."""
+    stmt = ref
+    while stmt is not None and not isinstance(stmt, StmtBase):
+        stmt = stmt.parent
+    if stmt is None or isinstance(stmt.parent, f03.If_Stmt):
+        return None
+    if utils.find_ancestor(stmt, (f03.Where_Construct, f03.Forall_Construct)) is not None:
+        return None
+    if isinstance(stmt, (f03.Nonlabel_Do_Stmt, f03.Label_Do_Stmt)):
+        control = next(iter(children_of_type(stmt, f03.Loop_Control)), None)
+        if control is None or control.children[1] is None:
+            return None
+        anchor = stmt.parent
+    elif isinstance(stmt, (f03.If_Then_Stmt, f03.Select_Case_Stmt)):
+        anchor = stmt.parent
+    elif isinstance(stmt, (f03.Else_If_Stmt, f03.Case_Stmt, f03.Where_Stmt, f03.Forall_Stmt)):
+        return None
+    else:
+        anchor = stmt
+    return anchor if isinstance(anchor.parent, (f03.Execution_Part, BlockBase)) else None
 
 
 def _inline_one_funcref(ref: f03.Base, callee_sub: f03.Base, counter: int) -> bool:
@@ -540,15 +585,10 @@ def _inline_one_funcref(ref: f03.Base, callee_sub: f03.Base, counter: int) -> bo
     callee_exec = next(iter(children_of_type(callee_sub, f03.Execution_Part)), None)
     if callee_exec is None:
         return False
-    enclosing = _enclosing_exec_stmt(ref)
-    if enclosing is None:
+    anchor = _hoist_point(ref)
+    if anchor is None:
         return False
-    exec_part = enclosing.parent
-    caller_sub = enclosing
-    while caller_sub is not None and not isinstance(
-        caller_sub, (f03.Subroutine_Subprogram, f03.Function_Subprogram, f03.Main_Program)
-    ):
-        caller_sub = caller_sub.parent
+    caller_sub = utils.find_ancestor(anchor, (f03.Subroutine_Subprogram, f03.Function_Subprogram, f03.Main_Program))
     caller_spec = next(iter(children_of_type(caller_sub, f03.Specification_Part)), None) if caller_sub else None
     if caller_spec is None:
         return False
@@ -577,18 +617,11 @@ def _inline_one_funcref(ref: f03.Base, callee_sub: f03.Base, counter: int) -> bo
 
     decl_texts = [_subst(str(d), rename) for d in local_decls]
     frag_spec, frag_exec = _reparse_fragment(_carry_uses(callee_sub), decl_texts, exec_text)
-    if _fragment_has_absent(frag_spec, frag_exec):
+    if _returns_early(frag_exec) or _fragment_has_absent(frag_spec, frag_exec):
         return False
 
     _merge_into_caller_spec(caller_spec, frag_spec)
-    # Splice the function body in just before the enclosing statement.
-    new_children = []
-    for c in exec_part.children:
-        if c is enclosing:
-            new_children.extend(frag_exec)
-        new_children.append(c)
-    utils.set_children(exec_part, new_children)
-    # Replace the reference with the result variable.
+    utils.replace_node(anchor, (*frag_exec, anchor))
     utils.replace_node(ref, f03.Name(result_repl))
     return True
 

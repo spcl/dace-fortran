@@ -28,10 +28,12 @@
 //     two known strings folds to its Fortran result: both operands are traced
 //     through the inlined dummies to the literals the callers pass, so
 //     ``CALL addusxx_g(..., 'r', ...)`` takes the ``flag == 'r'`` arm.
-//     A character entity whose value is not known here (a dummy of the entry, a
-//     local buffer) folds per literal: the first literal it is tested against
-//     reads as equal, every other literal as not-equal, and the pass WARNS, as
-//     the program may take another arm.  The canonicalizer then bakes the
+//     A dummy of the entry takes the value the build gives it
+//     (``character_values``); without one the pass FAILS, as only the
+//     caller knows which arm runs.  Any other entity of unknown value (a
+//     local buffer, a module variable) folds per literal: the first literal
+//     it is tested against reads as equal, every other literal as not-equal,
+//     and the pass WARNS.  The canonicalizer then bakes the
 //     chosen dispatch arm AND drops the sibling arms -- including the
 //     separate input-validation IFs that reference them, which would otherwise
 //     keep the dead arms' optionals on the SDFG's call surface (QE addusxx_g /
@@ -140,10 +142,37 @@ CharSource charSource(mlir::Value v) {
   return source;
 }
 
-/// The text of the character literal ``source`` ends at, if it does. Flang materialises every literal as a
+/// The Fortran name of the character entity ``root``.
+std::string entityName(mlir::Value root) {
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(root)) {
+    if (auto func = mlir::dyn_cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp()))
+      if (auto name = func.getArgAttrOfType<mlir::StringAttr>(arg.getArgNumber(), "fir.bindc_name")) return name.str();
+  } else if (auto decl = root.getDefiningOp<hlfir::DeclareOp>()) {
+    // ``_QMmodFprocEname``: names are lower case, so the last ``E`` starts the entity
+    return decl.getUniqName().getValue().rsplit('E').second.str();
+  }
+  return "<expression>";
+}
+
+/// Whether ``root`` is a dummy of the entry, whose value only the caller of the SDFG knows.
+bool isEntryDummy(mlir::Value root) {
+  auto arg = mlir::dyn_cast<mlir::BlockArgument>(root);
+  auto func = arg ? mlir::dyn_cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp()) : mlir::func::FuncOp();
+  return func && !func.isPrivate();
+}
+
+/// The value the build states for the entry dummy ``root`` (``hlfir.character_values``), if it does.
+std::optional<std::string> statedValue(mlir::Value root, mlir::ModuleOp module) {
+  auto values = module->getAttrOfType<mlir::DictionaryAttr>("hlfir.character_values");
+  if (!values || !isEntryDummy(root)) return std::nullopt;
+  auto value = values.getAs<mlir::StringAttr>(entityName(root));
+  return value ? std::optional<std::string>(value.str()) : std::nullopt;
+}
+
+/// The text of the character literal ``root`` is, if it is one. Flang materialises every literal as a
 /// ``fir.address_of`` of a constant ``fir.global`` whose body is a single ``fir.string_lit``.
-std::optional<std::string> literalText(const CharSource& source, mlir::ModuleOp module) {
-  auto addr = source.root.getDefiningOp<fir::AddrOfOp>();
+std::optional<std::string> literalText(mlir::Value root, mlir::ModuleOp module) {
+  auto addr = root.getDefiningOp<fir::AddrOfOp>();
   if (!addr) return std::nullopt;
   auto global = module.lookupSymbol<fir::GlobalOp>(addr.getSymbol().getLeafReference());
   if (!global || !global.getConstant().value_or(false)) return std::nullopt;
@@ -151,6 +180,13 @@ std::optional<std::string> literalText(const CharSource& source, mlir::ModuleOp 
   global.walk([&](fir::StringLitOp lit) {
     if (auto str = mlir::dyn_cast<mlir::StringAttr>(lit.getValue())) text = str.getValue().str();
   });
+  return text;
+}
+
+/// The string ``source`` holds, if it is known when the SDFG is built, cut to the length the compare sees.
+std::optional<std::string> knownText(const CharSource& source, mlir::ModuleOp module) {
+  auto text = literalText(source.root, module);
+  if (!text) text = statedValue(source.root, module);
   if (text && source.length >= 0 && static_cast<int64_t>(text->size()) > source.length) text->resize(source.length);
   return text;
 }
@@ -166,18 +202,6 @@ int compareStrings(llvm::StringRef a, llvm::StringRef b) {
   return 0;
 }
 
-/// The Fortran name of the character entity ``root``.
-std::string entityName(mlir::Value root) {
-  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(root)) {
-    if (auto func = mlir::dyn_cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp()))
-      if (auto name = func.getArgAttrOfType<mlir::StringAttr>(arg.getArgNumber(), "fir.bindc_name")) return name.str();
-  } else if (auto decl = root.getDefiningOp<hlfir::DeclareOp>()) {
-    // ``_QMmodFprocEname``: names are lower case, so the last ``E`` starts the entity
-    return decl.getUniqName().getValue().rsplit('E').second.str();
-  }
-  return "<expression>";
-}
-
 /// The literal each entity of unknown value is taken to hold: the first one it is tested against, whose arm the
 /// canonicalizer then bakes.
 ///
@@ -186,16 +210,25 @@ std::string entityName(mlir::Value root) {
 /// arm's optionals be present while its 'c' arm computed, and those arrays stayed on the SDFG's call surface.
 class LiteralSelection {
  public:
-  /// Whether a compare of ``var`` against ``lit`` is the selected arm; the first literal seen wins, with a warning.
+  /// Whether a compare of ``var`` against ``lit`` is the selected arm; the first literal seen wins. Reports ``var``
+  /// once: an error for a dummy of the entry, a warning otherwise.
   bool selects(mlir::Value var, llvm::StringRef lit, mlir::Location loc) {
     auto const [it, inserted] = selected.try_emplace(var, lit.str());
-    if (inserted) {
+    if (inserted && isEntryDummy(var)) {
+      failed = true;
+      mlir::emitError(loc) << "hlfir-strip-character-runtime: the entry tests its character argument '"
+                           << entityName(var) << "', whose value only the caller knows; state it when building the "
+                           << "SDFG, e.g. character_values={\"" << entityName(var) << "\": \"" << lit << "\"}";
+    } else if (inserted) {
       mlir::emitWarning(loc) << "hlfir-strip-character-runtime: the value of character '" << entityName(var)
                              << "' is not known when the SDFG is built; every compare is folded as if it were '" << lit
                              << "'";
     }
     return llvm::StringRef(it->second).equals_insensitive(lit);
   }
+
+  /// Whether an entry dummy without a stated value was tested.
+  bool failed = false;
 
  private:
   llvm::DenseMap<mlir::Value, std::string> selected;
@@ -207,8 +240,8 @@ int foldCharCompare(mlir::Value lhs, mlir::Value rhs, mlir::ModuleOp module, mli
                     LiteralSelection& selection) {
   CharSource const left = charSource(lhs);
   CharSource const right = charSource(rhs);
-  auto const leftText = literalText(left, module);
-  auto const rightText = literalText(right, module);
+  auto const leftText = knownText(left, module);
+  auto const rightText = knownText(right, module);
   if (leftText && rightText) return compareStrings(*leftText, *rightText);
   if (!leftText && !rightText) return 0;
   return selection.selects(leftText ? right.root : left.root, leftText ? *leftText : *rightText, loc) ? 0 : 1;
@@ -311,6 +344,7 @@ struct StripCharacterRuntimePass
     LLVM_DEBUG(llvm::dbgs() << "StripCharacterRuntime: erased " << toErase.size() << " _FortranACharacter* call(s)\n");
 
     stripCmpChar(module, selection);
+    if (selection.failed) signalPassFailure();
   }
 };
 

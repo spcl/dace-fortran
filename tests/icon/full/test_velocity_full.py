@@ -181,17 +181,25 @@ def test_velocity_full_numerical(tmp_path: Path):
         nproma=scalar_or_arr("nproma", nproma, np.int32),
     )
     # Deferred-shape pointer/allocatable companions need <arr>_d<i> extent + offset_<arr>_d<i>
-    # lower-bound symbols per unresolved dim. All arrays here are 1-based, so offset=1.
+    # lower-bound symbols per unresolved dim. Most arrays here are 1-based (offset=1), but the
+    # refinement-control index/block arrays are allocated (-16:16) by the caller
+    # (velocity_full_caller.f90: ``ALLOCATE(p_patch % ... % start_index(-16:16))`` etc.): binding
+    # offset=1 for those reads every negative subscript out of bounds (issue #26 -- the bridge
+    # no longer folds literal-min bounds, it leaves them free and the caller binds the true lbound).
+    _NEG16_SUFFIXES = ("_start_index", "_end_index", "_start_block", "_end_block")
     for nm, arr in list(sdfg_kw.items()):
         if not hasattr(arr, "shape"):
             continue
+        lb = -16 if nm.endswith(_NEG16_SUFFIXES) else 1
+        if lb == -16:
+            assert arr.shape == (33,), f"{nm}: (-16:16) contract changed (shape {arr.shape})"
         for d in range(len(arr.shape)):
             extent_sym = f"{nm}_d{d}"
             offset_sym = f"offset_{nm}_d{d}"
             if extent_sym in arglist:
                 sdfg_kw.setdefault(extent_sym, np.int64(arr.shape[d]))
             if offset_sym in arglist:
-                sdfg_kw.setdefault(offset_sym, np.int64(1))
+                sdfg_kw.setdefault(offset_sym, np.int64(lb))
     # The SDFG works on the caller's LOGICAL(4) storage; ctypes/owner_mask is int8.
     sdfg_kw["p_patch_cells_decomp_info_owner_mask"] = sdfg_kw["p_patch_cells_decomp_info_owner_mask"].astype(
         np.uint32, order="F"

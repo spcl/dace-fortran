@@ -22,6 +22,7 @@ namespace hlfir_bridge {
 // --- Individual pass constructors ---
 std::unique_ptr<mlir::Pass> createPropagateShapesPass();
 std::unique_ptr<mlir::Pass> createVersionShapeScalarsPass();
+std::unique_ptr<mlir::Pass> createSnapshotDeclaredBoundsPass();
 std::unique_ptr<mlir::Pass> createInlineAllPass();
 std::unique_ptr<mlir::Pass> createLowerFirSelectCasePass();
 std::unique_ptr<mlir::Pass> createLowerFirLogicalOpsPass();
@@ -49,6 +50,7 @@ std::unique_ptr<mlir::Pass> createPruneUnreachablePass();
 std::unique_ptr<mlir::Pass> createMarshalExternalStructsPass();
 std::unique_ptr<mlir::Pass> createUnwrapEvalInMemPass();
 std::unique_ptr<mlir::Pass> createStripErrorHelpersPass();
+std::unique_ptr<mlir::Pass> createRecordCallerDeallocationsPass();
 std::unique_ptr<mlir::Pass> createStripRuntimeIoPass();
 std::unique_ptr<mlir::Pass> createStripCharacterRuntimePass();
 std::unique_ptr<mlir::Pass> createPreserveMutableGlobalsPass();

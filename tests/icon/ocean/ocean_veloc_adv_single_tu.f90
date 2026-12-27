@@ -11,7 +11,7 @@ END MODULE mo_fortran_tools
 MODULE mo_math_types
   USE iso_c_binding, ONLY: c_int64_t
   IMPLICIT NONE
-  TYPE :: t_cartesian_coordinates
+  TYPE, BIND(C) :: t_cartesian_coordinates
     REAL(KIND = 8) :: x(3)
   END TYPE t_cartesian_coordinates
   CONTAINS
