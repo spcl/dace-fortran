@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Logical reductions -- ``ANY``/``ALL``/``COUNT`` on whole arrays.  In ``kRedTable``,
 works for the whole-array shape Flang emits without section slicing.  Dynamic sections
 (``ANY(mask(lo:hi, jk))``) hit a separate gap in ``emit_reduce``, xfailed via

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Find unordered same-container access pairs inside a single SDFG state.
 
 Consumer: ``tests/statement_order_hazard_test.py``. Two AccessNodes for one container in the same state are a hazard when neither is reachable

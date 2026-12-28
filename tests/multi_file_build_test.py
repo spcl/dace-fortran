@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multi-file Fortran build: several ``.f90`` files (driver + the modules it ``USE``s,
 any order) + entry -> one SDFG.  ``build_sdfg_from_files`` stages the files and
 ``merge_used_modules`` inlines every ``USE``-d module into the root's TU (the file

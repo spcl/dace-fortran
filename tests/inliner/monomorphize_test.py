@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Extra supportability tests for static-vtable monomorphisation
 (:mod:`dace_fortran.inliner.ast_desugaring.monomorphize`).
 

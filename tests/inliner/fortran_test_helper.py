@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Test helpers for the fparser inliner tests.
 
 Ported from the upstream DaCe ``tests/fortran/fortran_test_helper.py``,

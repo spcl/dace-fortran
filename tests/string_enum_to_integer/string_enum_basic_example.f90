@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Pattern 2: a single-character string parameter used purely as
 ! an enum-style switch (the QE ``addusxx_g`` ``flag`` shape).
 !

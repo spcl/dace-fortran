@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whole-array assignment from a function returning a fixed-shape array: ``tmp = make3(x)`` where ``make3`` returns ``real(8) :: r(3)``.
 
 Once emitted the bridge's unresolved-expression ``?`` placeholder and failed to parse; now lowers correctly and runs BIT-EXACT against gfortran/f2py.  Mirrors production patterns like graupel's ``precip1`` multi-value PURE FUNCTION returns.

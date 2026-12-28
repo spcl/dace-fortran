@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """FFTW3 2-D / 3-D recognition: bridge lowers them to a single FFT lib node.
 
 :file:`fft_probe_2d3d.f90` drives the FFTW3 C ABI via ``iso_c_binding``:

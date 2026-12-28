@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Extract one ICON-O kernel into a single, self-contained, COMPILING .f90.
 
 input -> single TU stage: merge_used_modules (regex closure, no mpi/netcdf stubs) ->

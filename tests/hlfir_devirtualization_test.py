@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Characterisation tests pinning *why* the ICON-O solver construct/solve chain must stay
 an external call, not inline into the kernel TU: an SDFG has no node for a runtime dispatch
 through a vtable, so a polymorphic (``CLASS(..)``) TBP call needs flang to resolve it to a

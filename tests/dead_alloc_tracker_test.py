@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Phase H: skip the per-allocatable <arr>_allocated tracker + post_<arr>_allocated_<n> init state
 when the kernel body never queries ALLOCATED/ASSOCIATED and has no ALLOCATE/DEALLOCATE site (the ICON
 already-allocated-dummy pattern; velocity_tendencies shed 30 dead trackers + 30 orphan states).

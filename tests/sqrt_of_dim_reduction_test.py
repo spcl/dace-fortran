@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SQRT(SUM(arr, dim)) and similar: an inline elemental wrapping a dim-reduction result.  From QE's vcut_spheric_get: ``rcut = 0.5 * MINVAL(SQRT(SUM(a**2, 1)))``.
 
 Was broken: materialiseElementalToTransient's walk of the SQRT elemental hit hlfir.apply on an hlfir.sum source, which isn't in kHlfirExprToTransient, so buildExpr fell through to ``?`` -- the QE test_vexx_bp_k_gpu_parses xfail's blocker.  Fixed by pre-walking for hlfir.apply ops over sum/product/minval/maxval, materialising the inner elemental to a ``_libtmp_<gid>`` transient, and registering the reduction in kHlfirExprToTransient.

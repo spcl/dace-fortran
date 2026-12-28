@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Drift gate: build_fortran_library must refuse to emit/link when the SDFG's live arglist
 drifts from its attached FrozenSignature.
 

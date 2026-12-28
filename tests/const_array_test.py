@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array-of-constants support (coefficient / extrapolation tables).
 
 Two shapes, decided by whether the kernel WRITES the array: **immutable** (a

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """N-dim AoS gather + static value-member marshalling (binding gate #12d).
 
 ``_render_aos_copy_in``/``_render_aos_copy_out`` flatten a derived-type component

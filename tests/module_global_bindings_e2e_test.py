@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end binding tests for module-global classification.  Companion to ``module_global_vs_constant_test.py`` (which exercises the SDFG directly) -- here every case goes through the generated Fortran binding + a C-bound shim, exercising module-global copy-in/copy-out that direct-SDFG tests can't reach.
 
 Each case is compared against a gfortran reference: the same shim calling the original (un-transformed) subroutine.

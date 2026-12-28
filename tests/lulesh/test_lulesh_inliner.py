@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Inliner + e2e numerical-correctness tests over the vendored Fortran LULESH
 (``tests/lulesh/``; GPL-v3 third-party fixture -- see ``NOTICE.md``).
 

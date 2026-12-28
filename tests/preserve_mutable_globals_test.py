@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Coverage for ``hlfir-preserve-mutable-globals``: classifies ``fir.global`` ops as INPUT vs
 MUTABLE by whether the IR writes them, with a function-scope (``_QF...``) carve-out for
 routine-local SAVE-semantic initialisers. Clears the init body of every non-written,

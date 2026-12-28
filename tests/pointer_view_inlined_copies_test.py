@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: two hlfir-inlined copies of a POINTER-rebind local must keep their own
 rebind targets. Same-named copies from different call sites collapsed last-wins
 (name-based keying end to end) and the pointer-view source trace stopped at the

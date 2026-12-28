@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The differential ``solve_nh`` patch produces valid Fortran.
 
 :func:`apply_solve_nh_patch` rewrites ``mo_solve_nonhydro`` so ``solve_nh`` becomes a

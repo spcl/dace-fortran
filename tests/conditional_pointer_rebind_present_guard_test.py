@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a pointer rebound in BOTH arms of an ``IF (PRESENT(optional))`` guard
 could not be lowered (``interleaved rebind`` rejection) -- ICON's ``_onBlock`` subset
 idiom, second blocker for ``solve_free_sfc_ab_mimetic``.

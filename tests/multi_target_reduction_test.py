@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multiple reductions writing to *different* elements of the same array.
 
 Regression: ``buildReduceNode`` only captured the destination array name and

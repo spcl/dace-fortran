@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Compile the shipped dace_fortran_io.f90 wrappers into one relocatable object
 # and append it to DACE_OBJECTS, so the generated add_library builds and links it.

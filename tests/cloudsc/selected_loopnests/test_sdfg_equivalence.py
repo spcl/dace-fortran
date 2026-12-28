@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e SDFG-vs-f2py verification for CLOUDSC microphysics loopnests (ECMWF
 cloud-scheme benchmark).  Unlike ``icon/selected_loopnests`` these kernels are
 bare flat subroutines -- SDFG-vs-f2py numerical equivalence is the only

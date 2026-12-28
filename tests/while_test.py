@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verbatim port of f2dace/dev:tests/fortran/while_test.py.
 
 f2dace wraps the test in a PROGRAM + CALL idiom; the HLFIR frontend runs on the

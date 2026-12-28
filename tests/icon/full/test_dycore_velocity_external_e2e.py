@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dycore + external velocity_tendencies E2E (xfail anchor pre-v2).
 
 Velocity-scale, struct-shaped generalisation of the small-scale architecture proof

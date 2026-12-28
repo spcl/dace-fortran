@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E frontend-recognition tests for QE's parallel pencil-pipeline routines.
 
 Drives one entry of :file:`qe_pencil_probe.f90` per routine and asserts the SDFG carries the

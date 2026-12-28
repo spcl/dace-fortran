@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e smoke for autotools/dace_fortran.m4: stages a project, runs
 aclocal -> autoconf -> automake -> configure -> make, asserts the preprocess rule fires.
 Skipped when autoconf/automake/aclocal aren't on PATH."""

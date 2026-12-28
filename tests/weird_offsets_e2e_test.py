@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end coverage for the unified lower-bound/offset resolver.
 
 Each case drives one of the three ``hlfir.declare`` shape-operand forms the

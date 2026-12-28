@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Devirtualize a comm-pattern dispatch, inline it down to raw MPI: the sync's pack/gather
 compute lands in the SDFG and ONLY the MPI primitives remain, as ``dace.libraries.comm``
 nodes. Miniature of ICON atmosphere's ``sync_patch_array`` (dispatches through the abstract

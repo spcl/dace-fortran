@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Edge-case probes for the bridge's offset-propagation logic.
 
 Each test exercises a Fortran pattern that could mis-infer a lower bound and

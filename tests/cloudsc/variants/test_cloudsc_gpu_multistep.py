@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end value-correctness test for the CLOUDSC-GPU multistep variant: forward-Euler
 NSTEPS substeps around the byte-for-byte-upstream kernel+driver (CLOUDSCOUTER); the substep
 loop itself is transcribed from dwarf_cloudsc_gpu_multistep.F90, not vendored verbatim.

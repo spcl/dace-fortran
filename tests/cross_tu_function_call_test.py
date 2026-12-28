@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar assigned from a function in another TU must lower correctly -- the
 callee has to be inlined so its body (here `min`) is visible to the
 expression builder.

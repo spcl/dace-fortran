@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """bridge-native test for the Fortran MERGE intrinsic.
 
 merge(t, f, mask) returns t where mask is true, else f. Flang lowers it to

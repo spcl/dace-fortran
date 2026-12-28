@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! BLAS frontend-recognition probes.  One subroutine per recognised routine,
 ! each driving the standard cBLAS / Fortran-BLAS ABI through a direct call.
 ! The bridge pattern-matches the callee name in dispatch.cpp and emits the

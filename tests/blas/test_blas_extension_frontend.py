@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E frontend-recognition tests for the BLAS extension routines.
 
 One test per routine; drives ``run_<routine>`` through the bridge and asserts the matching

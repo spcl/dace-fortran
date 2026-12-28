@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests covering multiple Fortran modules, ``use`` chains, and module-level constants.
 
 Flang folds module imports during -emit-hlfir, so by the time the bridge sees

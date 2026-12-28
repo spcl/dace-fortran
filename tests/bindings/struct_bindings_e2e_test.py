@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e companion to ``tests/bindings/emit_bindings_test.py`` (string-match only):
 per ``feedback_e2e_valid_fortran``, every valid-Fortran bindings test must compile-and-run.
 Each test builds the SDFG, lifts the bridge's ``hlfir.flatten_plan`` into a ``FlattenPlan``,

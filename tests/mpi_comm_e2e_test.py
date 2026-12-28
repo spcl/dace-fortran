@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Numeric e2e check for Fortran ``MPI_Send``/``MPI_Recv`` on a runtime/user communicator via
 the dace-fortran binding path (wrapper does ``MPI_Comm_f2c`` on the Fortran integer handle).
 

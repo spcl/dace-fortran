@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a whole-array ALLOCATABLE RHS assigned into a rank-reducing LHS section transposed.
 
 The ICON halo-exchange body (``mo_sync``/``sync_patch_array``) packs an owned column into a local

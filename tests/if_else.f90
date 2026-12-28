@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! IF / ELSE branching on an element-wise condition.  The ``if`` body and
 ! ``else`` body each write b(i), and an IF with no else clause writes c(i).
 ! After the frontend implements ``_emit_cond`` the two branches should be

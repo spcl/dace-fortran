@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whole-array scalar reductions -> DaCe ``standard.Reduce`` library node: sum/product/
 minval/maxval each lower through Flang's HLFIR reduce op, matching the gfortran/f2py reference.
 

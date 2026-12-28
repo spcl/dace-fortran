@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A Reduce lib-node's edges name its fixed connectors (``_in``/``_out``).
 
 # Reproducer: ``_emit_reduce`` wired a bare Reduce with unnamed edges, which dace-extended's validation refuses

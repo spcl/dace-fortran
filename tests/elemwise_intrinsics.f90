@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Elementwise intrinsic applied over a 1-D array.  Flang lowers this to a
 ! composition of hlfir.elemental ops whose body ends in ``math.sin``
 ! plus an ``arith.mulf`` / ``arith.addf`` composition.  The HLFIR-to-SDFG

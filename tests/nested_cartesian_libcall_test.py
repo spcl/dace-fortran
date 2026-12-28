@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Nested cartesian-array struct member read inside an inlined libcall. ICON-O's
 veloc_adv_horz_mimetic_rot calls the inlined coriolis routine with p_diag%p_vn_dual (a POINTER
 member, not a direct dummy) and does DOT_PRODUCT(p_vn_dual(i)%x, ...); cartesian-member flattening

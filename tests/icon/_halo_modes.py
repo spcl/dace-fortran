@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared halo-exchange extraction modes for the ICON dynamical-core solvers.
 ``"external"``: halo generics + collectives stay a black-box ExternalCall (callback
 to a real Fortran halo). ``"inlined"``: every mo_mpi wrapper is inlined to the raw

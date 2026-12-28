@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Minimal Fortran stand-ins for the ICON types ``mo_solve_nh_diff.f90`` touches, so the
 gfortran-only lanes need no ICON build."""
 

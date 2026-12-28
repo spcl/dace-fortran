@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end faithfulness for a MIN/MAX-of-array-elements loop bound.
 
 do level = 1, min(arr(i,j), arr(k,l)) -- a compound (arith.select) bound over two array-element

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The caller declares the block dimensions of assumed-shape arrays small, so DaCe's offload sees ICON's jb."""
 
 import dace

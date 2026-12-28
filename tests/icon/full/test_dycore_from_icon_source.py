@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build the dycore SDFG end-to-end from ICON's REAL ``mo_solve_nonhydro.f90``
 (3166 LoC), with ``velocity_tendencies`` kept as a per-member-SoA external
 (resolved at link time to the inner velocity SDFG's bind-C entry) and

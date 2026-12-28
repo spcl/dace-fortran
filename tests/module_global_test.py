@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Module-level (host-associated) global array (USE mo_mod, ONLY: gtable) passed through to a kernel
 -- same shape as ICON's mo_vertical_grid::nrdmax / mo_init_vgrid::nflatlev (caller fills once at
 init, kernel reads).

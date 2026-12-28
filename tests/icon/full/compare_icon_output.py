@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Field-by-field comparison of two ICON output directories.
 
 Differential verification for the ICON dycore integration test: stock ICON vs patched (our

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E8 regression: a flattened nested array member loses its non-default lower bound.
 
 ``outer_t.arr(2)`` of ``inner_t.v(0:3)``: ``hlfir-flatten-structs`` rewrites

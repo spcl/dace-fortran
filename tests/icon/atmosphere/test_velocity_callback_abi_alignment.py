@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Per-member-SoA callback ABI-alignment invariant for ICON's solve_nh ->
 velocity_tendencies composition: the outer SDFG marshals shared derived-type args
 into one SoA leaf per member (Fortran declaration order); the inner bind_c_shim

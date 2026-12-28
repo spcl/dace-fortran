@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bridge stringifies float constants at IEEE-754 round-trip precision (17 digits for binary64).
 
 At default ostream precision (6 digits) the mantissa tail is lost -- 3.14159265358979d0*2 would come out 6.28319 instead of 6.283185307179586, silently downgrading an f64 SDFG to f32 precision.

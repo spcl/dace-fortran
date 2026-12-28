@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Negative tests -- patterns the HLFIR bridge deliberately refuses to lower,
 each producing a clear error naming the failing source location and reason.
 Live tests (not just READMEs) keep the contract enforced in CI.

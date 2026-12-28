@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LBOUND``/``UBOUND``/``SIZE`` tests.  Flang lowers all three inline via the generic
 ``arith.select`` ternary fallback in ``buildExpr`` -- no dedicated HLFIR intrinsic op."""
 

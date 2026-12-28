@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Frontend-recognition test for MATMUL(TRANSPOSE(A), B).
 
 Confirms the default flang-new -fc1 HLFIR (separate hlfir.transpose + hlfir.matmul) produces

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit + e2e coverage for ``rewrite_string_enum_to_integer`` (pattern 2 of the
 dual-pattern QE rewrite): a ``CHARACTER`` enum-style switch (``flag == 'c'``) becomes
 ``INTEGER`` with a sidecar ``enum_maps`` dict for the Python-boundary string surface.

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array-section assign ``res(a:b) = <scalar>``: HLFIR bridge detects it via
 ``asSectionDesignate`` and lowers to nested loop+assign, reusing emit_loop/emit_tasklet."""
 

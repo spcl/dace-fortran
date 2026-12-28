@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """fparser single-TU round-trip for the AES graupel scheme: inline the 4-module ``aes_graupel`` project into one ``.f90`` via fparser, build it through the bridge, compare numerics against a gfortran reference from the original multi-file sources.
 
 Previously surfaced a codegen gap: the AoS-of-pointer-records gather temp (``t_qx_ptr%x``) was sized from unbound extent symbols defaulting to 1, overflowing the heap.  Fixed by ``fir.box_dims -> <name>_d<dim>`` extent resolution.  Inlining itself is asserted unconditionally up front so an inliner regression surfaces as a hard failure independent of the numerical compare.

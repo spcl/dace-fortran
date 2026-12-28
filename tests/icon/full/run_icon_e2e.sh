@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # End-to-end ICON-with-DaCe integration test, with a side-by-side
 # diff against an unpatched (stock-Fortran) ICON.
 #

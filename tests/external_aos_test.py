@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """External (``keep_external``) calls and the AoS/SoA argument-layout decision:
 plain array / flattened struct member -> SoA pointer handed over directly (zero
 copy, e.g. ICON's double-buffered ``p_nh%prog(nnow)%w``); array-of-scalar-structs

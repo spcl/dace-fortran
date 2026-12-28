@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Sympy-collision rename pass -- direct coverage.
 
 The bridge renames Fortran identifiers matching a sympy module-level

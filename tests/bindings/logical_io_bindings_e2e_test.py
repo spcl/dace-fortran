@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E LOGICAL intent(out)/intent(inout) binding tests: the SDFG writes the caller's LOGICAL(KIND=N)
 storage directly (0 / 1) and reads any non-zero value as .TRUE.
 

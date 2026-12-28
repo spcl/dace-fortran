@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pinned coverage for the interstate-edge ``[0]`` subscript path.
 
 When a Fortran scalar dummy carries ``intent(inout)`` (or ``intent(out)``),

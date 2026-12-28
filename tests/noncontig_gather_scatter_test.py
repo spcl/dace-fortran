@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Numerical correctness for Fortran array-based gather (``rhs = a(idx)``) and scatter (``a(idx) = rhs``).
 
 Both lower through a per-iteration loop reassigning a single indirection symbol (``<arr>_at<gid>``) -- the symbol SLOT is reused, respecting DaCe's "no array of symbols" constraint.  Pipeline: ``hlfir-expand-vector-subscript-gather``/``-scatter`` replace flang's hlfir.associate/region_assign with explicit DO loops.  SDFG-vs-numpy at rtol=1e-12; ``ported/noncontig_pardecls_test.py`` covers the cross-subroutine-call variant via hlfir-inline-all.

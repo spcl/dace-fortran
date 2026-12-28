@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the pure helpers in ``dace_fortran.build_bridge``.
 
 Covers only ``_python_cmake_hints`` (sysconfig-derived cmake hints, the

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit test for the mo_ocean_diff differential helpers used by the ocean binding-swap integration
 (runs stock solve_free_sfc_ab_mimetic + SDFG solve_free_sfc_dace_icon on the same input, compares
 state BIT-FOR-BIT). Pins three properties against gfortran with a small driver:

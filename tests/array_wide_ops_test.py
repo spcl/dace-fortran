@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whole-array ops (element-wise DaCe maps) and library intrinsics (reductions,
 matmul, transpose, dot_product) compose freely: chains, reduction+rebroadcast,
 nested either direction, struct-component subsets, and inside do-while bodies.

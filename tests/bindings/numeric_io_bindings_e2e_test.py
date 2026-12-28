@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end F90-binding coverage for flat numeric kernels.
 
 The numeric baseline suites (``baseline_arithmetic_test``,

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ELEMENTAL`` subroutine called on arrays (split from ``ported_from_f2dace_windmill_test.py``).
 
 f2py can't compile a module-contained elemental (parser bug), so the reference

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Named free symbol that's also an array extent (ICON-O ``n_zlev``) must be sourced from
 ``size(vn, dim=2)``, not the module global (unset=0 in extracted kernels -> OOB writes)."""
 

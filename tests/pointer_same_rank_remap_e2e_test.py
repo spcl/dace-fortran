@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E test for the same-rank POINTER bounds-remap pattern ``ptr(:) => parent(:, k)``:
 each rebind shifts ``ptr``'s view to a different column, represented as a 1D View
 with a DYNAMIC ``offset_<ptr>_d0`` bound per loop iteration via interstate edges.

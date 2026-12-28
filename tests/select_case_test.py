@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran SELECT CASE -> chain of nested kind="conditional" AST nodes.
 
 Exercises every case-label shape the bridge recognises:

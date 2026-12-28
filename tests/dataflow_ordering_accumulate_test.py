@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Data-dependency-ordering tests for self-accumulate/prefix-scan patterns (CLOUDSC
 Section-8 flux loop shape): a producer->consumer state-ordering hazard where the
 consumer reads an array saved in an EARLY loop together with one produced in a LATE

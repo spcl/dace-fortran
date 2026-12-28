@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dycore + external-via-sibling-SDFG E2E: the outer SDFG (dycore stand-in) calls the
 inner SDFG (velocity_tendencies stand-in) directly via the inner's ``emit_bind_c_shim``
 entry -- no hand-written C++ glue.  With the C ABI fixed on both sides, a forwarder

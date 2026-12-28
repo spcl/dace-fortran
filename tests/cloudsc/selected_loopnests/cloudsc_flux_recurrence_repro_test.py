@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducer for the CLOUDSC Section-8 flux-accumulation divergence.
 
 The full CLOUDSC flux loop (cloudsc.F90 lines ~3748-3793) is a

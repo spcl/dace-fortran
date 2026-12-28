@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Local scalar used only as an array index should become an SDFG symbol, so writes emit an
 interstate-edge assignment. Stricter than the current bridge: shape/loop-bound scalars land
 as symbols already, but an "index-only scalar" (``ix`` in ``b(i) = a(ix); ix = ix + 1``) does not.

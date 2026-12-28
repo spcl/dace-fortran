@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verbatim port of f2dace/dev:tests/fortran/intrinsic_elemental_test.py.
 
 Legacy-behavior anchor; the HLFIR lowering is pinned by tests/elemwise_intrinsics_test.py -- do not merge."""

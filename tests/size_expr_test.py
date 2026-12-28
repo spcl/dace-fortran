@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array shapes whose extent is a non-trivial value -- the "value in a symbolic context is a symbol" rule applied to allocation/declaration size expressions.
 
 Extent from a constant-indexed array element (``buf(dims(1))``), an arithmetic expression over one, multi-dim allocation, an automatic array, or a function result must lift to a position symbol (``__sym_dims_1``, read once on an interstate edge) rather than promote the whole source array -- promoting the array would collide it with its own data descriptor.

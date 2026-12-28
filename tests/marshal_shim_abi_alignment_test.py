@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Milestone-1 ABI-alignment contract for the ICON velocity-callback shape: an OUTER kernel
 calling an INNER kernel via ``keep_external(c_abi=PER_MEMBER_SOA)`` must produce a
 marshalled per-member-SoA leaf sequence that EQUALS the INNER's ``bind_c_shim`` slot

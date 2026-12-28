@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran bitwise intrinsics (IBSET/IBCLR/IEOR/ISHFT/IAND/IOR/BTEST/IBITS) lower to
 ``arith.*`` op trees. ISHFT's right shift is *logical* (zero-fill via unsigned shift),
 not the sign-extending ``arith.shrsi`` -- the key gotcha the tests below pin."""

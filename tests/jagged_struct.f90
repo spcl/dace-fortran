@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Scalar struct with four 1-D array members of DIFFERENT extents.  The
 ! ``hlfir-flatten-structs`` pass should pack these into a single ELLPACK-
 ! style 2-D companion of shape ``[4 x max(10,20,15,5)] = [4 x 20]`` and

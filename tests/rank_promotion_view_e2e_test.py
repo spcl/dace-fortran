@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end numerical correctness for the rank-promotion view alias.
 
 When a caller passes a 1D array to a callee expecting a multi-D dummy

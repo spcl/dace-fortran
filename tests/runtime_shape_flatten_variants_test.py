@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Runtime-shape variants of the static struct-flatten e2e tests (``flatten_structs_test.py``,
 ``array_of_records_test.py``): same scenarios with RUNTIME-sized outer arrays, so the
 flattener must thread live extents through the companion alloca/shape

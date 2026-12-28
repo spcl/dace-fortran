@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Linear-algebra Fortran intrinsics -> DaCe library nodes.
 
 Exercises the ``hlfir.*`` linalg ops that bypass the elemental path:

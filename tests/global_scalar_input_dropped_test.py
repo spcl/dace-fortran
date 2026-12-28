@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducer: a module-level scalar pre-set by the caller (``x``) gets dropped from the SDFG
 arglist. Suspected cause: upstream SCCP + symbol-dce in ``DEFAULT_PIPELINE`` folds
 ``fir.global @_QMmEx``'s BSS-zero init to a constant and DCEs the declare, so the kernel

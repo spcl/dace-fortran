@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Preprocessor (cpp) handling: the pipeline must run flang's preprocessor before emitting
 HLFIR and feed it the build's -D / -I flags.
 

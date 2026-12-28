@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the external-function policy data model
 (:mod:`dace_fortran.external_functions`) -- the pure-stdlib declaration the
 inliner and the bridge share.  No dace / fparser dependency, so these run

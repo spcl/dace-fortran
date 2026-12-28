@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end SDFG verification for the six E6 velocity-advection representative loopnests.
 
 Complementary to ``test_equivalence.py`` (struct-vs-flat equivalence at the

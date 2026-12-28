@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bridge must emit TYPE-CORRECT reduction identities for MINVAL/MAXVAL on integer arrays.
 
 Root cause (surfaced via NPB LU's -O0 compile-flag pin): the bridge emitted ``inf``/``-inf``
