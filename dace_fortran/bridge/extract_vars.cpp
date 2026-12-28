@@ -9,6 +9,7 @@
 #include <complex>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -19,6 +20,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -710,27 +712,40 @@ static bool hasCallerStorage(hlfir::DeclareOp op) {
   return !sym.empty() && isModuleScopeSymbol(sym);
 }
 
-/// Whether nothing in ``module`` writes the variable ``ref`` names.
-static bool isNeverWritten(mlir::Value ref, mlir::ModuleOp module) {
-  std::string const name = traceToDecl(ref);
-  if (name.empty()) return false;
-  bool written = false;
-  module.walk([&](mlir::Operation* op) {
-    mlir::Value target;
-    if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) target = st.getMemref();
-    if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) target = as.getLhs();
-    if (target && traceToDecl(target) == name) written = true;
-    // A call may write what it is handed by reference
-    if (auto call = mlir::dyn_cast<fir::CallOp>(op))
-      for (mlir::Value const arg : call.getArgs())
-        if (fir::isa_ref_type(arg.getType()) && traceToDecl(arg) == name) written = true;
-  });
-  return !written;
-}
+/// Answers whether nothing in the module writes a variable. The written names are collected once, on the first
+/// question.
+class NeverWritten {
+ public:
+  explicit NeverWritten(mlir::ModuleOp module) : module(module) {}
+
+  /// ``ref``: a reference to the variable.
+  bool operator()(mlir::Value ref) {
+    std::string const name = traceToDecl(ref);
+    if (name.empty()) return false;
+    if (!written) collect();
+    return !written->contains(name);
+  }
+
+ private:
+  void collect() {
+    written.emplace();
+    module.walk([&](mlir::Operation* op) {
+      if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) written->insert(traceToDecl(st.getMemref()));
+      if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) written->insert(traceToDecl(as.getLhs()));
+      // A call may write what it is handed by reference
+      if (auto call = mlir::dyn_cast<fir::CallOp>(op))
+        for (mlir::Value const arg : call.getArgs())
+          if (fir::isa_ref_type(arg.getType())) written->insert(traceToDecl(arg));
+    });
+  }
+
+  mlir::ModuleOp module;
+  std::optional<llvm::StringSet<>> written;
+};
 
 /// Whether ``a`` and ``b`` hold the same value in every run: one value, or the same pure op over such operands, a load
 /// only of a variable the kernel never writes.
-static bool sameValue(mlir::Value a, mlir::Value b, mlir::ModuleOp module, int depth = 0) {
+static bool sameValue(mlir::Value a, mlir::Value b, NeverWritten& neverWritten, int depth = 0) {
   if (a == b) return true;
   auto* x = a.getDefiningOp();
   auto* y = b.getDefiningOp();
@@ -738,7 +753,7 @@ static bool sameValue(mlir::Value a, mlir::Value b, mlir::ModuleOp module, int d
   if (auto lx = mlir::dyn_cast<fir::LoadOp>(x)) {
     auto ly = mlir::dyn_cast<fir::LoadOp>(y);
     return ly && !traceToDecl(lx.getMemref()).empty() && traceToDecl(lx.getMemref()) == traceToDecl(ly.getMemref()) &&
-           sameValue(lx.getMemref(), ly.getMemref(), module, depth + 1) && isNeverWritten(lx.getMemref(), module);
+           sameValue(lx.getMemref(), ly.getMemref(), neverWritten, depth + 1) && neverWritten(lx.getMemref());
   }
   if (x->getName() != y->getName() || x->getAttrDictionary() != y->getAttrDictionary() ||
       x->getNumOperands() != y->getNumOperands() || x->getNumRegions() != 0 ||
@@ -746,7 +761,7 @@ static bool sameValue(mlir::Value a, mlir::Value b, mlir::ModuleOp module, int d
       !(mlir::isMemoryEffectFree(x) || mlir::isa<hlfir::DeclareOp, fir::DeclareOp, hlfir::DesignateOp>(x)))
     return false;
   for (auto [p, q] : llvm::zip(x->getOperands(), y->getOperands()))
-    if (!sameValue(p, q, module, depth + 1)) return false;
+    if (!sameValue(p, q, neverWritten, depth + 1)) return false;
   return true;
 }
 
@@ -775,7 +790,7 @@ static std::optional<std::vector<Guard>> guardsUpTo(mlir::Operation* op, mlir::R
 
 /// Whether every run that executes ``alloc`` executes ``free`` after it: the free is guarded by ``ALLOCATED`` of the
 /// array, by a guard that also encloses the ALLOCATE, or by one whose condition is the same value.
-static bool alwaysFreedAfter(mlir::Operation* alloc, fir::FreeMemOp free, mlir::ModuleOp module) {
+static bool alwaysFreedAfter(mlir::Operation* alloc, fir::FreeMemOp free, NeverWritten& neverWritten) {
   mlir::Region* common = free->getParentRegion();
   while (common && !common->isAncestor(alloc->getParentRegion())) common = common->getParentRegion();
   if (!common || !common->hasOneBlock()) return false;
@@ -790,20 +805,22 @@ static bool alwaysFreedAfter(mlir::Operation* alloc, fir::FreeMemOp free, mlir::
   return llvm::all_of(*freeGuards, [&](const Guard& g) {
     if (g.inThen && isAllocatedGuardFor(g.cond, name)) return true;
     return llvm::any_of(*allocGuards, [&](const Guard& other) {
-      return g.inThen == other.inThen && sameValue(g.cond, other.cond, module);
+      return g.inThen == other.inThen && sameValue(g.cond, other.cond, neverWritten);
     });
   });
 }
 
-/// Whether the global ``sym`` is allocated and freed within the call: ALLOCATE and DEALLOCATE sites alternate, and
-/// each DEALLOCATE runs whenever its ALLOCATE did (QE's ``qgm``, both under ``IF (okvan)``). Such a global carries no
-/// host state, so the kernel owns it as scratch. Any other global stays an argument.
-static bool allocatedAndFreedWithinCall(const std::string& sym, mlir::ModuleOp module) {
-  std::string const allocName = sym + ".alloc";
-  std::vector<mlir::Operation*> sites;  // the alloc / free sites of ``sym``, in program order
+/// The globals allocated and freed within the call: ALLOCATE and DEALLOCATE sites alternate, and each DEALLOCATE runs
+/// whenever its ALLOCATE did (QE's ``qgm``, both under ``IF (okvan)``). Such a global carries no host state, so the
+/// kernel owns it as scratch. Any other global stays an argument.
+static std::set<std::string> buildCallScopedGlobals(mlir::ModuleOp module) {
+  std::map<std::string, std::vector<mlir::Operation*>> sitesOf;  // alloc / free sites per symbol, in program order
   module.walk([&](mlir::Operation* op) {
     if (auto a = mlir::dyn_cast<fir::AllocMemOp>(op)) {
-      if (auto un = a.getUniqName(); un && un->str() == allocName) sites.push_back(op);
+      if (auto un = a.getUniqName()) {
+        llvm::StringRef sym = *un;
+        if (sym.consume_back(".alloc")) sitesOf[sym.str()].push_back(op);
+      }
       return;
     }
     auto f = mlir::dyn_cast<fir::FreeMemOp>(op);
@@ -814,14 +831,22 @@ static bool allocatedAndFreedWithinCall(const std::string& sym, mlir::ModuleOp m
     if (!load) return;
     mlir::Value ref = load.getMemref();
     if (auto decl = ref.getDefiningOp<hlfir::DeclareOp>()) ref = decl.getMemref();
-    if (traceToGlobalSymbol(ref) == sym) sites.push_back(op);
+    if (std::string const sym = traceToGlobalSymbol(ref); !sym.empty()) sitesOf[sym].push_back(op);
   });
-  if (sites.empty() || sites.size() % 2 != 0) return false;
-  for (size_t i = 0; i < sites.size(); i += 2) {
-    auto free = mlir::dyn_cast<fir::FreeMemOp>(sites[i + 1]);
-    if (!mlir::isa<fir::AllocMemOp>(sites[i]) || !free || !alwaysFreedAfter(sites[i], free, module)) return false;
-  }
-  return true;
+  NeverWritten neverWritten(module);
+  auto freedAfterEachAlloc = [&](const std::vector<mlir::Operation*>& sites) {
+    if (sites.size() % 2 != 0) return false;
+    for (size_t i = 0; i < sites.size(); i += 2) {
+      auto free = mlir::dyn_cast<fir::FreeMemOp>(sites[i + 1]);
+      if (!mlir::isa<fir::AllocMemOp>(sites[i]) || !free || !alwaysFreedAfter(sites[i], free, neverWritten))
+        return false;
+    }
+    return true;
+  };
+  std::set<std::string> found;
+  for (const auto& [sym, sites] : sitesOf)
+    if (freedAfterEachAlloc(sites)) found.insert(sym);
+  return found;
 }
 
 std::pair<std::string, std::string> decodeModuleGlobalSymbol(const std::string& sym) {
@@ -1649,6 +1674,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
   // Indices built once: per-variable module walks are O(variables x module). Extraction does not mutate the IR.
   const AllocSitesIndex allocIdx = buildAllocSitesIndex(module);
   const std::set<std::string> writtenGlobals = buildWrittenGlobals(module);
+  const std::set<std::string> callScopedGlobals = buildCallScopedGlobals(module);
   const auto allocatedMembers = buildAllocatedMembers(module);
   const std::set<std::string> allocatedReaderNames = buildAllocatedReaderNames(module);
   // Declares deallocated then allocated again: their extent belongs to the caller, not to the re-ALLOCATE.
@@ -2605,7 +2631,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
     }
 
     std::string sym = traceToGlobalSymbol(op.getMemref());
-    const bool ownedGlobal = !sym.empty() && isModuleScopeSymbol(sym) && allocatedAndFreedWithinCall(sym, module);
+    const bool ownedGlobal = isModuleScopeSymbol(sym) && callScopedGlobals.count(sym) > 0;
     // One transient per non-base buffer class (``a_alloc<N>``).
     for (unsigned g = 1; g < allocClasses.size(); ++g) {
       const auto& cls = allocClasses[g];
@@ -2661,8 +2687,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
         v.is_written = true;
         // A global the kernel allocates and frees within the call stays a kernel-owned transient: as an argument
         // the binding would have to size it before the call, by an extent only the kernel computes.
-        v.kernel_scoped_alloc =
-            isModuleScope && !isParameter && v.intent.empty() && allocatedAndFreedWithinCall(sym, module);
+        v.kernel_scoped_alloc = isModuleScope && !isParameter && v.intent.empty() && callScopedGlobals.count(sym) > 0;
         if (isModuleScope && !isParameter && v.intent.empty() && !v.kernel_scoped_alloc) {
           // A written module global is host-shared inout state: the binding copies it in and back, so no baked
           // initialiser.
