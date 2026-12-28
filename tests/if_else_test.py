@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """IF/ELSE branching inside a DO loop: exercises ``_emit_cond`` on a THEN/ELSE pair
 (writing ``b``) and a THEN-only IF (writing ``c``); SDFG must match the gfortran reference.
 """

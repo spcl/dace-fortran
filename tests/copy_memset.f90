@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Two hlfir.assign shapes that should go straight to library nodes:
 !   * whole-array copy (``b = a``)   - lowers to hlfir.assign on two boxes
 !   * scalar-zero fill (``c = 0.0``) - lowers to hlfir.assign with a scalar src

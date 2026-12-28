@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e: a separately-compiled external **iso_c Fortran** function lowered via the unified
 external-function policy (see ``DESIGN.md``). ``apply_external_functions`` registers ``foo``
 once; the bridge derives the arg plan (array->inout pointer, scalar->by-value) from the

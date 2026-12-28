@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducer for bug 1:
 bindings emitter hard-sets ``<dummy>_present = 0`` for ARRAY optionals.
 

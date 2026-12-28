@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Two self-updates on the same view dummy in the same block.
 
 Minimal repro of cloudsc's lines 1369-1378 PLUDE pattern: a section-slice

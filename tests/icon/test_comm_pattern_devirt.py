@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Monomorphisation engine recognises ICON's REAL ``t_comm_pattern`` hierarchy
 (single-level, two concrete arms: orig/yaxt) -- prerequisite for devirtualizing
 ``sync_patch_array`` (miniature e2e in sync_devirt_mpi_libnode_test.py). Confirms

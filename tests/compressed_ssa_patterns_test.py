@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Audit tests for SSA-tree-compressing bridge patterns.
 
 Each test isolates one Fortran pattern where ``buildExpr`` collapses several

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array reductions (SUM/MINVAL/MAXVAL/PRODUCT) in a CONDITION materialise into a scalar
 transient via a Reduce lib-node BEFORE the branch, so the condition reads a scalar instead
 of inline-unrolling the reduction.

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Elementwise math intrinsics not covered by ``elemwise_intrinsics_test.py``: each test exercises one intrinsic family, compares SDFG output to a numpy reference.
 
 - Hyperbolic: sinh/cosh/tanh (sinh lowers to a fir.call runtime call, not math.*).

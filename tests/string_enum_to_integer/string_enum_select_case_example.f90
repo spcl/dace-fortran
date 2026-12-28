@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Pattern 2 in ``SELECT CASE`` form -- the other common shape:
 !
 !   SELECT CASE (TRIM(mode))

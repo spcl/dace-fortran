@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """NPB3.4 LU: multi-file SDFG build (lu.F90 + useapplu.F90) via build_sdfg_from_files.
 Must produce a valid SDFG under both merge engines (fparser, regex).
 """

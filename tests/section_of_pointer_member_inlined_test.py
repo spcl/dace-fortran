@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a 2-D SECTION of a 3-D POINTER struct member, passed to an inlined worker that
 indexes it element-wise, lost its fixed block index.
 

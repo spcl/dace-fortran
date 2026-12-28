@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e for assumed-rank dummy + ``SELECT RANK`` (F2018 ``DIMENSION(..)``).
 
 ``hlfir-fold-assumed-rank-queries`` folds ``fir.box_rank``/``fir.is_assumed_size``

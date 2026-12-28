@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Stage the ICON global (_G) Held-Suarez sweep grids from the MPIM grid
 # server into $GRID_DIR/<gridid>/.  LOGIN-NODE ONLY -- compute nodes have no
 # internet; the sbatch jobs merely assert the files exist.

@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ported from f2dace/dev:tests/fortran/sum_to_loop_offset_test.py.
 
 Exercises SUM reductions over array slices; under the HLFIR bridge these

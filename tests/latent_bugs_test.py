@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for latent bugs from the post-dd80990 audit:
   * #3 emit_while/emit_cond DO WHILE-cond parity (array reads).
   * #4 -0.0 sign preservation in the float printer.

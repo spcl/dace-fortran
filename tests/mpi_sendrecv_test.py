@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MPI_Send/MPI_Recv (default communicator) -> DaCe dace.libraries.comm Send/Recv library nodes.
 
 Flang lowers ``call MPI_Send(...)`` to an opaque fir.call; the bridge recognises the callee + positional MPI ABI (buf, count, datatype, dest|src, tag, comm, [status,] ierr) and lowers it to Send/Recv nodes.  Structural tests only (build + validate, assert wiring) -- no MPI runtime needed; numeric multi-rank mpirun checks are a separate @pytest.mark.mpi concern.

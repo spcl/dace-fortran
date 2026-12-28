@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Comprehensive Fortran struct-variation probes for the bridge.
 
 User-requested audit (commit a30a7d8 fixed 3 of 7 audit probes;

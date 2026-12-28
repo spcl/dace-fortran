@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Closed-form integer arithmetic inside array subscripts.
 
 Flang lowers ``arr(..., nlev-1, ...)`` as ``arith.subi``+``fir.convert`` before

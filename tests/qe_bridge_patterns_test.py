@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Minimal reproducers for three HLFIR->SDFG bridge gaps surfaced by QE's ``vexx_bp_k_gpu``
 kernel, each isolating one pattern as a fast regression guard independent of the full QE parse:
 

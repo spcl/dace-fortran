@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e numerical test for the full ICON velocity_tendencies kernel.
 
 Driver: ``velocity_full.f90`` (655-line standalone variant of

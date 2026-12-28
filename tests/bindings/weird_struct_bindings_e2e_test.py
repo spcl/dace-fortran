@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e F90-binding coverage for a struct with MIXED-RANK members: a rank-3 array member
 plus a rank-0 scalar member (the scalar lifts to a length-1 ``Array`` on the SDFG surface).
 Pins the same defect class ``0318f9efe`` fixed for rank-0 scalar struct members. Checks both

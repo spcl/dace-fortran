@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Static check that what dace-fortran takes from DaCe still exists there.
 
 Every ``from dace... import name`` in the package must resolve, and so must every ``blas_nodes.<Node>`` /

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """f90-binding e2e for the full ICON velocity_tendencies kernel.
 
 Derived-type counterpart of icon_loopnest_bindings_e2e_test /

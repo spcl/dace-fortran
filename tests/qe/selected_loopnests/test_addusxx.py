@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Quantum-ESPRESSO ``addusxx_g`` augmentation kernel, layout matrix.
 
 US/PAW exchange augmentation hot loop from QE's ``addusxx_g`` (SC26

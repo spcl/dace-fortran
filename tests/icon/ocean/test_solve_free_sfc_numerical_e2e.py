@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bit-exact single-rank differential for ICON-O ``solve_free_sfc_ab_mimetic``
 (Mode-1 external halo), the numerical counterpart to ``test_extract_single_tu``.
 

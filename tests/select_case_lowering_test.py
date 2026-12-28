@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end coverage for the bridge's ``lower-fir-select-case`` pass.
 
 Lowers ``fir.select_case`` to ``arith.cmp``+``cf.cond_br`` chains before ``hlfir-inline-all``

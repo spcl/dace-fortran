@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DT-of-scalar-constants flattening: a derived-type dummy with scalar members (cloudsc's
 YDCST/YDTHF/YDECLDP pattern) must flatten to per-member scalar SDFG args via hlfir-flatten-structs,
 with cst%rg reads lowered to the flat cst_rg scalar. Passing this means the bridge can consume

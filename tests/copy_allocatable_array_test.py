@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whole-array copies between ALLOCATABLEs and normal arrays.
 
 An ALLOCATABLE's SDFG transient carries its own ALLOCATE extent symbol, distinct

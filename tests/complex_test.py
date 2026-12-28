@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e tests for Fortran COMPLEX(4)/COMPLEX(8) through the HLFIR bridge. All tests use 1-D arrays
 even for "scalar" cases: ctypes has no c_double_complex, so DaCe can't pass complex by-value."""
 

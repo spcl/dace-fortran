@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SUM over an elemental product with a DATA-DEPENDENT extent (QE h_psi pattern).
 
 ``w1(ih) = fac * SUM(deeq(ih, 1:nh(nt), ia) * v(1:nh(nt)))`` -- the elemental's

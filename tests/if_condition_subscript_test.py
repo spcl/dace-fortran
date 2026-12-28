@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducer for the residual icon_loopnest_4 numerical mismatch.
 
 ICON velocity-advection loopnest 4 mismatches because the bridge's

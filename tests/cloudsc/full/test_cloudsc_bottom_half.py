@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bottom-half CLOUDSC reproducer for the cloudsc_full xfail bisection. Companion to
 ``test_cloudsc_top_half.py`` (passes at 1e-14, isolating the divergence to the bottom half:
 sedimentation + LU solver + flux/tendency updates). Source/sink accumulation block (orig

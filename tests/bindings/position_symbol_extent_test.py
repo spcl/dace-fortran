@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A binding allocate sized by a position symbol (``__sym_smap_lb_1``, the SDFG's name for ``smap_lb(1)``) spells the
 element instead: a leading ``_`` is no Fortran identifier (QE h_psi's ``smap_exx % lb`` / ``% ub`` extents)."""
 

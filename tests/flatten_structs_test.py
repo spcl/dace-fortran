@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the ``hlfir-flatten-structs`` pass rewrites derived-type data into
 flat per-member companions (uniform case) or into a single ELLPACK-style
 combined array (jagged case) before SDFG generation sees it."""

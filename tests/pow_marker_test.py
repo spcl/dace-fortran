@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Exponentiation lowering -- Flang's ``**`` becomes a Python ``**`` in the tasklet body.
 All four Flang variants (``math.fpowi``/``math.powf``/``math.powi``/``math.ipowi``)
 collapse to the same ``a ** b`` form; a downstream SDFG-level simplify pass rewrites

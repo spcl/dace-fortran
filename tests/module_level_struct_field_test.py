@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the bridge synthesises per-field SDFG transients for module-level struct globals
 (type(t) :: g at module scope).
 

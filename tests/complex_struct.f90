@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Local 1-D array of a user-defined derived type with two scalar real(8)
 ! members.  The ``hlfir-flatten-structs`` pass should split ``z`` into two
 ! flat f64 arrays (``_QFcomplex_struct_demoEz_re`` / ``..._im``) and drop

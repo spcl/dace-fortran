@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """xfail(strict, unvalidated): per-block 2-D AoR section read (``fld %
 p_vn(:,:,blockno)`` -> inlined worker's ``vec_in(jc,jk)%x(k)``) drops the
 blockno index -- the section peel (box_addr->copy_in) stops walkMemberChain /

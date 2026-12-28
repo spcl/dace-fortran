@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Numerical correctness for ``MATMUL(TRANSPOSE(A), B)`` after fold-into-MatMul: the
 bridge emits ``MatMul(transA=True)`` instead of a Transpose->temp->MatMul chain.
 rtol=1e-12 for fp64 (well above ULP-level BLAS noise) since op order can differ.

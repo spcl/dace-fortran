@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Frozen-signature drift, exercised through the *real* generation path.
 
 Complements ``frozen_signature_test.py`` (hand-built SDFGs): here the

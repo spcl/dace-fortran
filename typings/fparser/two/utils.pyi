@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Minimal typing stub for the parts of ``fparser.two.utils`` that dace-fortran uses.
 
 fparser ships neither annotations nor a ``py.typed`` marker, and its parse tree is built dynamically: ``parent``

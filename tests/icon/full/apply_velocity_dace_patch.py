@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrite mo_velocity_advection.f90's velocity_tendencies body to dispatch into
 the DaCe wrapper (velocity_tendencies_dace_icon).  Extracted verbatim from
 run_icon_e2e.sh's apply_dace_patch heredoc so the e2e script and the sbatch

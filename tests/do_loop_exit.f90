@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Fortran EXIT inside a counted DO.  After lift-cf-to-scf Flang's
 ! cf.cond_br exit edge folds into the scf.while's scf.condition, so the
 ! bridge should see a ``kind="while"`` AST node whose condition encodes

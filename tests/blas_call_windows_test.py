@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A BLAS call means its sizes, increments and flags: nothing beyond them, and nothing silently."""
 
 from pathlib import Path

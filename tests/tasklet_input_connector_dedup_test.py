@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Same array+subset read multiple times in one RHS: one input connector PER occurrence, not deduped.
 
 Deduping by ``(array_name, index_exprs)`` used to misalign the bridge's access list against the

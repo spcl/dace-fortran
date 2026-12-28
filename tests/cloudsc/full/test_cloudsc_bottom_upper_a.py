@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Sub-bisection of test_cloudsc_bottom_upper.py's 51/548 PCOVPTOT mismatch: drops 4.5 EVAPORATION,
 keeps Sedimentation/Autoconv/Melt/Freeze (4.2-4.4). Pass -> bug in 4.5; fail -> bug in 4.2-4.4."""
 

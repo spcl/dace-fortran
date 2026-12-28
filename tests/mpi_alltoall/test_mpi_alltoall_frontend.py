@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Frontend-recognition test for MPI_Alltoall: drives ``run_alltoall`` through the bridge
 and asserts the SDFG contains a single ``Alltoall`` lib node. Numerical correctness is
 covered separately in DaCe's MPI test suite.

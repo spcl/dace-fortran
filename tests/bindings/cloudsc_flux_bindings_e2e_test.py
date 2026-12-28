@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E test of the generated <entry>_bindings.f90 on a CLOUDSC-representative flat kernel.
 
 Numeric e2e tests (cloudsc_full / velocity_full) call the SDFG through DaCe's flat Python

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Complex counterpart of ``fortran_int_init_test.py``: single-precision COMPLEX and
 DOUBLE COMPLEX arrays (kinds via ``KIND(1.0)``/``KIND(1.0D0)``) ingest as
 ``dace.complex64``/``dace.complex128``.

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Iterator value after a Fortran DO loop must match gfortran's convention.
 
 After a counted ``DO i = lo, hi[, step]`` completes normally (no EXIT),

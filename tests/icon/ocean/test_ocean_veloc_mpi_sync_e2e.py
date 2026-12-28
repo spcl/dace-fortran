@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """REAL ocean coriolis kernel + real-MPI vertex halo exchange, 2 ranks/pair.
 
 Step up from ``tests/icon/full/test_ocean_mpi_sync_e2e.py`` (a hand-written dummy dycore):

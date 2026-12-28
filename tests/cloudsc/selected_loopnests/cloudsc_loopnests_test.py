@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end tests for CloudSC physics loopnests (Vectra paper artifacts):
 autoconversion_snow, ice_supersaturation_adjustment, lu_solver_microphysics,
 rain_evaporation_abel_boutle, compute_saturation_values.

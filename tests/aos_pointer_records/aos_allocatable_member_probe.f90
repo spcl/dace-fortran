@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! An AoS whose member is ALLOCATABLE, not POINTER.  This is NOT the
 ! AoS-of-pointer-records pattern -- the member is filled with
 ! ``allocate(a(i)%w(...))`` (no ``=>`` rebind), so it belongs to

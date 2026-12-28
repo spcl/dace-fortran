@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! E2E probes for the BLAS routines beyond axpy/scal/gemv/gemm.  One
 ! ``run_<routine>`` subroutine per Fortran callee.  The bridge
 ! pattern-matches the callee name and emits the matching

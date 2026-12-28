@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared scaffolding for the full-ICON velocity_tendencies tests.
 
 _INIT_ARRAY_ORDER (flat-arg ABI order), _OUTPUT_NAMES, and _allocate are

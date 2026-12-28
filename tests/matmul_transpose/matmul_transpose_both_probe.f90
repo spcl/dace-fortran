@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! MATMUL(TRANSPOSE(A), TRANSPOSE(B)) -- two separate transposes plus
 ! a matmul under the default pipeline; the optimised pipeline does NOT
 ! emit a fused op for this case (only LHS-transpose has one).

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Constant-pool tests -- array/scalar literals on the RHS.
 
 Flang lowers array literals to read-only globals (``_QQro.<count>x<dtype>.<n>``)

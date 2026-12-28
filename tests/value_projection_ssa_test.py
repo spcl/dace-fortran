@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Value-projection SSA: an allocatable extent that is a loop-variant array element, whose source array is mutated inside the same loop.
 
 ``allocate(tmp(sz(i)))`` reads ``sz(i)`` at the ALLOCATE, before the in-iteration

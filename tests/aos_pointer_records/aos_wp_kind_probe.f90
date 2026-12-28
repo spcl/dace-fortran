@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Single-file AoS-of-pointer-records that uses the ``wp`` precision
 ! alias without a locally bound integer parameter -- the alias is
 ! defined via SELECTED_REAL_KIND, which the bridge can't evaluate.

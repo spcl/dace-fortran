@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pins ``INTEGER(KIND=N)`` -> numpy dtype: 1->int8, 2->int16 (4/8 covered elsewhere).
 INTEGER(1) (int8_t) is unrelated to MLIR's i1 boolean despite both involving "1"."""
 

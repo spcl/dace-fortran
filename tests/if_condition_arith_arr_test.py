@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Arithmetic-bearing array read inside an IF condition -- repro of the bridge gap from
 cloudsc_full line 2140: ``IF (ZLCOND2(JL) < RLMIN .OR. (1.0 - ZA(JL, JK)) < ZEPSEC) THEN``.
 

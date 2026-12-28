@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducers for the remaining QE ``vexx_bp_k_gpu`` bring-up gates:
 pointer/allocatable struct-member ARRAY indexed reads and inlined
 FUNCTION dummies bound to array sections.

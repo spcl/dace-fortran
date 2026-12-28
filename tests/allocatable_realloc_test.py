@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ALLOCATABLE re-allocation: each ALLOCATE lands as a fresh SDFG transient (first keeps the Fortran name, later ones get ``x_allocN``); DEALLOCATE is a no-op at the SDFG level.
 
 Straight-line re-allocation only -- no pointer-aliasing model, so branched ALLOCATE sites are out of scope.

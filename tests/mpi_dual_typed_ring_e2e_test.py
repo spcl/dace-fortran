@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dual-typed (real*8 + real*4) MPI halo-exchange e2e -- the solve_nh pattern.
 
 ICON's ``solve_nh`` halo exchange issues ``mpi_isend`` / ``mpi_irecv`` with BOTH

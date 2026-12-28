@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """NPB3.4 LU: single-file SDFG build (lu.F90 only, entry=lu::dolu, no driver wrapper).
 Companion to test_lu_multi_file_build; same kernel-presence smoke check.
 """

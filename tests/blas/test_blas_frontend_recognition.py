@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """BLAS routine-call frontend recognition: each test drives one ``run_<routine>`` entry of
 ``blas_probes.f90`` and asserts the SDFG contains the matching ``dace.libraries.blas`` node.
 Numerical correctness is covered separately (DaCe's blas_extensions_openblas_test.py)."""

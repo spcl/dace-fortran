@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Insert the ICON OpenACC/OpenMP directives into the inlined velocity TU.
 
 Anchors are (1-based original line, expected prefix) so an upstream TU change

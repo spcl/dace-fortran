@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Produce the DE-POLYMORPHISED (monomorphised) ICON-O surface solver source.
 
 ``solve_free_sfc_ab_mimetic`` drives ``t_ocean_solve``, whose three abstract axes

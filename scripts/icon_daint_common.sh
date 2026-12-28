@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Shared machinery for the Daint/Alps (aarch64 GH200) ICON configure scripts.
 # Sourced by configure_icon_nvhpc_daint.sh (the only ICON lane script).
 # Lives in one place because the netcdf-c-before-netcdf-fortran ordering, the

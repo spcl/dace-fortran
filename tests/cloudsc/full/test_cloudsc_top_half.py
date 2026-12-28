@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Top-half-CLOUDSC reproducer for the cloudsc_full PCOVPTOT divergence (26/548 cells, 1-ulp
 drift in ZQXN[JM=3] @ JK=15) -- isolates source/sink accumulation into ZSOLQA/ZSOLQB (top half
 of the JK loop, before SEDIMENTATION) from the LU solver / sedimentation / flux-tendency stages.

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for the post-dd80990 design-audit findings.
 
 Pins behaviour for design failures D1-D5 + latent bugs #1, #2, #8 in the

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared CLOUDSC test scaffolding: build the SDFG, run f2py on identical seeded physical inputs, route scalars via the Scalar-vs-length-1-Array ABI convention (mismatch policy stays per-test)."""
 
 import copy

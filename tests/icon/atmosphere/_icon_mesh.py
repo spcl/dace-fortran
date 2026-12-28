@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Random ICON patch connectivity with locality, for the e2e harness ``mesh_buffers``.
 
 Each neighbor slot of element ``g`` points at ``g + d``: mostly a near element (``|d| <= near``, the same or the

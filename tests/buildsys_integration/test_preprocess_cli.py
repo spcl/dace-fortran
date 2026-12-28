@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Coverage for the build-system-facing preprocess CLI: a fresh subprocess running
 ``python -m dace_fortran.preprocess_cli`` -- the single integration point
 ``cmake/DaceFortran.cmake`` and ``autotools/dace_fortran.m4`` both rely on."""

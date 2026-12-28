@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """FV3 GFDL ``warm_rain`` kernel end-to-end: same source runs through the bridge and
 f2py on one deterministic column, compared array-by-array. Carved from fv3gfs-fortran's
 gdfl_cloud_microphys.F90, self-contained (tuning constants inlined, no derived

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify ``size``/``lbound``/``ubound`` always resolve to SDFG symbols.
 
 Contract: a shape intrinsic must materialise as a literal int (static extent)

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bridge support for libcall results consumed by an enclosing ``hlfir.elemental`` body -- the ``2.0 - matmul(a, b)`` / ``1.0 - transpose(a)`` pattern.
 
 Flang lowers this to an hlfir.matmul/transpose/dot_product producing an hlfir.expr value, read by the elemental body via hlfir.apply.  Without bridge support, buildExpr returns ``?`` for the apply and the tasklet fails to parse; the bridge materialises the libcall result into a ``_libtmp_<gid>`` transient and rewrites the apply as a regular array read.  Smallest possible programs so a regression here isolates to the bridge logic.
