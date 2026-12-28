@@ -125,9 +125,12 @@ def _may_run_before(first: Any, second: Any) -> bool:
     return bool(nx.has_path(shared[0].nx, before[shared[0]], after[shared[0]]))
 
 
-def extent_at_call(sdfg: SDFG, extent: str) -> str:
+def extent_at_call(sdfg: SDFG, extent: str, free: set[str]) -> str:
     """The value the ``ALLOCATE`` of the program gives the extent symbol ``extent``, where every site gives it the same
-    value of symbols of the call that still have their value of the call there; else ``extent`` itself."""
+    value of symbols of the call that still have their value of the call there; else ``extent`` itself.
+
+    :param free: the free symbols of ``sdfg``, which are slow to collect.
+    """
     edges = list(sdfg.all_interstate_edges())
     values = set(_allocate_values(edges, extent))
     if len(values) != 1:
@@ -135,7 +138,6 @@ def extent_at_call(sdfg: SDFG, extent: str) -> str:
     value = values.pop()
     sites = [edge for edge in edges if str(edge.data.assignments.get(extent)) == value]
     names = {str(s) for s in cast(Any, symbolic.pystr_to_symbolic(value)).free_symbols}
-    free = {str(s) for s in sdfg.free_symbols}
     if extent in free or not names <= free:
         return extent
     changes = [edge for edge in edges if names & edge.data.assignments.keys()]
@@ -151,18 +153,18 @@ def _stale_error(name: str, scope: Any, stale: set[str]) -> NotImplementedError:
     )
 
 
+def _assigns(item: Any) -> set[str]:
+    """The symbols a block or an interstate edge itself assigns."""
+    if isinstance(item, LoopRegion):
+        return {item.loop_variable}
+    if isinstance(item, ControlFlowBlock):  # EXIT, CYCLE and RETURN are blocks too
+        return set()
+    return set(item.data.assignments)
+
+
 def _changed_while_alive(alive: Iterable[Any], sizes: set[str]) -> set[str]:
     """The symbols of ``sizes`` that the first of the ``alive`` blocks and edges to do so assigns."""
-    for item in alive:
-        if isinstance(item, LoopRegion):
-            stale = {item.loop_variable} & sizes
-        elif isinstance(item, ControlFlowBlock):  # EXIT, CYCLE and RETURN are blocks too
-            continue
-        else:
-            stale = item.data.assignments.keys() & sizes
-        if stale:
-            return stale
-    return set()
+    return next((stale for item in alive if (stale := _assigns(item) & sizes)), set())
 
 
 def _stale_sizes(sdfg: SDFG) -> Iterator[tuple[SDFG, str, Any, set[str]]]:
@@ -183,10 +185,16 @@ def _stale_sizes(sdfg: SDFG) -> Iterator[tuple[SDFG, str, Any, set[str]]]:
                 first[sd, node.data] = scope
             if deallocate:
                 last[sd, node.data] = scope
+    whole = {
+        sd: [*sd.all_control_flow_blocks(), *sd.all_interstate_edges()] for sd in dict.fromkeys(sd for sd, _ in first)
+    }
+    changing = {sd: set().union(*map(_assigns, items)) for sd, items in whole.items()}
     for (sd, name), scope in first.items():
         sizes = _size_symbols(sd.arrays[name])
+        if not sizes & changing[sd]:
+            continue
         if isinstance(scope, SDFG):
-            alive: Iterator[Any] = iter([*sd.all_control_flow_blocks(), *sd.all_interstate_edges()])
+            alive: Iterable[Any] = whole[sd]
         elif isinstance(scope, ControlFlowBlock):
             alive = _alive(scope, last[sd, name])
         else:
