@@ -19,6 +19,9 @@ before now stop with an error:
 - A local array sized by a variable or record member that the kernel assigns first got the size of the call, and an
   array allocated at several places with different sizes got one buffer too small for what the kernel wrote.
   Each array now has the size it has where the kernel starts to use it.
+- Known limit: an `ALLOCATABLE` whose size is only known after the point where DaCe allocates it (allocated under one
+  `IF`, used under the next, QE's `qgm` with ultrasoft pseudopotentials) stops the program with a message when that
+  `ALLOCATE` runs. 1.7.1 wrote past the end of the buffer.
 - `MATMUL` of a matrix and a vector failed to compile when both are assumed-shape dummies: their extents have different
   names, although Fortran requires them to be equal.
 - The bindings gave a one-element buffer to an unallocated module array that the kernel allocates with a size of the
