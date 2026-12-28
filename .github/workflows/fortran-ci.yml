@@ -39,8 +39,9 @@ jobs:
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-ci') }}
     # Lanes, each sized to stay under ~45 minutes with warm caches:
     #   fast        every test outside the lanes below (uploads coverage)
+    #   mpi         the multi-rank mpi tests
     #   e2e         the e2e pipeline tests except CloudSC and graupel (the README optimize blocks among them), the
-    #               multi-rank mpi tests, the integration tests, QE h_psi
+    #               integration tests, QE h_psi
     #   e2e-cloudsc CloudSC through the pipeline, then the CloudSC numerical tests (each a multi-GB -O3 build, so
     #               one at a time: four at once exhaust the runner's memory)
     #   e2e-graupel ICON AES graupel through the pipeline, then the graupel numerical tests
@@ -58,7 +59,7 @@ jobs:
       matrix:
         # LLVM 22 is the core version and runs every lane; LLVM 23 runs the fast lane only, so CI time does not grow.
         llvm: ['22']
-        lane: [fast, e2e, e2e-cloudsc, e2e-graupel, heavy-icon, heavy-qe, heavy-atmo, heavy-ocean]
+        lane: [fast, mpi, e2e, e2e-cloudsc, e2e-graupel, heavy-icon, heavy-qe, heavy-atmo, heavy-ocean]
         include:
         - llvm: '23'
           lane: fast
@@ -131,13 +132,13 @@ jobs:
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-    - name: e2e -- multi-rank mpi tests (2 ranks)
-      if: ${{ matrix.lane == 'e2e' }}
+    - name: mpi -- multi-rank mpi tests (2 ranks)
+      if: ${{ matrix.lane == 'mpi' }}
       # Tests whose required COMM_WORLD size is <= 2 (the two-rank pairwise regressions
       # assert ``Get_size() == 2``; the >= 2 and "2 or 4" tests only need >= 2).
       run: mpirun --oversubscribe -n 2 python -m pytest -p no:mpi -m "mpi and not mpi_needs_extra_ranks" $PYTEST_OPTS tests/
-    - name: e2e -- multi-rank mpi tests (4 ranks)
-      if: ${{ matrix.lane == 'e2e' }}
+    - name: mpi -- multi-rank mpi tests (4 ranks)
+      if: ${{ matrix.lane == 'mpi' }}
       # Tests needing > 2 ranks (user-comm split e2e needs >= 4; the ICON halo
       # exchanges need >= 3).
       run: mpirun --oversubscribe -n 4 python -m pytest -p no:mpi -m "mpi and mpi_needs_extra_ranks" $PYTEST_OPTS tests/
