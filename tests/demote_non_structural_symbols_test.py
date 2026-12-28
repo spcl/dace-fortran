@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Only iteration domains and data accesses keep their symbols; every other interstate symbol becomes a scalar."""
 
 import inspect

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multi-HLFIR driver: parse several files, merge, drop dead siblings,
 raise on unresolved calls.  Tests use pre-compiled HLFIR files written
 to tmp_path so the flang toolchain is exercised exactly once per test.

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SUM/PRODUCT/MINVAL/MAXVAL of inline elementals must materialise via buildElementalAnyAllReduce.
 Before the fix, the dispatcher only routed hlfir.any/hlfir.all through elemental-materialisation; SUM
 et al. fell to buildReduceNode -> traceToDecl on the elemental's result (no backing declare) ->

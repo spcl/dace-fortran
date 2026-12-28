@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pin the COMPLEX(KIND=*) ``%re`` / ``%im`` field accessor lowering.
 
 Fortran 2008's ``z%re``/``z%im`` are INTRINSIC COMPLEX accessors (equivalent

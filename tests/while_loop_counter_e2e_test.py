@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end test for the Fortran ``do counter = 1, n`` loop with an
 early ``return`` -- exactly the shape of NPB LU's ``ssor`` istep loop.
 

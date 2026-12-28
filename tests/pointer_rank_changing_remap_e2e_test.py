@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E numerical test for the POINTER rank-changing remap pattern: ``p(1:M, 1:K) =>
 arr1d`` rebinds a multi-D pointer to a 1D target (flang: fir.embox+shape_shift).
 The bridge detects it via MarkBoundsRemapViews, registers a View with column-major

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """QE ``hpsort`` GOTO-rewritten DO WHILE through the HLFIR frontend.
 
 The structurizer (lift-cf-to-scf) rewrites hpsort's ``goto_10`` flag loop and

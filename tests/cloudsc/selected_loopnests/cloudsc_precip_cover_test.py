@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Precip-cover MAX-RAN overlap formula from CLOUDSC (cloudscexp2_simplified.F90 lines
 2418-2451): cumulative ``ZCOVPTOT`` update across the JK column -- the block behind
 cloudsc_full's PCOVPTOT pattern A (~1e-3 decreasing offset at consecutive JKs).

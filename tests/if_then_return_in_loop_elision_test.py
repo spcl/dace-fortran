@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Repro for an IF-block elision bug (bisected from NPB LU's ``ssor``): inside a do-loop, an
 ``if (<cond>) then ... end if`` followed by ``if (<other-cond>) return`` silently drops the IF body's writes."""
 

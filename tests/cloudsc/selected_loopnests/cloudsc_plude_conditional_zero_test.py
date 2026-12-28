@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Conditional zero-or-keep pattern from cloudsc's PLUDE block (mirrors
 ``cloudscexp2_simplified.F90`` lines 1768-1788): section-slice INOUT dummy,
 self-update, 3-conjunct IF reading the just-written value, ELSE branch

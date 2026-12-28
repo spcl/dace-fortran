@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end proof that ``preprocess_cli --inplace`` needs no build-system glue: stage a vanilla automake Fortran project (no dace-fortran awareness), rewrite sources in place, run the user's normal autotools chain, and confirm a real ``libfoo.so`` loads and exports the rewritten kernel."""
 
 import ctypes

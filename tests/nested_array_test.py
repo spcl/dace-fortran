@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verbatim port of f2dace/dev:tests/fortran/nested_array_test.py."""
 
 import numpy as np

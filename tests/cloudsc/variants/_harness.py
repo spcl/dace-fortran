@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Single-TU extraction + call scaffolding for the CLOUDSC-GPU variant tests: inlines
 cloudsc_outer + dependency closure into one TU, builds the SDFG via the HLFIR bridge, and
 runs the same TU through gfortran/f2py as the value baseline on identical seeded inputs.

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end emitter tests -- consumes (FrozenSignature, OriginalInterface,
 FlattenPlan) and writes <entry>_bindings.f90 mirroring hlfir-flatten-structs.
 Asserts on Fortran shapes present/absent (zero-copy); no compile-and-run here.

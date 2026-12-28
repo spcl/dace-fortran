@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Three Fortran linalg intrinsics that each lower to a first-class HLFIR op:
 !   * matmul(A, B)      - hlfir.matmul      -> blas.MatMul (GEMM shape)
 !   * transpose(A)      - hlfir.transpose   -> standard.Transpose

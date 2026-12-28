@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dycore + sibling-SDFG E2E for a struct-shaped external call.
 
 Scales the flat-arg architecture proof in test_dycore_ext_velocity_e2e.py (inner_axpy(n,a,x,y))

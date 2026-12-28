@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Exhaustive probe of every Fortran storage-association / aliasing pattern the bridge may
 encounter -- one IR shape per Fortran reshape/aliasing construct Flang's HLFIR/FIR emits.
 Classification audited against HLFIROps.td + FIROps.td and Fortran 2018 15.5.2.4-15.5.2.10.

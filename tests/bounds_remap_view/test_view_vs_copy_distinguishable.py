@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pins that view-semantics and copy-semantics Fortran array ops are always
 structurally distinguishable in HLFIR -- the load-bearing assumption behind
 Approach A for bounds-remapping pointer assignment (``ptr(lo:hi) =>

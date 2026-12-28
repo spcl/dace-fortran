@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pointer-to-flat-subset tests  --  POINTER rebound to a slice of an
 array that came out of ``hlfir-flatten-structs``.
 

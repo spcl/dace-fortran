@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """f90-binding e2e: (a) minimal flat SDFG, (b) struct-flatten SDFG asserting a non-empty ``FlattenPlan`` (binding reconstructs the derived type, not a silent no-op).
 
 Complements ``cloudsc_flux_bindings_e2e_test`` / ``struct_bindings_e2e_test``.

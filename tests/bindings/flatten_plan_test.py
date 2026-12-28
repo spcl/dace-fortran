@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FlattenPlan`` data model  --  JSON round-trip, index substitution,
 strip helpers, recipe equality."""
 

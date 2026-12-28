@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests two robustness features of the fparser single-TU inliner needed to ingest
 *real* ICON sources (not just cpp-clean fixtures):
 

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whole per-column fused ICON AES graupel (``aes_graupel_fused/graupel.f90``, 1556 lines) through the frontend into ONE SDFG, compared against the gfortran build of the same source.
 
 The fused variant runs one ``iv`` loop per column: microphysics over ``k`` followed by the sedimentation scan over ``k`` (``kmin(np)``, scalar ``eflx``, ``vt(np)``).  The source is the user's file and stays verbatim, including its quirks, which the test preserves: ``qnc(ivstart)`` is used for every column, ``pflx(iv,k)`` is written only for ``k >= MINVAL(kmin)`` (outputs are zeroed before both calls) and ``kstart`` skips the upper levels.

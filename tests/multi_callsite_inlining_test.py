@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Two inlined call sites of the same callee against different arrays -- reduces the
 cloudsc shape that broke view_test_2 (multi-callsite section-slice dummies) to a
 minimal form.  ``..._whole_array``: no view-alias machinery involved.

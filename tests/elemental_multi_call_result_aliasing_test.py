@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multiple calls to the same inlined function in ONE expression must each get a
 distinct result temporary. Flang emits distinct fir.call SSA results; the bridge must
 not collapse them onto a single result scalar (else every read sees the last call).

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Audit struct-field name resolution across the bridge.
 
 traceToDecl fix (25f8e83) flattens ``<parent>_<member>`` for

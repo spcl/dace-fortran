@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Supportability tests for the static-vtable monomorphisation front-end
 (``dace_fortran.inliner.ast_desugaring.monomorphize``). Supported shapes (abstract base +
 concrete subtypes, each providing %init/%solve, single-level) must yield a

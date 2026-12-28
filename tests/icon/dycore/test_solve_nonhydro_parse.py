@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parse the ICON dynamical core (mo_solve_nonhydro::solve_nh) through the bridge
 -- tier-3/automake integration end to end. setup_icon_dycore.sh clones ICON,
 inits submodules, configures, and runs `bear -- make` to capture

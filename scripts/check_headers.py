@@ -1,14 +1,15 @@
 #!/usr/bin/env python
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Enforce the copyright / SPDX header on the core package.
+"""Enforce the copyright / SPDX header on our own sources.
 
-Every tracked ``.py`` / ``.cpp`` / ``.h`` file under ``dace_fortran/`` must begin with a copyright line followed
-by the SPDX line ``SPDX-License-Identifier: GPL-3.0-or-later`` (after an optional shebang and coding line).
+Every tracked source file with a suffix of ``COMMENT_PREFIX`` must begin with a copyright line followed by the
+SPDX line ``SPDX-License-Identifier: GPL-3.0-or-later`` (after an optional shebang and coding line).
 
 The copyright line matches loosely, so ``--fix`` never rewrites it: it appends a missing SPDX line below it, or
 inserts both lines. Without arguments the files come from ``git ls-files``. Exits 1 when a header is missing.
-``tests/`` is out of scope: it holds byte-compared fixture sources.
+Out of scope are the vendored sources of ``THIRD_PARTY_PREFIXES`` and every Fortran file: many are third-party code
+under their own licence or byte-compared fixtures.
 """
 
 import argparse
@@ -20,7 +21,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: Comment prefix per checked suffix; the SPDX line and the canonical header use it.
-COMMENT_PREFIX = {".py": "#", ".cpp": "//", ".h": "//"}
+COMMENT_PREFIX = {
+    ".py": "#",
+    ".pyi": "#",
+    ".sh": "#",
+    ".cmake": "#",
+    ".yml": "#",
+    ".yaml": "#",
+    ".cpp": "//",
+    ".h": "//",
+}
 
 # What --fix writes into a file with no copyright line at all (the canonical form).
 COPYRIGHT_LINE = "Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved."
@@ -31,7 +41,8 @@ COPYRIGHT_BODY_RE = re.compile(
     r"Copyright \d{4}(-\d{4})? ETH Zurich and the [\w.-]+ authors\.(\s+All rights reserved\.)?$"
 )
 
-SCOPE_PREFIXES = ("dace_fortran/",)
+#: Vendored code, which keeps the notices of its authors (see ``NOTICE``).
+THIRD_PARTY_PREFIXES = ("tests/cloudsc/variants/dwarf-p-cloudsc/",)
 
 CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=]")
 
@@ -43,7 +54,7 @@ def comment_prefix(rel: str) -> str | None:
 
 def in_scope(rel: str) -> bool:
     posix = rel.replace("\\", "/")
-    return comment_prefix(posix) is not None and any(posix.startswith(p) for p in SCOPE_PREFIXES)
+    return comment_prefix(posix) is not None and not posix.startswith(THIRD_PARTY_PREFIXES)
 
 
 def tracked_sources() -> list[str]:

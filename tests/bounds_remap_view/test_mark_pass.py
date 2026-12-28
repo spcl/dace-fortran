@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit coverage for the ``hlfir-mark-bounds-remap-views`` pass.
 
 Tags a bounds-remapping pointer assign's (``ptr(1:N*K) => target(:, slice)``) LHS ``hlfir.declare`` with ``hlfir_bridge.bounds_remap_view`` so the SDFG builder emits a View node instead of routing through index-rewriting.  Runs against the four pinned probes from ``test_view_vs_copy_distinguishable.py`` and checks the tag fires on exactly the view probe.

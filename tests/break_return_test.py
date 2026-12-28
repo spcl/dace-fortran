@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Builder-side emit handlers for BreakBlock/ReturnBlock: given an ``SDFGBuilder``
 seeded with a stub AST (``kind="break"``/``"return"``), the emitted SDFG must
 validate, compile, and run correctly. Bridge-side EXIT detection (real Fortran

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ALLOCATABLE members of an array of records allocated in the kernel with runtime or multi-dimensional extents:
 flattened ELLPACK-style into a companion padded to the largest extent seen, sized before the first ALLOCATE."""
 

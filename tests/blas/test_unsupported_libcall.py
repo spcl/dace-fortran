@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An unrecognised routine within a known library convention (MPI/FFTW3/BLAS/LAPACK)
 must raise ``NotImplementedError``, not silently degrade to an invalid ``_out = ?``
 tasklet. When the bridge gains support for the probed routine, swap it for a still-

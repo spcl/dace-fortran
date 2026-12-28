@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Baseline HLFIR coverage: MIN intrinsic with mixed scalar/array reads.  Split out of ``ported_from_f2dace_windmill_test.py``.
 
 Legacy-behavior anchor (incl. the 0-size MINVAL(dt) edge case); the HLFIR lowering

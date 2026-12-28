@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Smallest-possible AoS-of-pointer-records: one record, one pointer
 ! member, two slots.  Mirrors the inner shape of Graupel's t_qx_ptr%x.
 MODULE m

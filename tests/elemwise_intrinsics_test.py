@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end test for elementwise Fortran intrinsics.
 
 Builds ``elemwise_sin(a, b, n)`` through the HLFIR frontend: flang lowers

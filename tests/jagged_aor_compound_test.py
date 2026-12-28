@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Compound jagged + AoR + double-buffer probes.
 
 Builds up from a plain Array-of-Records-of-jagged-members to the full ICON-dycore-style

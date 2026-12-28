@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2E tests for the LAPACK routines beyond ``getrf``/``potrf``: ``potrs``, ``geqrf`` and ``orgqr`` have no
 library node and are rejected as unsupported library calls."""
 

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end coverage for the unified external-function policy and its rich-ABI escape hatch :func:`dace_fortran.keep_external`.
 
 Simple ``bind(c)`` cases derive their arg plan from the HLFIR call site via

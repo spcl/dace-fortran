@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Coverage for enum-aware binding emission -- closes the Pattern 2 loop at the binding
 layer (the binding accepts ``flag='c'`` but calls the SDFG with ``flag=0``; the SDFG
 itself takes only integer args).

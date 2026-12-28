@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``hlfir-flatten-structs`` struct-flattening tests: module-level and local ``type(t) :: s``
 with array/scalar members, extent recovery via ``fir.SequenceType``. SDFG output checked
 against gfortran/f2py; includes a negative loud-failure test.

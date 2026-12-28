@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The full ICON ``solve_nh`` dycore lowers to an SDFG whose Fortran binding
 COMPILES -- prerequisite for the standalone e2e and the ICON binding-swap integration.
 

@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Two pointer members of different rank inside one record -- mirrors
 ! Graupel's t_qx_ptr more closely (p:(:) and x:(:,:)).
 MODULE m

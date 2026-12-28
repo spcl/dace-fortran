@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Runtime index dispatch: ``q(iqx)%x(i, j)`` where ``iqx`` is a
 ! lookup-table-driven scalar.  This is the exact shape Graupel's
 ! ``ix = 1..np ; iqx = qp_ind(ix)`` loop body produces.

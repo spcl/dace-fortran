@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Reproducible setup for the ICON dynamical-core (mo_solve_nonhydro) parse
 # test.  We do NOT need a working ICON binary -- only enough of a build that
 # flang can cpp-preprocess + emit HLFIR for the dycore TU and its USE-closure.

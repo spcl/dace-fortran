@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """False-positive avoidance for the double-buffer split pass.
 
 The bridge's ``splitDoubleBufferMembers`` (FlattenStructs.cpp:2634) splits an

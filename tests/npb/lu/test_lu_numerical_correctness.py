@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """NAS Parallel Benchmark LU -- end-to-end numerical correctness.
 
 Companion to :mod:`test_lu_multi_file_build` / :mod:`test_lu_single_file_build`

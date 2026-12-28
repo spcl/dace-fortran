@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ALLOCATED intrinsic -- Flang lowers ``ALLOCATED(arr)`` to a null-pointer check on the
 heap descriptor.  The bridge tracks it via a companion ``<arr>_allocated`` int32 SDFG
 symbol: 1 at ALLOCATE, 0 at DEALLOCATE and at module-walk start.  Each test compares

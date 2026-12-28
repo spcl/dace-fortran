@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end test for the early-return-inside-loop pattern.
 
 NPB LU's ``ssor`` has an early ``return`` inside a counted loop. After

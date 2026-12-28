@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 default_language_version:
   python: python3
 
@@ -57,11 +59,11 @@ repos:
     files: '\.(f90|F90)$'
     exclude: '^tests/'
   - id: dace-fortran-headers
-    name: copyright / SPDX header (core package)
+    name: copyright / SPDX header
     entry: uv run --no-sync python scripts/check_headers.py --fix
     language: system
     require_serial: true
-    files: '\.(py|cpp|h)$'
+    files: '\.(py|pyi|sh|cmake|ya?ml|cpp|h)$'
   - id: dace-fortran-large-files
     name: block files > 500 KiB
     entry: uv run --no-sync python scripts/check_large_files.py

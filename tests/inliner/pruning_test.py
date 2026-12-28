@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace_fortran.inliner.ast_desugaring import desugaring, optimizations, pruning
 from tests.inliner.fortran_test_helper import SourceCodeBuilder, parse_and_improve
 

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tier-3 prebuilt-HLFIR end-to-end across two mock projects built with two different build systems, confirming :func:`build_sdfg_from_hlfir` is generic -- the canonical path for codebases too large/dep-tangled to compile directly (ICON/ECRAD/...).
 
 Usage: ``python -m dace_fortran.emit_hlfir <build>/compile_commands.json --out <build>/hlfir [--stub <stub.f90>]...`` reads the DB for build order + -I/-D flags.

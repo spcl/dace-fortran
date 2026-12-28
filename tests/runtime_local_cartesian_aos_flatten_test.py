@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a LOCAL, RUNTIME-SIZED array-of-struct with a static-array leaf
 member (ICON-O's t_cartesian_coordinates :: x(3)) must flatten to a multi-dim
 SoA companion p_x(n, nb, 3), even though the outer extents are runtime-only.

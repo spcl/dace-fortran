@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end smoke for ``cmake/DaceFortran.cmake``: a self-contained CMake
 project includes the module, configures, builds, and asserts the preprocess
 custom commands ran and every source landed.  Pins the build-system-integration

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Comprehensive numerical coverage for Fortran ``POINTER`` rebind shapes.
 
 Each test rebinds a ``POINTER`` to some target shape, exercises it

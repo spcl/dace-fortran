@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scatter self-alias eval-order (audit crit#8).
 
 ``a(idx_w) = a(idx_r)`` is a vector-subscript scatter whose RHS gathers off the

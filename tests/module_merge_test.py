@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``merge_used_modules`` (the fparser-free single-TU pass).  Contract:
 separate-files-together and single-merged-file compiles must be numerically
 equivalent, and the HLFIR bridge must build a correct SDFG from the merged TU.  Plus

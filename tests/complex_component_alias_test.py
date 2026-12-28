@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Complex-as-2-reals sequence association (``REAL(2,N)`` dummy aliasing a
 ``COMPLEX`` array element) -- the QE ``qvan2`` ``qg(2,ngy) <- qgm(1,ijh)`` pattern.
 

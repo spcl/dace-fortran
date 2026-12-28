@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Hardcoded ICON configure for the Ubuntu / GCC-15 / OpenMPI-5 / system-NetCDF
 # CPU build with DaCe-generated `libvelocity_inner_wrap.so` linked in.
 # fp64 only -- mixed precision is NOT enabled.

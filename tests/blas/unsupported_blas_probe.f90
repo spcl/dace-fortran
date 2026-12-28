@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Unsupported-call near-miss probe: ``DROT`` (Givens rotation) is in
 ! ``knownBlasNames()`` -- so the bridge detects it AS a BLAS call -- but
 ! is intentionally NOT in ``blasCalleeTag``'s emitter set (a rarely-used

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Step 4: same-signature swap of ICON's ``solve_nh`` for our binding.
 
 ``solve_nh`` in ``mo_solve_nonhydro.f90`` becomes a DIFFERENTIAL DRIVER: signature/

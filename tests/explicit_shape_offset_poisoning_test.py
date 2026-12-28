@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: literal-lower-bound heuristic must not poison an explicit-shape
 (fir.ShapeOp) array's offset.
 

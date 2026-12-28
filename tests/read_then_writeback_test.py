@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Phase I -- read-then-writeback to the same scalar/length-1 array must
 produce two distinct access nodes in one state, never a cycle.
 

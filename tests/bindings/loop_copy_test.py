@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Per-renderer tests for the alias / copy-in / copy-out primitives.
 
 Each renderer tested in isolation: single recipe in, list of Fortran lines out.

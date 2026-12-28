@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verbatim port of f2dace/dev:tests/fortran/intrinsic_count_test.py.
 
 Legacy-behavior anchor; the HLFIR lowering and node expansion are pinned by

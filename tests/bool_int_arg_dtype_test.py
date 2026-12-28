@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Boolean/integer argument dtype correctness. Regression guard for the cloudsc_full PLUDE
 diagnosis (a LOGICAL array read with the wrong element width corrupted LDCUM across element
 boundaries): a default LOGICAL is its 4-byte storage on the SDFG signature. E2e against an

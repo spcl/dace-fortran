@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ported from upstream tests/fortran/desugaring/analysis_test.py."""
 
 from dace_fortran.inliner.ast_desugaring import analysis

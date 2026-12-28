@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Same-signature differential swap of ICON's ocean ``solve_free_sfc_ab_mimetic``
 body -- the ocean twin of :file:`test_icon_solve_nh_swap.py`.  The subroutine
 becomes a DIFFERENTIAL DRIVER (signature byte-identical to pristine) that deep-copies

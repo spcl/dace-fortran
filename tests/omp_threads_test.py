@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``BindOmpThreadCount``: the symbol a thread-strided ``CPU_Persistent`` map uses for the team
 size is bound at SDFG entry from ``omp_get_max_threads()``, not passed in by the caller."""
 

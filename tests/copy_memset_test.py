@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whole-array copy -> ``CopyLibraryNode`` and zero-fill -> ``FillLibraryNode``.
 
 Exercises the two ``hlfir.assign`` shapes that skip the tasklet/loop path

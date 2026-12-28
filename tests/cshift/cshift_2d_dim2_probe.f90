@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! CSHIFT 2-D along Fortran dim=2.
 SUBROUTINE cshift_2d_dim2(n, m, arr, out)
   IMPLICIT NONE

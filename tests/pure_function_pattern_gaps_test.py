@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """PURE FUNCTION / ELEMENTAL array-return call-site shapes, now lowered. Each test pins a
 distinct call-site shape from production NPB/climate benchmarks (graupel's
 ``precip1(...)``, NPB-LU's ``snow_*`` chains); together with

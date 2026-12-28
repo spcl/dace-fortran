@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Real-ICON validation for static-vtable monomorphisation.
 
 monomorphize_rewrite_test.py proves each rewrite primitive + the driver

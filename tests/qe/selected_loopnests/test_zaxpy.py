@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """QE/SC26 zaxpy indirect complex-AXPY layout matrix: y += x under gather/scatter index maps, swept
 over data layouts, checked against a numpy reference.
 

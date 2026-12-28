@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``build_on_root`` must turn a rank-0 build failure into a clean all-rank error, not a
 collective deadlock.
 

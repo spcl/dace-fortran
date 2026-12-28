@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SIZE / LBOUND / UBOUND / SHAPE intrinsics -- Flang lowers these to ``fir.box_dims`` on the
 array's box; the bridge maps each result number to the right shape symbol:
 

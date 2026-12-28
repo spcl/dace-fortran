@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Drift guard for the committed DE-POLYMORPHISED ICON-O surface solver.
 
 flang lowers ``t_ocean_solve``'s virtual dispatch to ``fir.dispatch`` (no SDFG

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: the wrapper's early/late symbol-population split must move each
 ``if (guard) then / sym=<shape> / else / sym=0 / end if`` guard block as a UNIT.
 

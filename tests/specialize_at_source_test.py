@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Source-level inlining resolves the ICON halo ``sync_patch_array`` ``typ``-ladder pointer
 rebind: the bridge's View model can't lower a runtime-selected rebind (rejected as an
 interleaved rebind), but every call site passes a compile-time ``typ`` -- so inlining the

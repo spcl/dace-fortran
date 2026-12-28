@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducer for the cloudsc_full / bottom_lower structural failure: a 3-D ``intent(inout)`` array
 passed as a 2-D slice ``a(:,:,ib)`` to an inlined read-only callee must alias the caller's storage --
 a broken alias reads uninitialised memory (~1e228), a gross mismatch rather than a tolerance issue."""

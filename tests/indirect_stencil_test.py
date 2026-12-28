@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end test for the indirect-access stencil (``kin_to_cell``): SDFG vs
 gfortran/f2py on random input, plus structural checks that each distinct
 ``edge_idx(jc, k)`` load mints a fresh symbol ``edge_idx_at<gid>`` and becomes an

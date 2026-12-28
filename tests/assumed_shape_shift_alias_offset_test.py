@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``a(lb:)`` (fir.shift) aliased through an inlined ``b(:)`` callee must rebase reads by ``(lb_outer - 1)``.
 
 Regression: ``declareLowerBounds`` classified the fir.shift bound but returned empty, skipping the rebase (read off by ``lb-1``).

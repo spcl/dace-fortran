@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M1: an OPTIONAL dummy's presence must forward through the binding.
 Fix: wrapper sources <dummy>_present from present(x) (was hardwired to 0, so callers passing the
 optional still got the absent branch). Pins both the emitted .f90 plumbing and numeric match vs an

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Minimal repro of NPB LU's "SSOR sweep no-op" bug: the full LU SDFG produces
 residuals ~6.79e4 regardless of itmax, instead of the reference's 15159->2087->0.016
 progression for itmax=1,5,50.

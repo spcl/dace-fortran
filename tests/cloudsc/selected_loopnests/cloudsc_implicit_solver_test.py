@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Implicit microphysics solver pipeline from CLOUDSC (cloudscexp2_simplified.F90 lines
 3257-3380): ZQLHS construction, ZQXN RHS init, LU forward+back substitution (also
 covered alone in test_sdfg_equivalence.py), sub-epsilon clamp, ZQXN2D/ZQXNM1 carry,

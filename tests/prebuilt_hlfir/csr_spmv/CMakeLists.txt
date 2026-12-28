@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # CSR sparse matrix-vector multiplication -- second mock project
 # for the prebuilt-HLFIR pipeline test.  Deliberately tiny + no
 # external deps (no MPI, no netCDF) so the helper's general path

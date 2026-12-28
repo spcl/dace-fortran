@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multi-rank real-MPI differential for the ICON-O ocean dycore
 ``solve_free_sfc_ab_mimetic`` -- the multi-rank counterpart to
 ``test_solve_free_sfc_numerical_e2e.py``.

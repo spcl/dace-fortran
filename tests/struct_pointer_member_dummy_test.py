@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pointer-array member on a DUMMY-ARG struct (distinct from
 ``derived_type_test::test_struct_pointer_member_slice_rebind``, which covers a LOCAL
 instance). Route: ``FlattenStructs::replaceStructArg``. Before the fix at

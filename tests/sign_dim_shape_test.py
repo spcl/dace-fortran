@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end tests for Fortran ``SIGN``/``DIM``/``SHAPE`` through the HLFIR frontend.
 
 - ``SIGN(a, b)``: float -> ``math.copysign`` (bridge's ``binary_math`` table); integer ->
