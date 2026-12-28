@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Assumed-shape dummies have ``lbound=1`` inside the callee regardless of the
 caller's custom bounds. After ``hlfir-inline-all`` splices the callee body in,
 the inlined declare keeps its 1-based view distinct from the caller's custom-

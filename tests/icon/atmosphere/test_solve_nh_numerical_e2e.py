@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bit-exact single-rank differential for ICON's solve_nh dycore vs stock gfortran (numerical
 counterpart to build-only test_solve_nh_binding.py), using the same run_kernel_e2e engine as
 test_velocity_numerical_e2e, scaled to the ~900-arg dycore.

@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Assumed-shape pointer targets: ``q(iqx)%x => target(:,:)`` where every
 ! rebind target is an ASSUMED-SHAPE dummy (``REAL :: t(:,:)``), so the
 ! AoS-of-pointer-records gather temp's inner extents are not a static

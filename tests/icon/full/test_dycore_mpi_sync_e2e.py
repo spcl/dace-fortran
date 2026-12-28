@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dycore + real-MPI halo-exchange ``sync_patch_array`` e2e (2 ranks/pair).
 
 Runs under ``mpirun --oversubscribe`` at any even rank count (CI uses -n 4): COMM_WORLD

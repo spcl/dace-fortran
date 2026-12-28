@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the bridge's name-collision detection between builder.arrays/scalars/symbols.
 
 A name appearing as multiple VarInfos with different roles (e.g. an ARRAY

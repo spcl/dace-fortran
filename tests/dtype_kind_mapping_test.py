@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran KIND -> SDFG dtype mapping invariants.
 
 Two rules that must hold globally (the binding/codegen depend on them):

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Dycore + sibling-SDFG e2e for a VALUE-RECORD-ARRAY struct member: numerical counterpart to the
 build-only ABI pin in marshal_shim_abi_alignment_test.py. A derived-type member that is an allocatable
 array of a value record (box<heap<array<record>>>) -- the shape of ICON's t_patch%edges%primal_normal_cell

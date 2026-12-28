@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bridge hazard-guard coverage: RAW / WAR / WAW sibling assigns.
 
 Several statements in one loop body touching the same array land as separate

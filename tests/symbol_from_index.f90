@@ -1,3 +1,5 @@
+! Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Local scalar ``ix`` is used exclusively as an array index (``a(ix)``),
 ! not in scalar arithmetic.  The HLFIR frontend should classify it as a
 ! symbol so an assignment to it (``ix = 1``) triggers a state change,

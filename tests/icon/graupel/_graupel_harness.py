@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared harness for the AES graupel tests: gfortran reference build, SDFG/reference call wrappers and deterministic physical input columns.
 
 Both graupel variants (the original Muphys layout under ``aes_graupel/`` and the per-column fused layout under ``aes_graupel_fused/``) export ``mo_aes_graupel::graupel_run`` with the same interface, so one C-bound caller (``graupel_caller.f90``) and one set of input columns serve both.

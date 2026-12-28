@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end tests for the QE / SC26-Layout-AD experiment kernels (E1-E5): each
 kernel compiles through both the bridge and f2py, compared to rtol=1e-12.
   E1 MatrixAdd:    C(i,j) = C(i,j) + A(i,j) + B(i,j)

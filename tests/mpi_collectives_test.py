@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MPI collectives (``MPI_Barrier`` / ``MPI_Allreduce`` / ``MPI_Bcast``) ->
 DaCe ``dace.libraries.comm`` library nodes -- no MPI op should be left external.
 

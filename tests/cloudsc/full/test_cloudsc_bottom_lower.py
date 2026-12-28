@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bottom-LOWER reproducer: keeps solvers + flux + tendency (cloudsc.F90:3356-3710), drops
 bottom-upper physics (2620-3355) -- ZSOLQA/ZSOLQB/ZCOVPTOT stay at their zero reset.
 Expect PASS at rtol=atol=1e-14. Bisection chain: top_half PASS, bottom_half FAIL,

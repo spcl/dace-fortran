@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit test for the ``mo_solve_nh_diff`` differential helpers.
 
 The ICON binding-swap integration runs stock ``solve_nh`` and SDFG

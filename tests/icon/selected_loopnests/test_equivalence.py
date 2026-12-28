@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Struct-vs-flat numerical equivalence for the six E6 velocity-advection representative
 loopnests. Each ``loopnest_N.f90`` is self-contained: struct-typed + flattened kernel,
 driver with deterministic random inputs, exits 0 iff outputs match within 1e-12 (bit-exact

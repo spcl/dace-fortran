@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Round-trip tests for the ``dace_fortran.libraries.fortran_io`` Read / Write nodes.
 
 Each test writes arrays through a ``Write`` node (the shipped iso_c_binding

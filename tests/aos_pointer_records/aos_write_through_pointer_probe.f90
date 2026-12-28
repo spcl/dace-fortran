@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Writes through the pointer alias.  The lift pass has to insert a
 ! copy-out at function exit so the underlying TARGET sees the updates.
 MODULE m

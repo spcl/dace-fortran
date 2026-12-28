@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An inlined callee's optional dummy that names an entry variable stays a variable of its own.
 
 QE's ``addusxx_g`` declares ``becpsi_r(nkb)``, an optional dummy ``vexx_bp_k_gpu`` never passes, and the entry's record

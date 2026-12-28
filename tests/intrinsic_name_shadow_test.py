@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression cover for the intrinsic-name-shadow family (backlog M4 / Ext 5).
 
 A user variable named after a Fortran intrinsic (``max``, ``sum``, ``sqrt``, ...)

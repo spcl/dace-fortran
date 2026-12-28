@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Differential binding-swap patch for ICON's ocean
 ``mo_ocean_ab_timestepping_mimetic::solve_free_sfc_ab_mimetic`` -- the ocean twin of
 :file:`_icon_solve_nh_patch.py`.  Rewrites the subroutine into a DIFFERENTIAL DRIVER:

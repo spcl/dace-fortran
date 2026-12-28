@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Extract one ICON atmosphere kernel into a single, self-contained, COMPILING .f90 -- the input->single-TU stage for the dynamical core.  Mirrors :mod:`icon.ocean._extract_single_tu` but inlines the halo exchange (sync_patch_array/exchange_data) instead of externalising it; the inliner's monomorphisation pass devirtualises the t_comm_pattern dispatch.
 
 Pipeline: merge_used_modules -> inline_to_single_tu(expand_cpp, tolerate_external_uses, monomorphize) -> gfortran -fsyntax-only.

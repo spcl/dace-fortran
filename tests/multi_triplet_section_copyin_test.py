@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a copy_in/copy_out section with MORE THAN ONE triplet must fold.
 
 ``hlfir-fold-copy-in-out`` used to handle only a single trailing triplet (``arr(i, lo:hi)``),

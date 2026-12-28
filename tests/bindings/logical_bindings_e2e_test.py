@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e LOGICAL binding tests: the SDFG works on the caller's LOGICAL storage (build+compile+run, vs emit_bindings_test.py's string-match coverage).
 Covers rank-1/2/3 default LOGICAL, LOGICAL(KIND=1/4/8), c_bool pass-through, and scalar LOGICAL."""
 

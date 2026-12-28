@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran ``POINTER`` rebinding under the strict-no-aliasing assumption: the bridge
 collapses ``ptr => target`` in ``hlfir-rewrite-pointer-assigns`` so every read/write of the
 pointer becomes an access to the rebind target's storage -- unsafe if the program relies on

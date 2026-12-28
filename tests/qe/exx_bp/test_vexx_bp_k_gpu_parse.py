@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parse-stress anchor for QE's exx_bp::vexx_bp_k_gpu GPU kernel.
 
 ast_v1_vexx_bp_k_gpu.f90 is the pre-processed flat-Fortran checkpoint from

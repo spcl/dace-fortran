@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ported from f2dace/dev:tests/fortran/array_to_loop_offset.py.
 
 HLFIR handles offset normalisation uniformly via ``offset_<arr>_d<i>`` symbols (folded by ``sdfg.specialize``), so the old with/without-normalisation split collapses to one path here.

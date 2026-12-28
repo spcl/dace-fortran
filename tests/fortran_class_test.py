@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Port of f2dace/dev:tests/fortran/future/fortran_class_test.py (``recv`` is zero-initialized: the original read it uninitialized)."""
 
 import numpy as np

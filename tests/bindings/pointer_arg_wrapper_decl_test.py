@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: a top-level POINTER entry arg must be declared ``pointer`` (not
 ``target``) in the generated wrapper head so ``associated(<arg>)`` compiles
 (commit aff27ae).

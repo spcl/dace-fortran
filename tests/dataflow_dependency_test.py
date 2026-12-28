@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """RAW/WAR/WAW/RAR dataflow-dependency pins between tasklets in one Fortran basic block.
 
 Catches the cloudsc Section 4.5 bug (commit e85ec1f8f): codegen reordered a

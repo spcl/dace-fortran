@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass->bridge->FlattenPlan round-trip: hlfir-flatten-structs stamps a
 structurally correct hlfir.flatten_plan attribute that the bridge decodes into FlattenPlan.
 """

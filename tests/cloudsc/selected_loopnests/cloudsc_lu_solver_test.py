@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LU forward+back substitution loopnest from CLOUDSC.
 
 Lifts the LU-solve block (cloudscexp2_simplified.F90:3308-3336) that solves

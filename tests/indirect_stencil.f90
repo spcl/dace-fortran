@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Reduced form of the ICON e_bln_c_s interpolation that maps edge-based
 ! kinetic energy onto cell centres (see mo_velocity_advection.f90's z_ekinh
 ! update).  Each cell samples three edges via the connectivity table

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared configuration for the ICON-O (ocean) ``input -> single TU`` extraction.
 
 Extracts a numerically critical ocean kernel into a self-contained, compiling

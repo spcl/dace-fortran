@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Coverage for ``DO i = lo, hi, step`` loops whose step is a RUNTIME value (scalar arg or
 array element), not a compile-time literal. The bridge previously refused all non-constant
 steps with a defensive throw; encountered upstream in QE's ``vexx_bp_k_gpu``

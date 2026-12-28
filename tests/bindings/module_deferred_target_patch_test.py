@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: module-level allocatables get TARGET; pointers and derived-type components do not."""
 
 from dace_fortran.bindings.build_fortran_library import _ensure_target_on_module_deferred_arrays

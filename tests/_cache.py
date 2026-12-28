@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Disk memo for deterministic test by-products (f2py reference builds, static-analysis verdicts).
 
 An entry is keyed by a digest of everything that determines it (source text, flags, toolchain versions), so a hit

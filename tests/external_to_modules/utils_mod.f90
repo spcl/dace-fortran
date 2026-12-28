@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Sidecar module whose procedures are referenced via EXTERNAL in the
 ! example kernels below.  The bridge needs the module to see the
 ! procedure interfaces; the ``replace_external_with_modules`` pass

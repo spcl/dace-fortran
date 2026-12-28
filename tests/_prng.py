@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SC26 ``Xor64Rng`` reproduced in numpy for the QE tests -- verbatim port of
 ``Experiments/common/prng.h`` (splitmix64 seed + xorshift64 draw) so the SDFG
 and numpy reference draw from the same stream."""

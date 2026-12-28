@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ICON integration: per-call ORIGINAL-vs-BINDING bit-exact for a dycore call site.
 
 The ``integration`` lane's contract: duplicate the input state, run ORIGINAL ICON Fortran

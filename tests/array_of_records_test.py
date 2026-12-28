@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array-of-Records (AoR) e2e tests: Fortran ``TYPE(t) :: arr(N)`` (array of structs).
 
 ``hlfir-flatten-structs`` lowers AoS to SoA, keyed by ``<base>_<field>`` (``arr % x`` -> ``arr_x``).

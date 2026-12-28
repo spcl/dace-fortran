@@ -1,34 +1,15 @@
 #!/usr/bin/env python
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Enforce the copyright / SPDX header on the core package.
+"""Enforce the copyright / SPDX header on our own sources.
 
-Every tracked source file under ``dace_fortran/`` (Python, C++ and C headers) must
-begin with a copyright line immediately followed by the matching SPDX line::
+Every tracked source file with a suffix of ``COMMENT_PREFIX`` must begin with a copyright line followed by the
+SPDX line ``SPDX-License-Identifier: GPL-3.0-or-later`` (after an optional shebang and coding line).
 
-    # SPDX-License-Identifier: GPL-3.0-or-later   (.py)
-
-    // SPDX-License-Identifier: GPL-3.0-or-later  (.cpp, .h)
-
-(An optional ``#!`` shebang and/or a PEP 263 ``coding`` line may precede a Python
-header; the copyright line is then required immediately after, with the SPDX line
-right below it.)
-
-The copyright line is matched loosely (any single year or year range, any
-``ETH Zurich and the <project> authors`` phrasing) so a file that predates the current
-wording still counts -- ``--fix`` never rewrites or duplicates that line, it only
-appends the missing SPDX line directly below it. A file with no copyright line at all
-gets the full canonical two-line header inserted instead.
-
-Scope -- the CORE package only: ``dace_fortran/``. ``tests/`` and top-level ``scripts/``
-are a separate, deferred header pass (dace-fortran's ``tests/`` holds byte-compared
-fixture sources, mirroring the dirs the format hook already treats specially).
-
-Run standalone with no arguments and the tool discovers the scope via
-``git ls-files``; pre-commit instead passes the staged files as positional
-arguments (already narrowed by the hook's path filter). ``--fix`` inserts the
-header in place; without it the tool only reports, exiting 1 when any in-scope
-file is missing the header (the offenders and the fix command are printed).
+The copyright line matches loosely, so ``--fix`` never rewrites it: it appends a missing SPDX line below it, or
+inserts both lines. Without arguments the files come from ``git ls-files``. Exits 1 when a header is missing.
+Out of scope are the vendored sources of ``THIRD_PARTY_PREFIXES`` and every Fortran file: many are third-party code
+under their own licence or byte-compared fixtures.
 """
 
 import argparse
@@ -40,7 +21,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: Comment prefix per checked suffix; the SPDX line and the canonical header use it.
-COMMENT_PREFIX = {".py": "#", ".cpp": "//", ".h": "//"}
+COMMENT_PREFIX = {
+    ".py": "#",
+    ".pyi": "#",
+    ".sh": "#",
+    ".cmake": "#",
+    ".yml": "#",
+    ".yaml": "#",
+    ".cpp": "//",
+    ".h": "//",
+}
 
 # What --fix writes into a file with no copyright line at all (the canonical form).
 COPYRIGHT_LINE = "Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved."
@@ -51,10 +41,8 @@ COPYRIGHT_BODY_RE = re.compile(
     r"Copyright \d{4}(-\d{4})? ETH Zurich and the [\w.-]+ authors\.(\s+All rights reserved\.)?$"
 )
 
-# Included root; dace-fortran has no ported-kernel / generated-distribution
-# subtree analogous to an upstream project's vendored third-party code, so there is
-# nothing to carve back out here.
-SCOPE_PREFIXES = ("dace_fortran/",)
+#: Vendored code, which keeps the notices of its authors (see ``NOTICE``).
+THIRD_PARTY_PREFIXES = ("tests/cloudsc/variants/dwarf-p-cloudsc/",)
 
 CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=]")
 
@@ -66,7 +54,7 @@ def comment_prefix(rel: str) -> str | None:
 
 def in_scope(rel: str) -> bool:
     posix = rel.replace("\\", "/")
-    return comment_prefix(posix) is not None and any(posix.startswith(p) for p in SCOPE_PREFIXES)
+    return comment_prefix(posix) is not None and not posix.startswith(THIRD_PARTY_PREFIXES)
 
 
 def tracked_sources() -> list[str]:

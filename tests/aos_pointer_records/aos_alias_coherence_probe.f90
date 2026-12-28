@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! The target of a rebound pointer component is read and written directly while the
 ! component points at it, so the target and the alias must show the same values.
 MODULE m

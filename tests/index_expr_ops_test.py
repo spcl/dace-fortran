@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Index-expression operator coverage for ``buildIndexExpr``.
 
 ``bridge/ast/assigns.cpp::buildIndexExpr`` renders integer arithmetic inside

@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for dace-fortran's fparser-inliner additions:
 
   * restore_cross_module_uses -- re-adds inter-module USE statements the

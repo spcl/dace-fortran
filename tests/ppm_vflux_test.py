@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parse + SDFG generation + numerical e2e for the ICON-O PPM vertical tracer flux
 kernel ``upwind_vflux_ppm_onBlock``, extracted as a self-contained single TU
 (``ppm_vflux_single_tu.f90``) -- built directly, no icon-model submodule / USE-closure

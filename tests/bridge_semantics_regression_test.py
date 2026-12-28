@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One regression per bridge fix: each kernel runs through the SDFG and a gfortran reference, or is refused loudly."""
 
 import ctypes

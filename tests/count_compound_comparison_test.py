@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """COUNT over compound boolean comparisons (COUNT(arr1 .eq. arr2) family).
 
 Pins two cases: plain element-wise comparison (Mode-C path, per-element mask

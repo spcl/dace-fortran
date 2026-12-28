@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end numerical correctness for ICON's AES graupel scheme (original Muphys layout).
 
 Compiles ``mo_aes_graupel + mo_aes_thermo + mo_kind + mo_physical_constants`` as a gfortran reference (via the C-bound ``graupel_caller.f90`` wrapper) and the SAME sources through the bridge as one SDFG, runs both on the physical input columns of ``_graupel_harness.physical_columns`` (cold ice/snow, mixed phase, melting, warm-rain evaporation, warm/dry no-op) and compares every INOUT and OUT array.  The per-column fused variant is covered by ``test_aes_graupel_fused_full.py``.

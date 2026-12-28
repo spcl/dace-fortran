@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end value-correctness test for the CLOUDSC-GPU scc_k_caching variant: SDFG output
 (via CLOUDSCOUTER, the byte-for-byte-upstream kernel+driver) vs gfortran/f2py on the same
 single-TU source and seeded inputs. Species-index PARAMETERs bake to literals, never args.

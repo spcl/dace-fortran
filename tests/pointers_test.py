@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Port of f2dace/dev:tests/fortran/non-interactive/pointers_test.py: a TARGET derived-type's rank-3
 member s%w is rebound through a contiguous pointer p_area => s%w and read. Unlike the original
 build-only port, this DRIVES the compiled SDFG and compares BIT-EXACT against gfortran/f2py plus the

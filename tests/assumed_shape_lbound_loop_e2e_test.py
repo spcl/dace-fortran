@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E10 regression: assumed-shape ``ubound`` lowering (``box_dims#0 + box_dims#1 - 1``)
 left the lower-bound result unhandled in ``control_flow.cpp``'s loop-bound ``buildExpr``,
 falling to the ``"?"`` sentinel and producing a SyntaxError in DaCe's

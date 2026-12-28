@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: runtime-sized local arrays of nested records must flatten.
 
 The nested-member write ``ln(i, j)%p1%lon`` used to remain a component

@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Clone the ICON source we build at its PINNED sha, submodules included, into
 # $ICON_SRC.  LOGIN-NODE ONLY -- compute nodes have no internet; the sbatch
 # jobs merely assert the clone exists at the pin (same contract as

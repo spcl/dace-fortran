@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ported from f2dace/dev:tests/fortran/view_test.py.
 
 Fortran array-slice arguments: caller passes aa(:, :, k) (2-D view into a 3-D parent), callee operates on it as a contiguous 2-D array.

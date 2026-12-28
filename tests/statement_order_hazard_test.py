@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Consecutive Fortran statements sharing a container must stay ordered after lowering.
 
 The bridge lowers a run of consecutive assigns into ONE SDFG state.  Two statements that touch

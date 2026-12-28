@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Whole-array scalar reductions (sum / product / minval / maxval).  Each
 ! call lowers to a dedicated hlfir.<name> op whose source is the input
 ! array box; the bridge maps them onto DaCe ``standard.Reduce`` library

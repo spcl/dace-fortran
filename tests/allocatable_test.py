@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ALLOCATABLE arrays, single alloc/dealloc scope (no reallocation): reads/writes through
 the box descriptor. ``deallocate`` is a no-op -- bridge skips the ``fir.if`` cleanup guard,
 transient dies at end-of-scope. Reallocation and COMMON/module allocatables not covered."""

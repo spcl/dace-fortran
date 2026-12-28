@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Pattern 1, multiple-name form.  ``EXTERNAL`` can list several
 ! procedures on one line, each defined in possibly different
 ! sidecar modules.  The pass resolves every name independently:

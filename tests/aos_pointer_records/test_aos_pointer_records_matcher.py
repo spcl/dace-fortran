@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Recognition tests for ``hlfir-lift-aos-pointer-records``: pins that the
 AoS-of-pointer-records pattern emits ``hlfir.aos_ptr_records.<aos_decl>``, ahead of materialisation.
 """

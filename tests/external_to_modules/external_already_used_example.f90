@@ -1,3 +1,5 @@
+! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 ! Pattern 1, defensive form.  The kernel ``USE``s ``utils_mod``
 ! AND has an ``EXTERNAL`` for one of its procedures (a legacy
 ! belt-and-braces declaration that flang accepts but the bridge

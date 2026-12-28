@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build the DaCe-backed ``libvelocity_inner_wrap.so`` (bindings, bind(c) shim, SDFG) that ICON links against.
 
 The build steps of the ``test_dycore_velocity_external_e2e`` fixture, runnable outside ``pytest``; see

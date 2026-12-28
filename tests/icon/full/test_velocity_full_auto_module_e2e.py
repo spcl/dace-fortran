@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression e2e: bridge-auto-detected Fortran module-global provenance
 replaces the hand-authored module_symbol_sources.
 

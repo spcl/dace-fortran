@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Daint/Alps (aarch64 GH200) ICON configure -- NVHPC lane (nvc/nvc++/nvfortran).
 # GPU=1 adds -acc=gpu -gpu=cc90 (arch 90, NOT 90a) and --enable-gpu=openacc+cuda
 # -- native cc90 SASS.  This is the ONLY ICON lane script: gfortran's OpenACC

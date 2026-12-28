@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression coverage for the QE deexx indirect-index family.
 
 Pins the ijkb0 = ofsbeta(na) indexing shape from QE's exchange kernels (paw_newdxx /

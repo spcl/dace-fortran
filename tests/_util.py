@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """HLFIR frontend test helpers: compile inline Fortran to ``.hlfir`` via LLVM flang, build SDFGs.  ``have_flang()`` reports availability; ``flang_binary()`` returns the resolved driver for any supported LLVM major."""
 
 import os

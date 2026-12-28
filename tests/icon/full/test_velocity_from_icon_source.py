@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build the velocity_tendencies SDFG from TWO source paths, parametrized so a
 regression on either route surfaces immediately: (1) the self-contained
 ``velocity_full.f90`` stub (backwards-compat pin), and (2) ICON's REAL

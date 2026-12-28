@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit + e2e coverage for ``replace_external_with_modules``: rewrites resolvable
 ``EXTERNAL :: x`` to ``USE <module>, ONLY: x`` (QE rewrite pattern 1).
 

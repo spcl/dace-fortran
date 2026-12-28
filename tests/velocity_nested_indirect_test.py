@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Velocity-tendencies nested-struct indirect-access pattern -- distilled repro of a
 failing memlet from ``mo_velocity_advection.velocity_tendencies``:
 

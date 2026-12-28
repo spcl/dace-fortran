@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Sparse-matrix and indirect-indexing kernels written in plain Fortran
 (no intrinsics).  Pin the bridge's coverage of the three primitives that
 matter for sparse linear algebra:

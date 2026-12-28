@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ELEMENTAL procedures -> loop-over-array + scalar-body tasklet.
 
 After ``hlfir-inline-all`` splices an elemental callee's body into the ``fir.do_loop``,

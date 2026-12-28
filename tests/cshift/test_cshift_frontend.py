@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Frontend-recognition + memlet-subset tests for Fortran ``CSHIFT``: each test asserts
 the SDFG carries the right :class:`CShift` lib node with memlets covering the full shift
 dimension.  Tests stop at SDFG-build time -- the lib node's pure expansion stub

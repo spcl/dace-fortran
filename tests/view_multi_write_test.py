@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multiple writes per loop body across distinct section-slice dummies. Probe inspired by
 cloudsc's tendency-init loop body: three view dummies each get a write in the same
 inlined-callee block. E2e against an f2py-compiled reference."""

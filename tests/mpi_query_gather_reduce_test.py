@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """P2b MPI reachability: the point-to-point/collective recognizer lowers the
 query and rooted-collective family (MPI_Comm_rank/_size/_split, MPI_Abort,
 MPI_Gather/_v, MPI_Reduce) to dace.libraries.comm nodes, and renders an

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran EXIT inside a counted DO.
 
 Flang lowers a loop body with EXIT to cf.br/cf.cond_br (no structured

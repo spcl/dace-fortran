@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Registries + helpers for the full-CLOUDSC integration test.
 
 Lifted near-verbatim from ``cloudsc/validate_cloudsc.py`` (the old Python-frontend

@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The SDFG works on the caller's LOGICAL storage.
 
 ``LOGICAL(KIND=k)`` is the unsigned integer of its width (``uint8`` .. ``uint64``); a read is ``!= 0`` and a write

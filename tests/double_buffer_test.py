@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e tests for splitDoubleBufferMembers in hlfir-flatten-structs: fires on a struct dummy with an
 alloc/pointer array-of-records member indexed by stable scalar symbols (ICON's s%prog(nnow)/s%prog(nnew)
 pattern); each (member, idx_sym) pair becomes a per-symbol dummy, then scalar-struct flatten expands its

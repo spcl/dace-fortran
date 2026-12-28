@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end numerical correctness for the ICON-O ocean kernels: each committed
 single-TU is lowered to an SDFG and driven through its auto-generated bind(c)
 binding, compared against the original Fortran kernel via the same shim (see

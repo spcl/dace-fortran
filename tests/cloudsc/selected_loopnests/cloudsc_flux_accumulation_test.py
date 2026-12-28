@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Cumulative flux accumulation loop from CLOUDSC (cloudscexp2_simplified.F90 lines
 3467-3526): ``PFSQLF/PFSQIF/PFSQRF/PFSQSF`` running sums over JK.
 

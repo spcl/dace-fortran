@@ -1,4 +1,5 @@
 ! Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+! SPDX-License-Identifier: GPL-3.0-or-later
 !
 ! iso_c_binding wrappers around Fortran external-file I/O for dace.libraries.fortran_io:
 ! the library nodes lower a READ/WRITE statement to a C++ tasklet calling these

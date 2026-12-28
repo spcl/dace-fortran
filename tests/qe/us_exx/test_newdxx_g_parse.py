@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Parse-stress + active-path anchor for QE's ``us_exx::newdxx_g`` kernel.
 
 The fixture :file:`ast_v1_newdxx.f90` is the pre-processed flat-Fortran

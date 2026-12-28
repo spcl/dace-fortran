@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression test for the chain-shape pointer rebind pattern.
 
 When a Fortran pointer is rebound to a nested derived-type member that

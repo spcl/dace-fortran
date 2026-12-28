@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bridge wraps fp32 constants via ``dace.float32(...)`` so DaCe's symbolic engine +
 codegen propagate the right precision (see ``expressions.cpp:1505``).  Without the
 wrap, tasklet code would render ``1.4`` as a Python float (fp64) and downstream

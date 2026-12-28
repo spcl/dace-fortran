@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran NORM2 lowers to a single dace.libraries.standard.nodes.norm2.Norm2 lib node."""
 
 from pathlib import Path

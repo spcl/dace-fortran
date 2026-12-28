@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Smoke tests for the HLFIR -> SDFG frontend: inline Fortran source, build an SDFG,
 validate against a numpy reference (E2E-numerical rule) plus structural assertions
 against silent SDFG-shape regressions."""

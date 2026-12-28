@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Drop-in HLFIR ports of the simplest tests from ``origin/main``'s ``tests/fortran/``:
 same numerical assertions, swapping the import to HLFIR's ``create_sdfg_from_string``.
 Only the short ones so far; allocate-based/PROGRAM-wrapper cases wait on matching HLFIR lowerings.

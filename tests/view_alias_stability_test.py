@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stability probes for the rank-reinterpretation view-alias path: each test exercises a Fortran
 pattern that could plausibly crash the bridge or misclassify the view. Build success (no runtime
 error) is the contract; numerical correctness is covered by rank_promotion_view_e2e_test.py.

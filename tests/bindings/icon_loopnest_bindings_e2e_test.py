@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """f90-binding e2e for the ICON velocity-advection loopnests.
 
 Exercises the generated ``<entry>_bindings.f90`` on the

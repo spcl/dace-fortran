@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran ``MOD`` truncates (the result has the sign of the dividend), ``MODULO`` floors (the sign of the
 divisor) and integer ``/`` truncates toward zero. The bridge lowers them to the SDFG's ``FtnMod`` /
 ``FtnModulo`` and the constant folder evaluates them with the same rules; every sign combination of the

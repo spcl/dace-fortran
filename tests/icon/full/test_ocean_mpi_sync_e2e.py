@@ -1,3 +1,5 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ocean dycore + real-MPI halo-exchange ``sync_patch_array_3d_dp`` e2e (2 ranks/pair).
 
 Ocean-side companion to ``test_dycore_mpi_sync_e2e.py`` (atmosphere), same 2-rank
