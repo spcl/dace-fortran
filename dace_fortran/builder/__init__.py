@@ -1060,6 +1060,7 @@ class SDFGBuilder:
             for k in leaked_syms:
                 if k in sdfg.symbols:
                     sdfg.remove_symbol(k)
+        free_at_call = {str(s) for s in sdfg.free_symbols}
         for sdfg_name_, desc in arglist_items:
             if sdfg_name_ in leaked_syms:
                 continue  # leaked-but-unused; not a real argument
@@ -1083,7 +1084,7 @@ class SDFGBuilder:
             shape = tuple(str(s) for s in desc.shape)
             if v is not None and v.global_alloc_inside:  # the binding sizes the array before the kernel runs
                 own = {f"{sdfg_name_}_d{dim}" for dim in range(len(shape))}
-                shape = tuple(extent_at_call(sdfg, s) if s in own else s for s in shape)
+                shape = tuple(extent_at_call(sdfg, s, free_at_call) if s in own else s for s in shape)
             # A non-transient on ``Default`` is the caller's host memory: record that.
             storage_obj = desc.storage
             storage_str = HOST_STORAGE if storage_obj == dtypes.StorageType.Default else storage_obj.name
@@ -1118,7 +1119,7 @@ class SDFGBuilder:
                 )
             )
         # Module scalars lifted to symbols have no SDFG argument, so the loop above missed them.
-        free_syms = tuple(sorted(str(s) for s in sdfg.free_symbols if s not in leaked_syms))
+        free_syms = tuple(sorted(free_at_call.difference(leaked_syms)))
         # A scalar member of a scalar module record used only as a bound or extent (QE ``v(dffts%nnr)``) is
         # read off the host record.
         record_members = {
