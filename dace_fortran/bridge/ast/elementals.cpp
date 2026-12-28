@@ -110,8 +110,7 @@ ASTNode buildReduceNode(hlfir::AssignOp assign, mlir::Operation* redOp, std::str
 
   // ``hlfir.sum %arr dim %d``: trace operand 1; absent (whole-array reduction) leaves reduce_axes empty.
   if (redOp->getNumOperands() >= 2) {
-    // Fortran ``dim`` is 1-based, DaCe axes are 0-based.
-    if (auto c = traceConstInt(redOp->getOperand(1))) n.reduce_axes.push_back(*c - 1);
+    pushConstantDim(redOp->getOperand(1), redOp->getOperand(0), n, "a reduction");
   }
   return n;
 }
@@ -334,6 +333,15 @@ std::pair<std::string, std::vector<DimEntry>> expandDesignateChain(hlfir::Design
   return {std::move(array_name), std::move(entries)};
 }
 
+std::vector<DimEntry> recordElementDims(hlfir::DesignateOp member) {
+  auto dims = expandDesignateChain(member).second;
+  if (llvm::any_of(dims, [](DimEntry const& dim) { return dim.expr.empty() || dim.expr == "?"; })) return {};
+  if (!dims.empty() && mlir::isa<fir::SequenceType>(fir::unwrapRefType(member.getResult().getType())))
+    throw std::runtime_error("assigning the array member " + traceToDecl(member.getResult()) +
+                             " of one record as a whole is not supported: write it as a section (:)");
+  return dims;
+}
+
 /// One AccessInfo per data read in a yielded SSA tree.
 void collectReadAccesses(mlir::Value v, std::vector<AccessInfo>& accesses, int depth) {
   if (depth > 40) return;
@@ -533,9 +541,7 @@ static std::pair<std::string, std::vector<ASTNode>> materialiseElementalToTransi
       red.reduce_src = redSrcName;
       red.reduce_wcr = spec->wcr;
       red.reduce_identity = spec->identity;
-      // ``dim`` is the second operand (1-based Fortran -> 0-based).
-      if (srcOp->getNumOperands() >= 2)
-        if (auto c = traceConstInt(srcOp->getOperand(1))) red.reduce_axes.push_back(*c - 1);
+      if (srcOp->getNumOperands() >= 2) pushConstantDim(srcOp->getOperand(1), srcOp->getOperand(0), red, "a reduction");
       for (auto& n : srcMaterialNodes) nodes.push_back(std::move(n));
       nodes.push_back(declareTransient(tmp, exprDtypeString(rty), rshape, !rshape.empty()));
       nodes.push_back(std::move(red));
@@ -594,7 +600,7 @@ std::pair<std::string, std::vector<ASTNode>> materialiseElementalForLibcall(hlfi
   return {std::move(trName), std::move(nodes)};
 }
 
-std::vector<ASTNode> buildElementalCountLibcall(hlfir::AssignOp assign, hlfir::ElementalOp elem) {
+std::vector<ASTNode> buildElementalCountLibcall(hlfir::AssignOp assign, hlfir::ElementalOp elem, mlir::Value dim) {
   auto [trName, nodes] = materialiseElementalToTransient(elem, "_count_mask_");
   if (nodes.empty()) return {};
 
@@ -604,7 +610,9 @@ std::vector<ASTNode> buildElementalCountLibcall(hlfir::AssignOp assign, hlfir::E
   auto dest = assign.getOperand(1);
   captureElementDesignateWrite(dest, lib);
   if (!lib.target_is_array) lib.target_is_array = isArrayRef(dest.getType());
+  captureSectionTarget(dest, "count", lib);
   lib.call_args.push_back(trName);
+  if (dim) pushConstantDim(dim, elem.getResult(), lib, "COUNT");
 
   nodes.push_back(std::move(lib));
   return nodes;
@@ -691,6 +699,7 @@ std::vector<ASTNode> buildElementalAnyAllReduce(hlfir::AssignOp assign, hlfir::E
   ASTNode red;
   red.kind = "reduce";
   captureElementDesignateWrite(assign.getOperand(1), red);
+  captureSectionTarget(assign.getOperand(1), "a reduction", red);
   red.reduce_src = trName;
   red.reduce_wcr = wcr;
   red.reduce_identity = identity;

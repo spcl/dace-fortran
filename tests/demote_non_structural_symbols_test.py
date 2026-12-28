@@ -170,7 +170,7 @@ def test_a_promoted_scalars_entry_value_does_not_become_a_write():
     sdfg = counting_sdfg()
     sdfg.start_block.label = PROMOTED_INIT_STATE
 
-    DemoteNonStructuralSymbols().apply_pass(sdfg, {})
+    DemoteNonStructuralSymbols({"k"}).apply_pass(sdfg, {})
 
     assert entry_writes(sdfg, "k") == 0
 

@@ -130,8 +130,7 @@ Run before flang, on raw source. SED-style regex transforms with shared comment/
 |---|---|---|
 | `merge_used_modules` | on | Inlines `USE`-d module sources so flang sees one self-contained TU. Regex text-splice by default; an **fparser** AST engine is available via `merge_engine=MergeEngine.FPARSER`. |
 | `strip_openmp_directives` | on | Drops `!$OMP` / `!$ACC` / `!$` sentinels and `#ifdef _OPENMP` / `_OPENACC` blocks. |
-| `normalize_kind_parameters` | on | Substitutes precision aliases (`wp`, `sp`, `dp`, `qp`) with literal kind integers when the alias isn't locally bound. |
-| `rewrite_integer_powers` | on | Expands integer-valued REAL-literal powers (`x**2.0` → `x*x`). |
+| `normalize_kind_parameters` | on | Fills in `wp`, `rp`, `sp`, `dp` and `qp` when the source neither declares nor imports the name. |
 | `replace_external_with_modules` | opt-in | Resolves `EXTERNAL :: name` to `USE mod, ONLY: name` against `search_dirs`. |
 | `rewrite_string_enum_to_integer` | opt-in | Converts `CHARACTER` enum-style dummies into `INTEGER`, returning a map for binding generation. |
 | `preprocess_fortran` (IF-intvar) | opt-in | Rewrites `IF (intvar)` → `IF (intvar /= 0)` for INTEGER scalars (flang accepts only LOGICAL). |
@@ -159,27 +158,29 @@ Order = `DEFAULT_PIPELINE` in `dace_fortran/builder/__init__.py` (`MULTI_FILE_PI
 | 14 | `symbol-dce` | Drop private callees once inlined. |
 | 15 | `fir-polymorphic-op` | Statically devirtualise resolvable `fir.dispatch` / `fir.select_type`. |
 | 16 | `hlfir-reject-polymorphism` | Fail loudly on surviving virtual dispatch (CLASS as a monomorphic box only). |
-| 17 | `hlfir-rewrite-sequence-association` | Collapse sequence-association adapters into section designates. |
-| 18 | `hlfir-fold-copy-in-out` | Fold flang's copy-in/copy-out temporaries. |
-| 19 | `hlfir-lift-alloc-array-of-records` | Lift `type(t), allocatable :: f(:)` into top-level companions. |
-| 20 | `hlfir-lift-aos-pointer-records` | Materialise concat companions for ICON's array of pointer records (Graupel). |
-| 21 | `hlfir-eliminate-double-buffer-toggle` | Unroll the loop that reassigns a double-buffer time-level toggle (`nvar = nnow` / `nnew`) and substitute it away. |
-| 22 | `hlfir-split-aor-dummies` | Split allocatable-array-of-records dummies into per-member descriptors. |
-| 23 | `hlfir-marshal-external-structs` | Expand registered-external `aos` calls into per-member arguments. |
-| 24 | `hlfir-prune-never-allocated-member-deref` | Erase a guard that dereferences a record member the module never allocates and never lets escape. |
-| 25 | `hlfir-flatten-structs` | AoS → SoA; emits the `hlfir.flatten_plan` attribute. |
-| 26 | `hlfir-flatten-global-scalar-reads` | Read a never-written scalar member of a module-global record through a synthetic global of its own. |
-| 27 | `hlfir-mark-bounds-remap-views` | Tag F2003 bounds-remapping pointer assigns so a DaCe View is emitted. |
-| 28 | `hlfir-rewrite-pointer-assigns` | Collapse plain `ptr => target` rebinds under strict no-alias. |
-| 29 | `hlfir-propagate-shapes` | Assumed-shape dummies acquire real extent symbols. |
-| 30 | `hlfir-version-shape-scalars` | SSA-version a straight-line reassigned scalar used as an array extent. |
-| 31 | `hlfir-lift-reduction-operands` | Lift inline reductions (`max(x, MAXVAL(slice))`) into a preceding scalar temporary. |
-| 32 | `hlfir-default-intent` | Intent-less dummies default to `intent_inout`. |
-| 33 | `lift-cf-to-scf` | Raw-CFG loops (`DO WHILE`, `DO…EXIT`) → `scf.while` + `scf.if`. |
-| 34 | `hlfir-preserve-mutable-globals` | Clear init bodies of caller-mutable globals so `sccp` cannot fold their loads. |
-| 35 | `hlfir-fold-assumed-rank-queries` | Fold `fir.box_rank` / `fir.is_assumed_size` when the rank / shape is statically known. |
-| 36 | `hlfir-fold-constant-scalars` | Promote scalar stack variables with a single constant store to SSA constants. |
-| 37–39 | `sccp,canonicalize,cse` | Fold, simplify, deduplicate. |
+| 17 | `hlfir-record-caller-deallocations` | List every `DEALLOCATE` of the caller's storage with no `ALLOCATE` of it, for the bindings to refuse. |
+| 18 | `hlfir-rewrite-sequence-association` | Collapse sequence-association adapters into section designates. |
+| 19 | `hlfir-fold-copy-in-out` | Fold flang's copy-in/copy-out temporaries. |
+| 20 | `hlfir-lift-alloc-array-of-records` | Lift `type(t), allocatable :: f(:)` into top-level companions. |
+| 21 | `hlfir-lift-aos-pointer-records` | Materialise concat companions for ICON's array of pointer records (Graupel). |
+| 22 | `hlfir-eliminate-double-buffer-toggle` | Unroll the loop that reassigns a double-buffer time-level toggle (`nvar = nnow` / `nnew`) and substitute it away. |
+| 23 | `hlfir-split-aor-dummies` | Split allocatable-array-of-records dummies into per-member descriptors. |
+| 24 | `hlfir-marshal-external-structs` | Expand registered-external `aos` calls into per-member arguments. |
+| 25 | `hlfir-prune-never-allocated-member-deref` | Erase a guard that dereferences a `CLASS` record member that is never allocated, unless a dummy reaches it. |
+| 26 | `hlfir-flatten-structs` | AoS → SoA; emits the `hlfir.flatten_plan` attribute. |
+| 27 | `hlfir-flatten-global-scalar-reads` | Read a never-written scalar member of a module-global record through a synthetic global of its own. |
+| 28 | `hlfir-mark-bounds-remap-views` | Tag F2003 bounds-remapping pointer assigns so a DaCe View is emitted. |
+| 29 | `hlfir-rewrite-pointer-assigns` | Collapse plain `ptr => target` rebinds under strict no-alias. |
+| 30 | `hlfir-propagate-shapes` | Assumed-shape dummies acquire real extent symbols. |
+| 31 | `hlfir-version-shape-scalars` | SSA-version a straight-line reassigned scalar used as an array extent. |
+| 32 | `hlfir-lift-reduction-operands` | Lift inline reductions (`max(x, MAXVAL(slice))`) into a preceding scalar temporary. |
+| 33 | `hlfir-default-intent` | Intent-less dummies default to `intent_inout`. |
+| 34 | `lift-cf-to-scf` | Raw-CFG loops (`DO WHILE`, `DO…EXIT`) → `scf.while` + `scf.if`. |
+| 35 | `hlfir-snapshot-declared-bounds` | Copy a scalar that bounds a declared array and is written afterwards, so the bounds keep their value. |
+| 36 | `hlfir-preserve-mutable-globals` | Clear init bodies of caller-mutable globals so `sccp` cannot fold their loads. |
+| 37 | `hlfir-fold-assumed-rank-queries` | Fold `fir.box_rank` / `fir.is_assumed_size` when the rank / shape is statically known. |
+| 38 | `hlfir-fold-constant-scalars` | Promote scalar stack variables with a single constant store to SSA constants. |
+| 39–41 | `sccp,canonicalize,cse` | Fold, simplify, deduplicate. |
 
 ### Bridge (HLFIR → SDFG)
 

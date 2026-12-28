@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable
 from typing import NamedTuple
 
-from dace_fortran.preprocess import MODULE_OPEN_RE
+from dace_fortran.preprocess import MODULE_OPEN_RE, PROC_OPEN_RE
 
 
 class QualifiedEntry(NamedTuple):
@@ -43,10 +43,6 @@ def split_qualified_entry(entry: str) -> QualifiedEntry:
     return QualifiedEntry((module or None), proc)
 
 
-_PROC_RE = re.compile(
-    r"^\s*(?:(?:recursive|pure|impure|elemental|module)\s+)*(?:[\w*()]+\s+)*?(subroutine|function)\s+(\w+)",
-    re.IGNORECASE,
-)
 _END_RE = re.compile(r"^\s*end\s*(module|interface|subroutine|function)?\b", re.IGNORECASE)
 _IFACE_RE = re.compile(r"^\s*(?:abstract\s+)?interface\b", re.IGNORECASE)
 
@@ -72,8 +68,8 @@ def procedure_definitions(text: str) -> list[QualifiedEntry]:
         if m_mod := MODULE_OPEN_RE.match(line):
             module = m_mod.group(1).lower()
             continue
-        if not iface_depth and (m_proc := _PROC_RE.match(line)):
-            procs.append(QualifiedEntry(module, m_proc.group(2).lower()))
+        if not iface_depth and (m_proc := PROC_OPEN_RE.match(line)):
+            procs.append(QualifiedEntry(module, m_proc.group(1).lower()))
     return procs
 
 

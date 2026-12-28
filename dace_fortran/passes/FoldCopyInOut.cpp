@@ -129,18 +129,21 @@ bool isRecordElement(mlir::Type t) {
   return mlir::isa<fir::RecordType>(t);
 }
 
-/// True when ``hlfir-split-aor-dummies`` replaces the record box ``memberBox`` by one array per field, which also
-/// gives its run-time lower bounds a name: the box is a member of a dummy and every access reads a whole field.
-bool isSplitIntoLeaves(mlir::Value memberBox, llvm::ArrayRef<hlfir::DesignateOp> uses) {
-  auto ld = memberBox.getDefiningOp<fir::LoadOp>();
-  if (!ld) return false;
-  mlir::Value root = ld.getMemref();
-  while (auto dg = root.getDefiningOp<hlfir::DesignateOp>()) {
-    if (!dg.getComponentAttr()) return false;
-    root = dg.getMemref();
+/// The value a member box hangs off: the block argument for a member of a dummy, else the declared storage.  Null when
+/// ``memberBox`` is not ``load(root%component...)``.  ``path`` receives the component names.
+mlir::Value memberRoot(mlir::Value memberRef, llvm::SmallVectorImpl<mlir::StringAttr>& path) {
+  while (auto dg = memberRef.getDefiningOp<hlfir::DesignateOp>()) {
+    if (!dg.getComponentAttr()) return {};
+    path.push_back(dg.getComponentAttr());
+    memberRef = dg.getMemref();
   }
-  while (auto decl = root.getDefiningOp<hlfir::DeclareOp>()) root = decl.getMemref();
-  if (!mlir::isa<mlir::BlockArgument>(root)) return false;
+  while (auto decl = memberRef.getDefiningOp<hlfir::DeclareOp>()) memberRef = decl.getMemref();
+  return path.empty() ? mlir::Value() : memberRef;
+}
+
+/// True when ``hlfir-split-aor-dummies`` replaces the record box of a dummy's member by one array per field, which also
+/// gives its run-time lower bounds a name: every access reads a whole field.
+bool isSplitIntoLeaves(llvm::ArrayRef<hlfir::DesignateOp> uses) {
   return llvm::all_of(uses, [](hlfir::DesignateOp elem) {
     auto refTy = mlir::dyn_cast<fir::ReferenceType>(elem.getResult().getType());
     auto rec = refTy ? mlir::dyn_cast<fir::RecordType>(refTy.getEleTy()) : fir::RecordType();
@@ -150,6 +153,55 @@ bool isSplitIntoLeaves(mlir::Value memberBox, llvm::ArrayRef<hlfir::DesignateOp>
              return field && field.getComponentAttr() && field.getIndices().empty();
            });
   });
+}
+
+/// True when ``shape`` gives no lower bound other than 1.
+bool startsAtOne(mlir::Value shape) {
+  auto const lbs = shiftLowerBounds(shape);
+  return !lbs || llvm::all_of(*lbs, [](mlir::Value lb) { return traceConstInt(lb) == 1; });
+}
+
+/// True when every bound the local ``root`` gives its member ``root%path`` (``path`` innermost first) is visible and
+/// starts at 1.  A write of the whole struct, or of one holding the member, brings bounds from elsewhere, as does a
+/// pointer assignment from another descriptor.  Default initialization only nullifies.
+bool isBoundFromOne(mlir::Value root, llvm::ArrayRef<mlir::StringAttr> path) {
+  llvm::SmallVector<std::pair<mlir::Value, size_t>, 8> refs{{root, 0}};  // reference, components of ``path`` applied
+  for (size_t i = 0; i < refs.size(); ++i) {
+    auto const [ref, depth] = refs[i];
+    bool const isMember = depth == path.size();
+    for (mlir::Operation* user : ref.getUsers()) {
+      if (mlir::isa<hlfir::DeclareOp, fir::ConvertOp, fir::EmboxOp, fir::ReboxOp>(user)) {
+        for (mlir::Value const result : user->getResults()) refs.push_back({result, depth});
+      } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(user)) {
+        if (!isMember && dg.getComponentAttr() == path[path.size() - 1 - depth])
+          refs.push_back({dg.getResult(), depth + 1});
+      } else if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(user)) {
+        if (!isMember && assign.getLhs() == ref) return false;
+      } else if (auto copy = mlir::dyn_cast<fir::CopyOp>(user)) {
+        auto source = copy.getSource().getDefiningOp<fir::AddrOfOp>();
+        bool const isDefault = source && source.getSymbol().getRootReference().getValue().contains(".DerivedInit");
+        if (copy.getDestination() == ref && !isDefault) return false;
+      } else if (auto save = mlir::dyn_cast<fir::SaveResultOp>(user)) {
+        if (save.getMemref() == ref) return false;
+      } else if (auto store = mlir::dyn_cast<fir::StoreOp>(user)) {
+        if (store.getMemref() != ref) continue;
+        auto embox = store.getValue().getDefiningOp<fir::EmboxOp>();
+        if (!isMember || !embox || embox.getSlice() || !startsAtOne(embox.getShape())) return false;
+      } else if (auto call = mlir::dyn_cast<fir::CallOp>(user)) {
+        auto const callee = call.getCallee();
+        llvm::StringRef const name = callee ? callee->getRootReference().getValue() : llvm::StringRef();
+        if (isMember) {
+          if (name.contains("Associate")) return false;
+          if (name.ends_with("SetBounds") && traceConstInt(call.getArgs()[2]) != 1) return false;
+        } else if (name.starts_with("_FortranAAssign")) {
+          if (call.getArgs()[0] == ref) return false;
+        } else if (name != "_FortranAInitialize" && name != "_FortranADestroy") {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 bool isPtrOrAlloc(std::optional<fir::FortranVariableFlagsEnum> attrs) {
@@ -195,6 +247,16 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
         return;
       }
       auto* srcDef = op.getVar().getDefiningOp();
+      if (mlir::isa_and_nonnull<hlfir::DesignateOp>(srcDef) && feedsWaitallRequests(op.getResult(0))) {
+        op.emitError(
+            "MPI request: only unit-stride one-dimensional request sections of a contiguous array are "
+            "supported, ")
+            << sourceName(op)
+            << " reaches MPI_Waitall as a section that has to be copied. Copy the requests into a contiguous array "
+               "first.";
+        failed = true;
+        return;
+      }
       op.emitError("hlfir-fold-copy-in-out: ``hlfir.copy_in`` survived the fold for ")
           << sourceName(op) << " [source is "
           << (srcDef ? srcDef->getName().getStringRef() : llvm::StringRef("a block argument"))
@@ -208,6 +270,23 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
       failed = true;
     });
     if (failed) signalPassFailure();
+  }
+
+  /// True when ``v`` reaches (through ``fir.box_addr`` / ``fir.convert``) the request array of ``MPI_Waitall``.
+  static bool feedsWaitallRequests(mlir::Value v) {
+    for (auto& use : v.getUses()) {
+      auto* user = use.getOwner();
+      if (mlir::isa<fir::BoxAddrOp, fir::ConvertOp>(user)) {
+        if (feedsWaitallRequests(user->getResult(0))) return true;
+        continue;
+      }
+      auto call = mlir::dyn_cast<fir::CallOp>(user);
+      if (!call || !call.getCallee() || use.getOperandNumber() != 1) continue;
+      llvm::StringRef name = call.getCallee()->getRootReference().getValue();
+      name.consume_front("_QP");
+      if (name.equals_insensitive("mpi_waitall")) return true;
+    }
+    return false;
   }
 
   // Best-effort Fortran name behind a copy_in source, for the diagnostic.
@@ -528,12 +607,41 @@ struct FoldCopyInOutPass : public mlir::PassWrapper<FoldCopyInOutPass, mlir::Ope
         return;
       }
     }
-    // Limit: a POINTER / ALLOCATABLE record member keeps the dummy's indices unless it is split into leaves (a member
-    // of a local or module struct, or an access to part of a field), so it must have the dummy's lower bounds.
-    // Flattening renames such a box without naming its run-time bounds.
+    // Flattening renames a record box without naming its run-time bounds, unless it splits it into leaves.  Such a
+    // POINTER / ALLOCATABLE member keeps the dummy's indices, which is right when both start at 1.  A struct this code
+    // owns has to show that.  A dummy's member is checked by the bindings where they gather it.
     bool const deferred =
         mlir::isa<fir::PointerType, fir::HeapType>(mlir::cast<fir::BaseBoxType>(memberBox.getType()).getEleTy());
-    bool const keepIndices = deferred && isRecordElement(memberBox.getType()) && !isSplitIntoLeaves(memberBox, uses);
+    auto load = memberBox.getDefiningOp<fir::LoadOp>();
+    llvm::SmallVector<mlir::StringAttr, 4> path;
+    mlir::Value const root = load ? memberRoot(load.getMemref(), path) : mlir::Value();
+    bool const ofDummy = root && mlir::isa<mlir::BlockArgument>(root);
+    bool const keepIndices = deferred && isRecordElement(memberBox.getType()) && !(ofDummy && isSplitIntoLeaves(uses));
+    if (keepIndices) {
+      bool const dummyFromOne = llvm::all_of(uses, [](hlfir::DesignateOp use) {
+        auto alias = use.getMemref().getDefiningOp<hlfir::DeclareOp>();
+        return !alias || startsAtOne(alias.getShape());
+      });
+      mlir::Value storage = load ? load.getMemref() : mlir::Value();
+      while (storage) {
+        if (auto dg = storage.getDefiningOp<hlfir::DesignateOp>())
+          storage = dg.getMemref();
+        else if (auto decl = storage.getDefiningOp<hlfir::DeclareOp>())
+          storage = decl.getMemref();
+        else
+          break;
+      }
+      bool const owned =
+          storage && storage.getDefiningOp() && mlir::isa<fir::AllocaOp, fir::AddrOfOp>(storage.getDefiningOp());
+      bool const proven = root && root.getDefiningOp<fir::AllocaOp>() && isBoundFromOne(root, path);
+      if (!dummyFromOne || (owned && !proven)) {
+        cin.emitError(
+            "a POINTER or ALLOCATABLE member of derived type passed to a dummy is unsupported unless the "
+            "member and the dummy start at 1: its run-time lower bounds cannot be named");
+        signalPassFailure();
+        return;
+      }
+    }
     for (auto [useDg, use] : llvm::zip(uses, useDims)) {
       mlir::OpBuilder b(useDg);
       for (unsigned d = 0; !keepIndices && d < use.size(); ++d)

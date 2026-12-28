@@ -49,6 +49,7 @@ else:
     import dace_fortran.build_bridge  # noqa: F401
 
 import contextlib
+import ctypes
 import functools
 
 # --- generated-C++ sanity check ------------------------------------------
@@ -215,6 +216,19 @@ def icon_build():
 # already written. Record the real exit status here, then os._exit at pytest_unconfigure
 # (runs last) to skip the crashing finaliser while preserving pytest's verdict.
 _pytest_exitstatus = [0]
+
+
+@ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+def _fail_on_exit_inside_a_test(_: int | None) -> None:
+    """A Fortran ``STOP`` ends the process with status 0 before any summary, and CI read that as success."""
+    if os.getpid() == _PYTEST_PID:
+        os.write(2, b"\npytest: the process exited inside a test (a Fortran STOP?), so this run counts as failed\n")
+        os._exit(70)
+
+
+# pytest itself ends in ``os._exit`` (below), which skips C exit handlers: only an ``exit()`` in a test gets here.
+_PYTEST_PID = os.getpid()
+ctypes.CDLL(None).__cxa_atexit(_fail_on_exit_inside_a_test, None, None)
 
 #: Repo root.
 _REPO_ROOT = Path(__file__).resolve().parent.parent

@@ -52,6 +52,34 @@ end module
         build_sdfg(src, tmp_path, name="setup", entry="comm::setup").build()
 
 
+def test_allocating_a_member_of_one_array_element_sizes_that_element(tmp_path):
+    """``ALLOCATE(send(i) % msg(i, ...))`` of a local record array sizes one element's member: the
+    flattened ``send_msg`` companion is padded, and a table keeps each element's own extents."""
+    src = """
+module comm
+  implicit none
+  type packet
+    complex(8), allocatable :: msg(:, :)
+  end type
+contains
+  subroutine setup(n, total)
+    integer, intent(in) :: n
+    integer, intent(out) :: total
+    type(packet), allocatable :: send(:)
+    allocate(send(n))
+    allocate(send(1) % msg(2, 5))
+    allocate(send(n) % msg(n, 3))
+    total = size(send(1) % msg, 1) + 10 * size(send(1) % msg, 2) &
+          + 100 * size(send(n) % msg, 1) + 1000 * size(send(n) % msg, 2)
+  end subroutine
+end module
+"""
+    total = np.zeros(1, dtype=np.int32)
+    build_sdfg(src, tmp_path, name="setup", entry="comm::setup").build()(n=4, total=total)
+    # Extents (2, 5) of the first element and (4, 3) of the last.
+    assert total[0] == 2 + 10 * 5 + 100 * 4 + 1000 * 3
+
+
 @pytest.mark.parametrize("flag", [0, 1])
 def test_allocate_extent_reads_an_element_written_before(tmp_path, flag):
     """QE ``fwfft_orbital_gamma``'s ``ALLOCATE(psio(ngk(1), ...))``: the extent is the element's value AT the

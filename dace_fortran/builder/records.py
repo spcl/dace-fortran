@@ -47,8 +47,11 @@ class SyntheticVar:
     aos_outer_rank: int = 0
     global_alloc_inside: bool = False
     member_alloc_inside: bool = False
+    aos_struct_static: bool = False
     aos_struct_pointer: bool = False
     aos_member_pointer: bool = False
+    unbindable_reason: str = ""
+    alloc_lower_bounds: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

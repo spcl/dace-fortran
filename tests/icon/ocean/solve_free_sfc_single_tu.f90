@@ -557,10 +557,10 @@ END MODULE mo_master_config
 MODULE mo_math_types
   USE iso_c_binding, ONLY: c_int64_t
   IMPLICIT NONE
-  TYPE :: t_cartesian_coordinates
+  TYPE, BIND(C) :: t_cartesian_coordinates
     REAL(KIND = 8) :: x(3)
   END TYPE t_cartesian_coordinates
-  TYPE :: t_geographical_coordinates
+  TYPE, BIND(C) :: t_geographical_coordinates
     REAL(KIND = 8) :: lon
     REAL(KIND = 8) :: lat
   END TYPE t_geographical_coordinates
@@ -886,7 +886,7 @@ MODULE mo_ocean_solve_backend
   SUBROUTINE ocean_solve_backend_dump_matrix(this, id, lprecon, lacc)
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_exception, ONLY: finish
-    USE mo_ocean_solve_lhs, ONLY: lhs_dump_matrix_deconproc_58 => lhs_dump_matrix, lhs_dump_matrix_deconproc_59 => lhs_dump_matrix
+    USE mo_ocean_solve_lhs, ONLY: lhs_dump_matrix_deconproc_0 => lhs_dump_matrix, lhs_dump_matrix_deconproc_1 => lhs_dump_matrix
     CLASS(t_ocean_solve_backend), INTENT(INOUT) :: this
     INTEGER, INTENT(IN) :: id
     LOGICAL, INTENT(IN) :: lprecon
@@ -896,9 +896,9 @@ MODULE mo_ocean_solve_backend
     CALL set_acc_host_or_device(lzacc, lacc)
     IF (.NOT. ASSOCIATED(this % trans)) CALL finish(routine, "ocean_solve_t was not initialized")
     IF (lprecon) THEN
-      CALL lhs_dump_matrix_deconproc_58(this % lhs, id, "ocean_matrix_precon_", .TRUE., lacc = lzacc)
+      CALL lhs_dump_matrix_deconproc_0(this % lhs, id, "ocean_matrix_precon_", .TRUE., lacc = lzacc)
     ELSE
-      CALL lhs_dump_matrix_deconproc_59(this % lhs, id, "ocean_matrix_lhs_", .FALSE., lacc = lzacc)
+      CALL lhs_dump_matrix_deconproc_1(this % lhs, id, "ocean_matrix_lhs_", .FALSE., lacc = lzacc)
     END IF
   END SUBROUTINE ocean_solve_backend_dump_matrix
 END MODULE mo_ocean_solve_backend
@@ -1076,7 +1076,7 @@ MODULE mo_ocean_solve
   CONTAINS
   SUBROUTINE ocean_solve_dump_matrix(this, id, lprecon_in, lacc)
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
-    USE mo_ocean_solve_backend, ONLY: ocean_solve_backend_dump_matrix_deconproc_74 => ocean_solve_backend_dump_matrix
+    USE mo_ocean_solve_backend, ONLY: ocean_solve_backend_dump_matrix_deconproc_2 => ocean_solve_backend_dump_matrix
     CLASS(t_ocean_solve), INTENT(INOUT) :: this
     INTEGER, INTENT(IN) :: id
     LOGICAL, INTENT(IN), OPTIONAL :: lprecon_in
@@ -1085,7 +1085,7 @@ MODULE mo_ocean_solve
     LOGICAL :: lzacc
     CALL set_acc_host_or_device(lzacc, lacc)
     lprecon = .FALSE.
-    CALL ocean_solve_backend_dump_matrix_deconproc_74(this % act, id, lprecon, lacc = lzacc)
+    CALL ocean_solve_backend_dump_matrix_deconproc_2(this % act, id, lprecon, lacc = lzacc)
   END SUBROUTINE ocean_solve_dump_matrix
   SUBROUTINE ocean_solve_solve(this, niter, niter_sp, lacc)
     CLASS(t_ocean_solve), INTENT(INOUT) :: this
@@ -1303,7 +1303,7 @@ MODULE mo_statistics
     max_value = (- 1D+16)
   END SUBROUTINE init_min_max
   SUBROUTINE gather_minmaxmean(min_value, max_value, sum_value, number_of_values, minmaxmean)
-    USE mo_mpi, ONLY: get_my_mpi_work_communicator, my_process_is_mpi_parallel, p_max_dp_0d_deconiface_25 => p_max_dp_0d, p_min_dp_0d_deconiface_24 => p_min_dp_0d, p_sum_dp_0d_deconiface_26 => p_sum_dp_0d, p_sum_dp_0d_deconiface_27 => p_sum_dp_0d
+    USE mo_mpi, ONLY: get_my_mpi_work_communicator, my_process_is_mpi_parallel, p_max_dp_0d_deconiface_3 => p_max_dp_0d, p_min_dp_0d_deconiface_4 => p_min_dp_0d, p_sum_dp_0d_deconiface_5 => p_sum_dp_0d, p_sum_dp_0d_deconiface_6 => p_sum_dp_0d
     REAL(KIND = 8), INTENT(IN) :: min_value, max_value, sum_value
     INTEGER, INTENT(IN) :: number_of_values
     REAL(KIND = 8), INTENT(OUT) :: minmaxmean(3)
@@ -1311,10 +1311,10 @@ MODULE mo_statistics
     INTEGER :: communicator
     IF (my_process_is_mpi_parallel()) THEN
       communicator = get_my_mpi_work_communicator()
-      minmaxmean(1) = p_min_dp_0d_deconiface_24(min_value, comm = communicator)
-      minmaxmean(2) = p_max_dp_0d_deconiface_25(max_value, comm = communicator)
-      global_number_of_values = p_sum_dp_0d_deconiface_26(REAL(number_of_values, 8), comm = communicator)
-      minmaxmean(3) = p_sum_dp_0d_deconiface_27(sum_value, comm = communicator) / global_number_of_values
+      minmaxmean(1) = p_min_dp_0d_deconiface_4(min_value, comm = communicator)
+      minmaxmean(2) = p_max_dp_0d_deconiface_3(max_value, comm = communicator)
+      global_number_of_values = p_sum_dp_0d_deconiface_5(REAL(number_of_values, 8), comm = communicator)
+      minmaxmean(3) = p_sum_dp_0d_deconiface_6(sum_value, comm = communicator) / global_number_of_values
     ELSE
       minmaxmean(1) = min_value
       minmaxmean(2) = max_value
@@ -1832,7 +1832,7 @@ MODULE mo_ocean_math_operators
   SUBROUTINE smooth_oncells_3d(patch_3d, in_value, out_value, smooth_weights, has_missvalue, missvalue)
     USE mo_model_domain, ONLY: t_patch_3d, t_subset_range
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_44 => sync_patch_array_3d_dp
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_7 => sync_patch_array_3d_dp
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     REAL(KIND = 8), INTENT(IN) :: in_value(:, :, :)
     REAL(KIND = 8), INTENT(INOUT) :: out_value(:, :, :)
@@ -1900,13 +1900,13 @@ MODULE mo_ocean_math_operators
         END DO
       END DO
     END IF
-    CALL sync_patch_array_3d_dp_deconiface_44(1, patch_3d % p_patch_2d(1), out_value, lacc = .FALSE.)
+    CALL sync_patch_array_3d_dp_deconiface_7(1, patch_3d % p_patch_2d(1), out_value, lacc = .FALSE.)
   END SUBROUTINE smooth_oncells_3d
   SUBROUTINE smooth_oncells_2d(patch_3d, in_value, out_value, smooth_weights, has_missvalue, missvalue, lacc)
     USE mo_model_domain, ONLY: t_patch_3d, t_subset_range
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_sync, ONLY: sync_patch_array_2d_dp_deconiface_45 => sync_patch_array_2d_dp
+    USE mo_sync, ONLY: sync_patch_array_2d_dp_deconiface_8 => sync_patch_array_2d_dp
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     REAL(KIND = 8), INTENT(IN) :: in_value(:, :)
     REAL(KIND = 8), INTENT(INOUT) :: out_value(:, :)
@@ -1977,7 +1977,7 @@ MODULE mo_ocean_math_operators
         END DO
       END DO
     END IF
-    CALL sync_patch_array_2d_dp_deconiface_45(1, patch_3d % p_patch_2d(1), out_value, lacc = lzacc)
+    CALL sync_patch_array_2d_dp_deconiface_8(1, patch_3d % p_patch_2d(1), out_value, lacc = lzacc)
   END SUBROUTINE smooth_oncells_2d
 END MODULE mo_ocean_math_operators
 MODULE mo_scalar_product
@@ -1991,7 +1991,7 @@ MODULE mo_scalar_product
     USE mo_ocean_types, ONLY: t_operator_coeff
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_ocean_math_operators, ONLY: rot_vertex_ocean_3d
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_46 => sync_patch_array_3d_dp
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_9 => sync_patch_array_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_operator_ocean_coeff_3d, ONLY: no_dual_edges
     TYPE(t_patch_3d), POINTER, INTENT(IN) :: patch_3d
@@ -2019,7 +2019,7 @@ MODULE mo_scalar_product
     startlevel = 1
     CALL set_acc_host_or_device(lzacc, lacc)
     CALL rot_vertex_ocean_3d(patch_3d, vn, p_vn_dual, operators_coefficients, vort_v, lacc = lzacc)
-    CALL sync_patch_array_3d_dp_deconiface_46(3, patch_2d, vort_v, lacc = lzacc)
+    CALL sync_patch_array_3d_dp_deconiface_9(3, patch_2d, vort_v, lacc = lzacc)
     IF (.NOT. l_anticipated_vorticity) THEN
       DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
         CALL get_index_range(edges_in_domain, blockno, start_edge_index, end_edge_index)
@@ -2110,7 +2110,7 @@ MODULE mo_scalar_product
     USE mo_ocean_types, ONLY: t_operator_coeff
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_ocean_math_operators, ONLY: rot_vertex_ocean_3d
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_47 => sync_patch_array_3d_dp
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_10 => sync_patch_array_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_operator_ocean_coeff_3d, ONLY: no_dual_edges
     TYPE(t_patch_3d), POINTER, INTENT(IN) :: patch_3d
@@ -2140,7 +2140,7 @@ MODULE mo_scalar_product
     startlevel = 1
     endlevel = n_zlev
     CALL rot_vertex_ocean_3d(patch_3d, vn, p_vn_dual, operators_coefficients, vort_v)
-    CALL sync_patch_array_3d_dp_deconiface_47(3, patch_2d, vort_v, lacc = lzacc)
+    CALL sync_patch_array_3d_dp_deconiface_10(3, patch_2d, vort_v, lacc = lzacc)
     DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
       CALL get_index_range(edges_in_domain, blockno, start_edge_index, end_edge_index)
       level_loop:DO level = startlevel, endlevel
@@ -2692,7 +2692,7 @@ MODULE mo_ocean_boundcond
     USE mo_ocean_nml, ONLY: forcing_smooth_steps, forcing_windstress_weight, i_bc_veloc_top, iswm_oce, oceanreferencedensity
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_exception, ONLY: finish
-    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_50 => dbg_print_2d
+    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_11 => dbg_print_2d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_state), INTENT(INOUT) :: ocean_state
     TYPE(t_operator_coeff), INTENT(IN) :: p_op_coeff
@@ -2741,7 +2741,7 @@ MODULE mo_ocean_boundcond
       CALL finish("top_bound_cond_horz_veloc", "unknown i_bc_veloc_top")
     END SELECT
     idt_src = 3
-    CALL dbg_print_2d_deconiface_50('top bound.cond. vn', ocean_state % p_aux % bc_top_vn, str_module, idt_src, in_subset = patch_2d % edges % owned)
+    CALL dbg_print_2d_deconiface_11('top bound.cond. vn', ocean_state % p_aux % bc_top_vn, str_module, idt_src, in_subset = patch_2d % edges % owned)
   END SUBROUTINE top_bound_cond_horz_veloc_onedges
   SUBROUTINE top_bound_cond_horz_veloc_fromcells(patch_3d, ocean_state, p_op_coeff, p_oce_sfc, lacc)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -2753,8 +2753,8 @@ MODULE mo_ocean_boundcond
     USE mo_ocean_nml, ONLY: forcing_smooth_steps, forcing_windstress_weight, i_bc_veloc_top, iswm_oce, oceanreferencedensity
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_exception, ONLY: finish
-    USE mo_scalar_product, ONLY: map_cell2edges_3d_1level_deconiface_51 => map_cell2edges_3d_1level
-    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_52 => dbg_print_2d, dbg_print_2d_deconiface_53 => dbg_print_2d, dbg_print_2d_deconiface_54 => dbg_print_2d
+    USE mo_scalar_product, ONLY: map_cell2edges_3d_1level_deconiface_12 => map_cell2edges_3d_1level
+    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_13 => dbg_print_2d, dbg_print_2d_deconiface_14 => dbg_print_2d, dbg_print_2d_deconiface_15 => dbg_print_2d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_state), INTENT(INOUT) :: ocean_state
     TYPE(t_operator_coeff), INTENT(IN) :: p_op_coeff
@@ -2822,12 +2822,12 @@ MODULE mo_ocean_boundcond
     CASE DEFAULT
       CALL finish("top_bound_cond_horz_veloc", "unknown i_bc_veloc_top")
     END SELECT
-    CALL map_cell2edges_3d_1level_deconiface_51(patch_3d, ocean_state % p_aux % bc_top_veloc_cc, ocean_state % p_aux % bc_top_vn, p_op_coeff, level = 1, lacc = lzacc)
+    CALL map_cell2edges_3d_1level_deconiface_12(patch_3d, ocean_state % p_aux % bc_top_veloc_cc, ocean_state % p_aux % bc_top_vn, p_op_coeff, level = 1, lacc = lzacc)
     idt_src = 2
-    CALL dbg_print_2d_deconiface_52('top bound.cond. u', ocean_state % p_aux % bc_top_u, str_module, idt_src, in_subset = patch_2d % cells % owned)
-    CALL dbg_print_2d_deconiface_53('top bound.cond. v', ocean_state % p_aux % bc_top_v, str_module, idt_src, in_subset = patch_2d % cells % owned)
+    CALL dbg_print_2d_deconiface_13('top bound.cond. u', ocean_state % p_aux % bc_top_u, str_module, idt_src, in_subset = patch_2d % cells % owned)
+    CALL dbg_print_2d_deconiface_14('top bound.cond. v', ocean_state % p_aux % bc_top_v, str_module, idt_src, in_subset = patch_2d % cells % owned)
     idt_src = 3
-    CALL dbg_print_2d_deconiface_54('top bound.cond. vn', ocean_state % p_aux % bc_top_vn, str_module, idt_src, in_subset = patch_2d % edges % owned)
+    CALL dbg_print_2d_deconiface_15('top bound.cond. vn', ocean_state % p_aux % bc_top_vn, str_module, idt_src, in_subset = patch_2d % edges % owned)
   END SUBROUTINE top_bound_cond_horz_veloc_fromcells
   SUBROUTINE velocitybottomboundarycondition_onblock(patch_3d, blockno, start_edge_index, end_edge_index, vn_old, vn_pred, bc_bot_vn, lacc)
     USE mo_model_domain, ONLY: t_patch_3d
@@ -2907,7 +2907,7 @@ MODULE mo_ocean_velocity_advection
   SUBROUTINE veloc_adv_vert_mimetic(patch_3d, p_diag, ocean_coefficients, veloc_adv_vert_e, lacc)
     USE mo_model_domain, ONLY: t_patch_3d
     USE mo_ocean_types, ONLY: t_hydro_ocean_diag, t_operator_coeff
-    USE mo_fortran_tools, ONLY: init_zero_3d_dp_deconiface_55 => init_zero_3d_dp, set_acc_host_or_device
+    USE mo_fortran_tools, ONLY: init_zero_3d_dp_deconiface_16 => init_zero_3d_dp, set_acc_host_or_device
     USE mo_ocean_nml, ONLY: horizonatlvelocity_verticaladvection_form
     USE mo_exception, ONLY: finish
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
@@ -2925,7 +2925,7 @@ MODULE mo_ocean_velocity_advection
     CASE (3)
       CALL veloc_adv_vert_rot(patch_3d, p_diag, ocean_coefficients, veloc_adv_vert_e)
     CASE (0)
-      CALL init_zero_3d_dp_deconiface_55(veloc_adv_vert_e, lacc = lzacc)
+      CALL init_zero_3d_dp_deconiface_16(veloc_adv_vert_e, lacc = lzacc)
     CASE DEFAULT
       CALL finish("veloc_adv_vert_mimetic", "unknown HorizonatlVelocity_VerticalAdvection_form")
     END SELECT
@@ -2937,7 +2937,7 @@ MODULE mo_ocean_velocity_advection
     USE mo_scalar_product, ONLY: nonlinear_coriolis_3d
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_ocean_math_operators, ONLY: grad_fd_norm_oce_3d_onblock
-    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_56 => dbg_print_3d, dbg_print_3d_deconiface_57 => dbg_print_3d, dbg_print_3d_deconiface_58 => dbg_print_3d
+    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_17 => dbg_print_3d, dbg_print_3d_deconiface_18 => dbg_print_3d, dbg_print_3d_deconiface_19 => dbg_print_3d
     TYPE(t_patch_3d), POINTER, INTENT(IN) :: patch_3d
     REAL(KIND = 8), POINTER, INTENT(INOUT) :: vn(:, :, :)
     TYPE(t_hydro_ocean_diag) :: p_diag
@@ -2959,17 +2959,17 @@ MODULE mo_ocean_velocity_advection
       CALL grad_fd_norm_oce_3d_onblock(p_diag % kin, patch_3d, ocean_coefficients % grad_coeff(:, :, blockno), p_diag % grad(:, :, blockno), start_edge_index, end_edge_index, blockno, lacc = lzacc)
     END DO
     idt_src = 3
-    CALL dbg_print_3d_deconiface_56('HorzMimRot: kin energy', p_diag % kin, str_module, idt_src, patch_2d % cells % owned)
-    CALL dbg_print_3d_deconiface_57('HorzMimRot: vorticity', p_diag % vort, str_module, idt_src, patch_2d % verts % owned)
-    CALL dbg_print_3d_deconiface_58('HorzMimRot: grad kin en', p_diag % grad, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_17('HorzMimRot: kin energy', p_diag % kin, str_module, idt_src, patch_2d % cells % owned)
+    CALL dbg_print_3d_deconiface_18('HorzMimRot: vorticity', p_diag % vort, str_module, idt_src, patch_2d % verts % owned)
+    CALL dbg_print_3d_deconiface_19('HorzMimRot: grad kin en', p_diag % grad, str_module, idt_src, patch_2d % edges % owned)
   END SUBROUTINE veloc_adv_horz_mimetic_rot
   SUBROUTINE calculate_only_kineticgrad(patch_3d, vn, p_diag, veloc_adv_horz_e, ocean_coefficients)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
     USE mo_ocean_types, ONLY: t_hydro_ocean_diag, t_operator_coeff
-    USE mo_fortran_tools, ONLY: init_zero_3d_dp_deconiface_59 => init_zero_3d_dp
+    USE mo_fortran_tools, ONLY: init_zero_3d_dp_deconiface_20 => init_zero_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_ocean_math_operators, ONLY: grad_fd_norm_oce_3d_onblock
-    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_60 => dbg_print_3d, dbg_print_3d_deconiface_61 => dbg_print_3d
+    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_21 => dbg_print_3d, dbg_print_3d_deconiface_22 => dbg_print_3d
     TYPE(t_patch_3d), TARGET :: patch_3d
     REAL(KIND = 8), POINTER, INTENT(INOUT) :: vn(:, :, :)
     TYPE(t_hydro_ocean_diag) :: p_diag
@@ -2980,14 +2980,14 @@ MODULE mo_ocean_velocity_advection
     TYPE(t_patch), POINTER :: patch_2d
     patch_2d => patch_3d % p_patch_2d(1)
     edges_in_domain => patch_2d % edges % in_domain
-    CALL init_zero_3d_dp_deconiface_59(veloc_adv_horz_e, lacc = .FALSE.)
+    CALL init_zero_3d_dp_deconiface_20(veloc_adv_horz_e, lacc = .FALSE.)
     DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
       CALL get_index_range(edges_in_domain, blockno, start_edge_index, end_edge_index)
       CALL grad_fd_norm_oce_3d_onblock(p_diag % kin, patch_3d, ocean_coefficients % grad_coeff(:, :, blockno), p_diag % grad(:, :, blockno), start_edge_index, end_edge_index, blockno)
     END DO
     idt_src = 3
-    CALL dbg_print_3d_deconiface_60('HorzMimRot: kin energy', p_diag % kin, str_module, idt_src, patch_2d % cells % owned)
-    CALL dbg_print_3d_deconiface_61('HorzMimRot: grad kin en', p_diag % grad, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_21('HorzMimRot: kin energy', p_diag % kin, str_module, idt_src, patch_2d % cells % owned)
+    CALL dbg_print_3d_deconiface_22('HorzMimRot: grad kin en', p_diag % grad, str_module, idt_src, patch_2d % edges % owned)
   END SUBROUTINE calculate_only_kineticgrad
   SUBROUTINE veloc_adv_horz_mimetic_classiccgrid(patch_3d, vn, p_diag, veloc_adv_horz_e, ocean_coefficients)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -2995,9 +2995,9 @@ MODULE mo_ocean_velocity_advection
     USE mo_ocean_nml, ONLY: n_zlev
     USE mo_ocean_types, ONLY: t_hydro_ocean_diag, t_operator_coeff
     USE mo_ocean_math_operators, ONLY: grad_fd_norm_oce_3d_onblock, rot_vertex_ocean_3d
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_62 => sync_patch_array_3d_dp
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_23 => sync_patch_array_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_65 => dbg_print_2d, dbg_print_3d_deconiface_63 => dbg_print_3d, dbg_print_3d_deconiface_64 => dbg_print_3d, dbg_print_3d_deconiface_66 => dbg_print_3d, dbg_print_3d_deconiface_67 => dbg_print_3d
+    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_24 => dbg_print_2d, dbg_print_3d_deconiface_25 => dbg_print_3d, dbg_print_3d_deconiface_26 => dbg_print_3d, dbg_print_3d_deconiface_27 => dbg_print_3d, dbg_print_3d_deconiface_28 => dbg_print_3d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     REAL(KIND = 8), INTENT(INOUT) :: vn(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e)
     TYPE(t_hydro_ocean_diag) :: p_diag
@@ -3015,7 +3015,7 @@ MODULE mo_ocean_velocity_advection
     edges_in_domain => patch_2d % edges % in_domain
     edge_levels => patch_3d % p_patch_1d(1) % dolic_e
     CALL rot_vertex_ocean_3d(patch_3d, vn, p_diag % p_vn_dual, ocean_coefficients, p_diag % vort)
-    CALL sync_patch_array_3d_dp_deconiface_62(3, patch_2d, p_diag % vort, lacc = .FALSE.)
+    CALL sync_patch_array_3d_dp_deconiface_23(3, patch_2d, p_diag % vort, lacc = .FALSE.)
     DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
       CALL get_index_range(edges_in_domain, blockno, start_edge_index, end_edge_index)
       DO je = start_edge_index, end_edge_index
@@ -3038,11 +3038,11 @@ MODULE mo_ocean_velocity_advection
       CALL grad_fd_norm_oce_3d_onblock(p_diag % kin, patch_3d, ocean_coefficients % grad_coeff(:, :, blockno), p_diag % grad(:, :, blockno), start_edge_index, end_edge_index, blockno)
     END DO
     idt_src = 3
-    CALL dbg_print_3d_deconiface_63('advHorCgrid: kin energy', p_diag % kin, str_module, idt_src, patch_2d % cells % owned)
-    CALL dbg_print_3d_deconiface_64('advHorCgrid: vorticity', p_diag % vort, str_module, idt_src, patch_2d % verts % owned)
-    CALL dbg_print_2d_deconiface_65('advHorCgrid: f_e', patch_2d % edges % f_e, str_module, idt_src, patch_2d % edges % owned)
-    CALL dbg_print_3d_deconiface_66('advHorCgrid: grad kin en', p_diag % grad, str_module, idt_src, patch_2d % edges % owned)
-    CALL dbg_print_3d_deconiface_67('advHorCgrid: veloc_adv_horz_e', veloc_adv_horz_e, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_25('advHorCgrid: kin energy', p_diag % kin, str_module, idt_src, patch_2d % cells % owned)
+    CALL dbg_print_3d_deconiface_26('advHorCgrid: vorticity', p_diag % vort, str_module, idt_src, patch_2d % verts % owned)
+    CALL dbg_print_2d_deconiface_24('advHorCgrid: f_e', patch_2d % edges % f_e, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_27('advHorCgrid: grad kin en', p_diag % grad, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_28('advHorCgrid: veloc_adv_horz_e', veloc_adv_horz_e, str_module, idt_src, patch_2d % edges % owned)
   END SUBROUTINE veloc_adv_horz_mimetic_classiccgrid
   SUBROUTINE veloc_adv_vert_rot(patch_3d, p_diag, ocean_coefficients, veloc_adv_vert_e)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -3051,9 +3051,9 @@ MODULE mo_ocean_velocity_advection
     USE mo_ocean_nml, ONLY: n_zlev
     USE mo_math_types, ONLY: t_cartesian_coordinates
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_74 => map_cell2edges_3d_mlevels, map_scalar_prismtop2center_onblock, map_vector_center2prismtop_onblock
+    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_29 => map_cell2edges_3d_mlevels, map_scalar_prismtop2center_onblock, map_vector_center2prismtop_onblock
     USE mo_ocean_math_operators, ONLY: verticaldiv_vector_onfulllevels_on_block
-    USE mo_util_dbg_prnt, ONLY: dbg_print, dbg_print_3d_deconiface_75 => dbg_print_3d
+    USE mo_util_dbg_prnt, ONLY: dbg_print, dbg_print_3d_deconiface_30 => dbg_print_3d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_diag) :: p_diag
     TYPE(t_operator_coeff), INTENT(IN) :: ocean_coefficients
@@ -3092,9 +3092,9 @@ MODULE mo_ocean_velocity_advection
     CALL dbg_print('VertAdvect x(1)', z_adv_u_m(:, :, :) % x(1), str_module, idt_src, patch_2d % cells % owned)
     CALL dbg_print('VertAdvect x(2)', z_adv_u_m(:, :, :) % x(2), str_module, idt_src, patch_2d % cells % owned)
     CALL dbg_print('VertAdvect x(3)', z_adv_u_m(:, :, :) % x(3), str_module, idt_src, patch_2d % cells % owned)
-    CALL map_cell2edges_3d_mlevels_deconiface_74(patch_3d, z_adv_u_m, veloc_adv_vert_e, ocean_coefficients)
+    CALL map_cell2edges_3d_mlevels_deconiface_29(patch_3d, z_adv_u_m, veloc_adv_vert_e, ocean_coefficients)
     idt_src = 3
-    CALL dbg_print_3d_deconiface_75('VertMimRot: V.Adv. Final', veloc_adv_vert_e, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_30('VertMimRot: V.Adv. Final', veloc_adv_vert_e, str_module, idt_src, patch_2d % edges % owned)
   END SUBROUTINE veloc_adv_vert_rot
   SUBROUTINE veloc_adv_vert_mimetic_rot(patch_3d, p_diag, p_op_coeff, veloc_adv_vert_e, lacc)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -3105,8 +3105,8 @@ MODULE mo_ocean_velocity_advection
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_ocean_math_operators, ONLY: verticalderiv_vec_midlevel_on_block
-    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_76 => map_cell2edges_3d_mlevels, map_vec_prismtop2center_on_block
-    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_77 => dbg_print_3d
+    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_31 => map_cell2edges_3d_mlevels, map_vec_prismtop2center_on_block
+    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_32 => dbg_print_3d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_diag) :: p_diag
     TYPE(t_operator_coeff), INTENT(IN) :: p_op_coeff
@@ -3149,9 +3149,9 @@ MODULE mo_ocean_velocity_advection
       END DO
       CALL map_vec_prismtop2center_on_block(patch_3d, z_adv_u_i, z_adv_u_m(:, :, blockno), blockno, start_index, end_index, lacc = lzacc)
     END DO
-    CALL map_cell2edges_3d_mlevels_deconiface_76(patch_3d, z_adv_u_m, veloc_adv_vert_e, p_op_coeff, lacc = lzacc)
+    CALL map_cell2edges_3d_mlevels_deconiface_31(patch_3d, z_adv_u_m, veloc_adv_vert_e, p_op_coeff, lacc = lzacc)
     idt_src = 3
-    CALL dbg_print_3d_deconiface_77('VertMimRot: V.Adv. Final', veloc_adv_vert_e, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_32('VertMimRot: V.Adv. Final', veloc_adv_vert_e, str_module, idt_src, patch_2d % edges % owned)
   END SUBROUTINE veloc_adv_vert_mimetic_rot
   SUBROUTINE veloc_adv_vert_mimetic_div(patch_3d, p_diag, ocean_coefficients, veloc_adv_vert_e)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -3159,11 +3159,11 @@ MODULE mo_ocean_velocity_advection
     USE mo_parallel_config, ONLY: nproma
     USE mo_ocean_nml, ONLY: n_zlev
     USE mo_math_types, ONLY: t_cartesian_coordinates
-    USE mo_fortran_tools, ONLY: init, init_zero_3d_dp_deconiface_78 => init_zero_3d_dp
+    USE mo_fortran_tools, ONLY: init, init_zero_3d_dp_deconiface_33 => init_zero_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_79 => map_cell2edges_3d_mlevels
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_80 => sync_patch_array_3d_dp
-    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_81 => dbg_print_3d
+    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_34 => map_cell2edges_3d_mlevels
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_35 => sync_patch_array_3d_dp
+    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_36 => dbg_print_3d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_diag) :: p_diag
     TYPE(t_operator_coeff), INTENT(IN) :: ocean_coefficients
@@ -3184,7 +3184,7 @@ MODULE mo_ocean_velocity_advection
     CALL init(z_adv_u_i(1 : nproma, 1 : n_zlev + 1, 1 : patch_2d % alloc_cell_blocks) % x(1), lacc = .FALSE.)
     CALL init(z_adv_u_i(1 : nproma, 1 : n_zlev + 1, 1 : patch_2d % alloc_cell_blocks) % x(2), lacc = .FALSE.)
     CALL init(z_adv_u_i(1 : nproma, 1 : n_zlev + 1, 1 : patch_2d % alloc_cell_blocks) % x(3), lacc = .FALSE.)
-    CALL init_zero_3d_dp_deconiface_78(z_w_diff(1 : nproma, 1 : n_zlev - 1, 1 : patch_2d % alloc_cell_blocks), lacc = .FALSE.)
+    CALL init_zero_3d_dp_deconiface_33(z_w_diff(1 : nproma, 1 : n_zlev - 1, 1 : patch_2d % alloc_cell_blocks), lacc = .FALSE.)
     DO blockno = all_cells % start_block, all_cells % end_block
       CALL get_index_range(all_cells, blockno, start_index, end_index)
       DO jc = start_index, end_index
@@ -3202,10 +3202,10 @@ MODULE mo_ocean_velocity_advection
         END IF
       END DO
     END DO
-    CALL map_cell2edges_3d_mlevels_deconiface_79(patch_3d, z_adv_u_i, veloc_adv_vert_e, ocean_coefficients)
-    CALL sync_patch_array_3d_dp_deconiface_80(2, patch_2d, veloc_adv_vert_e, lacc = .FALSE.)
+    CALL map_cell2edges_3d_mlevels_deconiface_34(patch_3d, z_adv_u_i, veloc_adv_vert_e, ocean_coefficients)
+    CALL sync_patch_array_3d_dp_deconiface_35(2, patch_2d, veloc_adv_vert_e, lacc = .FALSE.)
     idt_src = 3
-    CALL dbg_print_3d_deconiface_81('VertMimDiv: VelAdv Final', veloc_adv_vert_e, str_module, idt_src, patch_2d % edges % owned)
+    CALL dbg_print_3d_deconiface_36('VertMimDiv: VelAdv Final', veloc_adv_vert_e, str_module, idt_src, patch_2d % edges % owned)
   END SUBROUTINE veloc_adv_vert_mimetic_div
 END MODULE mo_ocean_velocity_advection
 MODULE mo_ocean_velocity_diffusion
@@ -3220,7 +3220,7 @@ MODULE mo_ocean_velocity_diffusion
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_ocean_nml, ONLY: laplacian_form, velocitydiffusion_order
     USE mo_exception, ONLY: finish
-    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_82 => dbg_print_3d
+    USE mo_util_dbg_prnt, ONLY: dbg_print_3d_deconiface_37 => dbg_print_3d
     TYPE(t_patch_3d), TARGET :: patch_3d
     REAL(KIND = 8) :: vn_in(:, :, :)
     TYPE(t_ho_params) :: physics_parameters
@@ -3237,7 +3237,7 @@ MODULE mo_ocean_velocity_diffusion
         CALL veloc_diff_harmonic_div_grad(patch_3d, physics_parameters % harmonicviscosity_coeff, p_diag, operators_coeff, laplacian_vn_out)
       ELSE IF (laplacian_form == 1) THEN
         CALL veloc_diff_harmonic_curl_curl(patch_3d = patch_3d, u_vec_e = vn_in, vort = p_diag % vort, div_coeff = operators_coeff % div_coeff, harmonicdiffusion = laplacian_vn_out, k_h = physics_parameters % harmonicviscosity_coeff, lacc = lzacc)
-        CALL dbg_print_3d_deconiface_82('laplacian_vn_out:', laplacian_vn_out, str_module, 4, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
+        CALL dbg_print_3d_deconiface_37('laplacian_vn_out:', laplacian_vn_out, str_module, 4, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
       END IF
     ELSE IF (velocitydiffusion_order == 2 .OR. velocitydiffusion_order == 21) THEN
       IF (laplacian_form == 2) THEN
@@ -3259,7 +3259,7 @@ MODULE mo_ocean_velocity_diffusion
     USE mo_math_types, ONLY: t_cartesian_coordinates
     USE mo_ocean_math_operators, ONLY: div_vector_ontriangle, grad_vector
     USE mo_sync, ONLY: sync_patch_array_mult
-    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_83 => map_cell2edges_3d_mlevels
+    USE mo_scalar_product, ONLY: map_cell2edges_3d_mlevels_deconiface_38 => map_cell2edges_3d_mlevels
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     REAL(KIND = 8) :: grad_coeff(:, :, :)
     TYPE(t_hydro_ocean_diag) :: p_diag
@@ -3275,7 +3275,7 @@ MODULE mo_ocean_velocity_diffusion
     CALL grad_vector(cellvector = p_diag % p_vn, patch_3d = patch_3d, grad_coeff = grad_coeff, gradvector = z_grad_u)
     CALL div_vector_ontriangle(patch_3d = patch_3d, edgevector = z_grad_u, divvector = z_div_grad_u, div_coeff = operators_coeff % div_coeff)
     CALL sync_patch_array_mult(1, patch_2d, 3, lacc = .FALSE., f3din1 = z_div_grad_u(:, :, :) % x(1), f3din2 = z_div_grad_u(:, :, :) % x(2), f3din3 = z_div_grad_u(:, :, :) % x(3))
-    CALL map_cell2edges_3d_mlevels_deconiface_83(patch_3d, z_div_grad_u, laplacian_vn_out, operators_coeff)
+    CALL map_cell2edges_3d_mlevels_deconiface_38(patch_3d, z_div_grad_u, laplacian_vn_out, operators_coeff)
   END SUBROUTINE veloc_diff_harmonic_div_grad
   SUBROUTINE veloc_diff_biharmonic_div_grad(patch_3d, physics_parameters, p_diag, operators_coeff, laplacian_vn_out)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -3284,10 +3284,10 @@ MODULE mo_ocean_velocity_diffusion
     USE mo_parallel_config, ONLY: nproma
     USE mo_ocean_nml, ONLY: n_zlev
     USE mo_math_types, ONLY: t_cartesian_coordinates
-    USE mo_fortran_tools, ONLY: init_zero_3d_dp_deconiface_84 => init_zero_3d_dp, init_zero_3d_dp_deconiface_85 => init_zero_3d_dp, init_zero_3d_dp_deconiface_86 => init_zero_3d_dp, init_zero_3d_dp_deconiface_87 => init_zero_3d_dp
+    USE mo_fortran_tools, ONLY: init_zero_3d_dp_deconiface_39 => init_zero_3d_dp, init_zero_3d_dp_deconiface_40 => init_zero_3d_dp, init_zero_3d_dp_deconiface_41 => init_zero_3d_dp, init_zero_3d_dp_deconiface_42 => init_zero_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_88 => sync_patch_array_3d_dp, sync_patch_array_3d_dp_deconiface_90 => sync_patch_array_3d_dp, sync_patch_array_3d_dp_deconiface_92 => sync_patch_array_3d_dp
-    USE mo_ocean_math_operators, ONLY: div_oce_3d_mlevels_deconiface_89 => div_oce_3d_mlevels, div_oce_3d_mlevels_deconiface_91 => div_oce_3d_mlevels, grad_fd_norm_oce_3d
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_43 => sync_patch_array_3d_dp, sync_patch_array_3d_dp_deconiface_44 => sync_patch_array_3d_dp, sync_patch_array_3d_dp_deconiface_45 => sync_patch_array_3d_dp
+    USE mo_ocean_math_operators, ONLY: div_oce_3d_mlevels_deconiface_46 => div_oce_3d_mlevels, div_oce_3d_mlevels_deconiface_47 => div_oce_3d_mlevels, grad_fd_norm_oce_3d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_ho_params), INTENT(IN) :: physics_parameters
     TYPE(t_hydro_ocean_diag) :: p_diag
@@ -3309,10 +3309,10 @@ MODULE mo_ocean_velocity_diffusion
     edges_in_domain => patch_2d % edges % in_domain
     start_level = 1
     end_level = n_zlev
-    CALL init_zero_3d_dp_deconiface_84(z_grad_u_normal(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e), lacc = .FALSE.)
-    CALL init_zero_3d_dp_deconiface_85(z_grad_u_normal_ptp(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e), lacc = .FALSE.)
-    CALL init_zero_3d_dp_deconiface_86(grad_div_e(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e), lacc = .FALSE.)
-    CALL init_zero_3d_dp_deconiface_87(div_c(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % alloc_cell_blocks), lacc = .FALSE.)
+    CALL init_zero_3d_dp_deconiface_39(z_grad_u_normal(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e), lacc = .FALSE.)
+    CALL init_zero_3d_dp_deconiface_40(z_grad_u_normal_ptp(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e), lacc = .FALSE.)
+    CALL init_zero_3d_dp_deconiface_41(grad_div_e(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % nblks_e), lacc = .FALSE.)
+    CALL init_zero_3d_dp_deconiface_42(div_c(1 : nproma, 1 : n_zlev, 1 : patch_3d % p_patch_2d(1) % alloc_cell_blocks), lacc = .FALSE.)
     DO blockno = all_edges % start_block, all_edges % end_block
       CALL get_index_range(all_edges, blockno, start_edge_index, end_edge_index)
       DO edge_index = start_edge_index, end_edge_index
@@ -3326,11 +3326,11 @@ MODULE mo_ocean_velocity_diffusion
         END DO
       END DO
     END DO
-    CALL sync_patch_array_3d_dp_deconiface_88(2, patch_2d, z_grad_u_normal, lacc = .FALSE.)
-    CALL div_oce_3d_mlevels_deconiface_89(z_grad_u_normal, patch_3d, operators_coeff % div_coeff, div_c)
+    CALL sync_patch_array_3d_dp_deconiface_43(2, patch_2d, z_grad_u_normal, lacc = .FALSE.)
+    CALL div_oce_3d_mlevels_deconiface_46(z_grad_u_normal, patch_3d, operators_coeff % div_coeff, div_c)
     CALL grad_fd_norm_oce_3d(div_c, patch_3d, operators_coeff % grad_coeff, grad_div_e)
-    CALL sync_patch_array_3d_dp_deconiface_90(2, patch_2d, grad_div_e, lacc = .FALSE.)
-    CALL div_oce_3d_mlevels_deconiface_91(grad_div_e, patch_3d, operators_coeff % div_coeff, div_c)
+    CALL sync_patch_array_3d_dp_deconiface_44(2, patch_2d, grad_div_e, lacc = .FALSE.)
+    CALL div_oce_3d_mlevels_deconiface_47(grad_div_e, patch_3d, operators_coeff % div_coeff, div_c)
     DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
       CALL get_index_range(edges_in_domain, blockno, start_edge_index, end_edge_index)
       DO edge_index = start_edge_index, end_edge_index
@@ -3346,7 +3346,7 @@ MODULE mo_ocean_velocity_diffusion
     DO level = 1, n_zlev
       WRITE(*, *) 'Biharmonic divgrad', level, MAXVAL(laplacian_vn_out(:, level, :)), MINVAL(laplacian_vn_out(:, level, :))
     END DO
-    CALL sync_patch_array_3d_dp_deconiface_92(2, patch_2d, laplacian_vn_out, lacc = .FALSE.)
+    CALL sync_patch_array_3d_dp_deconiface_45(2, patch_2d, laplacian_vn_out, lacc = .FALSE.)
   END SUBROUTINE veloc_diff_biharmonic_div_grad
   SUBROUTINE veloc_diff_harmonic_curl_curl(patch_3d, u_vec_e, vort, div_coeff, nabla2_vec_e, harmonicdiffusion, k_h, lacc)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -3354,7 +3354,7 @@ MODULE mo_ocean_velocity_diffusion
     USE mo_ocean_nml, ONLY: harmonicdiv_weight, harmonicvort_weight, n_zlev
     USE mo_exception, ONLY: finish
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
-    USE mo_ocean_math_operators, ONLY: div_oce_3d_mlevels_deconiface_93 => div_oce_3d_mlevels
+    USE mo_ocean_math_operators, ONLY: div_oce_3d_mlevels_deconiface_48 => div_oce_3d_mlevels
     USE mo_grid_subset, ONLY: get_index_range
     TYPE(t_patch_3d), TARGET :: patch_3d
     REAL(KIND = 8) :: u_vec_e(:, :, :)
@@ -3382,7 +3382,7 @@ MODULE mo_ocean_velocity_diffusion
     END IF
     start_level = 1
     CALL set_acc_host_or_device(lzacc, lacc)
-    CALL div_oce_3d_mlevels_deconiface_93(u_vec_e, patch_3d, div_coeff, z_div_c, subset_range = patch_2d % cells % all, lacc = lzacc)
+    CALL div_oce_3d_mlevels_deconiface_48(u_vec_e, patch_3d, div_coeff, z_div_c, subset_range = patch_2d % cells % all, lacc = lzacc)
     DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
       CALL get_index_range(edges_in_domain, blockno, start_index, end_index)
       nabla2(:, :) = 0.0D0
@@ -3407,8 +3407,8 @@ MODULE mo_ocean_velocity_diffusion
     USE mo_ocean_nml, ONLY: biharmonicdiv_weight, biharmonicvort_weight, n_zlev, velocitydiffusion_order
     USE mo_math_types, ONLY: t_cartesian_coordinates
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_94 => sync_patch_array_3d_dp, sync_patch_array_mult_f3din_dp_deconiface_96 => sync_patch_array_mult_f3din_dp
-    USE mo_ocean_math_operators, ONLY: div_oce_3d_mlevels_deconiface_95 => div_oce_3d_mlevels, map_edges2vert_3d, rot_vertex_ocean_3d
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_49 => sync_patch_array_3d_dp, sync_patch_array_mult_f3din_dp_deconiface_50 => sync_patch_array_mult_f3din_dp
+    USE mo_ocean_math_operators, ONLY: div_oce_3d_mlevels_deconiface_51 => div_oce_3d_mlevels, map_edges2vert_3d, rot_vertex_ocean_3d
     USE mo_grid_subset, ONLY: get_index_range
     TYPE(t_patch_3d), TARGET :: patch_3d
     TYPE(t_ho_params) :: physics_parameters
@@ -3434,15 +3434,15 @@ MODULE mo_ocean_velocity_diffusion
     start_level = 1
     end_level = n_zlev
     CALL veloc_diff_harmonic_curl_curl(patch_3d = patch_3d, u_vec_e = u_vec_e, vort = vort, div_coeff = operators_coeff % div_coeff, nabla2_vec_e = z_nabla2_e, lacc = lzacc)
-    CALL sync_patch_array_3d_dp_deconiface_94(2, patch_2d, z_nabla2_e, lacc = lzacc)
-    CALL div_oce_3d_mlevels_deconiface_95(z_nabla2_e, patch_3d, operators_coeff % div_coeff, z_div_c, subset_range = patch_2d % cells % all, lacc = lzacc)
+    CALL sync_patch_array_3d_dp_deconiface_49(2, patch_2d, z_nabla2_e, lacc = lzacc)
+    CALL div_oce_3d_mlevels_deconiface_51(z_nabla2_e, patch_3d, operators_coeff % div_coeff, z_div_c, subset_range = patch_2d % cells % all, lacc = lzacc)
     CALL map_edges2vert_3d(patch_2d, z_nabla2_e, operators_coeff % edge2vert_coeff_cc, p_nabla2_dual, lacc = lzacc)
     DO blockno = 1, patch_3d % p_patch_2d(1) % nblks_v
       p_nabla2_dual_x(:, :, blockno) = p_nabla2_dual(:, :, blockno) % x(1)
       p_nabla2_dual_y(:, :, blockno) = p_nabla2_dual(:, :, blockno) % x(2)
       p_nabla2_dual_z(:, :, blockno) = p_nabla2_dual(:, :, blockno) % x(3)
     END DO
-    CALL sync_patch_array_mult_f3din_dp_deconiface_96(3, patch_2d, 3, lacc = lzacc, f3din1 = p_nabla2_dual_x, f3din2 = p_nabla2_dual_y, f3din3 = p_nabla2_dual_z)
+    CALL sync_patch_array_mult_f3din_dp_deconiface_50(3, patch_2d, 3, lacc = lzacc, f3din1 = p_nabla2_dual_x, f3din2 = p_nabla2_dual_y, f3din3 = p_nabla2_dual_z)
     DO blockno = 1, patch_3d % p_patch_2d(1) % nblks_v
       p_nabla2_dual(:, :, blockno) % x(1) = p_nabla2_dual_x(:, :, blockno)
       p_nabla2_dual(:, :, blockno) % x(2) = p_nabla2_dual_y(:, :, blockno)
@@ -3553,13 +3553,13 @@ MODULE mo_ocean_ab_timestepping_mimetic
   SUBROUTINE init_free_sfc_ab_mimetic(patch_3d, ocean_state, op_coeffs, solvercoeff_sp, lacc)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d
     USE mo_ocean_types, ONLY: t_hydro_ocean_state, t_operator_coeff, t_solvercoeff_singleprecision
-    USE mo_ocean_solve_aux, ONLY: ocean_solve_parm_init_deconproc_81 => ocean_solve_parm_init, t_ocean_solve_parm
+    USE mo_ocean_solve_aux, ONLY: ocean_solve_parm_init_deconproc_52 => ocean_solve_parm_init, t_ocean_solve_parm
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_parallel_config, ONLY: nproma
     USE mo_ocean_nml, ONLY: l_solver_compare, select_solver, select_transfer, solver_max_iter_per_restart, solver_max_iter_per_restart_sp, solver_max_restart_iterations, solver_tolerance, solver_tolerance_comp, solver_tolerance_sp, use_absolute_solver_tolerance
     USE mo_exception, ONLY: finish
-    USE mo_ocean_solve_lhs_type, ONLY: lhs_surface_height_construct_deconproc_82 => lhs_surface_height_construct
-    USE mo_ocean_solve_transfer, ONLY: subset_transfer_construct_deconproc_84 => subset_transfer_construct, trivial_transfer_construct_deconproc_83 => trivial_transfer_construct, trivial_transfer_construct_deconproc_85 => trivial_transfer_construct
+    USE mo_ocean_solve_lhs_type, ONLY: lhs_surface_height_construct_deconproc_53 => lhs_surface_height_construct
+    USE mo_ocean_solve_transfer, ONLY: subset_transfer_construct_deconproc_54 => subset_transfer_construct, trivial_transfer_construct_deconproc_55 => trivial_transfer_construct, trivial_transfer_construct_deconproc_56 => trivial_transfer_construct
     USE mo_ocean_solve, ONLY: ocean_solve_construct__t_surface_height_lhs__t_subset_transfer, ocean_solve_construct__t_surface_height_lhs__t_trivial_transfer
     TYPE(t_patch_3d), POINTER, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_state), TARGET, INTENT(INOUT) :: ocean_state
@@ -3574,7 +3574,7 @@ MODULE mo_ocean_ab_timestepping_mimetic
     CALL set_acc_host_or_device(lzacc, lacc)
     IF (free_sfc_solver % is_init) RETURN
     patch_2d => patch_3d % p_patch_2d(1)
-    CALL ocean_solve_parm_init_deconproc_81(par, 60, 1, 800, patch_2d % cells % in_domain % end_block, patch_2d % alloc_cell_blocks, nproma, patch_2d % cells % in_domain % end_index, solver_tolerance, use_absolute_solver_tolerance)
+    CALL ocean_solve_parm_init_deconproc_52(par, 60, 1, 800, patch_2d % cells % in_domain % end_block, patch_2d % alloc_cell_blocks, nproma, patch_2d % cells % in_domain % end_index, solver_tolerance, use_absolute_solver_tolerance)
     par_sp % nidx = (- 1)
     sol_type = 21
     SELECT CASE (select_solver)
@@ -3613,18 +3613,18 @@ MODULE mo_ocean_ab_timestepping_mimetic
     CASE DEFAULT
       CALL finish(method_name, "Unknown solver")
     END SELECT
-    CALL lhs_surface_height_construct_deconproc_82(free_sfc_solver_lhs, patch_3d, ocean_state % p_diag % thick_e, op_coeffs, solvercoeff_sp, lacc = lzacc)
+    CALL lhs_surface_height_construct_deconproc_53(free_sfc_solver_lhs, patch_3d, ocean_state % p_diag % thick_e, op_coeffs, solvercoeff_sp, lacc = lzacc)
     SELECT CASE (select_transfer)
     CASE (0)
-      CALL trivial_transfer_construct_deconproc_83(free_sfc_solver_trans_triv, 11, patch_2d, lacc = lzacc)
+      CALL trivial_transfer_construct_deconproc_55(free_sfc_solver_trans_triv, 11, patch_2d, lacc = lzacc)
       CALL ocean_solve_construct__t_surface_height_lhs__t_trivial_transfer(free_sfc_solver, sol_type, par, par_sp, free_sfc_solver_lhs, free_sfc_solver_trans_triv, lacc = lzacc)
     CASE DEFAULT
       trans_mode = MERGE(71, 70, select_transfer .GT. 0)
-      CALL subset_transfer_construct_deconproc_84(free_sfc_solver_trans_sub, 11, patch_2d, ABS(select_transfer), trans_mode, lacc = lzacc)
+      CALL subset_transfer_construct_deconproc_54(free_sfc_solver_trans_sub, 11, patch_2d, ABS(select_transfer), trans_mode, lacc = lzacc)
       CALL ocean_solve_construct__t_surface_height_lhs__t_subset_transfer(free_sfc_solver, sol_type, par, par_sp, free_sfc_solver_lhs, free_sfc_solver_trans_sub, lacc = lzacc)
     END SELECT
     IF (l_solver_compare) THEN
-      CALL trivial_transfer_construct_deconproc_85(free_sfc_solver_trans_triv, 11, patch_2d, lacc = lzacc)
+      CALL trivial_transfer_construct_deconproc_56(free_sfc_solver_trans_triv, 11, patch_2d, lacc = lzacc)
       par % tol = solver_tolerance_comp
       par_sp % nidx = (- 1)
       CALL ocean_solve_construct__t_surface_height_lhs__t_trivial_transfer(free_sfc_solver_comp, 24, par, par_sp, free_sfc_solver_lhs, free_sfc_solver_trans_triv, lacc = lzacc)
@@ -3638,7 +3638,7 @@ MODULE mo_ocean_ab_timestepping_mimetic
     USE mo_ocean_physics_types, ONLY: t_ho_params
     USE mo_impl_constants, ONLY: max_char_length
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
-    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_101 => dbg_print_2d, dbg_print_2d_deconiface_97 => dbg_print_2d, dbg_print_2d_deconiface_99 => dbg_print_2d, dbg_print_3d_deconiface_100 => dbg_print_3d, dbg_print_3d_deconiface_105 => dbg_print_3d, dbg_print_3d_deconiface_98 => dbg_print_3d, debug_print_maxminmean
+    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_57 => dbg_print_2d, dbg_print_2d_deconiface_58 => dbg_print_2d, dbg_print_2d_deconiface_59 => dbg_print_2d, dbg_print_3d_deconiface_60 => dbg_print_3d, dbg_print_3d_deconiface_61 => dbg_print_3d, dbg_print_3d_deconiface_62 => dbg_print_3d, debug_print_maxminmean
     USE mo_dynamics_config, ONLY: nnew, nold
     USE mo_ocean_boundcond, ONLY: top_bound_cond_horz_veloc
     USE mo_run_config, ONLY: timers_level
@@ -3648,11 +3648,11 @@ MODULE mo_ocean_ab_timestepping_mimetic
     USE mo_ocean_nml, ONLY: createsolvermatrix, l_rigid_lid, l_solver_compare, solver_comp_nsteps, solver_firstguess, solver_tolerance
     USE mo_ocean_math_operators, ONLY: smooth_oncells
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_ocean_solve, ONLY: ocean_solve_dump_matrix_deconproc_88 => ocean_solve_dump_matrix, ocean_solve_solve_deconproc_86 => ocean_solve_solve, ocean_solve_solve_deconproc_87 => ocean_solve_solve
+    USE mo_ocean_solve, ONLY: ocean_solve_dump_matrix_deconproc_63 => ocean_solve_dump_matrix, ocean_solve_solve_deconproc_64 => ocean_solve_solve, ocean_solve_solve_deconproc_65 => ocean_solve_solve
     USE mo_dbg_nml, ONLY: idbg_mxmn
     USE mo_exception, ONLY: message, warning
-    USE mo_statistics, ONLY: minmaxmean_2d_inrange_deconiface_102 => minmaxmean_2d_inrange, minmaxmean_2d_inrange_deconiface_103 => minmaxmean_2d_inrange, minmaxmean_2d_inrange_deconiface_106 => minmaxmean_2d_inrange, print_2dvalue_location_deconiface_107 => print_2dvalue_location, print_2dvalue_location_deconiface_108 => print_2dvalue_location
-    USE mo_sync, ONLY: sync_patch_array_2d_dp_deconiface_104 => sync_patch_array_2d_dp
+    USE mo_statistics, ONLY: minmaxmean_2d_inrange_deconiface_66 => minmaxmean_2d_inrange, minmaxmean_2d_inrange_deconiface_67 => minmaxmean_2d_inrange, minmaxmean_2d_inrange_deconiface_68 => minmaxmean_2d_inrange, print_2dvalue_location_deconiface_69 => print_2dvalue_location, print_2dvalue_location_deconiface_70 => print_2dvalue_location
+    USE mo_sync, ONLY: sync_patch_array_2d_dp_deconiface_71 => sync_patch_array_2d_dp
     USE mo_mpi, ONLY: work_mpi_barrier
     TYPE(t_patch_3d), POINTER, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_state), TARGET, INTENT(INOUT) :: ocean_state
@@ -3683,10 +3683,10 @@ MODULE mo_ocean_ab_timestepping_mimetic
     all_cells => patch_2d % cells % all
     IF (.NOT. free_sfc_solver % is_init) CALL init_free_sfc_ab_mimetic(patch_3d, ocean_state, op_coeffs, solvercoeff_sp, lacc = lzacc)
     ret_status = 0
-    CALL dbg_print_2d_deconiface_97('on entry: h-old', ocean_state % p_prog(nold(1)) % h, str_module, 3, in_subset = patch_2d % cells % owned)
-    CALL dbg_print_3d_deconiface_98('on entry: vn-old', ocean_state % p_prog(nold(1)) % vn, str_module, 3, in_subset = patch_2d % edges % owned)
-    CALL dbg_print_2d_deconiface_99('on entry: h-new', ocean_state % p_prog(nnew(1)) % h, str_module, 2, in_subset = patch_2d % cells % owned)
-    CALL dbg_print_3d_deconiface_100('on entry: vn-new', ocean_state % p_prog(nnew(1)) % vn, str_module, 2, in_subset = patch_2d % edges % owned)
+    CALL dbg_print_2d_deconiface_57('on entry: h-old', ocean_state % p_prog(nold(1)) % h, str_module, 3, in_subset = patch_2d % cells % owned)
+    CALL dbg_print_3d_deconiface_60('on entry: vn-old', ocean_state % p_prog(nold(1)) % vn, str_module, 3, in_subset = patch_2d % edges % owned)
+    CALL dbg_print_2d_deconiface_58('on entry: h-new', ocean_state % p_prog(nnew(1)) % h, str_module, 2, in_subset = patch_2d % cells % owned)
+    CALL dbg_print_3d_deconiface_61('on entry: vn-new', ocean_state % p_prog(nnew(1)) % vn, str_module, 2, in_subset = patch_2d % edges % owned)
     CALL top_bound_cond_horz_veloc(patch_3d, ocean_state, op_coeffs, p_oce_sfc, lacc = lzacc)
     IF (timers_level >= 3) CALL timer_start(timer_ab_expl)
     CALL calculate_explicit_term_ab(patch_3d, ocean_state, p_phys_param, is_initial_timestep(timestep), op_coeffs, p_as, lacc = lzacc)
@@ -3723,8 +3723,8 @@ MODULE mo_ocean_ab_timestepping_mimetic
         free_sfc_solver_comp % x_loc_wp(:, :) = free_sfc_solver % x_loc_wp(:, :)
         free_sfc_solver_comp % b_loc_wp => free_sfc_solver % b_loc_wp
       END IF
-      CALL dbg_print_2d_deconiface_101('bef ocean_solve(' // TRIM(free_sfc_solver % sol_type_name) // '): h-old', ocean_state % p_prog(nold(1)) % h(:, :), str_module, idt_src, in_subset = owned_cells)
-      CALL ocean_solve_solve_deconproc_86(free_sfc_solver, n_it, n_it_sp, lacc = lzacc)
+      CALL dbg_print_2d_deconiface_59('bef ocean_solve(' // TRIM(free_sfc_solver % sol_type_name) // '): h-old', ocean_state % p_prog(nold(1)) % h(:, :), str_module, idt_src, in_subset = owned_cells)
+      CALL ocean_solve_solve_deconproc_64(free_sfc_solver, n_it, n_it_sp, lacc = lzacc)
       rn = MERGE(free_sfc_solver % res_loc_wp(1), 0.0D0, n_it .NE. 0)
       IF (idbg_mxmn >= 0) THEN
         IF (n_it_sp .NE. - 2) THEN
@@ -3742,28 +3742,28 @@ MODULE mo_ocean_ab_timestepping_mimetic
           END DO
         END DO
         IF (l_is_compare_step) THEN
-          CALL ocean_solve_solve_deconproc_87(free_sfc_solver_comp, n_it, n_it_sp, lacc = lzacc)
+          CALL ocean_solve_solve_deconproc_65(free_sfc_solver_comp, n_it, n_it_sp, lacc = lzacc)
           rn = MERGE(free_sfc_solver_comp % res_loc_wp(1), 0.0D0, n_it .NE. 0)
           WRITE(string, '(a,i4,a,e28.20)') 'SUM of ocean_solve iteration =', n_it - 1, ', residual =', rn
           CALL message('ocean_solve(' // TRIM(free_sfc_solver_comp % sol_type_name) // '): surface height', TRIM(string))
           free_sfc_solver_comp % x_loc_wp(:, :) = free_sfc_solver % x_loc_wp(:, :) - free_sfc_solver_comp % x_loc_wp(:, :)
-          minmaxmean(:) = minmaxmean_2d_inrange_deconiface_102(values = free_sfc_solver_comp % x_loc_wp(:, :), in_subset = owned_cells)
+          minmaxmean(:) = minmaxmean_2d_inrange_deconiface_66(values = free_sfc_solver_comp % x_loc_wp(:, :), in_subset = owned_cells)
           WRITE(string, "(a,3(e12.3,'  '))") "comparison of solutions: (min/max/mean)", minmaxmean(:)
           CALL message('ocean_solve(' // TRIM(free_sfc_solver_comp % sol_type_name) // '): surface height', TRIM(string))
           free_sfc_solver_comp % x_loc_wp(:, :) = free_sfc_solver_comp % x_loc_wp(:, :) * free_sfc_solver_comp % x_loc_wp(:, :)
-          minmaxmean(:) = minmaxmean_2d_inrange_deconiface_103(values = free_sfc_solver_comp % x_loc_wp(:, :), in_subset = owned_cells)
+          minmaxmean(:) = minmaxmean_2d_inrange_deconiface_67(values = free_sfc_solver_comp % x_loc_wp(:, :), in_subset = owned_cells)
           WRITE(string, "(a,3(e12.3,'  '))") "comparison of solutions (squared): (min/max/mean)", SQRT(minmaxmean(:))
           CALL message('ocean_solve(' // TRIM(free_sfc_solver_comp % sol_type_name) // '): surface height', TRIM(string))
         END IF
-        IF (createsolvermatrix) CALL ocean_solve_dump_matrix_deconproc_88(free_sfc_solver, timestep, lacc = lzacc)
-        CALL sync_patch_array_2d_dp_deconiface_104(1, patch_2d, ocean_state % p_prog(nnew(1)) % h, lacc = lzacc)
-        CALL dbg_print_3d_deconiface_105('vn-new', ocean_state % p_prog(nnew(1)) % vn, str_module, 2, in_subset = owned_edges)
-        minmaxmean(:) = minmaxmean_2d_inrange_deconiface_106(values = ocean_state % p_prog(nnew(1)) % h(:, :), in_subset = owned_cells)
+        IF (createsolvermatrix) CALL ocean_solve_dump_matrix_deconproc_63(free_sfc_solver, timestep, lacc = lzacc)
+        CALL sync_patch_array_2d_dp_deconiface_71(1, patch_2d, ocean_state % p_prog(nnew(1)) % h, lacc = lzacc)
+        CALL dbg_print_3d_deconiface_62('vn-new', ocean_state % p_prog(nnew(1)) % vn, str_module, 2, in_subset = owned_edges)
+        minmaxmean(:) = minmaxmean_2d_inrange_deconiface_68(values = ocean_state % p_prog(nnew(1)) % h(:, :), in_subset = owned_cells)
         CALL debug_print_maxminmean('h-new after ocean solver', minmaxmean, str_module, 1)
         IF (minmaxmean(1) + patch_3d % p_patch_1d(1) % del_zlev_m(1) <= 0.05D0) THEN
           CALL warning(method_name, "height below min_top_height")
-          CALL print_2dvalue_location_deconiface_107(ocean_state % p_prog(nnew(1)) % h(:, :), minmaxmean(1), owned_cells)
-          CALL print_2dvalue_location_deconiface_108(ocean_state % p_prog(nnew(2)) % h(:, :), minmaxmean(1), owned_cells)
+          CALL print_2dvalue_location_deconiface_69(ocean_state % p_prog(nnew(1)) % h(:, :), minmaxmean(1), owned_cells)
+          CALL print_2dvalue_location_deconiface_70(ocean_state % p_prog(nnew(2)) % h(:, :), minmaxmean(1), owned_cells)
           CALL work_mpi_barrier
           ret_status = 1
         END IF
@@ -3774,10 +3774,11 @@ MODULE mo_ocean_ab_timestepping_mimetic
     END IF
   END SUBROUTINE solve_free_sfc_ab_mimetic
   SUBROUTINE calculate_explicit_term_ab(patch_3d, ocean_state, p_phys_param, is_first_timestep, op_coeffs, p_as, lacc)
-    USE mo_model_domain, ONLY: t_patch_3d
+    USE mo_model_domain, ONLY: t_patch_3d, t_subset_range
     USE mo_ocean_types, ONLY: t_hydro_ocean_state, t_operator_coeff
     USE mo_ocean_physics_types, ONLY: t_ho_params
     USE mo_ocean_surface_types, ONLY: t_atmos_for_ocean
+    USE mo_grid_config, ONLY: n_dom
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_run_config, ONLY: timers_level
     USE mo_real_timer, ONLY: timer_start, timer_stop
@@ -3786,8 +3787,7 @@ MODULE mo_ocean_ab_timestepping_mimetic
     USE mo_dynamics_config, ONLY: nnew, nold
     USE mo_ocean_nml, ONLY: iswm_oce, mass_matrix_inversion_type
     USE mo_ocean_thermodyn, ONLY: calc_internal_press_grad
-    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_113 => dbg_print_2d, dbg_print_3d_deconiface_109 => dbg_print_3d, dbg_print_3d_deconiface_110 => dbg_print_3d, dbg_print_3d_deconiface_111 => dbg_print_3d, dbg_print_3d_deconiface_112 => dbg_print_3d, dbg_print_3d_deconiface_114 => dbg_print_3d, dbg_print_3d_deconiface_115 => dbg_print_3d, dbg_print_3d_deconiface_116 => dbg_print_3d, dbg_print_3d_deconiface_117 => dbg_print_3d, dbg_print_3d_deconiface_118 => dbg_print_3d, dbg_print_3d_deconiface_119 => dbg_print_3d, dbg_print_3d_deconiface_120 => dbg_print_3d, dbg_print_3d_deconiface_121 => dbg_print_3d, dbg_print_3d_deconiface_122 => dbg_print_3d, dbg_print_3d_deconiface_123 => dbg_print_3d
-    USE mo_grid_config, ONLY: n_dom
+    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_72 => dbg_print_2d, dbg_print_3d_deconiface_73 => dbg_print_3d, dbg_print_3d_deconiface_74 => dbg_print_3d, dbg_print_3d_deconiface_75 => dbg_print_3d, dbg_print_3d_deconiface_76 => dbg_print_3d, dbg_print_3d_deconiface_77 => dbg_print_3d, dbg_print_3d_deconiface_78 => dbg_print_3d, dbg_print_3d_deconiface_79 => dbg_print_3d, dbg_print_3d_deconiface_80 => dbg_print_3d, dbg_print_3d_deconiface_81 => dbg_print_3d, dbg_print_3d_deconiface_82 => dbg_print_3d, dbg_print_3d_deconiface_83 => dbg_print_3d, dbg_print_3d_deconiface_84 => dbg_print_3d, dbg_print_3d_deconiface_85 => dbg_print_3d, dbg_print_3d_deconiface_86 => dbg_print_3d
     USE mo_ocean_velocity_diffusion, ONLY: velocity_diffusion
     TYPE(t_patch_3d), POINTER, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_state), TARGET :: ocean_state
@@ -3796,7 +3796,10 @@ MODULE mo_ocean_ab_timestepping_mimetic
     TYPE(t_operator_coeff), INTENT(IN), TARGET :: op_coeffs
     TYPE(t_atmos_for_ocean), INTENT(INOUT) :: p_as
     LOGICAL, INTENT(IN), OPTIONAL :: lacc
+    TYPE(t_subset_range), POINTER :: owned_edges, owned_cells
     LOGICAL :: lzacc
+    owned_edges => patch_3d % p_patch_2d(n_dom) % edges % owned
+    owned_cells => patch_3d % p_patch_2d(n_dom) % cells % owned
     CALL set_acc_host_or_device(lzacc, lacc)
     IF (timers_level >= 4) CALL timer_start(timer_extra1)
     IF (is_first_timestep) THEN
@@ -3815,11 +3818,11 @@ MODULE mo_ocean_ab_timestepping_mimetic
       ocean_state % p_diag % laplacian_vert = 0.0D0
     END IF
     idt_src = 3
-    CALL dbg_print_3d_deconiface_109('density', ocean_state % p_diag % rho, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % cells % owned)
-    CALL dbg_print_3d_deconiface_110('internal pressure', ocean_state % p_diag % press_hyd, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % cells % owned)
-    CALL dbg_print_3d_deconiface_111('internal press grad', ocean_state % p_diag % press_grad, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
+    CALL dbg_print_3d_deconiface_84('density', ocean_state % p_diag % rho, str_module, idt_src, in_subset = owned_cells)
+    CALL dbg_print_3d_deconiface_85('internal pressure', ocean_state % p_diag % press_hyd, str_module, idt_src, in_subset = owned_cells)
+    CALL dbg_print_3d_deconiface_86('internal press grad', ocean_state % p_diag % press_grad, str_module, idt_src, in_subset = owned_edges)
     idt_src = 4
-    CALL dbg_print_3d_deconiface_112('kinetic energy', ocean_state % p_diag % kin, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % cells % owned)
+    CALL dbg_print_3d_deconiface_73('kinetic energy', ocean_state % p_diag % kin, str_module, idt_src, in_subset = owned_cells)
     IF (timers_level >= 5) CALL timer_start(timer_extra3)
     CALL velocity_diffusion(patch_3d, ocean_state % p_prog(nold(1)) % vn, p_phys_param, ocean_state % p_diag, op_coeffs, ocean_state % p_diag % laplacian_horz, lacc = lzacc)
     IF (timers_level >= 5) CALL timer_stop(timer_extra3)
@@ -3832,21 +3835,21 @@ MODULE mo_ocean_ab_timestepping_mimetic
     IF (timers_level >= 4) CALL timer_stop(timer_extra4)
     idt_src = 3
     idt_src = 4
-    CALL dbg_print_2d_deconiface_113('bc_top_vn', ocean_state % p_aux % bc_top_vn, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_114('horizontal advection', ocean_state % p_diag % veloc_adv_horz, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_115('horizontal grad', ocean_state % p_diag % grad, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_116('vertical advection', ocean_state % p_diag % veloc_adv_vert, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_117('VelocDiff: LaPlacHorz', ocean_state % p_diag % laplacian_horz, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
+    CALL dbg_print_2d_deconiface_72('bc_top_vn', ocean_state % p_aux % bc_top_vn, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_74('horizontal advection', ocean_state % p_diag % veloc_adv_horz, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_75('horizontal grad', ocean_state % p_diag % grad, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_76('vertical advection', ocean_state % p_diag % veloc_adv_vert, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_77('VelocDiff: LaPlacHorz', ocean_state % p_diag % laplacian_horz, str_module, idt_src, in_subset = owned_edges)
     IF (iswm_oce /= 1) THEN
-      CALL dbg_print_3d_deconiface_118('vn_pred', ocean_state % p_diag % vn_pred, str_module, 2, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
+      CALL dbg_print_3d_deconiface_78('vn_pred', ocean_state % p_diag % vn_pred, str_module, 2, in_subset = owned_edges)
     ELSE
-      CALL dbg_print_3d_deconiface_119('VelocDiff: LaPlacVert', ocean_state % p_diag % laplacian_vert, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
+      CALL dbg_print_3d_deconiface_79('VelocDiff: LaPlacVert', ocean_state % p_diag % laplacian_vert, str_module, idt_src, in_subset = owned_edges)
     END IF
     idt_src = 5
-    CALL dbg_print_3d_deconiface_120('vn(nold)', ocean_state % p_prog(nold(1)) % vn, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_121('G_n+1/2 - g_nimd', ocean_state % p_aux % g_nimd, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_122('G_n', ocean_state % p_aux % g_n, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
-    CALL dbg_print_3d_deconiface_123('G_n-1', ocean_state % p_aux % g_nm1, str_module, idt_src, in_subset = patch_3d % p_patch_2d(n_dom) % edges % owned)
+    CALL dbg_print_3d_deconiface_80('vn(nold)', ocean_state % p_prog(nold(1)) % vn, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_81('G_n+1/2 - g_nimd', ocean_state % p_aux % g_nimd, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_82('G_n', ocean_state % p_aux % g_n, str_module, idt_src, in_subset = owned_edges)
+    CALL dbg_print_3d_deconiface_83('G_n-1', ocean_state % p_aux % g_nm1, str_module, idt_src, in_subset = owned_edges)
   END SUBROUTINE calculate_explicit_term_ab
   SUBROUTINE explicit_vn_pred(patch_3d, ocean_state, op_coeffs, p_phys_param, is_first_timestep, lacc)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d, t_subset_range
@@ -3901,7 +3904,7 @@ MODULE mo_ocean_ab_timestepping_mimetic
     USE mo_parallel_config, ONLY: nproma
     USE mo_ocean_nml, ONLY: ab_beta, iswm_oce, mass_matrix_inversion_type, n_zlev
     USE mo_grid_config, ONLY: n_dom
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_124 => sync_patch_array_3d_dp
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_87 => sync_patch_array_3d_dp
     USE mo_grid_subset, ONLY: get_index_range
     USE mo_ocean_math_operators, ONLY: grad_fd_norm_oce_2d_onblock
     USE mo_dynamics_config, ONLY: nold
@@ -3923,7 +3926,7 @@ MODULE mo_ocean_ab_timestepping_mimetic
       z_e(:, :, :) = ocean_state % p_diag % veloc_adv_horz(:, :, :) + ocean_state % p_diag % veloc_adv_vert(:, :, :)
       WRITE(0, *) 'ADV before:', MAXVAL(z_e(:, 1, :)), MINVAL(z_e(:, 1, :))
       ocean_state % p_diag % veloc_adv_horz = invert_mass_matrix(patch_3d, ocean_state, op_coeffs, z_e)
-      CALL sync_patch_array_3d_dp_deconiface_124(2, patch_2d, z_e, lacc = .FALSE.)
+      CALL sync_patch_array_3d_dp_deconiface_87(2, patch_2d, z_e, lacc = .FALSE.)
       WRITE(0, *) 'ADV after:', MAXVAL(ocean_state % p_diag % veloc_adv_horz(:, 1, :)), MINVAL(ocean_state % p_diag % veloc_adv_horz(:, 1, :))
     END IF
     DO blockno = edges_in_domain % start_block, edges_in_domain % end_block
@@ -4064,14 +4067,14 @@ MODULE mo_ocean_ab_timestepping_mimetic
     USE mo_ocean_types, ONLY: t_hydro_ocean_state, t_operator_coeff
     USE mo_parallel_config, ONLY: nproma
     USE mo_ocean_nml, ONLY: ab_gam, iswm_oce, l_edge_based, n_zlev
+    USE mo_dynamics_config, ONLY: nold
     USE mo_run_config, ONLY: dtime
     USE mo_fortran_tools, ONLY: set_acc_host_or_device
     USE mo_grid_subset, ONLY: get_index_range
-    USE mo_dynamics_config, ONLY: nold
-    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_125 => sync_patch_array_3d_dp
-    USE mo_scalar_product, ONLY: map_edges2edges_viacell_2d_constz_deconiface_127 => map_edges2edges_viacell_2d_constz, map_edges2edges_viacell_3d_mlev_const_z_deconiface_126 => map_edges2edges_viacell_3d_mlev_const_z
+    USE mo_sync, ONLY: sync_patch_array_3d_dp_deconiface_88 => sync_patch_array_3d_dp
+    USE mo_scalar_product, ONLY: map_edges2edges_viacell_2d_constz_deconiface_89 => map_edges2edges_viacell_2d_constz, map_edges2edges_viacell_3d_mlev_const_z_deconiface_90 => map_edges2edges_viacell_3d_mlev_const_z
     USE mo_ocean_math_operators, ONLY: div_oce_3d_general_onblock, div_oce_3d_ontriangles_onblock
-    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_132 => dbg_print_2d, dbg_print_3d_deconiface_128 => dbg_print_3d, dbg_print_3d_deconiface_129 => dbg_print_3d, dbg_print_3d_deconiface_130 => dbg_print_3d, dbg_print_3d_deconiface_131 => dbg_print_3d
+    USE mo_util_dbg_prnt, ONLY: dbg_print_2d_deconiface_91 => dbg_print_2d, dbg_print_3d_deconiface_92 => dbg_print_3d, dbg_print_3d_deconiface_93 => dbg_print_3d, dbg_print_3d_deconiface_94 => dbg_print_3d, dbg_print_3d_deconiface_95 => dbg_print_3d
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
     TYPE(t_hydro_ocean_state), TARGET :: ocean_state
     TYPE(t_operator_coeff), INTENT(IN) :: op_coeffs
@@ -4087,8 +4090,10 @@ MODULE mo_ocean_ab_timestepping_mimetic
     TYPE(t_subset_range), POINTER :: cells_in_domain, edges_in_domain
     TYPE(t_patch), POINTER :: patch_2d
     REAL(KIND = 8), DIMENSION(:, :, :, :), POINTER :: div_coeff
+    REAL(KIND = 8), DIMENSION(:, :), POINTER :: h_old
     LOGICAL :: lzacc
     div_coeff => op_coeffs % div_coeff
+    h_old => ocean_state % p_prog(nold(1)) % h
     patch_2d => patch_3d % p_patch_2d(1)
     cells_in_domain => patch_3d % p_patch_2d(1) % cells % in_domain
     edges_in_domain => patch_3d % p_patch_2d(1) % edges % in_domain
@@ -4141,11 +4146,11 @@ MODULE mo_ocean_ab_timestepping_mimetic
         END DO
       END IF
     ELSE
-      CALL sync_patch_array_3d_dp_deconiface_125(2, patch_2d, z_vn_ab, lacc = lzacc)
+      CALL sync_patch_array_3d_dp_deconiface_88(2, patch_2d, z_vn_ab, lacc = lzacc)
       IF (iswm_oce /= 1) THEN
-        CALL map_edges2edges_viacell_3d_mlev_const_z_deconiface_126(patch_3d, z_vn_ab, op_coeffs, z_e, lacc = lzacc)
+        CALL map_edges2edges_viacell_3d_mlev_const_z_deconiface_90(patch_3d, z_vn_ab, op_coeffs, z_e, lacc = lzacc)
       ELSE
-        CALL map_edges2edges_viacell_2d_constz_deconiface_127(patch_3d, z_vn_ab(:, 1, :), op_coeffs, z_e(:, 1, :), lacc = lzacc)
+        CALL map_edges2edges_viacell_2d_constz_deconiface_89(patch_3d, z_vn_ab(:, 1, :), op_coeffs, z_e(:, 1, :), lacc = lzacc)
       END IF
     END IF
     IF (patch_2d % cells % max_connectivity == 3) THEN
@@ -4159,7 +4164,7 @@ MODULE mo_ocean_ab_timestepping_mimetic
         ocean_state % p_aux % p_rhs_sfc_eq(:, blockno) = 0.0D0
         DO jc = start_cell_index, end_cell_index
           IF (patch_3d % p_patch_1d(1) % dolic_c(jc, blockno) > 0) THEN
-            ocean_state % p_aux % p_rhs_sfc_eq(jc, blockno) = ((ocean_state % p_prog(nold(1)) % h(jc, blockno) - dtime * div_z_depth_int_c(jc)) * inv_gdt2)
+            ocean_state % p_aux % p_rhs_sfc_eq(jc, blockno) = ((h_old(jc, blockno) - dtime * div_z_depth_int_c(jc)) * inv_gdt2)
           END IF
         END DO
       END DO
@@ -4180,22 +4185,22 @@ MODULE mo_ocean_ab_timestepping_mimetic
       END DO
     END IF
     idt_src = 3
-    CALL dbg_print_3d_deconiface_128('RHS thick_e', patch_3d % p_patch_1d(1) % prism_thick_e, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
-    CALL dbg_print_3d_deconiface_129('RHS thick_c', patch_3d % p_patch_1d(1) % prism_thick_c, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % cells % owned)
-    CALL dbg_print_3d_deconiface_130('RHS z_vn_ab', z_vn_ab, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
-    CALL dbg_print_3d_deconiface_131('RHS z_e', z_e, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
+    CALL dbg_print_3d_deconiface_92('RHS thick_e', patch_3d % p_patch_1d(1) % prism_thick_e, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
+    CALL dbg_print_3d_deconiface_93('RHS thick_c', patch_3d % p_patch_1d(1) % prism_thick_c, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % cells % owned)
+    CALL dbg_print_3d_deconiface_94('RHS z_vn_ab', z_vn_ab, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
+    CALL dbg_print_3d_deconiface_95('RHS z_e', z_e, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % edges % owned)
     idt_src = 2
-    CALL dbg_print_2d_deconiface_132('RHS final', ocean_state % p_aux % p_rhs_sfc_eq, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % cells % owned)
+    CALL dbg_print_2d_deconiface_91('RHS final', ocean_state % p_aux % p_rhs_sfc_eq, str_module, idt_src, in_subset = patch_3d % p_patch_2d(1) % cells % owned)
   END SUBROUTINE fill_rhs4surface_eq_ab
   FUNCTION invert_mass_matrix(patch_3d, ocean_state, op_coeffs, rhs_e) RESULT(inv_flip_flop_e)
     USE mo_model_domain, ONLY: t_patch, t_patch_3d
     USE mo_ocean_types, ONLY: t_hydro_ocean_state, t_operator_coeff
     USE mo_impl_constants, ONLY: max_char_length
-    USE mo_ocean_solve_aux, ONLY: ocean_solve_parm_init_deconproc_91 => ocean_solve_parm_init, t_ocean_solve_parm
-    USE mo_ocean_solve_lhs_type, ONLY: lhs_primal_flip_flop_construct_deconproc_89 => lhs_primal_flip_flop_construct, lhs_primal_flip_flop_construct_deconproc_92 => lhs_primal_flip_flop_construct
-    USE mo_ocean_solve_transfer, ONLY: trivial_transfer_construct_deconproc_90 => trivial_transfer_construct
+    USE mo_ocean_solve_aux, ONLY: ocean_solve_parm_init_deconproc_96 => ocean_solve_parm_init, t_ocean_solve_parm
+    USE mo_ocean_solve_lhs_type, ONLY: lhs_primal_flip_flop_construct_deconproc_97 => lhs_primal_flip_flop_construct, lhs_primal_flip_flop_construct_deconproc_98 => lhs_primal_flip_flop_construct
+    USE mo_ocean_solve_transfer, ONLY: trivial_transfer_construct_deconproc_99 => trivial_transfer_construct
     USE mo_ocean_nml, ONLY: massmatrix_solver_tolerance, n_zlev, solver_max_iter_per_restart, solver_max_restart_iterations
-    USE mo_ocean_solve, ONLY: ocean_solve_construct__t_primal_flip_flop_lhs__t_triv__1f49ae23, ocean_solve_solve_deconproc_93 => ocean_solve_solve
+    USE mo_ocean_solve, ONLY: ocean_solve_construct__t_primal_flip_flop_lhs__t_triv__1f49ae23, ocean_solve_solve_deconproc_100 => ocean_solve_solve
     USE mo_dbg_nml, ONLY: idbg_mxmn
     USE mo_exception, ONLY: message
     TYPE(t_patch_3d), TARGET, INTENT(IN) :: patch_3d
@@ -4209,18 +4214,18 @@ MODULE mo_ocean_ab_timestepping_mimetic
     TYPE(t_patch), POINTER :: patch_2d
     TYPE(t_ocean_solve_parm) :: par, par_sp
     IF (.NOT. inv_mm_solver % is_init) THEN
-      CALL lhs_primal_flip_flop_construct_deconproc_89(inv_mm_solver_lhs, patch_3d, op_coeffs, (- 999))
+      CALL lhs_primal_flip_flop_construct_deconproc_97(inv_mm_solver_lhs, patch_3d, op_coeffs, (- 999))
       patch_2d => patch_3d % p_patch_2d(1)
-      CALL trivial_transfer_construct_deconproc_90(inv_mm_solver_trans, 12, patch_2d)
-      CALL ocean_solve_parm_init_deconproc_91(par, 60, solver_max_restart_iterations, solver_max_iter_per_restart, patch_2d % cells % in_domain % end_block, SIZE(rhs_e, 3), SIZE(rhs_e, 1), patch_2d % edges % in_domain % end_index, massmatrix_solver_tolerance, .TRUE.)
+      CALL trivial_transfer_construct_deconproc_99(inv_mm_solver_trans, 12, patch_2d)
+      CALL ocean_solve_parm_init_deconproc_96(par, 60, solver_max_restart_iterations, solver_max_iter_per_restart, patch_2d % cells % in_domain % end_block, SIZE(rhs_e, 3), SIZE(rhs_e, 1), patch_2d % edges % in_domain % end_index, massmatrix_solver_tolerance, .TRUE.)
       par_sp % nidx = (- 1)
       CALL ocean_solve_construct__t_primal_flip_flop_lhs__t_triv__1f49ae23(inv_mm_solver, 21, par, par_sp, inv_mm_solver_lhs, inv_mm_solver_trans)
     END IF
     DO jk = 1, n_zlev
-      CALL lhs_primal_flip_flop_construct_deconproc_92(inv_mm_solver_lhs, patch_3d, op_coeffs, jk)
+      CALL lhs_primal_flip_flop_construct_deconproc_98(inv_mm_solver_lhs, patch_3d, op_coeffs, jk)
       inv_mm_solver % x_loc_wp(:, :) = 0.0D0
       inv_mm_solver % b_loc_wp => rhs_e(:, jk, :)
-      CALL ocean_solve_solve_deconproc_93(inv_mm_solver, n_it, n_it_sp)
+      CALL ocean_solve_solve_deconproc_100(inv_mm_solver, n_it, n_it_sp)
       rn = MERGE((inv_mm_solver % res_loc_wp(1)), 0.0D0, n_it .GT. 0)
       inv_flip_flop_e(:, jk, :) = inv_mm_solver % x_loc_wp(:, :)
       IF (idbg_mxmn >= 1) THEN

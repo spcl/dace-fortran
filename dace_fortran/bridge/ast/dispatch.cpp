@@ -186,7 +186,7 @@ static bool isArrayElementLoad(mlir::Value v) {
   for (int i = 0; i < 32 && v; ++i) {
     auto* d = v.getDefiningOp();
     if (!d) break;
-    if (mlir::isa<hlfir::DesignateOp>(d)) return true;
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) return !isModuleRecordScalarMember(dg);
     if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
       v = cv.getValue();
       continue;
@@ -230,6 +230,9 @@ static void setDoLoopBounds(ASTNode& n, fir::DoLoopOp doLoop) {
     if (n.loop_lower_expr.empty()) n.loop_lower_expr = buildIndexExpr(doLoop.getLowerBound(), 0);
   }
 }
+
+// The nodes of a run of ops.  A ``scf.while`` region lowers its assigns through this, as a plain block does.
+static std::vector<ASTNode> buildOps(llvm::iterator_range<mlir::Block::iterator> ops);
 
 // Numbers the ``__brk_<n>`` / ``__brkc_<n>`` names, from zero in every build.
 static thread_local int kBrkCounter = 0;
@@ -329,44 +332,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       continue;
     }
     if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op)) {
-      // Mirrors the structured assign dispatch so copy / memset / reduction / elemental shapes survive inside a loop.
-      auto src = assign.getOperand(0);
-      auto dst = assign.getOperand(1);
-      bool const dst_is_array = isArrayRef(dst.getType());
-      bool const src_is_array = isArrayRef(src.getType());
-      if (auto* sop = src.getDefiningOp()) {
-        if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(sop)) {
-          auto merge_built = buildMergeLibcall(assign, elem);
-          if (!merge_built.empty()) {
-            for (auto& n : merge_built) out.push_back(std::move(n));
-          } else {
-            for (auto& n : buildElementalAssign(assign, elem)) out.push_back(std::move(n));
-          }
-          continue;
-        }
-        // LiftReductionOperands hoists an inline reduction to ``tmp = MAXVAL(a)`` inside a do-while body.
-        {
-          bool redMatched = false;
-          auto redNodes = buildReductionAssignNodes(assign, sop, redMatched);
-          if (redMatched) {
-            for (auto& n : redNodes) out.push_back(std::move(n));
-            continue;
-          }
-        }
-      }
-      if (dst_is_array && src_is_array) {
-        out.push_back(buildCopyNode(assign));
-      } else if (dst_is_array && !src_is_array && isConstantZero(src)) {
-        // A section zero-fill must write only the section: a memset would clobber the rest of the array.
-        std::vector<ASTNode> secNodes;
-        if (auto sec = asSectionDesignate(dst)) secNodes = buildSectionScalarAssign(assign, sec);
-        if (!secNodes.empty())
-          for (auto& sn : secNodes) out.push_back(std::move(sn));
-        else
-          out.push_back(buildMemsetNode(assign));
-      } else {
-        out.push_back(buildAssignNode(assign));
-      }
+      for (auto& n : buildOps({op.getIterator(), std::next(op.getIterator())})) out.push_back(std::move(n));
       continue;
     }
     if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
@@ -1164,6 +1130,7 @@ static std::string collectiveBufferSubset(mlir::Value bufOp) {
     if (name.empty()) throw std::runtime_error("MPI: cannot resolve the source array of a buffer section");
     auto parts = renderDesignateSubsetStrings(sec, mpiSourceOffsets(sec, name));
     if (std::string const joined = llvm::join(parts, ", "); !joined.empty()) return joined;
+    throw std::runtime_error("MPI: cannot render the bounds of a section of '" + name + "'");
   }
   // A scalar-element actual is the beginning of a sequence-associated buffer, not an alias of the array's first
   // element. Preserve its coordinates; the emitter knows the descriptor shape and expands them with the explicit count.
@@ -2295,7 +2262,9 @@ static void appendConditional(IfOpT ifOp, std::vector<ASTNode>& nodes) {
   nodes.push_back(std::move(n));
 }
 
-std::vector<ASTNode> buildAST(mlir::Block& block) {
+std::vector<ASTNode> buildAST(mlir::Block& block) { return buildOps({block.begin(), block.end()}); }
+
+static std::vector<ASTNode> buildOps(llvm::iterator_range<mlir::Block::iterator> ops) {
   std::vector<ASTNode> nodes;
 
   // An ALLOCATE's descriptor store: binds the alloc alias to the site's buffer class and its extent symbols.  Returns
@@ -2348,10 +2317,25 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       raw = traceToDecl(store.getMemref());
       if (raw.empty()) return {};
       bufName = raw;
+      // Set by extract_vars for a member of a module record, under its flat name.
+      callerOwned = isCallerOwnedAllocatable(raw);
     } else {
       return {};
     }
     setAllocAlias(raw, bufName);
+    // An extent or lower bound a caller-owned array is checked against, with the reads the builder has to stage for
+    // it.  A position symbol (``__sym_ngk_1``) holds the element's value at entry, so such a value is read here again.
+    auto callerValue = [&](mlir::Value v, unsigned d, ASTNode& g) {
+      std::string value = traceExtentExpr(v);
+      if (!value.empty() && !llvm::StringRef(value).contains("__sym_")) return value;
+      value = buildExpr(v, 0);
+      if (value.empty() || llvm::StringRef(value).contains('?'))
+        throw UnsupportedConstruct("ALLOCATE of the caller-owned array '" + raw + "' (dimension " + std::to_string(d) +
+                                   ") at " + locationText(store.getLoc()) +
+                                   " is not supported: its bounds cannot be checked against the caller buffer");
+      collectReadAccesses(v, g.accesses, 0);
+      return value;
+    };
     // Binding <buf>_d<i> from the ALLOCATE's operand keeps it off the program signature.
     {
       // The shape operands are the RUNTIME extents only, in order of the type's unknown ones (``fir.allocmem
@@ -2361,33 +2345,29 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
         for (auto [dim, extent] : llvm::enumerate(seq.getShape()))
           if (extent == fir::SequenceType::getUnknownExtent()) dynamicDims.push_back(static_cast<unsigned>(dim));
       }
-      // Guard instead of an extent rebind for a caller-owned re-ALLOCATE.
-      auto pushCallerGuard = [&](unsigned d, const std::string& abortCond, const std::string& detail) {
-        ASTNode g;
-        g.kind = "guard";
-        g.condition = abortCond;
-        g.expr = "dace-fortran: in-kernel ALLOCATE of caller-owned allocatable '" + raw + "' (dimension " +
-                 std::to_string(d) + ") " + detail +
-                 "; aborting instead of overflowing the caller buffer (spcl/dace-fortran#26)";
-        nodes.push_back(std::move(g));
-      };
       unsigned operand = 0;
       for (auto sz : allocmem.getShape()) {
         unsigned const d = operand < dynamicDims.size() ? dynamicDims[operand] : operand;
         ++operand;
+        // A caller-owned extent is ABI at EVERY allocate site: guard against it instead of rebinding.
+        if (callerOwned) {
+          ASTNode g;
+          g.kind = "guard";
+          g.condition = bufName + "_d" + std::to_string(d) + " < " + callerValue(sz, d, g);
+          g.expr = "dace-fortran: in-kernel ALLOCATE of caller-owned allocatable '" + raw + "' (dimension " +
+                   std::to_string(d) +
+                   ") needs more storage than the caller provided; aborting instead of overflowing the caller buffer "
+                   "(spcl/dace-fortran#26)";
+          nodes.push_back(std::move(g));
+          continue;
+        }
         std::string const ext = traceExtentExpr(sz);
+        ASTNode an;
+        an.kind = "assign";
+        an.target = bufName + "_d" + std::to_string(d);
+        an.target_is_array = false;
         // A constant-indexed element (``ngk(1)``) traces to its entry-seeded position symbol: read it here instead.
         if (!ext.empty() && !llvm::StringRef(ext).starts_with("__sym_")) {
-          // A caller-owned extent is ABI at EVERY allocate site: guard against it instead of rebinding.
-          if (callerOwned) {
-            pushCallerGuard(d, bufName + "_d" + std::to_string(d) + " < " + ext,
-                            "needs more storage than the caller provided");
-            continue;
-          }
-          ASTNode an;
-          an.kind = "assign";
-          an.target = bufName + "_d" + std::to_string(d);
-          an.target_is_array = false;
           an.expr = ext;
           nodes.push_back(std::move(an));
         } else {
@@ -2414,20 +2394,32 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
             }
             break;
           }
-          // An element extent cannot be checked in a no-input guard tasklet: always reject for a caller-owned buffer.
-          if (callerOwned) {
-            pushCallerGuard(d, "1", "has a runtime extent that cannot be checked against the caller extent");
-            continue;
-          }
-          ASTNode an;
-          an.kind = "assign";
-          an.target = bufName + "_d" + std::to_string(d);
-          an.target_is_array = false;
           an.expr = buildExpr(ev, 0);
           collectReadAccesses(ev, an.accesses, 0);
           // Else leave the symbol to the synthetic per-dim fallback.
           if (!an.expr.empty() && an.expr != "?" && !an.accesses.empty()) nodes.push_back(std::move(an));
         }
+      }
+    }
+    // The buffer and offset of a caller-owned array stay the caller's, so an ALLOCATE has to give the same lower
+    // bound.
+    if (callerOwned) {
+      auto const shift =
+          mlir::dyn_cast_or_null<fir::ShapeShiftOp>(embox.getShape() ? embox.getShape().getDefiningOp() : nullptr);
+      auto const seq = mlir::dyn_cast<fir::SequenceType>(allocmem.getInType());
+      for (unsigned d = 0; seq && d < seq.getShape().size(); ++d) {
+        ASTNode g;
+        g.kind = "lbound_guard";
+        g.condition = "1";
+        if (shift) {
+          mlir::Value const v = shift->getOperand(2 * d);
+          auto const c = traceConstInt(v);
+          g.condition = c ? std::to_string(*c) : callerValue(v, d, g);
+        }
+        g.target = "offset_" + raw + "_d" + std::to_string(d);
+        g.expr = "dace-fortran: in-kernel ALLOCATE of '" + raw + "', a caller-owned array (dimension " +
+                 std::to_string(d) + ") ";
+        nodes.push_back(std::move(g));
       }
     }
     // An element used only in an extent still needs its symbol_init.
@@ -2447,7 +2439,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
   IoState io_state;  // threaded across this block's ``_FortranAio*`` calls
   // FFT plan info keyed by plan variable name (see ``fftw3CalleeTag``).
   std::map<std::string, FftPlanInfo> fft_plans;
-  for (auto& op : block) {
+  for (auto& op : ops) {
     if (auto allocName = bindAllocSite(&op); !allocName.empty()) {
       emitAllocStateChange(allocName, 1);
       continue;
@@ -2586,6 +2578,15 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       auto src = assign.getOperand(0);
       auto dst = assign.getOperand(1);
 
+      // A complex part is written one element at a time: the other forms below would replace the whole element.
+      if (auto part = dst.getDefiningOp<hlfir::DesignateOp>(); part && part.getComplexPart()) {
+        if (isArrayRef(dst.getType()) || isArrayRef(src.getType()))
+          throw std::runtime_error("assigning the real or imaginary part of the whole array or section " +
+                                   traceToDecl(dst) + " is not supported: write it in a loop");
+        nodes.push_back(buildAssignNode(assign));
+        continue;
+      }
+
       // Runtime intrinsics return a scalar (Norm2) or a heap array through a descriptor passed as arg 0 (Spread,
       // Eoshift).
       auto canonicalCallee = [](fir::CallOp call) -> std::string {
@@ -2718,7 +2719,11 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 n.target_is_array = true;
                 n.call_args.push_back(srcName);
                 n.call_arg_subsets.push_back(srcSub);
-                if (auto c = traceConstInt(rtargs[2])) n.reduce_axes.push_back(*c - 1);
+                auto const dim = traceConstInt(rtargs[2]);
+                if (!dim)
+                  throw std::runtime_error("SPREAD into '" + dstName +
+                                           "': a DIM known only at run time is not lowered");
+                n.reduce_axes.push_back(*dim - 1);
                 nodes.push_back(std::move(n));
                 goto runtime_call_handled;
               }
@@ -2898,10 +2903,15 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                   dim.strideExpr.empty() ? std::to_string(dim.strideConst) : "(" + dim.strideExpr + ")";
               idx.push_back(k == 1 ? dim.lo : "(" + dim.lo + " + " + std::to_string(k - 1) + " * " + stride + ")");
             }
-            if (dst_dims.empty() && reshape_extents.empty()) idx.push_back(std::to_string(k));
+            // A whole destination counts its elements from its declared lower bounds.
+            auto whole = [&](int64_t position) {
+              auto const lower = declaredLowerBound(dst, dst_name, static_cast<unsigned>(idx.size()));
+              idx.push_back(positionToIndex(std::to_string(position), lower));
+            };
+            if (dst_dims.empty() && reshape_extents.empty()) whole(k);
             int64_t flat = k - 1;
             for (int64_t const extent : reshape_extents) {
-              idx.push_back(std::to_string(flat % extent + 1));
+              whole(flat % extent + 1);
               flat /= extent;
             }
             return idx;
@@ -2990,7 +3000,8 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
           if (libName == "count" && sd->getNumOperands() > 0) {
             if (auto* ms = sd->getOperand(0).getDefiningOp()) {
               if (auto elem_src = mlir::dyn_cast<hlfir::ElementalOp>(ms)) {
-                auto built = buildElementalCountLibcall(assign, elem_src);
+                auto built = buildElementalCountLibcall(assign, elem_src,
+                                                        sd->getNumOperands() > 1 ? sd->getOperand(1) : mlir::Value());
                 if (!built.empty()) {
                   for (auto& n : built) nodes.push_back(std::move(n));
                   continue;

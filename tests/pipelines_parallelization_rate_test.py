@@ -7,7 +7,7 @@ import pytest
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
-from dace_fortran.pipelines import assert_parallelized, num_loops, parallelization_rate, sequential_loops
+from dace_fortran.pipelines import assert_parallelized, num_loops, num_maps, parallelization_rate, sequential_loops
 
 
 def two_loops() -> dace.SDFG:
@@ -92,6 +92,19 @@ def test_a_fallback_whose_other_arm_is_still_a_loop_counts():
     assert sequential_loops(versioned(parallel_arm_maps=False)) == 2
 
 
+# Reproducer (never remove): velocity_tendencies read "53 maps with a bound of 39", 14 of them in the in-order fallback
+# of its versioned block loop
+def test_the_maps_of_a_fallback_do_not_count():
+    sdfg = versioned(parallel_arm_maps=True)
+    fallback = next(r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion))
+    nested = dace.SDFG("body")
+    nested.add_state(is_start_block=True).add_mapped_tasklet("t", {"i": "0:4"}, {}, "pass", {})
+    fallback.nodes()[0].add_nested_sdfg(nested, {}, {})
+    fallback.nodes()[0].add_mapped_tasklet("u", {"i": "0:4"}, {}, "pass", {})
+
+    assert num_maps(sdfg) == 1
+
+
 if __name__ == "__main__":
     test_a_loop_left_behind_lowers_the_rate()
     test_loops_that_must_stay_sequential_do_not_count_against_the_rate()
@@ -101,3 +114,4 @@ if __name__ == "__main__":
     test_fusing_below_the_bound_passes()
     test_a_versioned_loop_counts_as_parallelized()
     test_a_fallback_whose_other_arm_is_still_a_loop_counts()
+    test_the_maps_of_a_fallback_do_not_count()

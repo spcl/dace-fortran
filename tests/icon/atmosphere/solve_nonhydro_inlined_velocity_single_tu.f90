@@ -322,7 +322,7 @@ END MODULE mo_lib_interpolation_scalar
 MODULE mo_math_types
   USE iso_c_binding, ONLY: c_int64_t
   IMPLICIT NONE
-  TYPE :: t_tangent_vectors
+  TYPE, BIND(C) :: t_tangent_vectors
     REAL(KIND = 8) :: v1
     REAL(KIND = 8) :: v2
   END TYPE t_tangent_vectors
@@ -1770,8 +1770,6 @@ MODULE mo_solve_nonhydro
     wgt_nnew_vel = 0.5D0 + veladv_offctr
     wgt_nnew_rth = 0.5D0 + rhotheta_offctr
     wgt_nnow_rth = 1.0D0 - wgt_nnew_rth
-    p_pat_fn1 => p_patch % comm_pat_e
-    p_pat_fn2 => p_patch % comm_pat_c
     DO istep = 1, 2
       IF (istep == 1) THEN
         IF (itime_scheme >= 6 .OR. l_init .OR. l_recompute) THEN
@@ -2205,6 +2203,7 @@ MODULE mo_solve_nonhydro
       ELSE
         IF (p_test_run .AND. do_sync_checks) CALL check_patch_array_3d_dp(2, p_patch, p_nh % prog(nnew) % vn, lacc = .TRUE., opt_varname = "vn_nnew")
         IF (my_process_is_mpi_parallel()) THEN
+          p_pat_fn1 => p_patch % comm_pat_e
           p_pat_inl2 => p_pat_fn1
           CALL exchange_data_r3d_deconiface_77(p_pat = p_pat_inl2, lacc = .TRUE., recv = p_nh % prog(nnew) % vn)
         END IF
@@ -2606,6 +2605,7 @@ MODULE mo_solve_nonhydro
         ELSE
           IF (p_test_run .AND. do_sync_checks) CALL check_patch_array_3d_dp(1, p_patch, p_nh % prog(nnew) % w, lacc = .TRUE., opt_varname = "w_nnew")
           IF (my_process_is_mpi_parallel()) THEN
+            p_pat_fn2 => p_patch % comm_pat_c
             p_pat_inl4 => p_pat_fn2
             CALL exchange_data_r3d_deconiface_77(p_pat = p_pat_inl4, lacc = .TRUE., recv = p_nh % prog(nnew) % w)
           END IF

@@ -1,4 +1,5 @@
 # Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The external-function policy (:mod:`dace_fortran.external_functions`) wired into both
 inliner engines: the fparser pipeline (:func:`inline_to_ast`) and the regex text-splicer
 (:func:`merge_used_modules`).
@@ -148,11 +149,14 @@ def test_regex_merge_no_policy_keeps_body(tmp_path):
     assert "a(i)=a(i)+1.0" in merged
 
 
-def test_regex_merge_generic_prefix_match(tmp_path):
+def test_regex_merge_generic_stubs_its_specifics(tmp_path):
     """A generic policy name (``sync_patch_array``) stubs every concrete specific (``sync_patch_array_3d_dp``) -- the ICON interface pattern."""
     mod = """
 module mo_sync
   implicit none
+  interface sync_patch_array
+    module procedure sync_patch_array_3d_dp
+  end interface
 contains
   subroutine sync_patch_array_3d_dp(a)
     real, intent(inout) :: a(:)

@@ -52,7 +52,8 @@ from dace.transformation.passes.parallelization.contracts.versioning import Vers
 from dace.transformation.passes.scalar_fission import ScalarFission
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
-from dace_fortran.demote_symbols import DemoteNonStructuralSymbols, enclosing_loops
+from dace_fortran.array_placement import check_array_placement
+from dace_fortran.demote_symbols import DemoteNonStructuralSymbols, enclosing_loops, promote_scalars
 from dace_fortran.loop_unroll import ShortLoopUnroll
 from dace_fortran.omp_threads import BindOmpThreadCount
 from dace_fortran.persistent_transients import MakeTransientsPersistent
@@ -497,12 +498,13 @@ def optimize(
     UniqueLoopIterators().apply_pass(sdfg, {})
     fission_scalars(sdfg)
 
+    undefined = promote_scalars(sdfg)
     sdfg.simplify(validate=validate)
     sdfg.apply_transformations_repeated(StateFusionExtended, validate=validate)
 
     # After the last simplify, whose scalar-to-symbol promotion would undo it: a counter or guard that bounds no loop
     # and indexes no array becomes a scalar again, so the update below can turn into a reduction.
-    DemoteNonStructuralSymbols().apply_pass(sdfg, {})
+    DemoteNonStructuralSymbols(undefined).apply_pass(sdfg, {})
     # A demoted symbol is one name for every loop that assigned it; split it per write scope again, as the symbol
     # was private to each iteration, or LoopToMap sees one container shared by all those loops.
     fission_scalars(sdfg)
@@ -536,14 +538,17 @@ def optimize(
 
     if validate:
         sdfg.validate()
+    # Fusion and unrolling change where arrays are allocated, so what ``build`` checked is checked again.
+    check_array_placement(sdfg)
     if verify_inputs is not None and reference is not None:
         verify_numerics(reference, sdfg, verify_inputs)
     return sdfg
 
 
 def num_maps(sdfg: SDFG) -> int:
-    """Map entries anywhere in ``sdfg``, nested SDFGs included -- the parallelization yardstick."""
-    return sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    """Map entries on the parallel path of ``sdfg``, nested SDFGs included -- the parallelization yardstick.  The maps
+    in a fallback version (:func:`is_fallback`) are copies of maps in its parallel version."""
+    return sum(1 for n, g in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and not in_fallback(g))
 
 
 def num_loops(sdfg: SDFG) -> int:
@@ -564,20 +569,21 @@ def is_fallback(loop: LoopRegion) -> bool:
     return all(not any(isinstance(b, LoopRegion) for b in arm.nodes()) for _, arm in arms if arm is not region)
 
 
+def in_fallback(block: ControlFlowBlock) -> bool:
+    """Whether ``block`` is or lies in a fallback version, also one around the SDFG it is nested in."""
+    outer: ControlFlowBlock | None = block
+    while outer is not None:
+        if isinstance(outer, LoopRegion) and is_fallback(outer):
+            return True
+        outer = outer.parent if isinstance(outer, SDFG) else outer.parent_graph
+    return False
+
+
 def loops_in_order(sdfg: SDFG) -> list[LoopRegion]:
     """The loops ``sdfg`` runs in order on its parallel path: every loop, but for the fallback versions (and the loops
     inside them) whose parallel version runs whenever its check holds."""
-    found = []
-    # Over every loop: it counts unless it or a loop around it is a fallback
-    for region in sdfg.all_control_flow_regions(recursive=True):
-        if not isinstance(region, LoopRegion):
-            continue
-        outer: ControlFlowBlock | None = region
-        while outer is not None and not (isinstance(outer, LoopRegion) and is_fallback(outer)):
-            outer = outer.parent_graph
-        if outer is None:
-            found.append(region)
-    return found
+    regions = sdfg.all_control_flow_regions(recursive=True)
+    return [region for region in regions if isinstance(region, LoopRegion) and not in_fallback(region)]
 
 
 def sequential_loops(sdfg: SDFG) -> int:

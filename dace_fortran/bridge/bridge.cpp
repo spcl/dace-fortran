@@ -5,6 +5,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -16,6 +17,7 @@
 // MLIR core
 #include "llvm/Support/thread.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
@@ -39,6 +41,7 @@
 
 #include "bridge/extract_ast.h"
 #include "bridge/extract_vars.h"
+#include "bridge/trace_utils.h"  // kCallerDeallocationsAttr
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Complex/IR/Complex.h"
@@ -153,12 +156,19 @@ class HLFIRModule {
     // recursive cloning/verification (SIGSEGV).
     bool const prev_mt = ctx_.isMultithreadingEnabled();
     ctx_.disableMultithreading();
+    // The pipeline's error diagnostics become the exception's text. They still go on to the default handler, which
+    // prints them.
+    std::string errors;
+    mlir::ScopedDiagnosticHandler const handler(&ctx_, [&errors](mlir::Diagnostic& diag) {
+      if (diag.getSeverity() == mlir::DiagnosticSeverity::Error) errors += "\n  " + diag.str();
+      return mlir::failure();
+    });
     bool ok = false;
     llvm::thread worker(std::optional<unsigned>(kPassPipelineStackBytes),
                         [&] { ok = mlir::succeeded(pm.run(*module_)); });
     worker.join();
     if (prev_mt) ctx_.enableMultithreading();
-    if (!ok) throw std::runtime_error("run_passes: pipeline failed");
+    if (!ok) throw std::runtime_error("run_passes: pipeline failed" + errors);
   }
 
   /// Print the current IR as text (useful for debugging from Python).
@@ -194,6 +204,25 @@ class HLFIRModule {
     if (!module_) return names;
     module_->walk([&](mlir::func::FuncOp f) { names.push_back(f.getSymName().str()); });
     return names;
+  }
+
+  /// The refusals hlfir-record-caller-deallocations left on the module.
+  std::vector<std::string> get_caller_deallocations() {
+    std::vector<std::string> out;
+    if (!module_) return out;
+    if (auto attr = module_->getOperation()->getAttrOfType<mlir::ArrayAttr>(hlfir_bridge::kCallerDeallocationsAttr))
+      for (auto reason : attr.getAsRange<mlir::StringAttr>()) out.push_back(reason.str());
+    return out;
+  }
+
+  /// (module, name) of each record array the host allocates and the kernel indexes from 1.
+  std::vector<std::pair<std::string, std::string>> get_host_record_arrays() {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!module_) return out;
+    if (auto attr = module_->getOperation()->getAttrOfType<mlir::ArrayAttr>(hlfir_bridge::kHostRecordArraysAttr))
+      for (auto pair : attr.getAsRange<mlir::ArrayAttr>())
+        out.emplace_back(mlir::cast<mlir::StringAttr>(pair[0]).str(), mlir::cast<mlir::StringAttr>(pair[1]).str());
+    return out;
   }
 
   /// Reads back the ``hlfir.flatten_plan`` module attribute (stamped by hlfir-flatten-structs) into a dict mirroring
@@ -447,6 +476,18 @@ class HLFIRModule {
     set_name_list("set_stub_symbols", "hlfir.stub_symbols", names);
   }
 
+  /// Records, per registered external, which of its arguments it only reads (``Intent.IN``, or passed by value), so
+  /// that a pass does not take the call for a write of them.
+  void set_external_read_only(const std::map<std::string, std::vector<bool>>& arguments) {
+    if (!module_) throw std::runtime_error("set_external_read_only: no module parsed");
+    llvm::SmallVector<mlir::NamedAttribute, 4> attrs;
+    for (const auto& [name, flags] : arguments) {
+      llvm::SmallVector<bool, 8> const values(flags.begin(), flags.end());
+      attrs.emplace_back(mlir::StringAttr::get(&ctx_, name), mlir::DenseBoolArrayAttr::get(&ctx_, values));
+    }
+    module_->getOperation()->setAttr("hlfir.external_read_only", mlir::DictionaryAttr::get(&ctx_, attrs));
+  }
+
   /// Records the values of the entry's CHARACTER dummies as a module attribute so hlfir-strip-character-runtime folds
   /// the compares that test them. A name that is no argument of a public procedure throws (``ValueError``).
   void set_character_values(const std::map<std::string, std::string>& values) {
@@ -522,8 +563,11 @@ NB_MODULE(hlfir_bridge, m) {
       .def_ro("aos_outer_rank", &VarInfo::aos_outer_rank)
       .def_ro("global_alloc_inside", &VarInfo::global_alloc_inside)
       .def_ro("member_alloc_inside", &VarInfo::member_alloc_inside)
+      .def_ro("aos_struct_static", &VarInfo::aos_struct_static)
       .def_ro("aos_struct_pointer", &VarInfo::aos_struct_pointer)
       .def_ro("aos_member_pointer", &VarInfo::aos_member_pointer)
+      .def_ro("unbindable_reason", &VarInfo::unbindable_reason)
+      .def_ro("alloc_lower_bounds", &VarInfo::alloc_lower_bounds)
       .def("__repr__", [](const VarInfo& v) {
         std::string s = "<" + v.role + " '" + v.fortran_name + "'";
         if (v.rank > 0) {
@@ -638,11 +682,18 @@ NB_MODULE(hlfir_bridge, m) {
            "Record do_not_emit (stub) symbol names so hlfir-drop-stub-calls "
            "erases their calls up front -- a known-dead call is still an opaque "
            "use that blocks later rewrites")
+      .def("set_external_read_only", &HLFIRModule::set_external_read_only,
+           "Record which arguments each registered external only reads, so "
+           "hlfir-snapshot-declared-bounds does not take its calls for writes of them")
       .def("set_character_values", &HLFIRModule::set_character_values,
            "Record the values of the entry's CHARACTER dummies so "
            "hlfir-strip-character-runtime folds the compares that test them")
       .def("get_fortran_interface", &HLFIRModule::get_fortran_interface,
            "Describe the entry's dummies (pre-flatten) for auto-iface")
+      .def("get_caller_deallocations", &HLFIRModule::get_caller_deallocations,
+           "Why no binding can hand back a DEALLOCATE of the caller's storage, one string each")
+      .def("get_host_record_arrays", &HLFIRModule::get_host_record_arrays,
+           "The host-allocated record arrays whose lower bound the bindings must check, (module, name) each")
       .def("get_flatten_plan", &HLFIRModule::get_flatten_plan,
            "Read back the ``hlfir.flatten_plan`` module attribute set by "
            "``hlfir-flatten-structs`` as a plain dict that mirrors "

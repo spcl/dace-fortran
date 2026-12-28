@@ -62,6 +62,7 @@ struct Rebind {
   std::string memberName;
   hlfir::DeclareOp targetDecl;
   fir::StoreOp store;
+  bool partial = false;  ///< bound to a part of ``targetDecl``, which is unsupported
 };
 
 /// ``foldConstIntMinimal`` that also looks through the ``max(x, 0)`` extent clamp and a load of a constant stored
@@ -329,7 +330,75 @@ std::optional<Candidate> matchCandidate(hlfir::DeclareOp d) {
   return c;
 }
 
-hlfir::DeclareOp traceTarget(mlir::Value v) {
+/// ``v`` without converts, the ``max(x, 0)`` extent clamp and the ``1 + extent - 1`` of an upper bound.
+mlir::Value stripExtent(mlir::Value v) {
+  auto isConst = [](mlir::Value x, int64_t c) {
+    auto k = constIntForwarded(x);
+    return k && *k == c;
+  };
+  for (int hop = 0; hop < 16 && v; ++hop) {
+    if (auto cv = v.getDefiningOp<fir::ConvertOp>()) {
+      v = cv.getValue();
+    } else if (auto sel = v.getDefiningOp<mlir::arith::SelectOp>(); sel && isConst(sel.getFalseValue(), 0)) {
+      v = sel.getTrueValue();
+    } else if (auto sub = v.getDefiningOp<mlir::arith::SubIOp>(); sub && isConst(sub.getRhs(), 1)) {
+      auto add = sub.getLhs().getDefiningOp<mlir::arith::AddIOp>();
+      if (!add || !isConst(add.getLhs(), 1)) break;
+      v = add.getRhs();
+    } else {
+      break;
+    }
+  }
+  return v;
+}
+
+/// True if the upper bound ``hi`` is the extent of dim ``d`` of ``decl``.
+bool isExtentOf(mlir::Value hi, hlfir::DeclareOp decl, unsigned d) {
+  mlir::Value const h = stripExtent(hi);
+  auto const known = constIntForwarded(h);
+  auto const seq = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(decl.getMemref().getType()));
+  if (seq && d < seq.getShape().size() && known && seq.getShape()[d] == *known) return true;
+  if (auto dims = h.getDefiningOp<fir::BoxDimsOp>()) {
+    mlir::Value const box = dims.getVal();
+    auto const dim = constIntForwarded(dims.getDim());
+    return h == dims.getResult(1) && dim && *dim == d &&
+           (box == decl.getResult(0) || box == decl.getResult(1) || box == decl.getMemref());
+  }
+  auto exts = shapeExtents(decl.getShape());
+  if (d >= exts.size()) return false;
+  mlir::Value const e = stripExtent(exts[d]);
+  if (h == e || (known && constIntForwarded(e) == known)) return true;
+  auto hiLoad = h.getDefiningOp<fir::LoadOp>();
+  auto extLoad = e.getDefiningOp<fir::LoadOp>();
+  return hiLoad && extLoad && hiLoad.getMemref() == extLoad.getMemref();
+}
+
+/// True if the section ``dg`` is all of its array with every lower bound 1, so an access through a pointer to it takes
+/// the same indices as one to the array.
+bool isWholeSection(hlfir::DesignateOp dg) {
+  auto decl = dg.getMemref().getDefiningOp<hlfir::DeclareOp>();
+  if (!decl || dg.getComplexPart()) return false;
+  auto lbs = shapeLowerBounds(decl.getShape());
+  auto idxs = dg.getIndices();
+  unsigned cursor = 0;
+  unsigned d = 0;
+  for (bool const triplet : dg.getIsTriplet()) {
+    if (!triplet) return false;
+    auto lo = constIntForwarded(idxs[cursor]);
+    auto stride = constIntForwarded(idxs[cursor + 2]);
+    if (!lo || *lo != 1 || !stride || *stride != 1) return false;
+    if (d < lbs.size() && lbs[d])
+      if (auto lb = constIntForwarded(lbs[d]); !lb || *lb != 1) return false;
+    if (!isExtentOf(idxs[cursor + 1], decl, d)) return false;
+    cursor += 3;
+    ++d;
+  }
+  return true;
+}
+
+/// The declare a rebound box points into. ``partial`` is set if it points at only a part of that array, or renumbers
+/// its indices.
+hlfir::DeclareOp traceTarget(mlir::Value v, bool& partial) {
   for (int hop = 0; hop < 128 && v; ++hop) {
     auto* def = v.getDefiningOp();
     if (!def) return {};
@@ -346,6 +415,7 @@ hlfir::DeclareOp traceTarget(mlir::Value v) {
       continue;
     }
     if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def)) {
+      if (!dg.getComponentAttr() && !isWholeSection(dg)) partial = true;
       v = dg.getMemref();
       continue;
     }
@@ -376,7 +446,7 @@ std::optional<Rebind> matchRebindStore(fir::StoreOp store, const Candidate& cand
   r.outerIdx = *outerC;
   r.memberName = memberName.str();
   r.store = store;
-  r.targetDecl = traceTarget(store.getValue());
+  r.targetDecl = traceTarget(store.getValue(), r.partial);
   if (!r.targetDecl) return std::nullopt;
   return r;
 }
@@ -1118,6 +1188,14 @@ struct LiftAosPointerRecordsPass
       r.store.erase();
       return true;
     });
+    for (auto& r : rebinds) {
+      if (!r.partial) continue;
+      r.store->emitError("hlfir-lift-aos-pointer-records: member ``" + r.memberName + "`` of an element of ``" +
+                         cand.aosDecl.getUniqName().str() + "`` is pointed at a section of ``" +
+                         r.targetDecl.getUniqName().str() +
+                         "``, which is unsupported: point it at the whole array, with lower bounds 1");
+      return false;
+    }
     if (rebinds.empty()) {
       // No rebinds: dead exchange scaffolding whose reads survive in 0-trip loops. The concat must still be
       // registered, else ``hlfir-flatten-structs`` mints a broken companion and ``prune_unused_arrays`` raises

@@ -1,10 +1,15 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MATMUL over array sections indexed through data, into section destinations, and inside an expression.
 
 The OMEN self-energy kernel (``Sigma(k, e, a, :, :) = Sigma(k, e, a, :, :) + matmul(dHG, dHD)`` with
 ``dHG = matmul(G(k, e - w, neigh_idx(a, b) + 1, :, :), dH(a, b, i, :, :))``) needs all of these at once.
 """
 
+from pathlib import Path
+
 import numpy as np
+import pytest
 from dace.libraries.blas.nodes.matmul import MatMul
 
 from tests._util import build_sdfg
@@ -121,3 +126,23 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("product", ["matmul(a, b)", "matmul(b, transpose(a))", "matmul(transpose(t), b)"])
+def test_a_matrix_vector_product_of_assumed_shape_dummies(tmp_path: Path, product: str):
+    """Reproducer (never remove): DaCe's Gemv refused the unrelated extent symbols of the dummies."""
+    src = f"""
+subroutine product_of_dummies(a, t, b, y)
+  implicit none
+  real(8), intent(in) :: a(:, :), t(:, :), b(:)
+  real(8), intent(inout) :: y(:)
+  y = {product}
+end subroutine product_of_dummies
+"""
+    sdfg = build_sdfg(src, tmp_path / "sdfg", name="product_of_dummies", entry="product_of_dummies").build()
+    a = np.arange(12.0).reshape((4, 3), order="F").copy(order="F")
+    values = {"a": a, "t": a.T.copy(order="F"), "b": np.array([1.0, 2.0, 3.0]), "y": np.zeros(4)}
+
+    sdfg(**{name: value for name, value in values.items() if name in sdfg.arglist()})
+
+    np.testing.assert_array_equal(values["y"], a @ values["b"])

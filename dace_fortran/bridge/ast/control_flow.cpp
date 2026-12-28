@@ -119,7 +119,12 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
       wa.array_name = arr;
     }
     for (auto& de : recDims) writeIndex(de.var, de.expr);
-    for (auto const& iter : iter_names) writeIndex(iter, iter);
+    // The member's lower bounds are on the designate that names it.
+    auto const lbs = classifyShapeOperand(componentBoundsShape(dstDg)).lbs;
+    for (unsigned i = 0; i < iter_names.size(); ++i) {
+      auto const lb = i < lbs.size() ? traceConstInt(lbs[i]) : std::nullopt;
+      writeIndex(iter_names[i], positionToIndex(iter_names[i], lb ? std::to_string(*lb) : "1"));
+    }
   } else if (dstDg) {
     auto idxOps = dstDg.getIndices();
     unsigned cursor = 0;
@@ -148,7 +153,8 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
       }
     }
   } else {
-    for (auto const& iter : iter_names) writeIndex(iter, iter);
+    for (unsigned i = 0; i < iter_names.size(); ++i)
+      writeIndex(iter_names[i], positionToIndex(iter_names[i], declaredLowerBound(dest, inner.target, i)));
   }
   inner.accesses.push_back(std::move(wa));
 
@@ -170,6 +176,41 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
     lib.target_is_array = !tmpShape.empty();
     lib.callee = libcallNameForExprOp(producer);
     return lib;
+  };
+  // The array operands of the libcall ``producer`` as ``call_args``, materialising those that have no declare (an
+  // inline elemental, a nested libcall).
+  std::function<void(ASTNode&, mlir::Operation*)> pushOperands = [&](ASTNode& node, mlir::Operation* producer) {
+    // COUNT's DIM is no operand of the node.
+    llvm::SmallVector<mlir::Value> operands(producer->getOperands());
+    if (mlir::isa<hlfir::CountOp>(producer) && operands.size() > 1) {
+      pushConstantDim(operands[1], operands[0], node, "COUNT");
+      operands.resize(1);
+    }
+    unsigned argIdx = 0;
+    for (auto operand : operands) {
+      auto [n, sub] = resolveDesignateSliceSubset(operand, node.callee, argIdx++);
+      if (auto* od = n.empty() ? operand.getDefiningOp() : nullptr) {
+        if (auto inner_elem = mlir::dyn_cast<hlfir::ElementalOp>(od)) {
+          auto [trName, mat_nodes] = materialiseElementalForLibcall(inner_elem);
+          if (!trName.empty()) {
+            for (auto& mn : mat_nodes) preNodes.push_back(std::move(mn));
+            n = std::move(trName);
+          }
+        } else if (libcallNameForExprOp(od)) {
+          // Memoised: two consumers of one transpose share the transient.
+          if (auto it = kHlfirExprToTransient.find(od); it != kHlfirExprToTransient.end()) {
+            n = it->second;
+          } else {
+            ASTNode nested = libCallIntoTmp(od);
+            pushOperands(nested, od);
+            n = nested.target;
+            preNodes.push_back(std::move(nested));
+          }
+        }
+      }
+      node.call_args.push_back(n);
+      node.call_arg_subsets.push_back(sub);
+    }
   };
   if (yielded) {
     std::function<void(mlir::Value, int)> findApplies = [&](mlir::Value v, int depth) {
@@ -211,41 +252,11 @@ std::vector<ASTNode> buildElementalAssign(hlfir::AssignOp assign, hlfir::Element
           auto sExpr = buildIndexExpr(shiftVal, 0);
           if (!sExpr.empty() && sExpr != "?") lib.options["shift"] = sExpr;
         }
-        if (auto dim = cshOp.getDim())
-          if (auto c = traceConstInt(dim)) lib.reduce_axes.push_back(*c - 1);
+        if (auto dim = cshOp.getDim()) pushConstantDim(dim, cshOp.getArray(), lib, "CSHIFT");
         preNodes.push_back(std::move(lib));
         return;
       }
-      unsigned argIdx = 0;
-      for (auto operand : srcOp->getOperands()) {
-        auto [n, sub] = resolveDesignateSliceSubset(operand, lib.callee, argIdx++);
-        // An operand with no declare (inline elemental, nested libcall expr) is materialised too.
-        if (auto* od = n.empty() ? operand.getDefiningOp() : nullptr) {
-          if (auto inner_elem = mlir::dyn_cast<hlfir::ElementalOp>(od)) {
-            auto [trName, mat_nodes] = materialiseElementalForLibcall(inner_elem);
-            if (!trName.empty()) {
-              for (auto& mn : mat_nodes) preNodes.push_back(std::move(mn));
-              n = std::move(trName);
-            }
-          } else if (libcallNameForExprOp(od)) {
-            // Memoised: two consumers of one transpose share the transient. One level of nesting only.
-            if (auto it = kHlfirExprToTransient.find(od); it != kHlfirExprToTransient.end()) {
-              n = it->second;
-            } else {
-              ASTNode nested = libCallIntoTmp(od);
-              for (auto iop : od->getOperands()) {
-                auto [nestedName, nestedSub] = resolveDesignateSliceSubset(iop, nested.callee, 0);
-                nested.call_args.push_back(nestedName);
-                nested.call_arg_subsets.push_back(nestedSub);
-              }
-              n = nested.target;
-              preNodes.push_back(std::move(nested));
-            }
-          }
-        }
-        lib.call_args.push_back(n);
-        lib.call_arg_subsets.push_back(sub);
-      }
+      pushOperands(lib, srcOp);
       preNodes.push_back(std::move(lib));
     };
     findApplies(yielded, 0);

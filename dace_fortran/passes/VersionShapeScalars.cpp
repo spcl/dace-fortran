@@ -1,21 +1,24 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Versions a scalar that sizes an array and is reassigned afterwards, so each extent keeps its value.
+// Keeps each array's bounds at their value from the ALLOCATE or the declaration, when the scalar they come from is
+// written afterwards.
 
 #include <algorithm>
 #include <limits>
 
+#include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include "passes/Passes.h"
+#include "passes/subscript_snapshot.h"
 
 namespace hlfir_bridge {
 
@@ -46,14 +49,6 @@ bool feedsAllocateExtent(mlir::Value v) {
 mlir::OpOperand* writeTargetOperand(mlir::Operation* op) {
   if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) return &st.getMemrefMutable();
   if (auto as = mlir::dyn_cast<hlfir::AssignOp>(op)) return &as.getLhsMutable();
-  return nullptr;
-}
-
-/// The innermost loop op (``fir.do_loop`` / ``scf.for`` / ``scf.while``)
-/// enclosing ``op``, or null if ``op`` is not inside a loop.
-mlir::Operation* enclosingLoop(mlir::Operation* op) {
-  for (mlir::Operation* p = op->getParentOp(); p; p = p->getParentOp())
-    if (mlir::isa<fir::DoLoopOp, mlir::scf::ForOp, mlir::scf::WhileOp>(p)) return p;
   return nullptr;
 }
 
@@ -125,26 +120,27 @@ struct VersionShapeScalarsPass
     if (hazardStores.empty()) return mlir::success();
 
     // Loop / branch stores cannot be named as static versions, so freeze the extent at each ALLOCATE instead.
-    mlir::Block* const blk = stores.front()->getBlock();
-    for (auto* st : stores)
-      if (st->getBlock() != blk || enclosingLoop(st)) return freezeExtents(decl, loads);
+    auto& body = decl->getParentOfType<mlir::func::FuncOp>().getBody();
+    mlir::Block* const blk = &body.front();
+    if (!body.hasOneBlock() || llvm::any_of(stores, [&](mlir::Operation* st) { return st->getBlock() != blk; }))
+      return freezeExtents(decl, loads);
 
     llvm::sort(stores, [&](mlir::Operation* a, mlir::Operation* b) { return a->isBeforeInBlock(b); });
 
     // The first store keeps ``decl``, each later one starts a version.  Its RHS load precedes it and still reads the
-    // previous version (``m_2 := m + 3``).
+    // previous version (``m_2 := m + 3``).  Uses nested in a loop or branch read the version live at that op.
     mlir::OpBuilder builder(decl.getContext());
     hlfir::DeclareOp current = decl;
     unsigned version = 1;
     for (mlir::Operation& op : llvm::make_early_inc_range(*blk)) {
-      if (auto ld = mlir::dyn_cast<fir::LoadOp>(&op)) {
-        redirectMemref(ld.getMemrefMutable(), decl, current);
+      if (llvm::is_contained(stores, &op) && &op != stores.front()) {
+        current = makeVersion(builder, decl, ++version);
+        redirectMemref(*writeTargetOperand(&op), decl, current);
         continue;
       }
-      if (!llvm::is_contained(stores, &op) || &op == stores.front()) continue;
-      ++version;
-      current = makeVersion(builder, decl, version);
-      redirectMemref(*writeTargetOperand(&op), decl, current);
+      op.walk([&](mlir::Operation* inner) {
+        for (mlir::OpOperand& operand : inner->getOpOperands()) redirectMemref(operand, decl, current);
+      });
     }
     return mlir::success();
   }
@@ -190,8 +186,60 @@ struct VersionShapeScalarsPass
   }
 };
 
+struct SnapshotDeclaredBoundsPass
+    : public mlir::PassWrapper<SnapshotDeclaredBoundsPass, mlir::OperationPass<mlir::ModuleOp>> {
+  // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SnapshotDeclaredBoundsPass)
+
+  llvm::StringRef getArgument() const final { return "hlfir-snapshot-declared-bounds"; }
+  llvm::StringRef getDescription() const final {
+    return "Copy a scalar that bounds a declared array (automatic, explicit-shape) and is written before a use of "
+           "the bound.";
+  }
+
+  void runOnOperation() override {
+    unsigned count = 0;
+    getOperation().walk([&](mlir::func::FuncOp func) {
+      if (func.isExternal()) return;
+      llvm::SmallVector<mlir::Value, 16> extents;
+      llvm::SmallVector<hlfir::DeclareOp, 16> declares;
+      func.walk([&](mlir::Operation* op) {
+        if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(op); decl && decl.getShape()) declares.push_back(decl);
+        if (auto alloca = mlir::dyn_cast<fir::AllocaOp>(op))
+          extents.append(alloca.getShape().begin(), alloca.getShape().end());
+      });
+      if (declares.empty() && extents.empty()) return;
+      // The caller's arrays keep the extents it passed: the copies are for the reads inside the body only.
+      SubscriptSnapshots(func, "_bound_", count).keepBounds(extents, declares, [](hlfir::DeclareOp decl) {
+        if (callerStorage(decl)) keepPassedExtents(decl);
+      });
+    });
+  }
+
+  /// A dummy or a module variable.
+  static bool callerStorage(hlfir::DeclareOp decl) {
+    mlir::Value v = decl.getMemref();
+    while (auto convert = v.getDefiningOp<fir::ConvertOp>()) v = convert.getValue();
+    auto* const def = v.getDefiningOp();
+    return !def || mlir::isa<fir::AddrOfOp>(def);
+  }
+
+  /// Describe the array by ``<name>_d<i>``, the extents it has at entry.
+  static void keepPassedExtents(hlfir::DeclareOp decl) {
+    auto seq = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(decl.getResult(0).getType()));
+    if (!seq) return;
+    mlir::Builder b(decl.getContext());
+    llvm::SmallVector<mlir::Attribute, 4> const extents(seq.getDimension(), b.getStringAttr("?"));
+    decl->setAttr(kShapeHintAttr, b.getArrayAttr(extents));
+  }
+};
+
 }  // anonymous namespace
 
 std::unique_ptr<mlir::Pass> createVersionShapeScalarsPass() { return std::make_unique<VersionShapeScalarsPass>(); }
+
+std::unique_ptr<mlir::Pass> createSnapshotDeclaredBoundsPass() {
+  return std::make_unique<SnapshotDeclaredBoundsPass>();
+}
 
 }  // namespace hlfir_bridge

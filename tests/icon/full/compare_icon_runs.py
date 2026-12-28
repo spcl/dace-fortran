@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Compare two ICON experiment output directories variable-by-variable.  Used by
 ``run_icon_e2e.sh`` to diff stock-Fortran ICON's output against DaCe-patched ICON's
 and report a verdict.
@@ -115,17 +117,8 @@ def main():
         all_issues.extend(compare_files(stock_files[name], dace_files[name], args.rtol))
 
     print()
-    only_stock = sorted(set(stock_files) - set(dace_files))
-    only_dace = sorted(set(dace_files) - set(stock_files))
-    if only_stock:
-        print(
-            f"files only in stock ({len(only_stock)}): "
-            f"{', '.join(only_stock[:3])}{' ...' if len(only_stock) > 3 else ''}"
-        )
-    if only_dace:
-        print(
-            f"files only in dace ({len(only_dace)}): {', '.join(only_dace[:3])}{' ...' if len(only_dace) > 3 else ''}"
-        )
+    all_issues.extend(f"file only in stock: {name}" for name in sorted(set(stock_files) - set(dace_files)))
+    all_issues.extend(f"file only in dace: {name}" for name in sorted(set(dace_files) - set(stock_files)))
 
     if all_issues:
         print(f"\nVERDICT: {len(all_issues)} difference(s) over rtol")

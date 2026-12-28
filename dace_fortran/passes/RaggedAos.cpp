@@ -124,6 +124,10 @@ struct Plan {
   llvm::SmallVector<mlir::Operation*, 4> frees;  ///< ``fir.freemem`` of the member
   llvm::SmallVector<hlfir::DesignateOp, 8> designates;
   unsigned rank = 0;
+  /// The member's lower bound per dim, the same constant at every ALLOCATE: the companion keeps it.
+  llvm::SmallVector<int64_t, 4> lbs;
+  /// The record array's own lower bounds (``a(0:2)``), kept likewise.
+  llvm::SmallVector<int64_t, 4> outerLbs;
   mlir::Type eleTy;
   llvm::SmallVector<int64_t, 4> outerShape;        ///< unknown extents come from ``outerExtents``
   llvm::SmallVector<mlir::Value, 4> outerExtents;  ///< the runtime outer extents, from the array's own ALLOCATE
@@ -162,6 +166,8 @@ class Bounder {
       });
     }
   }
+
+  bool writes(RootKey root) const { return writes_.count(root); }
 
   /// Opens a copy of every loop enclosing ``site`` up to the point's level; returns false if a bound is not pure.
   bool openLoops(mlir::Operation* site, mlir::OpBuilder* b, mlir::IRMapping& map) {
@@ -406,6 +412,20 @@ bool isAllocatedQuery(fir::BoxAddrOp addr) {
   return true;
 }
 
+/// The constant lower bounds of the ``ALLOCATE`` that ``box`` is the descriptor of, nullopt if one is not a constant.
+std::optional<llvm::SmallVector<int64_t, 4>> allocLowerBounds(mlir::Value box, unsigned rank) {
+  llvm::SmallVector<int64_t, 4> out(rank, 1);
+  auto embox = box.getDefiningOp<fir::EmboxOp>();
+  if (!embox) return std::nullopt;
+  if (auto lbs = shiftLowerBounds(embox.getShape()))
+    for (auto [dim, lb] : llvm::enumerate(*lbs)) {
+      auto value = traceConstInt(lb);
+      if (!value || dim >= rank) return std::nullopt;
+      out[dim] = *value;
+    }
+  return out;
+}
+
 /// The plan, or nullopt when some site, extent or access is outside what the flattening handles.
 std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
   Plan plan;
@@ -418,6 +438,9 @@ std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
         if (st.getMemref() != dg.getResult()) return std::nullopt;
         if (auto am = allocationOf(st.getValue())) {
           if (am.getShape().size() != plan.rank) return std::nullopt;
+          auto lbs = allocLowerBounds(st.getValue(), plan.rank);
+          if (!lbs || (!plan.sites.empty() && *lbs != plan.lbs)) return std::nullopt;
+          plan.lbs = *lbs;
           plan.sites.push_back({st, am, parent});
         } else {
           plan.releases.push_back(st);
@@ -444,6 +467,13 @@ std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
     }
   }
   if (plan.sites.empty()) return std::nullopt;
+  plan.outerLbs.assign(plan.outerShape.size(), 1);
+  if (auto lbs = shiftLowerBounds(decl.getShape()))
+    for (auto [dim, lb] : llvm::enumerate(*lbs)) {
+      auto value = traceConstInt(lb);
+      if (!value || dim >= plan.outerLbs.size()) return std::nullopt;
+      plan.outerLbs[dim] = *value;
+    }
 
   // The innermost block holding every site and every access: the companion is allocated there.
   mlir::Block* block = plan.sites.front().store->getBlock();
@@ -460,9 +490,12 @@ std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
     if (!plan.point || top->isBeforeInBlock(plan.point)) plan.point = top;
     if (!last || last->isBeforeInBlock(top)) last = top;
   }
+  // The member designate of a top-level ALLOCATE precedes its store, and the companion must precede every access.
+  for (hlfir::DesignateOp const dg : plan.designates) {
+    mlir::Operation* top = block->findAncestorOpInBlock(*dg);
+    if (top->isBeforeInBlock(plan.point)) plan.point = top;
+  }
   mlir::DominanceInfo dom(decl->getParentOfType<mlir::func::FuncOp>());
-  for (hlfir::DesignateOp dg : plan.designates)
-    if (!dom.dominates(plan.point, dg.getOperation())) return std::nullopt;
 
   // Runtime outer extents: those of the array's single ALLOCATE, which must have run by the point.  A record type
   // with allocatable components is allocated through the runtime: ``AllocatableSetBounds(box, dim, 1, ub)``.
@@ -493,6 +526,13 @@ std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
     }
   }
 
+  // A module array the kernel allocates outlives the call, and no binding hands its members back: the ALLOCATE of the
+  // member is refused later, by name.
+  if (!plan.outerFromDescriptor && mlir::isa_and_nonnull<fir::AddrOfOp>(decl.getMemref().getDefiningOp())) {
+    auto const [kind, name] = fir::NameUniquer::deconstruct(decl.getUniqName());
+    if (!name.modules.empty() && name.procs.empty()) return std::nullopt;
+  }
+
   Bounder bounder(plan.point, last, dom);
   for (Site s : plan.sites) {
     mlir::IRMapping map;
@@ -501,6 +541,133 @@ std::optional<Plan> planMember(hlfir::DeclareOp decl, llvm::StringRef memName) {
       if (!bounder.upper(extent, s.store, nullptr, map)) return std::nullopt;
   }
   return plan;
+}
+
+/// The DO variables of an ALLOCATE's loops paired with those of a DEALLOCATE's.
+using LoopVariables = llvm::SmallVector<std::pair<RootKey, RootKey>, 4>;
+
+/// Whether ``a`` at an ALLOCATE and ``b`` at a later DEALLOCATE are the same value: the same computation over paired
+/// DO variables and over storage ``between`` (if given) does not write.  ``array``'s own descriptor never changes.
+bool sameValue(mlir::Value a, mlir::Value b, const LoopVariables& ivs, const Bounder* between, RootKey array) {
+  mlir::Operation* const da = a.getDefiningOp();
+  mlir::Operation* const db = b.getDefiningOp();
+  if (auto la = mlir::dyn_cast_or_null<fir::LoadOp>(da)) {
+    auto lb = mlir::dyn_cast_or_null<fir::LoadOp>(db);
+    if (!lb) return false;
+    RootKey const ka = rootKey(la.getMemref()), kb = rootKey(lb.getMemref());
+    if (llvm::is_contained(ivs, std::make_pair(ka, kb))) return true;
+    for (auto [site, release] : ivs)
+      if (site == ka || release == kb) return false;
+    if (ka != kb) return false;
+    bool const variable = mlir::isa_and_nonnull<hlfir::DeclareOp>(la.getMemref().getDefiningOp()) &&
+                          mlir::isa_and_nonnull<hlfir::DeclareOp>(lb.getMemref().getDefiningOp());
+    if (variable && ka == array && mlir::isa<fir::BaseBoxType>(a.getType())) return true;
+    if (between && between->writes(ka)) return false;
+    return variable || sameValue(la.getMemref(), lb.getMemref(), ivs, between, array);
+  }
+  if (a == b) return true;
+  if (!da || !db || da->getName() != db->getName() || da->getAttrDictionary() != db->getAttrDictionary() ||
+      da->getNumOperands() != db->getNumOperands() || da->getNumRegions() != 0 || !mlir::isMemoryEffectFree(da) ||
+      mlir::cast<mlir::OpResult>(a).getResultNumber() != mlir::cast<mlir::OpResult>(b).getResultNumber())
+    return false;
+  return llvm::all_of(llvm::zip(da->getOperands(), db->getOperands()),
+                      [&](auto pair) { return sameValue(std::get<0>(pair), std::get<1>(pair), ivs, between, array); });
+}
+
+/// The box reference whose ``ALLOCATED`` is ``cond``, null for any other condition.
+mlir::Value allocatedRef(mlir::Value cond) {
+  auto cmp = cond.getDefiningOp<mlir::arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != mlir::arith::CmpIPredicate::ne || traceConstInt(cmp.getRhs()) != 0) return {};
+  auto cv = cmp.getLhs().getDefiningOp<fir::ConvertOp>();
+  auto addr = cv ? cv.getValue().getDefiningOp<fir::BoxAddrOp>() : fir::BoxAddrOp{};
+  auto load = addr ? addr.getVal().getDefiningOp<fir::LoadOp>() : fir::LoadOp{};
+  return load ? load.getMemref() : mlir::Value{};
+}
+
+/// The DO loops between ``top``'s level and ``op``, outermost first; nullopt if anything else encloses ``op`` but a
+/// ``fir.if`` that ``accepts``.
+std::optional<llvm::SmallVector<fir::DoLoopOp, 4>> loopsAround(
+    mlir::Operation* op, mlir::Block* top, llvm::function_ref<bool(fir::IfOp, mlir::Operation*)> accepts) {
+  llvm::SmallVector<fir::DoLoopOp, 4> loops;
+  for (; op && op->getBlock() != top; op = op->getParentOp()) {
+    mlir::Operation* const parent = op->getParentOp();
+    if (auto loop = mlir::dyn_cast_or_null<fir::DoLoopOp>(parent))
+      loops.push_back(loop);
+    else if (auto guard = mlir::dyn_cast_or_null<fir::IfOp>(parent); !guard || !accepts(guard, op))
+      return std::nullopt;
+  }
+  std::reverse(loops.begin(), loops.end());
+  return loops;
+}
+
+/// The storage of ``loop``'s DO variable, null if its body does not start by storing one.
+RootKey loopVariable(fir::DoLoopOp loop) {
+  auto args = loop.getRegionIterArgs();
+  if (args.empty()) return nullptr;
+  auto st = mlir::dyn_cast<fir::StoreOp>(loop.getBody()->front());
+  return st && st.getValue() == args.front() ? rootKey(st.getMemref()) : nullptr;
+}
+
+/// Whether ``release`` (the DEALLOCATE of an element's member) comes after ``site`` and frees everything it
+/// allocates: over the same loops and subscripts, guarded by nothing but ``ALLOCATED``.
+bool releaseCovers(fir::StoreOp release, const Site& site, hlfir::DeclareOp decl, llvm::StringRef memName,
+                   mlir::DominanceInfo& dom) {
+  mlir::Block* block = site.store->getBlock();
+  while (block && !block->findAncestorOpInBlock(*release))
+    block = block->getParentOp() ? block->getParentOp()->getBlock() : nullptr;
+  if (!block) return false;
+  mlir::Operation* const from = block->findAncestorOpInBlock(*site.store);
+  mlir::Operation* const to = block->findAncestorOpInBlock(*release);
+  if (from == to || !from->isBeforeInBlock(to)) return false;
+
+  RootKey const array = rootKey(decl.getResult(0));
+  auto element = mlir::cast<hlfir::DesignateOp>(
+      mlir::cast<hlfir::DesignateOp>(release.getMemref().getDefiningOp()).getMemref().getDefiningOp());
+  auto sameSubscripts = [&](hlfir::DesignateOp a, hlfir::DesignateOp b, const LoopVariables& ivs,
+                            const Bounder* between) {
+    return a.getIndices().size() == b.getIndices().size() &&
+           llvm::all_of(llvm::zip(a.getIndices(), b.getIndices()), [&](auto pair) {
+             return sameValue(std::get<0>(pair), std::get<1>(pair), ivs, between, array);
+           });
+  };
+  auto allocatedTest = [&](fir::IfOp guard, mlir::Operation* inner) {
+    mlir::Value const ref = allocatedRef(guard.getCondition());
+    if (!ref || !guard.getThenRegion().isAncestor(inner->getParentRegion())) return false;
+    if (auto member = ref.getDefiningOp<hlfir::DesignateOp>()) {
+      auto parent = member.getMemref().getDefiningOp<hlfir::DesignateOp>();
+      return parent && member.getComponentAttr() && member.getComponentAttr().getValue() == memName &&
+             rootKey(parent.getMemref()) == array && sameSubscripts(parent, element, {}, nullptr);
+    }
+    return rootKey(ref) == array;
+  };
+  auto const freed = loopsAround(release, block, allocatedTest);
+  if (!freed) return false;
+  // A condition around the ALLOCATE only allocates less.
+  auto const filled = loopsAround(site.store, block, [](fir::IfOp, mlir::Operation*) { return true; });
+  if (!filled || filled->size() != freed->size()) return false;
+  Bounder const between(from, to, dom);
+  LoopVariables ivs;
+  for (auto [a, b] : llvm::zip(*filled, *freed)) {
+    fir::DoLoopOp siteLoop = a, releaseLoop = b;
+    if (!sameValue(siteLoop.getLowerBound(), releaseLoop.getLowerBound(), ivs, &between, array) ||
+        !sameValue(siteLoop.getUpperBound(), releaseLoop.getUpperBound(), ivs, &between, array) ||
+        !sameValue(siteLoop.getStep(), releaseLoop.getStep(), ivs, &between, array))
+      return false;
+    RootKey const x = loopVariable(siteLoop), y = loopVariable(releaseLoop);
+    if (!x || !y) return false;
+    ivs.push_back({x, y});
+  }
+  return sameSubscripts(site.parent, element, ivs, &between);
+}
+
+/// Whether every ALLOCATE of the member has a later DEALLOCATE of the same elements.  What it cannot show counts as
+/// not.
+bool releasedInKernel(const Plan& plan, hlfir::DeclareOp decl, llvm::StringRef memName) {
+  mlir::DominanceInfo dom(decl->getParentOfType<mlir::func::FuncOp>());
+  return llvm::all_of(plan.sites, [&](const Site& site) {
+    return llvm::any_of(plan.releases,
+                        [&](fir::StoreOp release) { return releaseCovers(release, site, decl, memName, dom); });
+  });
 }
 
 }  // namespace
@@ -559,10 +726,28 @@ static std::string kernelLocalName(mlir::func::FuncOp func, llvm::StringRef flat
   return name;
 }
 
+/// Lists ``decl``, a module array the host allocates, in the module's ``kHostRecordArraysAttr``.
+static void noteHostRecordArray(hlfir::DeclareOp decl) {
+  auto const name = fir::NameUniquer::deconstruct(decl.getUniqName()).second;
+  if (name.modules.size() != 1 || !name.procs.empty()) return;  // no USE names it
+  auto module = decl->getParentOfType<mlir::ModuleOp>();
+  mlir::Builder b(module.getContext());
+  mlir::Attribute const entry = b.getArrayAttr({b.getStringAttr(name.modules.front()), b.getStringAttr(name.name)});
+  llvm::SmallVector<mlir::Attribute, 4> listed;
+  if (auto attr = module->getAttrOfType<mlir::ArrayAttr>(kHostRecordArraysAttr))
+    listed.append(attr.begin(), attr.end());
+  if (llvm::is_contained(listed, entry)) return;
+  listed.push_back(entry);
+  module->setAttr(kHostRecordArraysAttr, b.getArrayAttr(listed));
+}
+
 void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, const std::string& moduleFlatName) {
   std::optional<Plan> planned = planMember(decl, memName);
   if (!planned) return;
   Plan& plan = *planned;
+  // Judged before anything is rewritten: nothing hands a member of the caller's array back to it.
+  bool const lost = plan.outerFromDescriptor && !releasedInKernel(plan, decl, memName);
+  if (plan.outerFromDescriptor) noteHostRecordArray(decl);
   // A host-allocated module array's companions hold nothing across calls (no binding marshals them), so they are
   // the kernel's own transients: named in its scope, not as module state the caller would have to pass.
   std::string const flatName = plan.outerFromDescriptor
@@ -599,8 +784,10 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
     if (e == fir::SequenceType::getUnknownExtent()) dynamicOuter.push_back(v);
 
   /// An allocatable ``name`` of ``extents`` (``dims`` with its runtime ones listed in ``runtime``), allocated here.
+  /// ``lbs`` are the lower bounds of all the dims.
   auto allocate = [&](const std::string& name, llvm::ArrayRef<int64_t> dims, mlir::Type eleTy,
-                      llvm::ArrayRef<mlir::Value> runtime, llvm::ArrayRef<mlir::Value> extents) {
+                      llvm::ArrayRef<mlir::Value> runtime, llvm::ArrayRef<mlir::Value> extents,
+                      llvm::ArrayRef<int64_t> lbs = {}) {
     auto seq = fir::SequenceType::get(dims, eleTy);
     auto boxTy = fir::BoxType::get(fir::HeapType::get(seq));
     auto slot = b.create<fir::AllocaOp>(loc, boxTy);
@@ -608,8 +795,23 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
                                            /*shape=*/mlir::Value{}, /*typeparams=*/mlir::ValueRange{},
                                            b.getStringAttr(name), allocatable);
     auto mem = b.create<fir::AllocMemOp>(loc, seq, name + ".alloc", mlir::ValueRange{}, runtime);
-    auto shape = b.create<fir::ShapeOp>(loc, extents);
-    b.create<fir::StoreOp>(loc, b.create<fir::EmboxOp>(loc, boxTy, mem.getResult(), shape.getResult()).getResult(),
+    mlir::Value shape;
+    if (llvm::all_of(lbs, [](int64_t lb) { return lb == 1; })) {
+      shape = b.create<fir::ShapeOp>(loc, extents);
+    } else {
+      llvm::SmallVector<mlir::Value, 12> pairs;
+      llvm::SmallVector<mlir::Attribute, 6> hint;
+      for (auto [lb, extent] : llvm::zip(lbs, extents)) {
+        pairs.append({cIndex(lb), extent});
+        hint.push_back(b.getStringAttr(std::to_string(lb)));
+      }
+      auto const shiftTy = fir::ShapeShiftType::get(ctx, extents.size());
+      shape = b.create<fir::ShapeShiftOp>(loc, shiftTy, pairs);
+      // The bridge reads the ALLOCATE's bounds only for an array whose extents are all unknown, and the record dims
+      // of these may be constant.
+      var->setAttr(hlfir_bridge::kLbHintAttr, b.getArrayAttr(hint));
+    }
+    b.create<fir::StoreOp>(loc, b.create<fir::EmboxOp>(loc, boxTy, mem.getResult(), shape).getResult(),
                            var.getResult(0));
     return b.create<fir::LoadOp>(loc, var.getResult(0)).getResult();
   };
@@ -621,7 +823,9 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
     lenDims.push_back(plan.rank);
     lenExtents.push_back(cIndex(plan.rank));
   }
-  mlir::Value const lenTable = allocate(flatName + "_len", lenDims, i64, dynamicOuter, lenExtents);
+  llvm::SmallVector<int64_t, 6> lenLbs(plan.outerLbs.begin(), plan.outerLbs.end());
+  lenLbs.resize(lenDims.size(), 1);
+  mlir::Value const lenTable = allocate(flatName + "_len", lenDims, i64, dynamicOuter, lenExtents, lenLbs);
   b.create<hlfir::AssignOp>(loc, b.create<mlir::arith::ConstantIntOp>(loc, i64, 0).getResult(), lenTable);
 
   // Caps: the running maximum of every site's extents over its loops.  Fortran ``integer(8)`` updated through
@@ -663,7 +867,18 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
   runtime.append(caps.begin(), caps.end());
   llvm::SmallVector<mlir::Value, 6> extents(outerExtents.begin(), outerExtents.end());
   extents.append(caps.begin(), caps.end());
-  mlir::Value const flat = allocate(flatName, dims, plan.eleTy, runtime, extents);
+  llvm::SmallVector<int64_t, 6> flatLbs(plan.outerLbs.begin(), plan.outerLbs.end());
+  flatLbs.append(plan.lbs.begin(), plan.lbs.end());
+  mlir::Value const flat = allocate(flatName, dims, plan.eleTy, runtime, extents, flatLbs);
+  if (lost) {
+    std::string const array = fir::NameUniquer::deconstruct(decl.getUniqName()).second.name;
+    flat.getDefiningOp<fir::LoadOp>().getMemref().getDefiningOp()->setAttr(
+        hlfir_bridge::kUnbindableAttr,
+        b.getStringAttr(
+            "ALLOCATE of '" + array + "%" + memName.str() +
+            "' without a DEALLOCATE of the same elements before the kernel returns: the caller allocated '" + array +
+            "', and the bindings cannot hand a member of its records back, which is unsupported"));
+  }
 
   // The element's indices, and its live extent ``d`` (0-based).
   auto outerIndices = [&](hlfir::DesignateOp parent) {
@@ -686,7 +901,9 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
     llvm::SmallVector<mlir::Value, 4> live;
     for (unsigned d = 0; d < plan.rank; ++d) {
       live.push_back(liveExtent(parent, d));
-      subs.push_back(std::tuple<mlir::Value, mlir::Value, mlir::Value>{cIndex(1), live.back(), cIndex(1)});
+      mlir::Value upper = live.back();
+      if (plan.lbs[d] != 1) upper = b.create<mlir::arith::AddIOp>(loc, upper, cIndex(plan.lbs[d] - 1));
+      subs.push_back(std::tuple<mlir::Value, mlir::Value, mlir::Value>{cIndex(plan.lbs[d]), upper, cIndex(1)});
     }
     llvm::SmallVector<int64_t, 4> const unknown(plan.rank, fir::SequenceType::getUnknownExtent());
     auto sectionTy = fir::BoxType::get(fir::SequenceType::get(unknown, plan.eleTy));
@@ -743,8 +960,9 @@ void flattenRaggedAosMember(hlfir::DeclareOp decl, llvm::StringRef memName, cons
           inner.erase();
         } else if (auto dims = mlir::dyn_cast<fir::BoxDimsOp>(lu)) {
           auto d = traceConstInt(dims.getDim());
-          dims.getResult(1).replaceAllUsesWith(liveExtent(parent, static_cast<unsigned>(d.value_or(0))));
-          dims.getResult(0).replaceAllUsesWith(cIndex(1));
+          auto const dim = static_cast<unsigned>(d.value_or(0));
+          dims.getResult(1).replaceAllUsesWith(liveExtent(parent, dim));
+          dims.getResult(0).replaceAllUsesWith(cIndex(plan.lbs[dim]));
           dims.getResult(2).replaceAllUsesWith(cIndex(1));
           dims.erase();
         } else if (auto addr = mlir::dyn_cast<fir::BoxAddrOp>(lu)) {

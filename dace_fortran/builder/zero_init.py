@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 import dace
-from dace import Memlet, data, nodes
+from dace import Memlet, data, dtypes, nodes
 from dace.sdfg.state import SDFGState
 
 from dace_fortran.builder.emit_tasklet import add_whole_array_fill
@@ -92,6 +92,8 @@ def zero_init_unwritten_transients(sdfg: SDFG, value_symbol_provenance: dict[str
         if static_zero_size(desc):
             for node in read_nodes[name]:
                 node.setzero = True
+            # On the stack it would become ``float x[0] = {0}``, which GCC rejects.
+            desc.storage = dtypes.StorageType.CPU_Heap
             continue
         if init_state is None:
             # dace annotates ``add_state_before``'s anchor as an SDFGState; any control-flow block works.

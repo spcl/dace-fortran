@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Value.h"
 
@@ -35,6 +36,39 @@ inline mlir::Value peelFirConverts(mlir::Value v) {
     v = cv.getValue();
   }
   return v;
+}
+
+/// True when ``call`` goes to a registered external that only reads operand ``index``: ``Intent.IN``, or passed by
+/// value.  The flags of ``hlfir.external_read_only`` count the signature's arguments, and
+/// ``hlfir-marshal-external-structs`` has since replaced each record by its members (``hlfir.aos_marshal_groups``).
+/// Any other callee may write every reference it gets.
+inline bool externalOnlyReads(fir::CallOp call, unsigned index) {
+  auto const callee = call.getCallee();
+  auto module = call->getParentOfType<mlir::ModuleOp>();
+  auto const registry = module->getAttrOfType<mlir::DictionaryAttr>("hlfir.external_read_only");
+  if (!callee || !registry) return false;
+  llvm::StringRef const symbol = callee->getRootReference().getValue();
+  mlir::DenseBoolArrayAttr flags;
+  for (auto const& entry : registry) {
+    llvm::StringRef const name = entry.getName().getValue();
+    if (symbol == name || symbol.ends_with(("P" + name).str()))
+      flags = mlir::dyn_cast<mlir::DenseBoolArrayAttr>(entry.getValue());
+  }
+  if (!flags) return false;
+  llvm::ArrayRef<int64_t> groups;  // flat [start, count, ...]
+  if (auto fn = module.lookupSymbol<mlir::func::FuncOp>(symbol))
+    if (auto attr = fn->getAttrOfType<mlir::DenseI64ArrayAttr>("hlfir.aos_marshal_groups")) groups = attr.asArrayRef();
+  int64_t at = 0;
+  for (bool const readOnly : flags.asArrayRef()) {
+    int64_t width = 1;
+    if (!groups.empty() && groups.front() == at) {
+      width = groups[1];
+      groups = groups.drop_front(2);
+    }
+    at += width;
+    if (static_cast<int64_t>(index) < at) return readOnly;
+  }
+  return false;
 }
 
 /// Fold a value to a constant integer through ``arith.constant`` /

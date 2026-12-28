@@ -33,8 +33,9 @@ def test_solve_nh_binding_compiles(tmp_path: Path):
     sdfg = build_sdfg(_TU.read_text(), tmp_path / "sdfg", name="solve_nh", entry=_ENTRY).build()
     sdfg.name = "solve_nh"
 
-    # No leaked ``__``-prefixed args (each would be an invalid Fortran dummy).
-    invalid = [a for a in sdfg.arglist() if a.startswith("_")]
+    # No leaked ``__``-prefixed args (each would be an invalid Fortran dummy). DaCe's own ``__return_<i>``, a module
+    # variable the kernel writes, is renamed in the binding.
+    invalid = [a for a in sdfg.arglist() if a.startswith("_") and not a.startswith("__return")]
     assert not invalid, f"SDFG signature carries Fortran-invalid names: {invalid[:5]}"
 
     # Full TYPE(*) MPI stub (not the constants-only HALO_INLINED_EXTRA_SOURCES --

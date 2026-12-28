@@ -109,6 +109,10 @@ std::string buildExpr(mlir::Value val, int d);
 /// MAX/MIN (incl. cmp+select lowering), constant-indexed reads (via internPosSymbol), else "?". See assigns.cpp.
 std::string buildIndexExpr(mlir::Value v, int d);
 
+/// A scalar member of a single module record (``g % a % n``). It is a variable of its own, like a module integer: the
+/// kernel may write it, so no read of it may take an entry-time snapshot.
+bool isModuleRecordScalarMember(hlfir::DesignateOp dg);
+
 /// Like buildExpr but renders array reads with full arr[idx, ...] subscripts; used by buildBoolExpr for interstate-edge
 /// condition contexts. See control_flow.cpp.
 std::string buildExprWithSubscripts(mlir::Value val, int d);
@@ -154,6 +158,10 @@ struct DimEntry {
 /// per-original-dim (var, expr) list keyed to the underlying array's full rank, so callers match even on a rank-reduced
 /// view. See elementals.cpp.
 std::pair<std::string, std::vector<DimEntry>> expandDesignateChain(hlfir::DesignateOp innermost);
+
+/// The record subscripts of an index-less member designate (``g(i)%a``): empty for a member of a scalar record or of a
+/// section of records.  An array member of one record is refused, its subset is not rendered.
+std::vector<DimEntry> recordElementDims(hlfir::DesignateOp member);
 
 /// The name of an SSA index: an indexStack() binding, else traceToDecl. See expressions.cpp.
 std::string resolveIndex(mlir::Value idx);

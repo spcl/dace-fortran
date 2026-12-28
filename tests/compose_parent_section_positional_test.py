@@ -47,8 +47,8 @@ end module compose_parent_positional_mod
     np.testing.assert_array_equal(y, q[:, 2, 1])
 
 
-def test_mismatched_libcall_destination_chain_fails_loudly(tmp_path: Path):
-    """A mismatched destination chain reports both sections and sliced ranks."""
+def test_libcall_destination_column_of_a_section_writes_that_column(tmp_path: Path):
+    """``out(:, 3) = matmul(a, b)`` on ``out`` bound to ``q(:, :, 2)`` writes ``q(:, 3, 2)`` and nothing else."""
     src = """
 module compose_libcall_destination_mod
   implicit none
@@ -66,16 +66,21 @@ contains
   end subroutine run
 end module compose_libcall_destination_mod
 """
-    with pytest.raises(
-        RuntimeError,
-        match=r"section chain.*q.*inner sliced rank 1.*parent sliced rank 2",
-    ):
-        build_sdfg(
-            src,
-            tmp_path / "sdfg",
-            name="compose_libcall_destination",
-            entry="compose_libcall_destination_mod::run",
-        ).build()
+    sdfg = build_sdfg(
+        src,
+        tmp_path / "sdfg",
+        name="compose_libcall_destination",
+        entry="compose_libcall_destination_mod::run",
+    ).build()
+    q = np.arange(60.0).reshape((4, 5, 3), order="F").copy(order="F")
+    a = np.arange(1.0, 25.0).reshape((4, 6), order="F").copy(order="F")
+    b = np.arange(1.0, 7.0)
+    expected = q.copy(order="F")
+    expected[:, 2, 1] = a @ b
+
+    sdfg(q=q, a=a, b=b)
+
+    np.testing.assert_array_equal(q, expected)
 
 
 if __name__ == "__main__":

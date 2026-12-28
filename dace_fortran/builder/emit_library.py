@@ -18,9 +18,18 @@ import dace.symbolic
 from dace import InterstateEdge, Memlet, dtypes
 from dace.subsets import Range
 
-from dace_fortran.builder.access import acc, collect_indirect_in, iter_view_dim_map
+from dace_fortran.builder.access import (
+    acc,
+    collect_indirect_in,
+    ensure_view_writeback_link,
+    iter_view_dim_map,
+    may_overlap,
+    shares_storage,
+    storage_names,
+    write_node,
+)
 from dace_fortran.builder.emit_cfg import materialize_indirect_syms
-from dace_fortran.builder.emit_tasklet import ensure_view_read_link, ensure_view_writeback_link
+from dace_fortran.builder.emit_tasklet import ensure_view_read_link
 from dace_fortran.builder.records import NodeLike, SyntheticNode
 from dace_fortran.dace_types import MapRanges, connectors, input_connector, output_connector
 from dace_fortran.external import C_TYPES, Arg, ArgKind, CAbi, ExternalCall, Intent, lookup_external
@@ -221,7 +230,7 @@ def _vector_window(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str, count
 
     The subset stays as it is when ``count`` is provably all of it.
 
-    :raises NotImplementedError: an increment that is no positive literal, or a vector that visibly runs past the
+    :raises NotImplementedError: a literal increment below 1, or a vector that visibly runs past the
         dimension it starts in.
     """
     if not inc.isdecimal() or int(inc) == 0:
@@ -247,6 +256,58 @@ def _vector_window(builder: SDFGBuilder, ctx: Ctx, name: str, subset: str, count
         raise NotImplementedError(f"ddot: {count} elements of {name!r} run past the dimension they start in")
     ranges[axis] = (begin, last, stride * int(inc))
     return str(Range(ranges))
+
+
+#: The BLAS routines ``ddot`` and ``sdot`` read a complex array as twice as many reals.
+REAL_PART_DTYPES = {dace.complex64: dace.float32, dace.complex128: dace.float64}
+
+
+def _read_blas_vector(
+    builder: SDFGBuilder,
+    ctx: Ctx,
+    state: SDFGState,
+    name: str,
+    subset: str,
+    count: str,
+    inc: str,
+    node: LibraryNode,
+    conn: str,
+) -> None:
+    """Read the ``count`` elements, ``inc`` apart, from ``name[subset]`` on, through a view. For an increment known only
+    at run time, whose memlet step would give ``ceiling(.../inc)`` elements, and for a complex array, read as reals.
+
+    :raises NotImplementedError: a complex array whose elements are not read one after the other.
+    """
+    name, subset = _slab_operand(builder, ctx, name, subset)
+    desc = ctx.sdfg.arrays[name]
+    ranges: list[Any] = list(Range.from_string(subset).ranges) if subset else [(0, e - 1, 1) for e in desc.shape]
+    axis = next((i for i, size in enumerate(Range(ranges).size()) if size != 1), 0)
+    view = f"{name}_ddot_{builder.nid()}"
+    stride = desc.strides[axis] * ranges[axis][2] * dace.symbolic.pystr_to_symbolic(inc)
+    dtype: Any = desc.dtype
+    if dtype in REAL_PART_DTYPES:
+        if stride != 1:
+            raise NotImplementedError(
+                f"ddot: the complex array {name!r} is read as reals with a stride of {stride} elements, only "
+                "consecutive elements are lowered"
+            )
+        dtype = REAL_PART_DTYPES[dtype]
+    ctx.sdfg.add_view(view, [dace.symbolic.pystr_to_symbolic(count)], dtype, strides=[stride])
+    view_node = state.add_access(view)
+    start = Range([(begin, begin, 1) for begin, _, _ in ranges])
+    state.add_edge(acc(builder, state, name), None, view_node, "views", Memlet(data=name, subset=start))
+    state.add_edge(view_node, None, node, conn, Memlet.from_array(view, ctx.sdfg.arrays[view]))
+
+
+def _require_positive(builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion, incs: Sequence[str]) -> None:
+    """Abort at run time on an increment below 1, which a view cannot walk as BLAS does."""
+    state = ctx.new_state(builder, region)
+    condition = " or ".join(f"({inc}) < 1" for inc in incs)
+    # fflush: abort does not flush stdio
+    message = "ddot: an increment held in a variable must be positive"
+    code = f"if {condition}:\n    printf('{message}\\n')\n    fflush(0)\n    abort()\n"
+    state.add_tasklet(f"guard_{builder.nid()}", {}, {}, code).side_effects = True
+    ctx.new_state(builder, region)
 
 
 def _merge_window(ctx: Ctx, names: Sequence[str]) -> str:
@@ -281,20 +342,27 @@ def add_copy_node(builder: SDFGBuilder, ctx: Ctx, state: SDFGState, src_name: st
         src_memlet = Memlet(data=src_data, subset=src_subset) if src_subset else whole_memlet(ctx, src_data)
         tgt_memlet = Memlet(data=tgt_data, subset=tgt_subset) if tgt_subset else whole_memlet(ctx, tgt_data)
         state.add_edge(acc(builder, state, src_data), None, cp, input_connector(CopyLibraryNode), src_memlet)
-        state.add_edge(cp, output_connector(CopyLibraryNode), acc(builder, state, tgt_data), None, tgt_memlet)
+        out_node = write_node(builder, state, tgt_data)
+        state.add_edge(cp, output_connector(CopyLibraryNode), out_node, None, tgt_memlet)
         return
 
     src_desc = ctx.sdfg.arrays[src_name]
     tgt_desc = ctx.sdfg.arrays[tgt_name]
-    src_access = acc(builder, state, src_name)
-    tgt_access = acc(builder, state, tgt_name)
+    # Fortran reads the whole right-hand side first, and a pointer can overlap its target.
+    if shares_storage(builder, src_name, tgt_name):
+        buffer, _ = ctx.sdfg.add_array(
+            f"{src_name}_rhs", src_desc.shape, src_desc.dtype, transient=True, find_new_name=True
+        )
+        add_copy_node(builder, ctx, state, src_name, buffer)
+        src_name, src_desc = buffer, ctx.sdfg.arrays[buffer]
     # A transient can carry its own ALLOCATE extent, so shape the destination memlet like the source.
     same_rank_diff_shape = len(src_desc.shape) == len(tgt_desc.shape) and list(src_desc.shape) != list(tgt_desc.shape)
     tgt_memlet = (
         Memlet.from_array(tgt_name, src_desc) if same_rank_diff_shape else Memlet.from_array(tgt_name, tgt_desc)
     )
-    state.add_edge(src_access, None, cp, input_connector(CopyLibraryNode), Memlet.from_array(src_name, src_desc))
-    state.add_edge(cp, output_connector(CopyLibraryNode), tgt_access, None, tgt_memlet)
+    src_memlet = Memlet.from_array(src_name, src_desc)
+    state.add_edge(acc(builder, state, src_name), None, cp, input_connector(CopyLibraryNode), src_memlet)
+    state.add_edge(cp, output_connector(CopyLibraryNode), write_node(builder, state, tgt_name), None, tgt_memlet)
 
 
 def _state_for_whole_write(builder: SDFGBuilder, ctx: Ctx, region: ControlFlowRegion, data: str) -> SDFGState:
@@ -330,7 +398,7 @@ def emit_memset(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         state = _state_for_whole_write(builder, ctx, region, src_name)
         ms = FillLibraryNode(name=f"memset_{tgt_name}_{builder.nid()}")
         state.add_node(ms)
-        tgt_access = acc(builder, state, tgt_name)  # redirects to src via resolve
+        tgt_access = write_node(builder, state, tgt_name)  # redirects to src via resolve
         state.add_edge(
             ms, output_connector(FillLibraryNode), tgt_access, None, Memlet(data=src_name, subset=slab_subset)
         )
@@ -343,19 +411,8 @@ def emit_memset(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     ms = FillLibraryNode(name=f"memset_{tgt_name}_{builder.nid()}")
     state.add_node(ms)
 
-    if isinstance(tgt_desc, dace.data.View):
-        # View write needs the view -> source direction, not acc's source -> view read link;
-        # use a fresh write node + ensure_view_writeback_link (same as tasklet RMW writes).
-        view_node = state.add_access(tgt_name)
-        state.add_edge(ms, output_connector(FillLibraryNode), view_node, None, Memlet.from_array(tgt_name, tgt_desc))
-        ensure_view_writeback_link(builder, state, view_node, tgt_name)
-        ctx.new_state(builder, region)
-        return
-
-    tgt_access = acc(builder, state, tgt_name)
+    tgt_access = write_node(builder, state, tgt_name)
     state.add_edge(ms, output_connector(FillLibraryNode), tgt_access, None, Memlet.from_array(tgt_name, tgt_desc))
-
-    # Force a state break: two incoming memlets on one access node race in DaCe's dataflow DAG.
     ctx.new_state(builder, region)
 
 
@@ -384,6 +441,34 @@ def emit_symbol_target_via_transient(
     region.add_edge(ctx.cur, dst, InterstateEdge(assignments={n.target: f"{staged}[0]"}))
     ctx.cur = dst
     return True
+
+
+def _conform_vectors_to_matrix(state: SDFGState, node: Any, target: Memlet) -> None:
+    """Spell the vector extents of a matrix-vector ``MATMUL`` as the extents of its matrix.  Fortran requires them to
+    be equal, but two assumed-shape dummies carry unrelated symbols, and DaCe's Gemv refuses extents it cannot match."""
+
+    def extents(memlet: Memlet) -> list[tuple[int, Any]]:
+        return [(dim, size) for dim, size in enumerate(cast(Range, memlet.subset).size()) if size != 1]
+
+    operands = {edge.dst_conn: edge.data for edge in state.in_edges(node)}
+    left, right = extents(operands["_a"]), extents(operands["_b"])
+    if (len(left), len(right)) == (2, 1):
+        rows, columns = (size for _, size in (reversed(left) if node.transA else left))
+        vector, summed, kept = operands["_b"], columns, rows
+    elif (len(left), len(right)) == (1, 2):
+        rows, columns = (size for _, size in (reversed(right) if node.transB else right))
+        vector, summed, kept = operands["_a"], rows, columns
+    else:
+        return
+    for memlet, extent in ((vector, summed), (target, kept)):
+        dims = extents(memlet)
+        if len(dims) != 1 or dims[0][1] == extent:
+            continue
+        ranges = list(cast(Range, memlet.subset).ndrange())
+        begin, _, step = cast(Any, ranges[dims[0][0]])
+        ranges[dims[0][0]] = (begin, begin + (extent - 1) * step, step)
+        window = Range(ranges)
+        memlet.subset, memlet.volume = window, window.num_elements()
 
 
 def emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
@@ -439,7 +524,10 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         return
 
     # Fortran evaluates the RHS first and these nodes cannot run in place: go through a buffer.
-    if n.target in n.call_args:
+    ctx.ensure(region)
+    subsets = [*(n.call_arg_subsets or []), *("" for _ in n.call_args)]
+    operands = [_slab_operand(builder, ctx, arg, sub) for arg, sub in zip(n.call_args, subsets, strict=False)]
+    if any(may_overlap(builder, ctx.cur, n.target, n.target_subset or "", *operand) for operand in operands):
         if n.target_subset or any(ac.is_write for ac in n.accesses):
             raise NotImplementedError(f"{n.callee.upper()} overwriting an operand section of {n.target} is not lowered")
         tgt_desc = ctx.sdfg.arrays[n.target]
@@ -453,15 +541,31 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
 
     # ``ddot`` states its length and increments, which ``DOT_PRODUCT`` leaves to its operands.
     blas = n.options if n.callee == "dot_product" and "blas_n" in (n.options or {}) else None
-    *arg_subsets, target_subset, count = symbolize_subset_indices(
-        builder, ctx, region, [*(n.call_arg_subsets or []), n.target_subset or "", blas["blas_n"] if blas else ""]
+    incs = [blas["blas_incx"], blas["blas_incy"]] if blas else []
+    *arg_subsets, target_subset, count, inc_x, inc_y = symbolize_subset_indices(
+        builder,
+        ctx,
+        region,
+        [*(n.call_arg_subsets or []), n.target_subset or "", blas["blas_n"] if blas else "", *(incs or ["", ""])],
     )
     state = ctx.cur
+    # Operand position to the increment of an operand read through a view.
+    strided: dict[int, str] = {}
+    complex_as_reals = False
     if blas:
-        arg_subsets = [
-            _vector_window(builder, ctx, name, sub, count, inc)
-            for name, sub, inc in zip(n.call_args, arg_subsets, (blas["blas_incx"], blas["blas_incy"]), strict=True)
-        ]
+        for arg_i, (name, inc) in enumerate(zip(n.call_args, (inc_x, inc_y), strict=True)):
+            is_complex = ctx.sdfg.arrays[_slab_operand(builder, ctx, name, "")[0]].dtype in REAL_PART_DTYPES
+            complex_as_reals |= is_complex
+            if inc.lstrip("-").isdecimal() and not is_complex:
+                arg_subsets[arg_i] = _vector_window(builder, ctx, name, arg_subsets[arg_i], count, inc)
+                continue
+            if unbound := {str(sym) for sym in dace.symbolic.pystr_to_symbolic(inc).free_symbols} - set(
+                ctx.sdfg.symbols
+            ):
+                raise NotImplementedError(f"ddot: the increment {inc!r} on {name!r} reads {unbound}, not a symbol")
+            strided[arg_i] = inc
+        if at_run_time := [inc for inc in strided.values() if not inc.lstrip("-").isdecimal()]:
+            _require_positive(builder, ctx, region, at_run_time)
     state = _state_for_whole_write(builder, ctx, region, n.target)
 
     spec = libnode_spec(n.callee)
@@ -550,7 +654,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     # to the unconjugated ?dotu. MATMUL stays unconjugated, so key this on Dot only.
     first_arg = n.call_args[0] if n.call_args else ""
     first_arg = (section_alias_slab(builder, ctx, first_arg) or (first_arg,))[0]
-    if spec.node_cls == "Dot" and n.call_args and ctx.sdfg.arrays[first_arg].dtype.is_complex():
+    if spec.node_cls == "Dot" and not blas and n.call_args and ctx.sdfg.arrays[first_arg].dtype.is_complex():
         node.conjugate = True
     state.add_node(pin_sequential(node))
 
@@ -565,7 +669,7 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
     effective_args = list(n.call_args)
     # Operand promotion kind of a mixed-kind DOT_PRODUCT (None when no operand staging happened).
     common_dtype: Any = None
-    if spec.node_cls == "Dot":
+    if spec.node_cls == "Dot" and not complex_as_reals:
         # DOT_PRODUCT is a two-operand intrinsic: a node with any other arity is a malformed bridge node, and the
         # operand indexing below would silently read the wrong entries.
         if len(n.call_args) != 2:
@@ -628,7 +732,10 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         arg_subsets = [window if any(e != 1 for e in ctx.sdfg.arrays[a].shape) else "" for a in effective_args]
         target_subset = window
 
-    for conn, src, sub in zip(effective_in_conns, effective_args, arg_subsets, strict=False):
+    for arg_i, (conn, src, sub) in enumerate(zip(effective_in_conns, effective_args, arg_subsets, strict=False)):
+        if arg_i in strided:
+            _read_blas_vector(builder, ctx, state, src, sub, count, strided[arg_i], node, conn)
+            continue
         alias = src
         src, sub = _slab_operand(builder, ctx, src, sub)
         src_desc = ctx.sdfg.arrays[src]
@@ -658,18 +765,20 @@ def _emit_libcall(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFl
         dst_memlet = Memlet(f"{n.target}[{build_memlet_index(builder, n.target, write_acc, ctx.iter_map)}]")
     else:
         dst_memlet = Memlet.from_array(n.target, tgt_desc)
+    if spec.node_cls == "MatMul":
+        _conform_vectors_to_matrix(state, node, dst_memlet)
     stage = None
     out_memlet = dst_memlet
     if common_dtype is not None and common_dtype != tgt_desc.dtype:
         # Convert to the destination's kind only after the sum, so feed the Dot through a transient.
         stage, _ = ctx.sdfg.add_scalar(f"{n.target}_dot", common_dtype, transient=True, find_new_name=True)
         out_memlet = whole_memlet(ctx, stage)
-    state.add_edge(node, out_conn, acc(builder, state, stage or n.target), None, out_memlet)
+    state.add_edge(node, out_conn, write_node(builder, state, stage or n.target), None, out_memlet)
     if stage is not None:
         # The tasklet's ``_out = _in`` is the Fortran assignment's kind conversion.
         convert = state.add_tasklet(f"convert_{n.target}_dot", {"_in"}, {"_out"}, "_out = _in")
         state.add_edge(acc(builder, state, stage), None, convert, "_in", whole_memlet(ctx, stage))
-        state.add_edge(convert, "_out", acc(builder, state, n.target), None, dst_memlet)
+        state.add_edge(convert, "_out", write_node(builder, state, n.target), None, dst_memlet)
 
 
 #: MPI reduction handle name to C ``MPI_Op``, matched exactly so no op is silently coerced.
@@ -875,39 +984,19 @@ def emit_mpi_op(
         edge.data.assignments[sym] = expr
         return sym
 
-    def inflight_buffers() -> list[str]:
-        """Buffers of every earlier ``Isend`` / ``Irecv``, which MPI may own until the wait. Matching by request is
-        unreliable (ICON copies them), and later posts stay out so no allocation moves ahead of its size symbols.
-        """
-        from dace.libraries.comm.nodes.irecv import Irecv
-        from dace.libraries.comm.nodes.isend import Isend
-
-        buffers: list[str] = []
-        # ``SDFG.states()`` already recurses through loop and conditional regions.
-        for st in ctx.sdfg.states():
-            for post in st.nodes():
-                if isinstance(post, Isend):
-                    edges = list(st.in_edges_by_connector(post, "_buffer"))
-                elif isinstance(post, Irecv):
-                    edges = list(st.out_edges_by_connector(post, "_buffer"))
-                else:
-                    continue
-                for e in edges:
-                    data = e.data.data
-                    if isinstance(data, str) and data not in buffers:
-                        buffers.append(data)
-        return buffers
-
     def hold_buffers(wait: Node, buffers: list[str]) -> None:
         """Route ``buffers`` through ``wait`` on ordering connectors (ignored by its expansion): their allocation
         outlives the wait, and a reader of a received buffer follows it even when states are fused."""
-        for k, b in enumerate(buffers):
+        # A View has no allocation of its own and needs its source link: hold the container behind it.
+        held = list(dict.fromkeys(storage_names(builder, b)[-1] for b in buffers))
+        for k, b in enumerate(held):
             ptr = dace.pointer(ctx.sdfg.arrays[b].dtype)
             wait.add_in_connector(f"_in_buffer{k}", ptr)
             wait.add_out_connector(f"_out_buffer{k}", ptr)
-            whole = whole_memlet(ctx, b)
-            state.add_edge(state.add_read(b), None, wait, f"_in_buffer{k}", copy.deepcopy(whole))
-            state.add_edge(wait, f"_out_buffer{k}", state.add_write(b), None, whole)
+            state.add_edge(acc(builder, state, b), None, wait, f"_in_buffer{k}", whole_memlet(ctx, b))
+        # All reads are wired first: a write of one view would order a read of the next behind the wait.
+        for k, b in enumerate(held):
+            state.add_edge(wait, f"_out_buffer{k}", write_node(builder, state, b), None, whole_memlet(ctx, b))
 
     def status_memlet(status: str) -> Memlet:
         from dace.libraries.comm.utils import is_access_contiguous
@@ -1005,7 +1094,10 @@ def emit_mpi_op(
                 "_count",
                 whole_memlet(ctx, count_data),
             )
-        hold_buffers(node, inflight_buffers())
+        # Every earlier post: the request flows through wrapper out-arguments and copies (ICON ``p_isend`` ->
+        # ``p_request(i)``), so matching it is unreliable.  The list, not the graph: a branch arm still being built
+        # is not part of the SDFG yet.
+        hold_buffers(node, builder.mpi_posts)
         wire_ierr(node)
         status = _opts.get("mpi_status")
         if status is not None:
@@ -1132,6 +1224,14 @@ def emit_mpi_op(
                         f"MPI {n.callee}: explicit count exceeds the buffer extent",
                     )
         return Memlet.from_array(name, descriptor)
+
+    def operand_memlet(name: str, idx: int) -> Memlet:
+        """Memlet of an integer operand (partner, tag, root, color, key): the one element the call names, where an
+        element buffer actual stands for the elements from there on."""
+        sub = _subsets[idx] if idx < len(_subsets) else ""
+        if not sub:
+            return Memlet.from_array(name, ctx.sdfg.arrays[name])
+        return Memlet(f"{name}[{', '.join(bind_symbol('__mpi_start', c.strip()) for c in sub.split(','))}]")
 
     def element_actual_subset(name: str, coordinates: str | None = None, count_option: str = "mpi_count") -> str:
         """Subset an element actual ``buf(i, j)`` passes by sequence association.
@@ -1273,7 +1373,7 @@ def emit_mpi_op(
             language=dace.dtypes.Language.CPP,
         )
         convert.environments = set(mpi_env)
-        state.add_edge(acc(builder, state, source), None, convert, "_f", _buf_memlet(source, idx))
+        state.add_edge(acc(builder, state, source), None, convert, "_f", operand_memlet(source, idx))
         state.add_edge(convert, "_c", acc(builder, state, converted), None, Memlet(f"{converted}[0]"))
         _subsets[idx] = ""
         return converted
@@ -1343,11 +1443,11 @@ def emit_mpi_op(
             return rank_operand(bound)
         return mpi_literal_scalar(bound, prefix)
 
-    def scalar_buffer_count(*buffers: str) -> str | None:
-        if not any(
-            isinstance(ctx.sdfg.arrays[buffer], dace.data.Scalar) or ctx.sdfg.arrays[buffer].shape == (1,)
-            for buffer in buffers
-        ):
+    def unsized_count(*buffers: str) -> str | None:
+        """The ``count`` of the call where a buffer memlet does not carry it: a 1-D memlet is cut to the count, a
+        scalar or multidimensional buffer is passed whole."""
+        shapes = (ctx.sdfg.arrays[buffer].shape for buffer in buffers)
+        if all(len(shape) == 1 and shape != (1,) for shape in shapes):
             return None
         return mpi_count_operand("mpi_count", "count")
 
@@ -1457,7 +1557,8 @@ def emit_mpi_op(
         sd.add_scalar(cname, dace.int64, transient=True)
         f2c = CommF2c(f"_mpi_commf2c_{builder.nid()}")
         state.add_node(f2c)
-        comm_subset = _opts.get("mpi_comm_subset", "0")
+        element = _opts.get("mpi_comm_subset", "0").split(",")
+        comm_subset = ", ".join(bind_symbol("__mpi_start", c.strip()) for c in element)
         state.add_edge(acc(builder, state, comm), None, f2c, "_fcomm", Memlet(data=comm, subset=comm_subset))
         cw = state.add_access(cname)
         state.add_edge(f2c, "_handle", cw, None, Memlet(data=cname, subset="0"))
@@ -1497,8 +1598,8 @@ def emit_mpi_op(
             recvcount = mpi_count_operand("mpi_recvcount", "recvcount")
             node = FortranAlltoall(f"_mpi_alltoall_{builder.nid()}")
             state.add_node(node)
-            state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
-            state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1))
+            state.add_edge(acc(builder, state, sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
+            state.add_edge(node, "_outbuffer", write_node(builder, state, recvbuf), None, _buf_memlet(recvbuf, 1))
             wire_peer_counts(node, sendcount, recvcount)
             validate_datatype("mpi_sendtype", sendbuf)
             validate_datatype("mpi_recvtype", recvbuf)
@@ -1511,8 +1612,8 @@ def emit_mpi_op(
 
             node = Alltoall(f"_mpi_alltoall_{builder.nid()}")
             state.add_node(node)
-            state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
-            state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1))
+            state.add_edge(acc(builder, state, sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0))
+            state.add_edge(node, "_outbuffer", write_node(builder, state, recvbuf), None, _buf_memlet(recvbuf, 1))
         _wire_user_comm(node, _trailing_comm(operands=2))
         return
 
@@ -1535,11 +1636,13 @@ def emit_mpi_op(
         op = unpaired_reduce_op(opname)
         node = FortranAllreduce(f"_mpi_allreduce_{builder.nid()}", op=op)
         state.add_node(node)
-        scalar_count = scalar_buffer_count(sendbuf, recvbuf)
-        if scalar_count is not None:
-            wire_count(node, scalar_count)
-        state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0, "mpi_count"))
-        state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1, "mpi_count"))
+        whole_count = unsized_count(sendbuf, recvbuf)
+        if whole_count is not None:
+            wire_count(node, whole_count)
+        state.add_edge(acc(builder, state, sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0, "mpi_count"))
+        state.add_edge(
+            node, "_outbuffer", write_node(builder, state, recvbuf), None, _buf_memlet(recvbuf, 1, "mpi_count")
+        )
         validate_datatype("mpi_datatype", sendbuf)
         validate_datatype("mpi_datatype", recvbuf)
         apply_guards(node)
@@ -1556,12 +1659,14 @@ def emit_mpi_op(
         check_scalar_memlet(root, 1, "root")
         node = FortranBcast(f"_mpi_bcast_{builder.nid()}")
         state.add_node(node)
-        scalar_count = scalar_buffer_count(buffer)
-        if scalar_count is not None:
-            wire_count(node, scalar_count)
-        state.add_edge(state.add_read(buffer), None, node, "_inbuffer", _buf_memlet(buffer, 0, "mpi_count"))
-        state.add_edge(acc(builder, state, root), None, node, "_root", _buf_memlet(root, 1))
-        state.add_edge(node, "_outbuffer", state.add_write(buffer), None, _buf_memlet(buffer, 0, "mpi_count"))
+        whole_count = unsized_count(buffer)
+        if whole_count is not None:
+            wire_count(node, whole_count)
+        state.add_edge(acc(builder, state, buffer), None, node, "_inbuffer", _buf_memlet(buffer, 0, "mpi_count"))
+        state.add_edge(acc(builder, state, root), None, node, "_root", operand_memlet(root, 1))
+        state.add_edge(
+            node, "_outbuffer", write_node(builder, state, buffer), None, _buf_memlet(buffer, 0, "mpi_count")
+        )
         validate_datatype("mpi_datatype", buffer)
         apply_guards(node)
         wire_ierr(node)
@@ -1615,8 +1720,8 @@ def emit_mpi_op(
         check_scalar_memlet(key, 1, "key")
         node = FortranCommSplit(f"_mpi_comm_split_{builder.nid()}")
         state.add_node(node)
-        state.add_edge(state.add_read(color), None, node, "_color", _buf_memlet(color, 0))
-        state.add_edge(state.add_read(key), None, node, "_key", _buf_memlet(key, 1))
+        state.add_edge(acc(builder, state, color), None, node, "_color", operand_memlet(color, 0))
+        state.add_edge(acc(builder, state, key), None, node, "_key", operand_memlet(key, 1))
         cname = f"__newcomm_{newcomm}_{builder.nid()}"
         ctx.sdfg.add_scalar(cname, dace.int64, transient=True)
         c_handle = state.add_access(cname)
@@ -1697,9 +1802,9 @@ def emit_mpi_op(
         recvcount = mpi_count_operand("mpi_recvcount", "recvcount")
         node = FortranGather(f"_mpi_gather_{builder.nid()}")
         state.add_node(node)
-        state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0, "mpi_sendcount"))
-        state.add_edge(state.add_read(root), None, node, "_root", _buf_memlet(root, 2))
-        state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1))
+        state.add_edge(acc(builder, state, sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0, "mpi_sendcount"))
+        state.add_edge(state.add_read(root), None, node, "_root", operand_memlet(root, 2))
+        state.add_edge(node, "_outbuffer", write_node(builder, state, recvbuf), None, _buf_memlet(recvbuf, 1))
         wire_peer_counts(node, sendcount, recvcount)
         validate_datatype("mpi_sendtype", sendbuf)
         validate_datatype("mpi_recvtype", recvbuf)
@@ -1722,12 +1827,14 @@ def emit_mpi_op(
         op = unpaired_reduce_op(opname)
         node = FortranReduce(f"_mpi_reduce_{builder.nid()}", op=op)
         state.add_node(node)
-        scalar_count = scalar_buffer_count(sendbuf, recvbuf)
-        if scalar_count is not None:
-            wire_count(node, scalar_count)
-        state.add_edge(state.add_read(sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0, "mpi_count"))
-        state.add_edge(acc(builder, state, root), None, node, "_root", _buf_memlet(root, 3))
-        state.add_edge(node, "_outbuffer", state.add_write(recvbuf), None, _buf_memlet(recvbuf, 1, "mpi_count"))
+        whole_count = unsized_count(sendbuf, recvbuf)
+        if whole_count is not None:
+            wire_count(node, whole_count)
+        state.add_edge(acc(builder, state, sendbuf), None, node, "_inbuffer", _buf_memlet(sendbuf, 0, "mpi_count"))
+        state.add_edge(acc(builder, state, root), None, node, "_root", operand_memlet(root, 3))
+        state.add_edge(
+            node, "_outbuffer", write_node(builder, state, recvbuf), None, _buf_memlet(recvbuf, 1, "mpi_count")
+        )
         validate_datatype("mpi_datatype", sendbuf)
         validate_datatype("mpi_datatype", recvbuf)
         apply_guards(node)
@@ -1755,8 +1862,8 @@ def emit_mpi_op(
         buffer = slab[0]
     bdesc = ctx.sdfg.arrays[buffer]
     # An indexed partner or tag (``neighbors(i)``) takes its element subset from ``call_arg_subsets``.
-    partner_memlet = _buf_memlet(partner, 1)
-    tag_memlet = _buf_memlet(tag, 2)
+    partner_memlet = operand_memlet(partner, 1)
+    tag_memlet = operand_memlet(tag, 2)
     if slab is None:
         buf_memlet = _buf_memlet(buffer, 0, "mpi_count")
     else:
@@ -1862,7 +1969,7 @@ def emit_mpi_op(
         copy_packed = copy_packed_elements
         if n.callee == "mpi_send":
             copy_packed_elements(True)
-    explicit_count = packed_count if packed_count is not None else scalar_buffer_count(buffer)
+    explicit_count = packed_count if packed_count is not None else unsized_count(buffer)
     bptr = dace.pointer(bdesc.dtype)
 
     # The bridge appends the communicator only when it is not ``MPI_COMM_WORLD``.
@@ -1928,6 +2035,8 @@ def emit_mpi_op(
         state.add_memlet_path(acc(builder, state, partner), node, dst_conn="_dest", memlet=partner_memlet)
         state.add_memlet_path(acc(builder, state, tag), node, dst_conn="_tag", memlet=tag_memlet)
         store_request(node, n.call_args[3], _opts.get("mpi_req_slot", "1"))
+        if buffer not in builder.mpi_posts:
+            builder.mpi_posts.append(buffer)
         _wire_grid(node, wire_error=False)
     elif n.callee == "mpi_irecv":
         from dace_fortran.libraries.mpi import FortranIrecv
@@ -1944,6 +2053,8 @@ def emit_mpi_op(
         state.add_memlet_path(acc(builder, state, tag), node, dst_conn="_tag", memlet=tag_memlet)
         state.add_memlet_path(node, acc(builder, state, buffer), src_conn="_buffer", memlet=buf_memlet)
         store_request(node, n.call_args[3], _opts.get("mpi_req_slot", "1"))
+        if buffer not in builder.mpi_posts:
+            builder.mpi_posts.append(buffer)
         _wire_grid(node, wire_error=False)
     else:
         raise NotImplementedError(f"MPI op {n.callee!r} not supported")
@@ -3152,24 +3263,20 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
         c_decl=c_decl,
         body=body_text,
         symbol_deps=ext_syms,
+        arguments=names,
         inputs=in_conns,
         outputs=out_conns,
     )
     state.add_node(node)
 
-    for name, conn, writes in edges:
+    # Reads first: ``write_node`` wants the inputs wired.
+    for name, conn, writes in sorted(edges, key=lambda edge: edge[2]):
         # Comm: by-value opaque scalar (subset '0', single element).
         mem = Memlet(data=name, subset="0") if conn in comm_conns else whole_memlet(ctx, name)
-        # A pointer rebind reaches the external as a View, which needs its linking edges.
-        is_view = isinstance(ctx.sdfg.arrays.get(name), dace.data.View)
-        if not writes:
-            rnode = acc(builder, state, name) if is_view else state.add_read(name)
-            state.add_memlet_path(rnode, node, dst_conn=conn, memlet=mem)
+        if writes:
+            state.add_memlet_path(node, write_node(builder, state, name), src_conn=conn, memlet=mem)
         else:
-            wnode = state.add_write(name)
-            state.add_memlet_path(node, wnode, src_conn=conn, memlet=mem)
-            if is_view:
-                ensure_view_writeback_link(builder, state, wnode, name)
+            state.add_memlet_path(acc(builder, state, name), node, dst_conn=conn, memlet=mem)
 
     # Arrays are pointers, scalars and ``MPI_Comm`` by value.
     def _retype_in(c: str, d: dtypes.typeclass | None) -> dtypes.typeclass | None:
@@ -3181,6 +3288,26 @@ def emit_call(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRe
 
     node.in_connectors = {c: _retype_in(c, d) for c, d in node.in_connectors.items()}
     node.out_connectors = {c: dace.pointer(ptr_of[c]) for c, d in node.out_connectors.items()}
+
+
+def _reduction_section(name: str, subset: str, desc: Any) -> tuple[list[str], list[Any], list[Any]]:
+    """``(parts, shape, strides)`` of the section ``name[subset]`` a reduction reads: its bounds per source dim, and
+    the extents and strides of the dims it keeps.
+
+    :raises NotImplementedError: the section is strided.
+    """
+    from dace_fortran.builder.access import resolve_full_dim_markers
+
+    parts = resolve_full_dim_markers([p.strip() for p in subset.split(",")], [str(s) for s in desc.shape])
+    shape, strides = [], []
+    for d, s in enumerate(parts):
+        if ":" in s:
+            if s.count(":") > 1:
+                raise NotImplementedError(f"reduction over the strided section {name}[{subset}]")
+            lo, hi = s.split(":")
+            shape.append(dace.symbolic.pystr_to_symbolic(f"({hi}) - ({lo})"))
+            strides.append(desc.strides[d])
+    return parts, shape, strides
 
 
 def emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlowRegion) -> None:
@@ -3222,9 +3349,6 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
                 finfo = np.finfo(np_dt)
                 identity_val = float(finfo.max if identity_val == math.inf else finfo.min)
 
-    src_access = acc(builder, state, src_name)
-    tgt_access = acc(builder, state, n.target)
-
     write_acc = next((ac for ac in n.accesses if ac.is_write), None) if n.accesses else None
     if target_subset:
         out_memlet = Memlet(f"{n.target}[{target_subset}]")
@@ -3234,22 +3358,27 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
     else:
         out_memlet = Memlet.from_array(n.target, tgt_desc)
 
-    # A section source is reduced through a View with the parent's strides.
+    # The node initialises its output before it reads the input: where the target can be one of the elements
+    # reduced (``x(1) = sum(x)``), it reduces a copy of those.
     opts = dict(n.options) if n.options else {}
     src_subset = opts.get("src_subset", slab[1] if slab else "")
+    if may_overlap(builder, state, n.target, str(out_memlet.subset), src_name, src_subset):
+        parts, shape = [f"0:{d}" for d in src_desc.shape], list(src_desc.shape)
+        if src_subset:
+            parts, shape, _ = _reduction_section(src_name, src_subset, src_desc)
+        buffer, _ = ctx.sdfg.add_array(
+            f"{src_name}_rhs", shape or [1], src_desc.dtype, transient=True, find_new_name=True
+        )
+        copy_memlet = Memlet(data=src_name, subset=", ".join(parts), other_subset=", ".join(f"0:{d}" for d in shape))
+        state.add_edge(acc(builder, state, src_name), None, write_node(builder, state, buffer), None, copy_memlet)
+        state = ctx.new_state(builder, region)
+        src_name, src_desc, src_subset = buffer, ctx.sdfg.arrays[buffer], ""
+    src_access = acc(builder, state, src_name)
+
+    # A section source is reduced through a View with the parent's strides.
     input_node, input_memlet = src_access, Memlet.from_array(src_name, src_desc)
     if src_subset:
-        from dace_fortran.builder.access import resolve_full_dim_markers
-
-        parts = resolve_full_dim_markers([p.strip() for p in src_subset.split(",")], [str(s) for s in src_desc.shape])
-        view_shape, view_strides = [], []
-        for d, s in enumerate(parts):
-            if ":" in s:
-                if s.count(":") > 1:
-                    raise NotImplementedError(f"reduction over the strided section {src_name}[{src_subset}]")
-                lo, hi = s.split(":")[0], s.split(":")[1]
-                view_shape.append(dace.symbolic.pystr_to_symbolic(f"({hi}) - ({lo})"))
-                view_strides.append(src_desc.strides[d])
+        parts, view_shape, view_strides = _reduction_section(src_name, src_subset, src_desc)
         view_name = f"{src_name}_redview_{builder.nid()}"
         ctx.sdfg.add_view(view_name, view_shape, src_desc.dtype, strides=view_strides or [1])
         view_desc = ctx.sdfg.arrays[view_name]
@@ -3277,12 +3406,12 @@ def _emit_reduce(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlo
         node = cls(f"{_logical_op}_{n.target}_{builder.nid()}", dim=dim)
         state.add_node(pin_sequential(node))
         state.add_edge(input_node, None, node, input_connector(cls), input_memlet)
-        state.add_edge(node, output_connector(cls), tgt_access, None, out_memlet)
+        state.add_edge(node, output_connector(cls), write_node(builder, state, n.target), None, out_memlet)
         return
 
     red = pin_sequential(state.add_reduce(n.reduce_wcr, None if src_subset else axes, identity_val))
     state.add_edge(input_node, None, red, input_connector(type(red)), input_memlet)
-    state.add_edge(red, output_connector(type(red)), tgt_access, None, out_memlet)
+    state.add_edge(red, output_connector(type(red)), write_node(builder, state, n.target), None, out_memlet)
 
 
 def _emit_terminator_block(

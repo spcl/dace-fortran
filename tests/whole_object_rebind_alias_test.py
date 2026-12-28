@@ -105,8 +105,7 @@ def test_opaque_struct_dead_rebind_prunes_clean(tmp_path: Path):
     b = build_sdfg(_DEAD_SRC, tmp_path / "sdfg", name="deadobj", entry="mo_op::run")
     sdfg = b.build()
     sdfg.validate()
-    assert "this_p" in b.object_alias_defs
-    # The dead rebind target was pruned -- no dangling descriptor survives.
+    # Nothing reads ``this % p``: the pass drops the store, no dangling descriptor survives.
     assert "this_p" not in sdfg.arrays
 
     n = 4

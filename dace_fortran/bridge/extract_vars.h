@@ -61,9 +61,15 @@ struct VarInfo {
   int aos_outer_rank = 0;
   bool global_alloc_inside = false;
   bool member_alloc_inside = false;
+  /// The struct is neither ALLOCATABLE nor POINTER, so it has no presence to test.
+  bool aos_struct_static = false;
   /// Fortran POINTER (vs ALLOCATABLE): the binding must use associated(), allocated() is a type error.
   bool aos_struct_pointer = false;
   bool aos_member_pointer = false;
+  /// Why no bindings can be generated for this argument, empty when they can.
+  std::string unbindable_reason;
+  /// Lower bounds the kernel's ALLOCATE gives a caller's array, which its offsets are baked from.
+  std::vector<std::string> alloc_lower_bounds;
   /// 0-based subset per source dim the bounds-remap view covers, empty for a whole-array view.
   std::vector<std::string> bounds_remap_source_subset;
 };

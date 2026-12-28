@@ -135,9 +135,15 @@ std::string castForConvert(mlir::Type inT, mlir::Type outT, std::string inner) {
   auto outF = mlir::dyn_cast<mlir::FloatType>(outT);
   if (inF && outI) return (outI == 64 ? "int64(" : "int32(") + inner + ")";
   if (inI && outF) return (outF.getWidth() == 32 ? "float32(" : "float64(") + inner + ")";
-  // Between float kinds the value rounds in the narrower one, on either side of the convert.
-  if (inF && outF && inF.getWidth() != outF.getWidth())
-    return (std::min(inF.getWidth(), outF.getWidth()) == 32 ? "float32(" : "float64(") + inner + ")";
+  // Between float kinds the value rounds in the narrower one. A widened value is then converted, so that what is
+  // computed from it is computed in the wider kind: ``dble(s) * dble(t)`` must not multiply in 32 bits.
+  if (inF && outF && inF.getWidth() != outF.getWidth()) {
+    auto cast = [](unsigned width, const std::string& text) {
+      return "float" + std::to_string(width) + "(" + text + ")";
+    };
+    if (outF.getWidth() < inF.getWidth()) return cast(outF.getWidth(), inner);
+    return cast(outF.getWidth(), cast(inF.getWidth(), inner));
+  }
   // ``int(a, 8) * int(b, 8)`` must not multiply in 32 bits.
   if (inI && outI >= 32 && outI > inI) return (outI == 64 ? "int64(" : "int32(") + inner + ")";
   return inner;
@@ -283,15 +289,55 @@ std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned 
   }
   std::string const offset = "offset_" + arr + "_d" + std::to_string(dim);
   if (!decl) return offset;
-  if (auto outer = asAssumedShapeAlias(decl)) decl = outer;
+  // The lower bounds an inlined dummy declares (``x(0:)``) hold for its own name, not those of the actual.
+  auto const kind = classifyShapeOperand(decl.getShape()).kind;
+  bool const ownBounds = (kind == ShapeOperandInfo::Shift || kind == ShapeOperandInfo::ShapeShift) &&
+                         traceToDecl(decl.getResult(0)) == arr;
+  if (auto outer = asAssumedShapeAlias(decl); outer && !ownBounds) decl = outer;
   // ALLOCATE and pointer association set the lower bounds after the declare: only the offset symbol has them.
   if (auto attrs = decl.getFortranAttrs()) {
     if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable) ||
         bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer))
       return offset;
   }
+  // A flattened member has a plain shape: its real lower bounds are on the hint ``hlfir-flatten-structs`` left.
+  if (auto hint = decl->getAttrOfType<mlir::ArrayAttr>(kLbHintAttr); hint && dim < hint.size()) {
+    llvm::StringRef const lb = mlir::cast<mlir::StringAttr>(hint[dim]).getValue();
+    int64_t value = 0;
+    return lb.getAsInteger(10, value) ? offset : lb.str();
+  }
   auto lbs = declareLowerBounds(decl);
   return dim < lbs.size() && lbs[dim] ? std::to_string(*lbs[dim]) : offset;
+}
+
+std::string allocatedLowerBound(mlir::Value array, const std::string& arr, unsigned dim) {
+  auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(array.getDefiningOp());
+  if (!decl) return {};
+  // The allocmem uniq_name is keyed on the outer scope of an inlined alias.
+  if (auto outer = asAssumedShapeAlias(decl)) decl = outer;
+  auto mod = decl->getParentOfType<mlir::ModuleOp>();
+  if (!mod) return {};
+  std::string const allocName = decl.getUniqName().str() + ".alloc";
+  std::string lower;
+  bool differ = false;
+  mod.walk([&](fir::AllocMemOp a) {
+    if (auto un = a.getUniqName(); !un || un->str() != allocName) return;
+    for (auto* user : a->getUsers()) {
+      auto eb = mlir::dyn_cast<fir::EmboxOp>(user);
+      if (!eb) continue;
+      auto const lbs = classifyShapeOperand(eb.getShape()).lbs;
+      std::string bound = "1";
+      if (dim < lbs.size()) {
+        auto const c = traceConstInt(lbs[dim]);
+        bound = c ? std::to_string(*c) : buildIndexExpr(lbs[dim], 0);
+      }
+      differ = differ || (!lower.empty() && bound != lower);
+      lower = std::move(bound);
+    }
+  });
+  // Sites that disagree leave the bound the memlets subtract.
+  if (differ || lower == "?") return "offset_" + arr + "_d" + std::to_string(dim);
+  return lower;
 }
 
 std::string subscriptedElement(hlfir::DesignateOp dg, const std::string& arr) {
@@ -402,7 +448,7 @@ void captureElementDesignateWrite(mlir::Value dest, ASTNode& node) {
     } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(dd)) {
       // Whole-field write (``g % y``): the flat ``<parent>_<member>`` name. traceToDecl(dg.getMemref()) would leak the
       // struct base ``g``.
-      if (dg.getComponentAttr() && dg.getIndices().empty()) {
+      if (dg.getComponentAttr() && dg.getIndices().empty() && recordElementDims(dg).empty()) {
         node.target = traceToDecl(dg.getResult());
       } else {
         node.target = traceToDecl(dg.getMemref());
@@ -662,10 +708,8 @@ std::string buildExpr(mlir::Value val, int d) {
         auto s = buildIndexExpr(info.lbs[dim], d + 1);
         if (!s.empty() && s != "?") return s;
       }
-      auto const alloc = classifyShapeOperand(resolveAllocShape());
-      if (dim < alloc.lbs.size())
-        if (auto c = traceConstInt(alloc.lbs[dim])) return std::to_string(*c);
-      return "1";
+      auto const lower = allocatedLowerBound(arrayVal, arrName, dim);
+      return lower.empty() ? "1" : lower;
     }
     // Extent (#1):
     if (resIdx == 1) {

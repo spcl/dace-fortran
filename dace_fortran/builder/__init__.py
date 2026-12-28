@@ -25,6 +25,11 @@ from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.sdfg.utils import specialize_symbols
 from dace.subsets import Subset
 
+from dace_fortran.array_placement import (
+    assign_invariant_extents_once,
+    extent_at_call,
+    size_arrays_where_allocated,
+)
 from dace_fortran.bindings.frozen_signature import (
     HOST_STORAGE,
     FrozenArg,
@@ -52,6 +57,7 @@ from dace_fortran.builder.emit_cfg import (
     emit_cond,
     emit_declare_transient,
     emit_guard,
+    emit_lbound_guard,
     emit_loop,
     emit_symbol_init,
     emit_while,
@@ -82,9 +88,18 @@ from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global
 from dace_fortran.builder.statement_order import enforce_statement_order
 from dace_fortran.builder.zero_init import written_data, zero_init_unwritten_transients
 from dace_fortran.entry_names import split_qualified_entry
+from dace_fortran.symbol_writeback import (
+    assignable_member,
+    assigned_symbols,
+    output_name,
+    record_member_targets,
+    store_entry_values,
+    write_back_assigned_symbols,
+)
 
-# Default bridge pass pipeline.  Order matters  --  see ``README.md``.
-DEFAULT_PIPELINE = (
+# Bridge pass pipelines.  Order matters  --  see ``README.md``.  The two halves are split where the multi-file
+# pipeline checks that inlining left no unresolved call.
+_INLINING_PASSES = (
     # Erase stubbed (do_not_emit) calls FIRST: an opaque use blocks later rewrites (a dbg_print holding a copy-in temp
     # made hlfir-fold-copy-in-out bail, silently dropping writes).
     "hlfir-drop-stub-calls,"
@@ -129,6 +144,10 @@ DEFAULT_PIPELINE = (
     # Devirtualise ``fir.dispatch`` / ``fir.select_type``, the rest is rejected next.
     "fir-polymorphic-op,"
     "hlfir-reject-polymorphism,"
+)
+_LOWERING_PASSES = (
+    # List the DEALLOCATEs of the caller's storage for the bindings to refuse, before any pass drops one.
+    "hlfir-record-caller-deallocations,"
     # Turn sequence-association adapters into section designates, after inline-all and before flatten-structs.
     "hlfir-rewrite-sequence-association,"
     # Fold copy_in / copy_out around a dummy bound to a view actual, after sequence association and before
@@ -165,6 +184,9 @@ DEFAULT_PIPELINE = (
     "hlfir-default-intent,"
     # Lift cf.br / cf.cond_br loops into scf.while so extract_ast can walk them.
     "lift-cf-to-scf,"
+    # Copy a scalar that bounds a declared array and is written afterwards. After default-intent, which keeps a
+    # written dummy's entry value in the dummy itself.
+    "hlfir-snapshot-declared-bounds,"
     # Clear the initialiser of globals the IR never writes, else sccp bakes it over the caller's value. After
     # inline-all, before sccp.
     "hlfir-preserve-mutable-globals,"
@@ -176,29 +198,9 @@ DEFAULT_PIPELINE = (
     "sccp,canonicalize,cse,lower-arith-minmax"
 )
 
-# Multi-file pipeline: inline cross-file calls, drop dead siblings, fail on unresolved ones, then the usual rewrite
-# chain.
-MULTI_FILE_PIPELINE = (
-    # Structurize callees before inlining, which skips multi-block ones (``passes/InlineAll.cpp``) and left LU's whole
-    # body as opaque calls.
-    "lift-cf-to-scf,"
-    # LLVM 23 shapes, rewritten to the 21/22 ones (see DEFAULT_PIPELINE).
-    "lower-fir-logical-ops,"
-    "lower-arith-minmax,"
-    "erase-component-null-init,"
-    "hlfir-inline-all,"
-    "hlfir-fold-element-aliases,"
-    "symbol-dce,"
-    "hlfir-verify-no-unresolved-calls,"
-    "hlfir-flatten-structs,"
-    "hlfir-flatten-global-scalar-reads,"
-    "hlfir-propagate-shapes,"
-    "hlfir-default-intent,"
-    "hlfir-preserve-mutable-globals,"
-    "hlfir-fold-assumed-rank-queries,"
-    "hlfir-fold-constant-scalars,"
-    "sccp,canonicalize,cse,lower-arith-minmax"
-)
+DEFAULT_PIPELINE = _INLINING_PASSES + _LOWERING_PASSES
+# Several files parsed into one module: the same passes, failing on a call that no file defines.
+MULTI_FILE_PIPELINE = _INLINING_PASSES + "hlfir-verify-no-unresolved-calls," + _LOWERING_PASSES
 
 
 def reject_unlowered_expressions(sdfg: SDFG) -> None:
@@ -376,6 +378,10 @@ class SDFGBuilder:
     __slots__ = (
         "_fortran_interface_raw",
         "_id_counter",
+        "_output_entry_values",
+        "_symbol_dummy_outputs",
+        "_symbol_member_paths",
+        "_unreturned_writes",
         "_value_symbol_provenance",
         "access_caches",
         "arrays",
@@ -386,6 +392,7 @@ class SDFGBuilder:
         "extent_aliases",
         "fortran_source",
         "module",
+        "mpi_posts",
         "object_alias_defs",
         "object_alias_flat_members",
         "object_aliases",
@@ -402,6 +409,12 @@ class SDFGBuilder:
     #: Fortran source text the HLFIR was lowered from (pointer-alias scan); ``''`` when unknown.
     fortran_source: str
     _fortran_interface_raw: Any
+    #: ``<name>_out`` argument -> the entry dummy whose new value it returns.
+    _symbol_dummy_outputs: dict[str, str]
+    _symbol_member_paths: dict[str, str]
+    _unreturned_writes: list[str]
+    #: Returned array -> what it holds at entry: a symbol, or ``0`` for an INTENT(OUT) dummy.
+    _output_entry_values: dict[str, str]
     variables: list[Any]
     value_symbols: list[Any]
     ast: list[Any]
@@ -412,6 +425,8 @@ class SDFGBuilder:
     scalars: dict[str, VarLike]
     complex_component_aliases: dict[str, VarLike]
     offset_values: dict[str, int | str | None]
+    #: Buffers of the ``MPI_Isend`` / ``Irecv`` emitted so far.
+    mpi_posts: list[str]
     extent_aliases: dict[str, str]
     object_aliases: dict[str, str]
     object_alias_defs: set[str]
@@ -429,6 +444,7 @@ class SDFGBuilder:
         self.write_set = None
         self.complex_component_aliases = {}
         self.offset_values = {}
+        self.mpi_posts = []
         self.extent_aliases = {}
         self.object_aliases = {}
         self.object_alias_defs = set()
@@ -469,7 +485,7 @@ class SDFGBuilder:
         self._fortran_interface_raw = self.module.get_fortran_interface(entry or "")
 
         # Keep registered externals as declarations, so inline-all does not pull their bodies in.
-        from dace_fortran.external import registered_names, require_external
+        from dace_fortran.external import CAbi, registered_names, require_external
 
         ext_names = registered_names()
         if ext_names:
@@ -478,6 +494,13 @@ class SDFGBuilder:
             # dropped, and an unmarshallable member would fail the pass.
             emit_names = [n for n in ext_names if not require_external(n).stub]
             self.module.set_external_symbols(emit_names)
+            # A call is no write of an argument the external only reads.
+            self.module.set_external_read_only(
+                {
+                    n: [not a.intent.writes or a.resolved_c_abi() is CAbi.VALUE for a in require_external(n).args]
+                    for n in emit_names
+                }
+            )
             # Stub names, so hlfir-drop-stub-calls erases those calls first.
             self.module.set_stub_symbols([n for n in ext_names if require_external(n).stub])
 
@@ -607,6 +630,7 @@ class SDFGBuilder:
     def _emit_sdfg(self) -> AutoDimSDFG:
         """:meth:`build` with DaCe's line-info inspection off."""
         self._id_counter = 0
+        self.mpi_posts = []
         # Every extent stays a required input, and ``AutoDimSDFG`` fills what a direct caller omits.
         sdfg = AutoDimSDFG(sdfg_name(self))
         add_descriptors(self, sdfg)
@@ -670,6 +694,7 @@ class SDFGBuilder:
                 is_start_block=True,
                 assignments=dict.fromkeys(allocated_extents, "0"),
             )
+        self._add_written_symbol_outputs(sdfg)
         # Pin statement order while node ids still are the emission order.
         enforce_statement_order(sdfg)
         # Before the signature snapshot, which must see the cleaned-up signature.
@@ -692,6 +717,7 @@ class SDFGBuilder:
         # Before the two passes below, so the frozen signature sees the final CFG.
         hoist_conditional_sizing(sdfg)
         self._define_local_symbols_at_entry(sdfg)
+        self._store_output_entry_values(sdfg)
         self._attach_frozen_signature(sdfg)
         # For the binding emitter, which builds the plan against the final ``sdfg.name``.
         sdfg._fortran_interface_raw = self._fortran_interface_raw
@@ -704,9 +730,85 @@ class SDFGBuilder:
         # Arrays private to one loop live on the stack (a VLA when their size is symbolic).
         place_loop_local_arrays_on_stack(sdfg)
         reject_loop_iterator_assignments(sdfg)
+        assign_invariant_extents_once(sdfg)
         # Validate exactly what is returned.
         sdfg.validate()
+        if size_arrays_where_allocated(sdfg):
+            sdfg.validate()
         return sdfg
+
+    def _add_written_symbol_outputs(self, sdfg: AutoDimSDFG) -> None:
+        """Return each module variable, entry dummy or scalar record member that is a symbol and is assigned, in a
+        ``__return_<i>`` array: DaCe allocates the one a caller does not pass, also for a loaded SDFG.  Its Fortran
+        name is ``<name>_out``, under which the bindings tie it to what it was read from.
+        """
+        # An INTENT(IN) or VALUE dummy (both "in" here) is never the caller's to change.
+        interface = (self._fortran_interface_raw or {}).get("args") or []
+        dummies = {self.dace_name_map.get(a["name"], a["name"]): a for a in interface}
+        assigned = assigned_symbols(sdfg)
+        taken = {str(name).lower() for name in (*sdfg.arrays, *sdfg.symbols, *(a["name"] for a in interface))}
+        taken |= {v.fortran_name.lower() for v in self.variables}
+        intents = {a["name"].lower(): a["intent"] for a in interface}
+        members = record_member_targets(self.module.get_flatten_plan(), intents)
+        members = {self.dace_name_map.get(flat, flat): read for flat, read in members.items()}
+        outputs: dict[str, str] = {}
+        self._symbol_dummy_outputs = {}
+        self._symbol_member_paths = {}
+        self._unreturned_writes = []
+        self._output_entry_values = {}
+        for name, v in list(self.symbols.items()):
+            dummy = dummies.get(name)
+            member = None if dummy else members.get(name)
+            # A scalar member of a single module record.
+            of_module = bool(v.aos_origin_mod and v.aos_origin_struct and v.aos_member_path) and v.aos_outer_rank == 0
+            if dummy:
+                written = dummy["intent"] != "in"
+            else:
+                written = member is not None or bool(v.is_written and (v.module_origin_mod or of_module))
+            if not (written and v.rank == 0 and name in assigned):
+                continue
+            if member is not None and not assignable_member(member):
+                self._unreturned_writes.append(
+                    f"the kernel writes the record member read as {member!r}, which the bindings cannot assign to, "
+                    "which is unsupported"
+                )
+                continue
+            out = output_name(name, taken)
+            taken.add(out.lower())
+            array = f"__return_{len(outputs)}"
+            sdfg.add_array(array, (1,), sdfg.symbols[name])
+            record = SyntheticVar(
+                fortran_name=out,
+                intent="inout",
+                dtype=v.dtype,
+                rank=1,
+                role="array",
+                is_written=True,
+                shape_symbols=["1"],
+                lower_bounds=["1"],
+                module_origin_mod="" if dummy else v.module_origin_mod or (v.aos_origin_mod if of_module else ""),
+                module_origin_name="" if dummy else v.module_origin_name or (v.aos_origin_struct if of_module else ""),
+            )
+            self.arrays[array] = record
+            self.variables.append(record)
+            outputs[name] = array
+            if of_module:
+                self._symbol_member_paths[array] = v.aos_member_path
+            # An INTENT(OUT) dummy has no entry value.
+            self._output_entry_values[array] = "0" if dummy and dummy["intent"] == "out" else name
+            if dummy:
+                self._symbol_dummy_outputs[array] = dummy["name"]
+            elif member is not None:
+                self._symbol_dummy_outputs[array] = member
+        write_back_assigned_symbols(sdfg, outputs)
+
+    def _store_output_entry_values(self, sdfg: AutoDimSDFG) -> None:
+        """Give each ``__return_<i>`` array the value on entry, for the paths that assign nothing.  A symbol the
+        caller does not pass has none, and reading it here would make it an argument.
+        """
+        passed = {str(s) for s in sdfg.used_symbols(all_symbols=False)}
+        values = {array: v for array, v in self._output_entry_values.items() if v == "0" or v in passed}
+        store_entry_values(sdfg, values)
 
     def _register_constants(self, sdfg: SDFG) -> None:
         """Attach the constant-pool data (``const_data``) to the SDFG. The bridge ships it as double, narrowed here to
@@ -835,6 +937,14 @@ class SDFGBuilder:
         sdfg.add_edge(ctx.cur, dst, InterstateEdge(assignments=seeds))
         ctx.cur = dst
 
+    def _offset_text(self, name: str) -> str:
+        """What stands for the offset symbol ``name`` once the offsets are substituted: its constant, or the symbol its
+        alias chain ends in.
+        """
+        while isinstance(value := self.offset_values.get(name), str):
+            name = value
+        return self.dace_name_map.get(name, name) if value is None else str(value)
+
     def _check_value_symbols_constant(self, sdfg: SDFG) -> None:
         """Guard element value-symbols against going stale.
 
@@ -864,10 +974,7 @@ class SDFGBuilder:
             if arr not in written or sym not in subset_syms:
                 continue
             if sym not in storage_syms:
-                lower = [
-                    f"offset_{arr}_d{d}" if f"offset_{arr}_d{d}" in sdfg.symbols else "1"
-                    for d in range(idx.count(",") + 1)
-                ]
+                lower = [self._offset_text(f"offset_{arr}_d{d}") for d in range(idx.count(",") + 1)]
                 dims = ", ".join(f"({p.strip()}) - {lb}" for p, lb in zip(idx.split(","), lower, strict=True))
                 for state in dict.fromkeys(subset_syms[sym]):
                     region = state.parent_graph
@@ -974,10 +1081,13 @@ class SDFGBuilder:
                 kind = FrozenArgKind.SCALAR
             dtype_str = dtype_string(desc)
             shape = tuple(str(s) for s in desc.shape)
+            if v is not None and v.global_alloc_inside:  # the binding sizes the array before the kernel runs
+                own = {f"{sdfg_name_}_d{dim}" for dim in range(len(shape))}
+                shape = tuple(extent_at_call(sdfg, s) if s in own else s for s in shape)
             # A non-transient on ``Default`` is the caller's host memory: record that.
             storage_obj = desc.storage
             storage_str = HOST_STORAGE if storage_obj == dtypes.StorageType.Default else storage_obj.name
-            origin = origin_by_name.get(user_key)
+            origin = origin_by_name.get(user_key) or (origin_by_name.get(v.fortran_name) if v is not None else None)
             if origin is not None:
                 module_symbol_origins[sdfg_name_] = origin
             record = v if v is not None else SyntheticVar(fortran_name=user_key)
@@ -998,8 +1108,11 @@ class SDFGBuilder:
                     aos_outer_rank=int(record.aos_outer_rank),
                     global_alloc_inside=bool(record.global_alloc_inside),
                     member_alloc_inside=bool(record.member_alloc_inside),
+                    aos_struct_static=bool(record.aos_struct_static),
                     aos_struct_pointer=bool(record.aos_struct_pointer),
                     aos_member_pointer=bool(record.aos_member_pointer),
+                    unbindable_reason=record.unbindable_reason,
+                    alloc_lower_bounds=tuple(record.alloc_lower_bounds),
                     module_origin_allocatable=bool(record.module_origin_allocatable),
                     module_origin_pointer=bool(record.module_origin_pointer),
                 )
@@ -1026,6 +1139,8 @@ class SDFGBuilder:
         name_map = self.dace_name_map
         for name, origin in origin_by_name.items():
             module_symbol_origins.setdefault(name_map.get(name) or name, origin)
+        argument_names = {a.fortran_name for a in args_list}
+        module_symbol_members.update(self._symbol_member_paths)
         fs = FrozenSignature(
             entry=sdfg.name,
             mangled=next((v.mangled_name for v in self.arrays.values() if v.mangled_name), sdfg.name),
@@ -1033,6 +1148,17 @@ class SDFGBuilder:
             free_symbols=free_syms,
             module_symbol_origins=module_symbol_origins,
             module_symbol_members=module_symbol_members,
+            symbol_outputs=self._symbol_dummy_outputs,
+            unbindable_locals=(
+                *self.module.get_caller_deallocations(),
+                *(
+                    v.unbindable_reason
+                    for v in self.variables
+                    if v.unbindable_reason and v.fortran_name not in argument_names
+                ),
+                *self._unreturned_writes,
+            ),
+            host_record_arrays=tuple(ModuleOrigin(*pair) for pair in self.module.get_host_record_arrays()),
         )
         attach_to_sdfg(sdfg, fs)
 
@@ -1048,6 +1174,7 @@ class SDFGBuilder:
         "while": emit_while,
         "conditional": emit_cond,
         "guard": emit_guard,
+        "lbound_guard": emit_lbound_guard,
         "reduce": emit_reduce,
         "copy": emit_copy,
         "memset": emit_memset,

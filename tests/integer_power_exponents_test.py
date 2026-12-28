@@ -1,11 +1,11 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``IntegerizePowerExponents``: retypes integer-valued float ``**``
 exponents (``base**2.0``) to ``int`` so codegen takes the deterministic
 ``dace::math::ipow`` path instead of libm ``pow`` -- bit-matching Fortran.
 
 Coverage: a direct pass unit test on a hand-built tasklet, and an e2e test using
-an array-reference base (``a(jl)**2.0``) -- the source preprocessor skips
-array/function bases, so the float exponent survives into a tasklet, exactly
-the case this pass exists to fix.
+array-reference and parenthesised bases.
 """
 
 from pathlib import Path
@@ -62,9 +62,8 @@ end module kern_mod
 
 
 def test_array_base_float_power_matches_gfortran(tmp_path: Path):
-    """``a(jl)**2.0`` (array-ref base skipped by the source preprocessor) goes
-    through the bridge; the SDFG pass retypes the exponent to ``ipow``, matching
-    gfortran to ``rtol=1e-12``."""
+    """``a(jl)**2.0`` goes through the bridge; the SDFG pass retypes the exponent to ``ipow``, matching gfortran to
+    ``rtol=1e-12``."""
     ref = f2py_compile(_ARR_POW, tmp_path / "ref", "ipow_ref", extra_f90flags=_REF_F90FLAGS)
     sdfg_dir = tmp_path / "sdfg"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
@@ -89,6 +88,47 @@ def test_array_base_float_power_matches_gfortran(tmp_path: Path):
     sdfg(a=a.copy(order="F"), y=ys, **nkw)
 
     np.testing.assert_allclose(ys, yr, rtol=1e-12, atol=1e-12)
+
+
+def test_e2e_parenthesised_base_matches_gfortran(tmp_path: Path):
+    """``(t(i) - k)**2.0`` (parenthesised base in a quotient) plus ``s**3.0`` must stay
+    numerically identical: bridge build vs gfortran reference."""
+    src = """
+module pw_mod
+  implicit none
+contains
+subroutine pw(t, k, s, out, n)
+  implicit none
+  integer, intent(in) :: n
+  real(8), intent(in) :: t(n)
+  real(8), intent(in) :: k
+  real(8), intent(in) :: s
+  real(8), intent(inout) :: out(n)
+  integer :: i
+  do i = 1, n
+    out(i) = 1.0_8 / (t(i) - k)**2.0 + s**3.0
+  end do
+end subroutine pw
+end module pw_mod
+"""
+    sdfg_dir = tmp_path / "sdfg"
+    sdfg_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    sdfg = build_sdfg(src, sdfg_dir, name="pw", entry="pw_mod::pw").build()
+    sdfg.validate()
+    ref = f2py_compile(src, ref_dir, "pw_ref")
+
+    rng = np.random.default_rng(42)
+    t = np.asfortranarray(rng.uniform(2.0, 5.0, 16).astype(np.float64))
+    k = np.float64(0.5)
+    s = np.float64(1.7)
+    o_ref = np.zeros(16, dtype=np.float64, order="F")
+    o_sdfg = np.zeros(16, dtype=np.float64, order="F")
+    ref.pw_mod.pw(t, k, s, o_ref)  # n auto-derived from shape(t)
+    sdfg(n=np.int32(16), t=t, k=k, s=s, out=o_sdfg)
+    np.testing.assert_array_equal(o_sdfg, o_ref)
 
 
 if __name__ == "__main__":

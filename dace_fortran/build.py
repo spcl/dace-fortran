@@ -61,7 +61,12 @@ from dace_fortran.external import (
     registered_names,
 )
 from dace_fortran.llvm_toolchain import flang_fc1_command, require_flang
-from dace_fortran.preprocess import MergeEngine, preprocess_fortran_source
+from dace_fortran.preprocess import (
+    GENERATED_TU_SUFFIX,
+    SOURCE_SUFFIXES,
+    MergeEngine,
+    preprocess_fortran_source,
+)
 
 __all__ = [
     "Arg",
@@ -103,20 +108,21 @@ def _emit_hlfir(
     defines: Sequence[str] = (),
     kind_map: dict | None = None,
     kind_passthrough: bool = False,
+    search_paths: Sequence[Path] | None = None,
 ) -> Path:
-    """Write the merged and preprocessed ``source`` to ``<out_dir>/<name>.F90``, emit HLFIR and return its path.
+    """Write the merged and preprocessed ``source`` into ``out_dir``, emit HLFIR and return its path.
 
-    ``out_dir`` is also the merge search path. Procedures registered as external are stubbed, not inlined.
+    The merge searches ``search_paths``, by default ``out_dir``. Procedures registered as external are stubbed.
     ``defines`` are extra ``-D`` cpp macros (``NAME`` / ``NAME=val``).
     """
     # flang runs with ``cwd=out_dir``, so a relative path would nest under itself
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    src = out_dir / f"{name}.F90"
+    src = out_dir / f"{name}{GENERATED_TU_SUFFIX}"
     src.write_text(
         preprocess_fortran_source(
             source,
-            search_dirs=[out_dir],
+            search_dirs=[out_dir] if search_paths is None else search_paths,
             merge_engine=merge_engine,
             external_names=_merge_external_names(),
             if_intvar=preprocess,
@@ -147,6 +153,7 @@ def make_builder(
     kind_passthrough: bool = False,
     merge_engine: MergeEngine = MergeEngine.REGEX,
     character_values: Mapping[str, str] | None = None,
+    search_paths: Sequence[Path] | None = None,
 ) -> SDFGBuilder:
     """Resolve the entry, lower ``source`` to HLFIR, and return a
     configured (not yet built) :class:`SDFGBuilder`.
@@ -182,6 +189,7 @@ def make_builder(
             defines=defines,
             kind_map=kind_map,
             kind_passthrough=kind_passthrough,
+            search_paths=search_paths,
         )
         builder = SDFGBuilder(str(hlfir), pipeline=pipeline, entry=fwd, character_values=character_values)
     builder.fortran_source = source
@@ -462,9 +470,11 @@ def build_sdfg_from_files(
 
     with _scratch_dir(out_dir, f"hlfir_{name}_") as d:
         d.mkdir(parents=True, exist_ok=True)
-        for p in paths:
-            (d / p.name).write_text(p.read_text())
-        return build_sdfg(
+        staged = [d / p.name for p in paths]
+        for p, copy in zip(paths, staged, strict=True):
+            copy.write_text(p.read_text())
+        # Only this call's inputs: an earlier build into the same ``out_dir`` left its own behind.
+        return make_builder(
             roots[0].read_text(),
             entry=entry,
             name=name,
@@ -473,4 +483,5 @@ def build_sdfg_from_files(
             preprocess=preprocess,
             merge_engine=merge_engine,
             character_values=character_values,
-        )
+            search_paths=[f for f in staged if f.suffix in SOURCE_SUFFIXES],
+        ).build()
