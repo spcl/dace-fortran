@@ -9,12 +9,17 @@ small.
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, cast
 
 import networkx as nx
-from dace import data, symbolic
-from dace.codegen.targets.framecode import DaCeCodeGenerator, paired_allocation_blocks
+from dace import InterstateEdge, data, symbolic
+from dace.codegen.targets.framecode import (
+    DaCeCodeGenerator,
+    allocation_block,
+    late_allocation_block,
+    paired_allocation_blocks,
+)
 from dace.sdfg import SDFG
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
@@ -139,6 +144,27 @@ def extent_at_call(sdfg: SDFG, extent: str) -> str:
     return value
 
 
+def _stale_error(name: str, scope: Any, stale: set[str]) -> NotImplementedError:
+    return NotImplementedError(
+        f"array {name!r} is allocated at {scope.label!r} and its size symbols {sorted(stale)} are assigned "
+        "afterwards: it would get a stale size"
+    )
+
+
+def _changed_while_alive(alive: Iterable[Any], sizes: set[str]) -> set[str]:
+    """The symbols of ``sizes`` that the first of the ``alive`` blocks and edges to do so assigns."""
+    for item in alive:
+        if isinstance(item, LoopRegion):
+            stale = {item.loop_variable} & sizes
+        elif isinstance(item, ControlFlowBlock):  # EXIT, CYCLE and RETURN are blocks too
+            continue
+        else:
+            stale = item.data.assignments.keys() & sizes
+        if stale:
+            return stale
+    return set()
+
+
 def _stale_sizes(sdfg: SDFG) -> Iterator[tuple[SDFG, str, Any, set[str]]]:
     """``(owner, array, scope, symbols)`` of each array DaCe allocates at ``scope`` while ``symbols``, which size it,
     are assigned before its last access."""
@@ -165,16 +191,8 @@ def _stale_sizes(sdfg: SDFG) -> Iterator[tuple[SDFG, str, Any, set[str]]]:
             alive = _alive(scope, last[sd, name])
         else:
             continue  # a map scope: no symbol is assigned inside it
-        for item in alive:
-            if isinstance(item, LoopRegion):
-                stale = {item.loop_variable} & sizes
-            elif isinstance(item, ControlFlowBlock):  # EXIT, CYCLE and RETURN are blocks too
-                continue
-            else:
-                stale = item.data.assignments.keys() & sizes
-            if stale:
-                yield sd, name, scope, stale
-                break
+        if stale := _changed_while_alive(alive, sizes):
+            yield sd, name, scope, stale
 
 
 class _Reaching:
@@ -183,6 +201,7 @@ class _Reaching:
     def __init__(self, sd: SDFG, name: str, sizes: set[str]) -> None:
         self.name, self.sizes = name, sizes
         self.at: dict[Any, set[Any]] = {}
+        self.entry: dict[Any, set[Any]] = {}  # what reaches the start of each block
         self.unsupported = False  # a condition reads the array: no state holds that access
         self._region(sd, set())
 
@@ -194,6 +213,7 @@ class _Reaching:
         work, leaving = [region.start_block], set(incoming) if not region.nodes() else set()
         while work:
             block = work.pop()
+            self.entry.setdefault(block, set()).update(entering[block])
             after = self._block(block, entering[block])
             out_edges = region.out_edges(block)
             if not out_edges:
@@ -231,6 +251,23 @@ class _Reaching:
             around |= body
         return around
 
+    def one_size(self, block: Any, accesses: list[Any]) -> bool:
+        """Whether the size at ``block`` is the size at each of ``accesses``: the same assignments reach them all."""
+        return all(self.at[access] == self.entry.get(block) for access in accesses)
+
+    def later_sites(self, block: Any, accesses: list[Any]) -> set[Any] | None:
+        """The ``(symbol, edge)`` assignments that change the size between ``block`` and ``accesses``, or ``None`` when
+        one of them may also run before ``block``: the size there cannot be told apart from the changed one."""
+        entry, later = self.entry.get(block, set()), set()
+        for access in accesses:
+            for symbol in self.sizes:
+                at = {site for site in self.at[access] if site[0] == symbol}
+                before = {site for site in entry if site[0] == symbol}
+                if before - at and before & at:
+                    return None
+                later |= at - before
+        return later
+
     def groups(self) -> list[list[Any]]:
         """The accesses, those that share a reaching assignment together: no value passes between two groups, as an
         ``ALLOCATE`` lies in between."""
@@ -242,50 +279,172 @@ class _Reaching:
         return [accesses for _, accesses in groups]
 
 
-def size_arrays_where_allocated(sdfg: SDFG) -> bool:
-    """Give each array with a stale size (:func:`_stale_sizes`) the size it has where its accesses begin.
+def _own_extents(sd: SDFG, name: str) -> set[str]:
+    """The extent symbols ``<name>_d<i>``, which only an ``ALLOCATE`` of ``name`` assigns."""
+    return {f"{name}_d{dim}" for dim in range(len(sd.arrays[name].shape))}
 
-    Plain DaCe allocates an array once, and at the very start when its size symbol is also an argument.  An
-    ``ALLOCATABLE`` with several ``ALLOCATE`` sites becomes one array per site whose accesses no other site reaches,
-    and each size is copied to a symbol of its own before the block DaCe allocates at.  What stays stale is for
-    :func:`check_array_placement` to refuse.
 
-    :returns: whether any array had a stale size. If none had, that check has nothing to find.
+def _dace_reallocates(
+    name: str, desc: data.Data, states: list[SDFGState], dominators: dict[Any, Any] | None = None
+) -> bool:
+    """Whether DaCe allocates ``desc`` where its size is assigned, or again where it changes.
+
+    :param dominators: DaCe's cache of dominator trees, valid while the graph does not change.
     """
-    found = list(_stale_sizes(sdfg))
-    for sd, name, _, stale in found:
-        desc = sd.arrays[name]
-        if not desc.transient:
-            continue
-        sizes = _size_symbols(desc)
-        reaching = _Reaching(sd, name, sizes)
-        if reaching.unsupported or not reaching.at:
-            continue
-        own = {f"{name}_d{dim}" for dim in range(len(desc.shape))}
-        groups = reaching.groups() if stale <= own else [list(reaching.at)]
-        for number, accesses in enumerate(groups):
-            states = [access if isinstance(access, SDFGState) else access.src for access in accesses]
-            if not all(isinstance(state, SDFGState) for state in states):
-                continue
-            array = name
-            if number:
-                array = sd.add_datadesc(name, copy.deepcopy(desc), find_new_name=True)
-                for access in accesses:
-                    (access if isinstance(access, SDFGState) else access.data).replace_dict({name: array})
+    first, last = paired_allocation_blocks(states, dominators)
+    accesses = set(states)
+    try:
+        late_allocation_block(allocation_block(cast(SDFGState, first), desc, accesses), last, name, desc, accesses)
+    except NotImplementedError:  # its way to say that it cannot
+        return False
+    return True
+
+
+def _stop_where_size_differs(sd: SDFG, name: str, frozen: dict[str, str], later: set[Any]) -> None:
+    """Stop the program after an assignment in ``later`` that gives ``name`` another size than it was allocated with:
+    DaCe cannot move or repeat the allocation, and going on would write past its end."""
+    message = (
+        f"dace-fortran: ALLOCATE of \\'{name}\\' gives another size than the array has, which is unsupported here; "
+        "aborting instead of overflowing it"
+    )
+    for symbol, edge in sorted(later, key=lambda site: (site[0], site[1].src.label)):
+        region = edge.src.parent_graph
+        current = next(e for e in region.edges() if e.data is edge.data)  # an earlier guard may sit on this edge
+        guard = region.add_state(f"{name}_{symbol}_check")
+        region.remove_edge(current)
+        region.add_edge(current.src, guard, current.data)
+        region.add_edge(guard, current.dst, InterstateEdge())
+        size = frozen[symbol]
+        # Negative: not allocated yet. fflush: abort() does not flush stdio.
+        code = f"if {size} >= 0:\n    if {symbol} != {size}:\n        printf('{message}\\n')\n        fflush(0)\n        abort()\n"
+        guard.add_tasklet(f"check_{name}_{symbol}", {}, {}, code).side_effects = True
+    unset = dict.fromkeys(frozen.values(), "-1")
+    sd.add_state_before(sd.start_block, f"{name}_unsized", is_start_block=True, assignments=unset)
+
+
+def _size_per_group(sd: SDFG, reaching: _Reaching, groups: list[list[Any]], *, stale: bool) -> bool:
+    """Make each group of accesses an array of its own, sized by symbols that copy the sizes right before the block
+    DaCe allocates it at.
+
+    An ``ALLOCATE`` that changes the size after that block (QE's ``qgm``: allocated under one ``IF (okvan)``, used under
+    the next) stops the program where the size differs.  Any other array whose size changes while it is in use keeps the
+    changing symbols, for :func:`check_array_placement` to refuse.
+
+    :param stale: the size is stale as DaCe allocates the array, whatever :func:`_dace_reallocates` says.
+    :returns: whether every group has a size of its own.
+    """
+    name = reaching.name
+    desc = sd.arrays[name]
+    # Before any change: ``reaching`` knows only the blocks of the graph it walked.
+    plans: list[tuple[Any, set[Any]] | None] = []
+    for accesses in groups:
+        states = [access if isinstance(access, SDFGState) else access.src for access in accesses]
+        plan = None
+        if all(isinstance(state, SDFGState) for state in states):
             block, _ = paired_allocation_blocks(states)
-            frozen = {}
-            for symbol in sorted(sizes):
-                frozen[symbol] = sd.add_symbol(f"{array}_{symbol}_size", sd.symbols[symbol], find_new_name=True)
-            sized = copy.deepcopy(desc)
-            replace_properties_dict(sized, frozen)
-            sd.arrays[array] = sized
-            block.parent_graph.add_state_before(
-                cast(SDFGState, block),
-                f"{array}_size",
-                is_start_block=block is block.parent_graph.start_block,
-                assignments={new: old for old, new in frozen.items()},
-            )
-    return bool(found)
+            if reaching.one_size(block, accesses):
+                plan = (block, set())
+            elif reaching.sizes <= _own_extents(sd, name) and (stale or not _dace_reallocates(name, desc, states)):
+                later = reaching.later_sites(block, accesses)
+                plan = None if later is None else (block, later)
+        plans.append(plan)
+    for number, (accesses, plan) in enumerate(zip(groups, plans, strict=True)):
+        array = name
+        if number:
+            array = sd.add_datadesc(name, copy.deepcopy(desc), find_new_name=True)
+            for access in accesses:
+                (access if isinstance(access, SDFGState) else access.data).replace_dict({name: array})
+        if plan is None:
+            continue
+        block, later = plan
+        frozen = {}
+        for symbol in sorted(_size_symbols(desc)):
+            frozen[symbol] = sd.add_symbol(f"{array}_{symbol}_size", sd.symbols[symbol], find_new_name=True)
+        sized = copy.deepcopy(desc)
+        replace_properties_dict(sized, frozen)
+        sd.arrays[array] = sized
+        block.parent_graph.add_state_before(
+            block,
+            f"{array}_size",
+            is_start_block=block is block.parent_graph.start_block,
+            assignments={new: old for old, new in frozen.items()},
+        )
+        if later:
+            _stop_where_size_differs(sd, array, frozen, later)
+        states = [access if isinstance(access, SDFGState) else access.src for access in accesses]
+        first, last = paired_allocation_blocks(states)
+        if changed := _changed_while_alive(_alive(first, last), set(frozen.values())):
+            raise _stale_error(array, first, changed)
+    return None not in plans
+
+
+def _states_accessing(sd: SDFG) -> dict[str, list[SDFGState]]:
+    """The states that access each array, or that an interstate edge reading it leaves."""
+    states: dict[str, dict[SDFGState, None]] = {}
+    for state in sd.states():
+        for node in state.data_nodes():
+            states.setdefault(node.data, {})[state] = None
+    for edge in sd.all_interstate_edges():
+        for name in edge.data.free_symbols & sd.arrays.keys():
+            if isinstance(edge.src, SDFGState):
+                states.setdefault(name, {})[edge.src] = None
+    return {name: list(accessing) for name, accessing in states.items()}
+
+
+def _settle_allocates(sdfg: SDFG) -> bool:
+    """Settle each ``ALLOCATABLE`` array DaCe cannot allocate as it is: one array per ``ALLOCATE`` site whose accesses
+    no other site reaches (QE's ``qgm``: 20 inlined copies of its ``ALLOCATE``), each with a size of its own.
+
+    :returns: whether ``sdfg`` changed."""
+    changed = False
+    for sd in list(sdfg.all_sdfgs_recursive()):
+        assigned = {
+            symbol
+            for edge in sd.all_interstate_edges()
+            if edge.src.label not in _ENTRY_STATES
+            for symbol in edge.data.assignments
+        }
+        accessing: dict[str, list[SDFGState]] | None = None
+        dominators: dict[Any, Any] = {}
+        for name, desc in list(sd.arrays.items()):
+            if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, data.View):
+                continue
+            sizes = _size_symbols(desc)
+            if not sizes & assigned or not sizes <= _own_extents(sd, name):
+                continue
+            if accessing is None:
+                accessing = _states_accessing(sd)  # settling another array adds states, but no access of this one
+            states = accessing.get(name)
+            if not states or _dace_reallocates(name, desc, states, dominators):
+                continue
+            reaching = _Reaching(sd, name, sizes)
+            if not reaching.unsupported:
+                _size_per_group(sd, reaching, reaching.groups(), stale=False)
+                dominators = {}
+                changed = True
+    return changed
+
+
+def size_arrays_where_allocated(sdfg: SDFG) -> bool:
+    """Give each array the size it has where its accesses begin.
+
+    An ``ALLOCATABLE`` array is settled first (:func:`_settle_allocates`).  An array with a stale size
+    (:func:`_stale_sizes`), as DaCe allocates it at the very start when its size symbol is also an argument, gets a
+    copy of the size from right before its first access.
+
+    :returns: whether ``sdfg`` changed.
+    :raises NotImplementedError: an array would still be allocated from a stale size.
+    """
+    settled = _settle_allocates(sdfg)
+    found = list(_stale_sizes(sdfg))
+    for sd, name, scope, stale in found:
+        reaching = _Reaching(sd, name, _size_symbols(sd.arrays[name]))
+        own = reaching.sizes <= _own_extents(sd, name)
+        groups = reaching.groups() if own else [list(reaching.at)]
+        usable = sd.arrays[name].transient and reaching.at and not reaching.unsupported
+        if not usable or not _size_per_group(sd, reaching, groups, stale=True):
+            raise _stale_error(name, scope, stale)
+    return settled or bool(found)
 
 
 def check_array_placement(sdfg: SDFG) -> None:
@@ -298,7 +457,4 @@ def check_array_placement(sdfg: SDFG) -> None:
     :raises NotImplementedError: such an array would be allocated from a stale size.
     """
     for _, name, scope, stale in _stale_sizes(sdfg):
-        raise NotImplementedError(
-            f"array {name!r} is allocated at {scope.label!r} and its size symbols {sorted(stale)} are assigned "
-            "afterwards: it would get a stale size"
-        )
+        raise _stale_error(name, scope, stale)

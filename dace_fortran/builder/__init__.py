@@ -27,7 +27,6 @@ from dace.subsets import Subset
 
 from dace_fortran.array_placement import (
     assign_invariant_extents_once,
-    check_array_placement,
     extent_at_call,
     size_arrays_where_allocated,
 )
@@ -736,7 +735,6 @@ class SDFGBuilder:
         sdfg.validate()
         if size_arrays_where_allocated(sdfg):
             sdfg.validate()
-            check_array_placement(sdfg)
         return sdfg
 
     def _add_written_symbol_outputs(self, sdfg: AutoDimSDFG) -> None:

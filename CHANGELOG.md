@@ -16,6 +16,10 @@ Constructs the frontend cannot translate correctly now raise at build time or st
 
 - A local array sized by a variable or record member that the kernel assigns first got the size of the call, and was too
   small for what the kernel wrote. It now has the size it has where the kernel starts to use it.
+- Known limit: an `ALLOCATABLE` whose size is only known after the point where DaCe allocates it (allocated under one
+  `IF`, used under the next, QE's `qgm` with ultrasoft pseudopotentials) stops the program with a message when that
+  `ALLOCATE` runs. DaCe refused to compile such a program.
+- An array allocated at many places, as in QE's `h_psi`, is one array per `ALLOCATE` where they do not overlap.
 - `num_maps` counted the maps in the in-order fallback of a loop versioned at run time, copies of the maps in its parallel
   version.
 - `MATMUL` of a matrix and a vector failed to compile when both are assumed-shape dummies: their extents have different
