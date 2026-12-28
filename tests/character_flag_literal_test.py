@@ -62,6 +62,8 @@ end subroutine drive
 end module flags_mod
 """
 
+_ENTRY_FLAG = _MODULE.replace("{calls}", "")
+
 
 @pytest.mark.parametrize(
     ("calls", "expected"),
@@ -82,3 +84,21 @@ def test_the_literal_a_caller_passes_selects_the_arm(tmp_path, calls, expected):
     y = np.zeros(1)
     build_sdfg(source, tmp_path, name="drive", entry="flags_mod::drive").build()(y=y)
     assert y[0] == expected
+
+
+@pytest.mark.parametrize(("flag", "expected"), [("c", 1.0), ("r", 10.0), ("x", 100.0)])
+def test_the_build_states_a_flag_of_the_entry(tmp_path, flag, expected):
+    y = np.zeros(1)
+    build_sdfg(_ENTRY_FLAG, tmp_path, name="add", entry="flags_mod::add", character_values={"flag": flag}).build()(y=y)
+    assert y[0] == expected
+
+
+def test_an_entry_flag_without_a_value_is_refused(tmp_path, capfd):
+    with pytest.raises(RuntimeError, match="pipeline failed"):
+        build_sdfg(_ENTRY_FLAG, tmp_path, name="add", entry="flags_mod::add")
+    assert 'character_values={"flag": "c"}' in capfd.readouterr().err
+
+
+def test_a_value_for_no_argument_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="flagg"):
+        build_sdfg(_ENTRY_FLAG, tmp_path, name="add", entry="flags_mod::add", character_values={"flagg": "c"})

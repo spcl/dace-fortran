@@ -41,6 +41,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "passes/PassUtils.h"
 #include "passes/Passes.h"
 
 namespace hlfir_bridge {
@@ -58,6 +59,21 @@ bool sizesOnly(fir::LoadOp load) {
       work.push_back(user);
     }
   return true;
+}
+
+/// True when the value ``load`` reads is an extent or lower bound of a declared array.  Its other uses (``size(w)``)
+/// are that same entry value, which the dummy keeps until the return.
+bool boundsDeclaration(fir::LoadOp load) {
+  llvm::SmallVector<mlir::Operation*, 8> work{load};
+  while (!work.empty())
+    for (auto* user : work.pop_back_val()->getUsers()) {
+      if (mlir::isa<fir::AllocaOp>(user)) return true;
+      if (mlir::isa<fir::ShapeOp, fir::ShapeShiftOp>(user) &&
+          llvm::any_of(user->getResult(0).getUsers(), [](auto* u) { return mlir::isa<hlfir::DeclareOp>(u); }))
+        return true;
+      if (mlir::isa<fir::ConvertOp>(user) || user->getDialect()->getNamespace() == "arith") work.push_back(user);
+    }
+  return false;
 }
 
 /// Runs ``func`` on a local copy of integer scalar dummy ``decl`` when the body writes the dummy and reads the result.
@@ -91,9 +107,12 @@ void localizeWrittenDummy(mlir::func::FuncOp func, hlfir::DeclareOp decl) {
       auto* top = entry.findAncestorOpInBlock(*user);
       if (!store && !assign && !call) {
         auto load = mlir::dyn_cast<fir::LoadOp>(user);
-        if (load && load == top && !sizesOnly(load) && (!firstRead || top->isBeforeInBlock(firstRead))) firstRead = top;
+        if (load && load == top && !sizesOnly(load) && !boundsDeclaration(load) &&
+            (!firstRead || top->isBeforeInBlock(firstRead)))
+          firstRead = top;
         continue;
       }
+      if (call && externalOnlyReads(mlir::cast<fir::CallOp>(user), use.getOperandNumber())) continue;
       writes = true;
       stored |= store || assign;
       if (top && (!takeover || top->isBeforeInBlock(takeover))) takeover = top;

@@ -186,6 +186,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <cctype>
 
 #include "bridge/trace_utils.h"  // traceConstInt for AoS+allocatable size resolution
 #include "flang/Optimizer/Dialect/FIROps.h"
@@ -193,8 +194,10 @@
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
@@ -204,6 +207,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
@@ -549,6 +553,111 @@ ShallowAlias analyzeShallowAlias(fir::RecordType rec, int depth = 0) {
 }
 
 // ---------------------------------------------------------------------------
+/// Walks component designates up from ``v`` and returns the chain's root. ``path`` receives the component names,
+/// outermost first; ``hops`` the designates walked.
+mlir::Value memberChainRoot(mlir::Value v, std::vector<std::string>* path = nullptr,
+                            llvm::SmallPtrSetImpl<mlir::Operation*>* hops = nullptr) {
+  while (auto md = mlir::dyn_cast_or_null<hlfir::DesignateOp>(v.getDefiningOp())) {
+    auto comp = md.getComponentAttr();
+    if (!comp) break;
+    if (path) path->insert(path->begin(), comp.getValue().str());
+    if (hops) hops->insert(md);
+    v = md.getMemref();
+  }
+  return v;
+}
+
+/// The ``fir.allocmem`` behind a stored box, through ``embox`` / ``convert``.
+fir::AllocMemOp allocmemBehind(mlir::Value v) {
+  for (int i = 0; i < kFlattenMaxDepth && v; ++i) {
+    auto* d = v.getDefiningOp();
+    if (!d) break;
+    if (auto am = mlir::dyn_cast<fir::AllocMemOp>(d)) return am;
+    if (auto eb = mlir::dyn_cast<fir::EmboxOp>(d))
+      v = eb.getMemref();
+    else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else
+      break;
+  }
+  return {};
+}
+
+/// Whether ``v`` is the variable of ``decl`` or an inlined-callee alias of it.
+bool isDeclOrAlias(mlir::Value v, hlfir::DeclareOp decl) {
+  for (int i = 0; i < kFlattenMaxDepth && v; ++i) {
+    if (v == decl.getResult(0) || v == decl.getResult(1)) return true;
+    auto* d = v.getDefiningOp();
+    if (!d) return false;
+    if (auto inner = mlir::dyn_cast<hlfir::DeclareOp>(d))
+      v = inner.getMemref();
+    else if (auto eb = mlir::dyn_cast<fir::EmboxOp>(d))
+      v = eb.getMemref();
+    else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else
+      return false;
+  }
+  return false;
+}
+
+/// ``hlfir.designate`` with explicit triplet flags. ``is_triplet`` is required by the verifier even when empty.
+hlfir::DesignateOp createDesignate(mlir::OpBuilder& b, mlir::Location loc, mlir::Type resultTy, mlir::Value memref,
+                                   mlir::ValueRange indices, llvm::ArrayRef<bool> triplets, mlir::Value shape,
+                                   mlir::StringAttr component = {}, mlir::Value componentShape = {},
+                                   mlir::BoolAttr complexPart = {}) {
+  return b.create<hlfir::DesignateOp>(loc, resultTy, memref, component, componentShape, indices,
+                                      b.getDenseBoolArrayAttr(triplets), /*substring=*/mlir::ValueRange{}, complexPart,
+                                      shape, /*typeparams=*/mlir::ValueRange{},
+                                      /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
+}
+
+/// One lower bound as an ``lb_hint`` entry: literal, else scalar name or extent expression, else "?". An unknown
+/// bound stays free and bindable, it must never default to 1.
+std::string renderLowerBound(mlir::Value v) {
+  if (auto c = traceConstInt(v)) return std::to_string(*c);
+  std::string s = traceToDecl(v);
+  if (s.empty()) s = traceExtentExpr(v);
+  return s.empty() ? std::string("?") : s;
+}
+
+void setLbHint(mlir::Operation* decl, llvm::ArrayRef<std::string> lbs) {
+  llvm::SmallVector<mlir::Attribute, 4> hint;
+  for (auto& s : lbs) hint.push_back(mlir::StringAttr::get(decl->getContext(), s));
+  decl->setAttr(hlfir_bridge::kLbHintAttr, mlir::ArrayAttr::get(decl->getContext(), hint));
+}
+
+/// Erases the users of ``v`` that only compute unused values.
+void eraseDeadUsers(mlir::Value v) {
+  llvm::SmallSetVector<mlir::Operation*, 4> const users(v.getUsers().begin(), v.getUsers().end());
+  for (auto* u : users) {
+    for (auto result : u->getResults()) eraseDeadUsers(result);
+    if (u->getNumResults() && u->use_empty() && (mlir::isMemoryEffectFree(u) || mlir::isa<fir::LoadOp>(u))) u->erase();
+  }
+}
+
+/// ``($i<first>, ...)`` for ``count`` indices, empty for none.
+std::string placeholderSubscript(unsigned first, unsigned count) {
+  std::string out;
+  for (unsigned i = 0; i < count; ++i) out += (i ? ", $i" : "($i") + std::to_string(first + i);
+  if (count) out += ")";
+  return out;
+}
+
+/// ``base(1, ...)``, the first element of an array of rank ``rank``.
+std::string firstElement(std::string base, unsigned rank) {
+  for (unsigned i = 0; i < rank; ++i) base += i ? ", 1" : "(1";
+  if (rank) base += ")";
+  return base;
+}
+
+/// Append ``size(base, dim=d)`` for every dim of ``base``.
+void appendSizeExprs(mlir::Builder& b, llvm::StringRef base, unsigned rank,
+                     llvm::SmallVectorImpl<mlir::Attribute>& out) {
+  for (unsigned i = 1; i <= rank; ++i)
+    out.push_back(b.getStringAttr("size(" + base.str() + ", dim=" + std::to_string(i) + ")"));
+}
+
 // Nested struct flattening helpers
 // ---------------------------------------------------------------------------
 //
@@ -843,9 +952,8 @@ std::string demangleVarName(llvm::StringRef uniqName) {
 }
 
 /// Map a Flang intent flag to the writeback_intent string the binding
-/// emitter expects (``in`` / ``out`` / ``inout`` / ``""``).  The
-/// emitter uses ``inout`` and ``out`` to gate copy-out code  --  ``in``
-/// and empty are both read-only.
+/// emitter expects (``in`` / ``out`` / ``inout`` / ``""``).  Empty is a
+/// dummy without INTENT, which the emitter copies back like ``inout``.
 std::string extractIntent(std::optional<fir::FortranVariableFlagsEnum> flagsOpt) {
   if (!flagsOpt) return "";
   auto flags = *flagsOpt;
@@ -990,8 +1098,12 @@ std::string walkDesignateChain(hlfir::DesignateOp leaf, llvm::SmallVectorImpl<ml
 llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp leaf) {
   // Per-designate lb groups, leaf-first (reversed at the end).
   llvm::SmallVector<llvm::SmallVector<std::string, 4>, 4> groupsRev;
+  // Parallel to ``groupsRev``: did the designate carry a component selector
+  // (its shape is then the member's, authoritative for that group)?
+  llvm::SmallVector<bool, 4> groupsCompRev;
   bool sawComponent = false;
   hlfir::DesignateOp cur = leaf;
+  mlir::Value rootMemref;
   for (int i = 0; i < kFlattenMaxDepth && cur; ++i) {
     bool hasComponent = false;
     for (auto nm : {"component_name", "component"})
@@ -1003,6 +1115,22 @@ llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp lea
 
     unsigned const nIdx = cur.getIndices().size();
     if (nIdx) {
+      // Number of DIMENSIONS this designate selects.  A triplet subscript
+      // is three operands (lb, ub, step) for ONE dim, so the shape op's
+      // per-dim lower bounds must be compared against the dim count, not
+      // the operand count -- otherwise a section (``a(2:5)``) looks
+      // rank-mismatched and its shape_shift lb is discarded below.
+      unsigned nDims = nIdx;
+      {
+        auto const trips = cur.getIsTriplet();
+        unsigned operands = 0;
+        unsigned dims = 0;
+        for (bool const t : trips) {
+          operands += t ? 3 : 1;
+          ++dims;
+        }
+        if (!trips.empty() && operands == nIdx) nDims = dims;
+      }
       llvm::SmallVector<std::string, 4> lbs;
       // HLFIR puts the lb-bearing shape op in ``component_shape``
       // when the designate selects an array component (the
@@ -1024,17 +1152,53 @@ llvm::SmallVector<std::string, 4> collectChainLowerBounds(hlfir::DesignateOp lea
         }
       } else {
         // fir.shape (extents only) or no shape operand:
-        // Fortran-default lb 1 for every index this step
+        // Fortran-default lb 1 for every dim this step
         // contributes.
-        lbs.assign(nIdx, "1");
+        lbs.assign(nDims, "1");
       }
-      // Defensive: keep the group width == #indices so the
+      // Defensive: keep the group width == #dims so the
       // outer-first flatten stays dim-aligned even if a shape
       // op's rank disagrees (malformed / sliced IR).
-      if (lbs.size() != nIdx) lbs.assign(nIdx, "1");
+      if (lbs.size() != nDims) lbs.assign(nDims, "1");
       groupsRev.push_back(std::move(lbs));
+      groupsCompRev.push_back(hasComponent);
     }
-    cur = mlir::dyn_cast_or_null<hlfir::DesignateOp>(cur.getMemref().getDefiningOp());
+    rootMemref = cur.getMemref();
+    cur = mlir::dyn_cast_or_null<hlfir::DesignateOp>(rootMemref.getDefiningOp());
+  }
+  // The dims indexed by the ROOT-most designate live in the base array's
+  // frame.  When that designate carried no lb-bearing shape of its own (a
+  // record ELEMENT access, or a section whose shape is extents-only), take
+  // the base declare's per-dim lower bounds -- otherwise a non-default
+  // record lb (``arr(-2:1)``) is defaulted to 1 and the flat companion's
+  // offset is wrong.  Only fills entries still at the default.
+  if (!groupsRev.empty() && !groupsCompRev.back()) {
+    if (auto rootDecl =
+            rootMemref ? mlir::dyn_cast_or_null<hlfir::DeclareOp>(rootMemref.getDefiningOp()) : hlfir::DeclareOp{}) {
+      auto& outer = groupsRev.back();
+      auto fillFrom = [&](mlir::OperandRange ops, size_t stride) {
+        for (size_t k = 0; k < outer.size() && k * stride < ops.size(); ++k) {
+          if (outer[k] != "1") continue;
+          mlir::Value const lb = ops[k * stride];
+          if (auto c = traceConstInt(lb)) {
+            outer[k] = std::to_string(*c);
+            continue;
+          }
+          // Symbolic record lb (``arr(n:m)``): keep it as the traced name so
+          // descriptors can alias the offset to it.  If nothing resolves, "?"
+          // keeps the offset FREE and caller-bound -- never a silent 1.
+          std::string s = traceToDecl(lb);
+          if (s.empty()) s = traceExtentExpr(lb);
+          outer[k] = s.empty() ? std::string("?") : s;
+        }
+      };
+      // A single record (or a deferred-shape box) is declared without a shape.
+      auto* shapeDef = rootDecl.getShape() ? rootDecl.getShape().getDefiningOp() : nullptr;
+      if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shapeDef))
+        fillFrom(ss->getOperands(), 2);  // lb,ext pairs
+      else if (auto sf = mlir::dyn_cast_or_null<fir::ShiftOp>(shapeDef))
+        fillFrom(sf->getOperands(), 1);  // lbs only
+    }
   }
   llvm::SmallVector<std::string, 4> flat;
   if (!sawComponent) return flat;
@@ -1164,7 +1328,7 @@ bool rewriteSectionedAliasLeaf(hlfir::DesignateOp leaf, const llvm::StringMap<ml
                                              /*indices=*/mlir::ValueRange{outIdx},
                                              /*is_triplet=*/rb.getDenseBoolArrayAttr(outTrip),
                                              /*substring=*/mlir::ValueRange{},
-                                             /*complex_part=*/mlir::BoolAttr{},
+                                             /*complex_part=*/leaf.getComplexPartAttr(),
                                              /*shape=*/anyOutTrip ? leaf.getShape() : mlir::Value{},
                                              /*typeparams=*/mlir::ValueRange{},
                                              /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
@@ -1241,7 +1405,7 @@ bool rewriteDesignateChain(hlfir::DesignateOp leaf, const llvm::StringMap<mlir::
   // the memref + clearing the component attrs.  Whole-leaf
   // access (``base{"a"}{"b"}`` with no indices) just RAUWs.
   if (intermediateIndices.empty()) {
-    if (leaf.getIndices().empty()) {
+    if (leaf.getIndices().empty() && !leaf.getComplexPartAttr()) {
       leaf.getResult().replaceAllUsesWith(newBase);
       leaf.erase();
       return true;
@@ -1306,7 +1470,7 @@ bool rewriteDesignateChain(hlfir::DesignateOp leaf, const llvm::StringMap<mlir::
                                                  /*indices=*/mlir::ValueRange{sliceIndices},
                                                  /*is_triplet=*/rb.getDenseBoolArrayAttr(isTriplet),
                                                  /*substring=*/mlir::ValueRange{},
-                                                 /*complex_part=*/mlir::BoolAttr{},
+                                                 /*complex_part=*/leaf.getComplexPartAttr(),
                                                  /*shape=*/leaf.getShape(),
                                                  /*typeparams=*/mlir::ValueRange{},
                                                  /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
@@ -1318,7 +1482,9 @@ bool rewriteDesignateChain(hlfir::DesignateOp leaf, const llvm::StringMap<mlir::
 
   llvm::SmallVector<mlir::Value, 6> merged(intermediateIndices.begin(), intermediateIndices.end());
   for (auto v : leaf.getIndices()) merged.push_back(v);
-  auto newOp = rb.create<hlfir::DesignateOp>(loc, leaf.getResult().getType(), newBase, mlir::ValueRange{merged});
+  llvm::SmallVector<bool, 6> const elements(merged.size(), false);
+  auto newOp = createDesignate(rb, loc, leaf.getResult().getType(), newBase, merged, elements, /*shape=*/{},
+                               /*component=*/{}, /*componentShape=*/{}, leaf.getComplexPartAttr());
   leaf.getResult().replaceAllUsesWith(newOp.getResult());
   leaf.erase();
   return true;
@@ -1509,12 +1675,73 @@ void rewriteChainsRootedAt(hlfir::DeclareOp decl, const llvm::StringMap<mlir::Va
   for (auto dg : chainLeaves) rewriteDesignateChain(dg, leafBase, &aliasPrefixes);
 }
 
+/// Stamp the record dims' lower bounds (``arr(-2:1)``) of ``records`` on a companion, else they default to 1 and every
+/// record index shifts.
+void stampOuterLowerBounds(hlfir::DeclareOp records, size_t rank, hlfir::DeclareOp companion) {
+  std::vector<std::string> lbs;
+  auto* sdef = records.getShape() ? records.getShape().getDefiningOp() : nullptr;
+  if (auto ss = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(sdef)) {
+    auto ops = ss->getOperands();
+    for (size_t k = 0; k < rank && 2 * k < ops.size(); ++k) lbs.push_back(renderLowerBound(ops[2 * k]));
+  } else if (auto sf = mlir::dyn_cast_or_null<fir::ShiftOp>(sdef)) {
+    auto ops = sf->getOperands();
+    for (size_t k = 0; k < rank && k < ops.size(); ++k) lbs.push_back(renderLowerBound(ops[k]));
+  } else if (mlir::isa_and_nonnull<fir::ShapeOp>(sdef)) {
+    // HLFIR uses a plain ``fir.shape`` only when every lb is 1.
+    lbs.assign(rank, "1");
+  } else {
+    // Deferred-shape box: the bounds live in the descriptor, the caller binds them.
+    lbs.assign(rank, "?");
+  }
+  if (llvm::all_of(lbs, [](const std::string& s) { return s == "1"; })) return;
+  setLbHint(companion, lbs);
+}
+
 /// Append ``dg``'s subscripts onto ``outIdx`` / ``outTrip``, preserving the
 /// triplet structure: a triplet subscript consumes three operands
 /// (lb, ub, step) and contributes ONE ``true`` flag; a scalar subscript
 /// consumes one operand and contributes ONE ``false`` flag.  A null
 /// ``is_triplet`` attr (the common scalar-only case) means every index is a
 /// scalar.  This lets the concat rewrite merge a SECTION parent
+/// Merge a member designate's component-shape lower bounds into its flat
+/// companion declare's ``lb_hint``, starting at source dim ``at``.
+///
+/// The record dims' hint is stamped when the companion is created; a member's
+/// real lower bound lives only on this designate's component shape
+/// (``tobj(0)%k(2)`` with ``k(-3:5)`` -> -3).  Without it the member dim falls
+/// back to 1 and the memlet reads ``k(2)`` as ``[.., -4]``.
+void mergeMemberLowerBounds(hlfir::DeclareOp flatDecl, hlfir::DesignateOp memberDg, size_t at) {
+  if (!flatDecl) return;
+  auto const si = classifyShapeOperand(hlfir_bridge::componentBoundsShape(memberDg));
+  if (si.kind == ShapeOperandInfo::None) return;
+  std::vector<std::string> memberLbs;
+  if (si.kind == ShapeOperandInfo::Shape) {
+    memberLbs.assign(si.rank, "1");
+  } else {
+    for (auto lbv : si.lbs) {
+      if (auto c = traceConstInt(lbv)) {
+        memberLbs.push_back(std::to_string(*c));
+        continue;
+      }
+      std::string s = traceToDecl(lbv);
+      if (s.empty()) s = traceExtentExpr(lbv);
+      memberLbs.push_back(s.empty() ? std::string("?") : s);
+    }
+  }
+  // Default member bounds still extend an existing record-only hint; skipping them leaves the member dims unknown.
+  if (!flatDecl->hasAttr(hlfir_bridge::kLbHintAttr) &&
+      llvm::all_of(memberLbs, [](const std::string& s) { return s == "1"; }))
+    return;
+  std::vector<std::string> lbs;
+  if (auto hint = flatDecl->getAttrOfType<mlir::ArrayAttr>(hlfir_bridge::kLbHintAttr))
+    for (auto a : hint) lbs.push_back(mlir::cast<mlir::StringAttr>(a).str());
+  if (lbs.size() < at + memberLbs.size()) lbs.resize(at + memberLbs.size(), "1");
+  for (size_t k = 0; k < memberLbs.size(); ++k) lbs[at + k] = memberLbs[k];
+  llvm::SmallVector<mlir::Attribute, 4> hint;
+  for (auto& s : lbs) hint.push_back(mlir::StringAttr::get(flatDecl->getContext(), s));
+  flatDecl->setAttr(hlfir_bridge::kLbHintAttr, mlir::ArrayAttr::get(flatDecl->getContext(), hint));
+}
+
 /// (``A(:,:,:)%x(1)``) without miscounting its triplet operands as scalar
 /// indices.
 void appendDesignateSubscripts(hlfir::DesignateOp dg, llvm::SmallVectorImpl<mlir::Value>& outIdx,
@@ -1539,7 +1766,8 @@ void appendDesignateSubscripts(hlfir::DesignateOp dg, llvm::SmallVectorImpl<mlir
   }
 }
 
-void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>& memberBase,
+/// :returns: false, with an error, for a use that would lose the element index.
+bool rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>& memberBase,
                       const llvm::StringSet<>& concatMembers = {}) {
   // The hlfir.designate op prints the component as ``{"name"}`` but stores
   // it under the attribute key ``component_name``  --  depending on the HLFIR
@@ -1551,10 +1779,10 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
       break;
     }
   }
-  if (!compAttr) return;
+  if (!compAttr) return true;
 
   auto it = memberBase.find(compAttr.getValue());
-  if (it == memberBase.end()) return;
+  if (it == memberBase.end()) return true;
   auto newBase = it->second;
 
   // Concat case (``s(N)%w(M, ...)``): the parent op is an indexed
@@ -1576,6 +1804,8 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
         }
       if (!parentHasComponent && !parentDg.getIndices().empty()) {
         mlir::OpBuilder rb(dg);
+        auto const parentTrips = parentDg.getIsTriplet();
+        size_t const parentDims = parentTrips.empty() ? parentDg.getIndices().size() : parentTrips.size();
         if (!dg.getIndices().empty()) {
           // Merge the parent outer access with this member access into one
           // flat designate.  Element parent (``A(i)%w(j, k)`` -> ``A_w(i, j,
@@ -1587,32 +1817,15 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
           llvm::SmallVector<bool, 6> mergedTriplet;
           appendDesignateSubscripts(parentDg, mergedIndices, mergedTriplet);
           appendDesignateSubscripts(dg, mergedIndices, mergedTriplet);
-          bool const anyTriplet = llvm::any_of(mergedTriplet, [](bool t) { return t; });
-          hlfir::DesignateOp newOp;
-          if (anyTriplet) {
-            // A sectioned access yields an array: build via the long-form
-            // builder so we can pass ``is_triplet`` and the result ``shape``.
-            newOp = rb.create<hlfir::DesignateOp>(dg.getLoc(),
-                                                  /*result_type=*/dg.getResult().getType(),
-                                                  /*memref=*/newBase,
-                                                  /*component=*/mlir::StringAttr{},
-                                                  /*component_shape=*/mlir::Value{},
-                                                  /*indices=*/mlir::ValueRange{mergedIndices},
-                                                  /*is_triplet=*/rb.getDenseBoolArrayAttr(mergedTriplet),
-                                                  /*substring=*/mlir::ValueRange{},
-                                                  /*complex_part=*/mlir::BoolAttr{},
-                                                  /*shape=*/dg.getShape(),
-                                                  /*typeparams=*/mlir::ValueRange{},
-                                                  /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
-          } else {
-            // All-scalar element access  --  short-form builder, unchanged.
-            newOp = rb.create<hlfir::DesignateOp>(dg.getLoc(), dg.getResult().getType(), newBase,
-                                                  mlir::ValueRange{mergedIndices});
-          }
+          // A sectioned access yields an array and needs ``is_triplet`` and the result ``shape``.
+          auto newOp = createDesignate(rb, dg.getLoc(), dg.getResult().getType(), newBase, mergedIndices, mergedTriplet,
+                                       llvm::is_contained(mergedTriplet, true) ? dg.getShape() : mlir::Value{},
+                                       /*component=*/{}, /*componentShape=*/{}, dg.getComplexPartAttr());
+          mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, parentDims);
           dg.getResult().replaceAllUsesWith(newOp.getResult());
           dg.erase();
           if (parentDg.getResult().use_empty()) parentDg.erase();
-          return;
+          return true;
         }
         // Whole-component access: ``A(i)%w`` -> flat section
         // ``A_w(i, 1:M:1, 1:M:1, ...)``  --  scalar outer index,
@@ -1620,12 +1833,17 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
         // stays the original member type (``ref<array<M, ...>>``).
         auto memberSeqTy = mlir::dyn_cast<fir::SequenceType>(fir::unwrapRefType(dg.getResult().getType()));
         if (!memberSeqTy) {
-          // Whole scalar component (rare)  --  same as
-          // empty-indices old behaviour: replace use.
-          dg.getResult().replaceAllUsesWith(newBase);
+          // A descriptor, so an allocatable member used whole: the element index has nowhere to go.
+          eraseDeadUsers(dg.getResult());
+          if (!dg.getResult().use_empty()) {
+            dg.emitError() << "hlfir-flatten-structs: whole use of the allocatable member '" << compAttr.getValue()
+                           << "' of one element of an array of records is unsupported: the element's length is "
+                              "unknown, so access its elements";
+            return false;
+          }
           dg.erase();
           if (parentDg.getResult().use_empty()) parentDg.erase();
-          return;
+          return true;
         }
         auto loc = dg.getLoc();
         auto idxTy = rb.getIndexType();
@@ -1639,7 +1857,7 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
           if (d == fir::SequenceType::getUnknownExtent()) {
             // Cannot construct a static-bound triplet  --
             // bail to the safe fallback.
-            return;
+            return true;
           }
           auto cN = rb.create<mlir::arith::ConstantOp>(loc, idxTy, rb.getIndexAttr(d));
           sliceIndices.push_back(c1.getResult());
@@ -1657,14 +1875,15 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
                                                    /*indices=*/mlir::ValueRange{sliceIndices},
                                                    /*is_triplet=*/rb.getDenseBoolArrayAttr(isTriplet),
                                                    /*substring=*/mlir::ValueRange{},
-                                                   /*complex_part=*/mlir::BoolAttr{},
+                                                   /*complex_part=*/dg.getComplexPartAttr(),
                                                    /*shape=*/dg.getShape(),
                                                    /*typeparams=*/mlir::ValueRange{},
                                                    /*fortran_attrs=*/fir::FortranVariableFlagsAttr{});
+        mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, parentDims);
         dg.getResult().replaceAllUsesWith(newOp.getResult());
         dg.erase();
         if (parentDg.getResult().use_empty()) parentDg.erase();
-        return;
+        return true;
       }
     }
     // Parent isn't an indexed designate  --  fall through to the
@@ -1698,20 +1917,36 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
       mlir::Type compInner = fir::unwrapRefType(newBase.getType());
       if (auto box = mlir::dyn_cast<fir::BaseBoxType>(compInner)) compInner = box.getEleTy();
       auto compSeq = mlir::dyn_cast<fir::SequenceType>(compInner);
-      if (compSeq && compSeq.getShape().size() == parentDg.getIndices().size()) {
+      // The companion's rank matches the parent's DIM count, not its operand count: a triplet subscript is three
+      // operands for one dim (``arr(-1:0)%x``). The triplets stay, so the section's lower bound reaches the companion.
+      auto const parentTrips = parentDg.getIsTriplet();
+      size_t const parentDims = parentTrips.empty() ? parentDg.getIndices().size() : parentTrips.size();
+      if (compSeq && compSeq.getShape().size() == parentDims) {
         mlir::OpBuilder rb(dg);
-        llvm::SmallVector<mlir::Value, 4> const outerIdx(parentDg.getIndices().begin(), parentDg.getIndices().end());
-        auto newOp =
-            rb.create<hlfir::DesignateOp>(dg.getLoc(), dg.getResult().getType(), newBase, mlir::ValueRange{outerIdx});
+        llvm::SmallVector<mlir::Value, 12> outerIdx;
+        llvm::SmallVector<bool, 4> outerTriplet;
+        appendDesignateSubscripts(parentDg, outerIdx, outerTriplet);
+        auto newOp = createDesignate(rb, dg.getLoc(), dg.getResult().getType(), newBase, outerIdx, outerTriplet,
+                                     llvm::is_contained(outerTriplet, true) ? dg.getShape() : mlir::Value{},
+                                     /*component=*/{}, /*componentShape=*/{}, dg.getComplexPartAttr());
+        mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, parentDims);
         dg.getResult().replaceAllUsesWith(newOp.getResult());
         dg.erase();
         if (parentDg.getResult().use_empty()) parentDg.erase();
-        return;
+        return true;
       }
     }
-    dg.getResult().replaceAllUsesWith(newBase);
+    mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, 0);
+    // ``%re`` / ``%im`` keeps a designate of its own, on the companion.
+    mlir::Value whole = newBase;
+    if (dg.getComplexPartAttr()) {
+      mlir::OpBuilder rb(dg);
+      whole = createDesignate(rb, dg.getLoc(), dg.getResult().getType(), newBase, /*indices=*/{}, /*triplets=*/{},
+                              dg.getShape(), /*component=*/{}, /*componentShape=*/{}, dg.getComplexPartAttr());
+    }
+    dg.getResult().replaceAllUsesWith(whole);
     dg.erase();
-    return;
+    return true;
   }
 
   mlir::OpBuilder rb(dg);
@@ -1719,8 +1954,283 @@ void rewriteDesignate(hlfir::DesignateOp dg, const llvm::StringMap<mlir::Value>&
   clone->setOperand(0, newBase);
   clone->removeAttr("component");
   clone->removeAttr("component_name");
+  mergeMemberLowerBounds(newBase.getDefiningOp<hlfir::DeclareOp>(), dg, 0);
   dg.getResult().replaceAllUsesWith(clone->getResult(0));
   dg.erase();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Component default initialisation
+// ---------------------------------------------------------------------------
+
+/// The initialiser of one component: a constant value, or the dense attribute of its global.
+struct ComponentDefault {
+  mlir::Value value;
+  mlir::Attribute dense;
+  fir::GlobalOp table;  // the global holding ``dense``
+};
+
+/// The default of the component at ``path`` below ``rec``, nullopt for none. A pointer or allocatable component
+/// starts disassociated, which needs no value.
+std::optional<ComponentDefault> componentDefault(mlir::ModuleOp module, fir::RecordType rec,
+                                                 llvm::ArrayRef<std::string> path) {
+  mlir::Type fieldTy = rec.getType(path.front());
+  if (!fieldTy || mlir::isa<fir::BaseBoxType>(fieldTy)) return std::nullopt;
+  if (auto info = module.lookupSymbol<fir::TypeInfoOp>(rec.getName()); info && !info.getComponentInfo().empty())
+    for (auto comp : info.getComponentInfo().front().getOps<fir::DTComponentOp>()) {
+      if (comp.getName() != path.front() || !comp.getInitValAttr()) continue;
+      auto global = module.lookupSymbol<fir::GlobalOp>(comp.getInitValAttr().getValue());
+      if (!global) return std::nullopt;
+      ComponentDefault def;
+      if (path.size() > 1)
+        def.value = componentInitValue(global, path.drop_front());
+      else if (auto dense = global.getInitVal()) {
+        def.dense = *dense;
+        def.table = global;
+      } else
+        def.value = globalInitValue(global);
+      if (!def.dense && (!def.value || def.value.getDefiningOp<fir::UndefOp>())) return std::nullopt;
+      return def;
+    }
+  // No initialiser on this component itself: the nested type's own defaults apply.
+  if (auto seq = mlir::dyn_cast<fir::SequenceType>(fieldTy)) fieldTy = seq.getEleTy();
+  auto nested = mlir::dyn_cast<fir::RecordType>(fieldTy);
+  if (!nested || path.size() == 1) return std::nullopt;
+  return componentDefault(module, nested, path.drop_front());
+}
+
+/// A copy at ``b`` of the value ``v``, null when ``v`` is not built from constants alone.
+mlir::Value cloneConstant(mlir::OpBuilder& b, mlir::Value v) {
+  auto* def = v.getDefiningOp();
+  if (!def || !mlir::isa<mlir::arith::ConstantOp, fir::ConvertOp, fir::UndefOp, fir::InsertValueOp>(def)) return {};
+  mlir::IRMapping map;
+  for (mlir::Value const operand : def->getOperands()) {
+    mlir::Value const copy = cloneConstant(b, operand);
+    if (!copy) return {};
+    map.map(operand, copy);
+  }
+  return b.clone(*def, map)->getResult(0);
+}
+
+/// The one value every element of ``def`` holds, as a new ``eleTy`` constant at ``b``. Null when the elements differ.
+mlir::Value uniformDefault(mlir::OpBuilder& b, mlir::Location loc, const ComponentDefault& def, mlir::Type eleTy) {
+  mlir::Value value;
+  if (def.dense) {
+    auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(def.dense);
+    if (!dense || !dense.isSplat() || !dense.getElementType().isIntOrFloat()) return {};
+    value = b.create<mlir::arith::ConstantOp>(loc, mlir::cast<mlir::TypedAttr>(dense.getSplatValue<mlir::Attribute>()));
+  } else {
+    mlir::Value source = def.value;
+    if (auto range = source.getDefiningOp<fir::InsertOnRangeOp>()) {
+      auto seq = mlir::cast<fir::SequenceType>(range.getType());
+      llvm::SmallVector<llvm::APInt, 8> const bounds(range.getCoor().getValues<llvm::APInt>());
+      for (size_t dim = 0; dim < seq.getShape().size(); ++dim)
+        if (bounds[2 * dim].getSExtValue() != 0 || bounds[(2 * dim) + 1].getSExtValue() != seq.getShape()[dim] - 1)
+          return {};
+      source = range.getVal();
+    }
+    if (mlir::isa<fir::SequenceType>(source.getType())) return {};
+    value = cloneConstant(b, source);
+  }
+  if (value && value.getType() != eleTy) value = b.create<fir::ConvertOp>(loc, eleTy, value);
+  return value;
+}
+
+/// ``global``, a component's initialiser table, declared at ``b`` as flang declares a PARAMETER array.
+mlir::Value declareTable(mlir::OpBuilder& b, mlir::Location loc, fir::GlobalOp global) {
+  auto addr = b.create<fir::AddrOfOp>(loc, fir::ReferenceType::get(global.getType()), global.getSymbol()).getResult();
+  auto flags = fir::FortranVariableFlagsAttr::get(b.getContext(), fir::FortranVariableFlagsEnum::parameter);
+  mlir::Value const shape = emitStaticShape(b, loc, mlir::cast<fir::SequenceType>(global.getType()).getShape());
+  // The bridge drops flang's ``.di.`` names, so the table is declared as a PARAMETER of the type's scope. The scope is
+  // part of the name too: two scopes may each have a type ``t``.
+  auto const [scope, component] = global.getSymName().split("E.di.");
+  std::string name = (scope.drop_front(2) + "_" + component).str();
+  std::replace(name.begin(), name.end(), '.', '_');
+  return hlfir_bridge::createDeclare(b, loc, addr.getType(), addr.getType(), addr, shape, {},
+                                     b.getStringAttr(scope + "EC_default_" + name), flags)
+      .getResult(0);
+}
+
+/// Assign every leaf's declared default to its whole companion at ``b``. ``unseen``: nothing else uses the record, so
+/// a companion nothing uses needs none. A companion of an array of records holds one row per record, so only an array
+/// default with equal elements can be broadcast; the companion of a single record has the member's shape and takes any
+/// table. False, with an error, otherwise.
+bool assignDefaults(mlir::OpBuilder& b, mlir::Location loc, mlir::ModuleOp module, fir::RecordType rec,
+                    llvm::ArrayRef<CompanionLeaf> leaves, bool unseen = false) {
+  for (auto& leaf : leaves) {
+    auto def = componentDefault(module, rec, leaf.path);
+    if (!def || (unseen && leaf.base.getDefiningOp()->use_empty())) continue;
+    mlir::Value value = uniformDefault(b, loc, *def, memberElementType(leaf.base.getType()));
+    if (!value && def->table && fir::unwrapRefType(leaf.base.getType()) == def->table.getType())
+      value = declareTable(b, loc, def->table);
+    if (!value) {
+      mlir::emitError(loc) << "hlfir-flatten-structs: the default of component '" << llvm::join(leaf.path, "%")
+                           << "' of type '" << rec.getName()
+                           << "' has differing elements, which is unsupported: assign it in the kernel";
+      return false;
+    }
+    b.create<hlfir::AssignOp>(loc, value, leaf.base);
+  }
+  return true;
+}
+
+bool isInitializeCall(fir::CallOp call) {
+  auto callee = call.getCallee();
+  return callee && callee->getRootReference().getValue() == "_FortranAInitialize" && !call.getArgs().empty();
+}
+
+/// The default initialisations of the record ``decl``: flang's ``fir.copy`` from ``<type>.DerivedInit`` for a scalar,
+/// a ``_FortranAInitialize`` call for an array.
+llvm::SmallVector<mlir::Operation*, 2> initialisationsOf(hlfir::DeclareOp decl) {
+  llvm::SmallVector<mlir::Operation*, 2> out;
+  llvm::SmallVector<mlir::Value, 8> work(decl->result_begin(), decl->result_end());
+  llvm::SmallPtrSet<mlir::Operation*, 8> seen;
+  while (!work.empty()) {
+    mlir::Value const v = work.pop_back_val();
+    for (auto* u : v.getUsers()) {
+      if (!seen.insert(u).second) continue;
+      if (auto copy = mlir::dyn_cast<fir::CopyOp>(u)) {
+        auto addr = copy.getSource().getDefiningOp<fir::AddrOfOp>();
+        if (copy.getDestination() == v && addr &&
+            addr.getSymbol().getRootReference().getValue().ends_with(".DerivedInit"))
+          out.push_back(copy);
+      } else if (auto call = mlir::dyn_cast<fir::CallOp>(u)) {
+        if (isInitializeCall(call)) out.push_back(call);
+      } else if (mlir::isa<fir::EmboxOp, fir::ReboxOp, fir::ConvertOp>(u)) {
+        work.push_back(u->getResult(0));
+      } else if (auto alias = mlir::dyn_cast<hlfir::DeclareOp>(u); alias && alias.getMemref() == v) {
+        // The ``INTENT(OUT)`` dummy of an inlined callee.
+        work.append(alias->result_begin(), alias->result_end());
+      }
+    }
+  }
+  return out;
+}
+
+/// The companions of the members of ``rec`` that ``memberBase`` holds.
+llvm::SmallVector<CompanionLeaf, 8> companionsOf(fir::RecordType rec, const llvm::StringMap<mlir::Value>& memberBase) {
+  llvm::SmallVector<CompanionLeaf, 8> out;
+  for (auto& pair : rec.getTypeList())
+    if (auto it = memberBase.find(pair.first); it != memberBase.end()) out.push_back({{pair.first}, it->second});
+  return out;
+}
+
+/// Whether nothing but ``inits`` uses ``v``, through the boxing and aliases that feed them.
+bool onlyInitialised(mlir::Value v, llvm::ArrayRef<mlir::Operation*> inits) {
+  return llvm::all_of(v.getUsers(), [&](mlir::Operation* u) {
+    if (llvm::is_contained(inits, u)) return true;
+    return mlir::isa<fir::EmboxOp, fir::ReboxOp, fir::ConvertOp, hlfir::DeclareOp>(u) &&
+           llvm::all_of(u->getResults(), [&](mlir::Value r) { return onlyInitialised(r, inits); });
+  });
+}
+
+/// Move the default initialisation of ``decl`` onto the companions that replaced its members.
+bool seedDefaults(hlfir::DeclareOp decl, fir::RecordType rec, llvm::ArrayRef<CompanionLeaf> leaves) {
+  if (leaves.empty()) return true;
+  // The nested rewrite leaves the intermediate record designates (``q%c``) dead.
+  for (auto res : decl->getResults())
+    for (auto* u : llvm::make_early_inc_range(res.getUsers()))
+      if (mlir::isa<hlfir::DesignateOp>(u) && u->use_empty()) u->erase();
+  auto module = decl->getParentOfType<mlir::ModuleOp>();
+  auto const inits = initialisationsOf(decl);
+  bool const unseen = !decl.getDummyScope() &&
+                      mlir::isa_and_nonnull<fir::AllocaOp, fir::AllocMemOp>(decl.getMemref().getDefiningOp()) &&
+                      llvm::all_of(decl->getResults(), [&](mlir::Value r) { return onlyInitialised(r, inits); });
+  for (auto* init : inits) {
+    mlir::OpBuilder b(init);
+    if (!assignDefaults(b, init->getLoc(), module, rec, leaves, unseen)) return false;
+    mlir::Value source = init->getOperand(0);
+    mlir::Value defaults;  // the ``.DerivedInit`` address the copy reads
+    if (auto copy = mlir::dyn_cast<fir::CopyOp>(init)) {
+      source = copy.getDestination();
+      defaults = copy.getSource();
+    }
+    init->erase();
+    if (defaults && defaults.use_empty()) defaults.getDefiningOp()->erase();
+    // Drop the now dead boxing and aliases of the variable.
+    while (source) {
+      auto* def = source.getDefiningOp();
+      if (!def || def == decl.getOperation() || !def->use_empty() ||
+          !mlir::isa<fir::EmboxOp, fir::ReboxOp, fir::ConvertOp, hlfir::DeclareOp>(def))
+        break;
+      source = def->getOperand(0);
+      def->erase();
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pointer associations of locals
+// ---------------------------------------------------------------------------
+
+/// Whether ``ref`` is the descriptor of a POINTER.
+bool isPointerDescriptorRef(mlir::Type ref) {
+  auto outer = mlir::dyn_cast<fir::ReferenceType>(ref);
+  auto box = outer ? mlir::dyn_cast<fir::BaseBoxType>(outer.getEleTy()) : fir::BaseBoxType();
+  return box && mlir::isa<fir::PointerType>(box.getEleTy());
+}
+
+/// Whether ``store`` disassociates its pointer, as ``NULLIFY``, ``=> null()`` and the default initialisation do.
+bool storesNullBox(fir::StoreOp store) {
+  auto embox = store.getValue().getDefiningOp<fir::EmboxOp>();
+  return embox && embox.getMemref().getDefiningOp<fir::ZeroOp>();
+}
+
+/// Whether a pointer associated with the record ``decl``, an element or a section of it as a whole is associated with
+/// another target too. The builder follows one association for every access through a pointer, so after the split it
+/// would read one record's members for the other.
+bool sharesPointerWithAnotherTarget(mlir::func::FuncOp func, hlfir::DeclareOp decl) {
+  llvm::SmallVector<fir::StoreOp, 2> associations;
+  llvm::SmallVector<mlir::Value, 8> work(decl->result_begin(), decl->result_end());
+  llvm::SmallPtrSet<mlir::Operation*, 8> seen;
+  while (!work.empty()) {
+    mlir::Value const v = work.pop_back_val();
+    for (auto* u : v.getUsers()) {
+      if (auto store = mlir::dyn_cast<fir::StoreOp>(u)) {
+        if (store.getValue() == v && isPointerDescriptorRef(store.getMemref().getType())) associations.push_back(store);
+        continue;
+      }
+      auto dg = mlir::dyn_cast<hlfir::DesignateOp>(u);
+      bool const passesOn =
+          (dg && !dg.getComponentAttr()) || mlir::isa<fir::EmboxOp, fir::ReboxOp, fir::ConvertOp, hlfir::DeclareOp>(u);
+      if (passesOn && seen.insert(u).second) work.append(u->result_begin(), u->result_end());
+    }
+  }
+  return llvm::any_of(associations, [&](fir::StoreOp association) {
+    std::vector<std::string> path;
+    mlir::Value const root = memberChainRoot(association.getMemref(), &path);
+    mlir::Value const target = peelBoxReinterpret(association.getValue());
+    mlir::WalkResult const found = func.walk([&](fir::StoreOp other) {
+      std::vector<std::string> otherPath;
+      if (storesNullBox(other) || memberChainRoot(other.getMemref(), &otherPath) != root || otherPath != path ||
+          peelBoxReinterpret(other.getValue()) == target)
+        return mlir::WalkResult::advance();
+      return mlir::WalkResult::interrupt();
+    });
+    return found.wasInterrupted();
+  });
+}
+
+/// Whether a POINTER component on the member chain down to ``box`` is associated somewhere in ``func``.
+bool throughAssociatedPointerMember(mlir::func::FuncOp func, mlir::Value box) {
+  std::vector<std::string> path;
+  mlir::Value const root = memberChainRoot(box, &path);
+  for (auto hop = box.getDefiningOp<hlfir::DesignateOp>(); hop && hop.getComponentAttr();
+       hop = hop.getMemref().getDefiningOp<hlfir::DesignateOp>()) {
+    if (!isPointerDescriptorRef(hop.getResult().getType())) continue;
+    std::vector<std::string> hopPath;
+    memberChainRoot(hop.getResult(), &hopPath);
+    mlir::WalkResult const found = func.walk([&](fir::StoreOp store) {
+      std::vector<std::string> storePath;
+      if (memberChainRoot(store.getMemref(), &storePath) != root || storePath != hopPath)
+        return mlir::WalkResult::advance();
+      return storesNullBox(store) ? mlir::WalkResult::advance() : mlir::WalkResult::interrupt();
+    });
+    if (found.wasInterrupted()) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1987,7 +2497,10 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   /// correct: a leaf's rank / dtype no longer leaks onto its
   /// siblings.  ``collectFlatLeaves`` rejects unsupported leaf shapes
   /// upstream.
-  void recordNestedStructArgEntry(hlfir::DeclareOp argDecl, llvm::ArrayRef<FlatLeaf> leaves,
+  ///
+  /// A leaf below a static array of records is no contiguous section (``st%recs%x``), so it is copied record
+  /// by record.
+  void recordNestedStructArgEntry(hlfir::DeclareOp argDecl, fir::RecordType rec, llvm::ArrayRef<FlatLeaf> leaves,
                                   llvm::StringRef intentStr) {
     auto* ctx = argDecl.getContext();
     mlir::Builder b(ctx);
@@ -2021,29 +2534,40 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
       int const leafRank = memberRank(leaf.leafTy);
 
-      // Dotted path ``st%a%v`` for the read_expr / shape_expr.
-      std::string dotted = outerName;
-      for (auto& p : leaf.path) {
-        dotted += "%";
-        dotted += p;
-      }
-      std::string read = dotted;
-      if (leafRank > 0) {
-        read += "(";
-        for (int i = 1; i <= leafRank; ++i) {
-          if (i > 1) read += ", ";
-          read += "$i" + std::to_string(i);
+      // Dotted path ``st%a%v`` for the outer_expr.
+      std::string const dotted = outerName + "%" + llvm::join(leaf.path, "%");
+
+      // ``read`` subscripts each record array on the path, ``first`` names its first record for the size queries.
+      std::string read = outerName;
+      std::string first = outerName;
+      llvm::SmallVector<mlir::Attribute, 4> shapeExprs;
+      unsigned recordRank = 0;
+      fir::RecordType level = rec;
+      for (size_t i = 0; i < leaf.path.size(); ++i) {
+        read += "%" + leaf.path[i];
+        first += "%" + leaf.path[i];
+        if (i + 1 == leaf.path.size()) break;
+        mlir::Type const hop = level.getType(leaf.path[i]);
+        if (auto seq = mlir::dyn_cast<fir::SequenceType>(hop)) {
+          auto const hopRank = static_cast<unsigned>(seq.getShape().size());
+          appendSizeExprs(b, first, hopRank, shapeExprs);
+          // The kernel counts each dim from its declared lower bound, so the copy does too.
+          std::string subscripts;
+          for (unsigned k = 0; k < hopRank; ++k)
+            subscripts += (k ? ", lbound(" : "(lbound(") + read + ", " + std::to_string(k + 1) + ") + $i" +
+                          std::to_string(recordRank + k + 1) + " - 1";
+          read += subscripts + ")";
+          first = firstElement(first, hopRank);
+          recordRank += hopRank;
+          level = mlir::cast<fir::RecordType>(seq.getEleTy());
+        } else {
+          level = mlir::cast<fir::RecordType>(hop);
         }
-        read += ")";
       }
+      appendSizeExprs(b, first, leafRank - recordRank, shapeExprs);
+      read += placeholderSubscript(recordRank + 1, leafRank - recordRank);
 
       std::string const scratchDtype = recipeDtype(leaf.leafTy, argDecl.getLoc());
-
-      llvm::SmallVector<mlir::Attribute, 4> shapeExprs;
-      for (int i = 1; i <= leafRank; ++i) {
-        std::string const s = "size(" + dotted + ", dim=" + std::to_string(i) + ")";
-        shapeExprs.push_back(mkStr(s));
-      }
 
       auto recipe = b.getDictionaryAttr({
           b.getNamedAttr("flat_names", b.getArrayAttr({mkStr(flat)})),
@@ -2051,7 +2575,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           b.getNamedAttr("write_expr", mkStr("")),
           b.getNamedAttr("rank", b.getI64IntegerAttr(leafRank)),
           b.getNamedAttr("shape_exprs", b.getArrayAttr(shapeExprs)),
-          b.getNamedAttr("aliasable", b.getBoolAttr(true)),
+          b.getNamedAttr("aliasable", b.getBoolAttr(recordRank == 0)),
           b.getNamedAttr("scratch_dtype", mkStr(scratchDtype)),
           b.getNamedAttr("aos_alloc", b.getBoolAttr(false)),
           b.getNamedAttr("cap_symbol", mkStr("")),
@@ -2287,9 +2811,64 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // Step 2: local allocations of struct types.
     llvm::SmallVector<hlfir::DeclareOp, 8> work;
     func.walk([&](hlfir::DeclareOp d) {
-      if (isLocallyFlattenable(d)) work.push_back(d);
+      if (!isLocallyFlattenable(d)) {
+        diagnoseRaggedLocals(d);
+        diagnoseUnsplitRuntimeRecords(d);
+      } else if (sharesPointerWithAnotherTarget(func, d)) {
+        d.emitError()
+            << "hlfir-flatten-structs: a pointer is associated with the local record '"
+            << demangleVarName(d.getUniqName())
+            << "' and with another target, which is unsupported: every access through it would read one of them";
+        signalPassFailure();
+      } else {
+        work.push_back(d);
+      }
     });
-    for (auto d : work) splitLocal(d);
+    for (auto d : work)
+      if (!splitLocal(d)) signalPassFailure();
+
+    diagnoseLostDefaults(func);
+  }
+
+  /// The builder drops ``_FortranAInitialize``, so a value default still behind one of them would be lost.
+  void diagnoseLostDefaults(mlir::func::FuncOp func) {
+    auto module = func->getParentOfType<mlir::ModuleOp>();
+    func.walk([&](fir::CallOp call) {
+      auto callee = call.getCallee();
+      if (!callee || call.getArgs().empty()) return;
+      llvm::StringRef const name = callee->getRootReference().getValue();
+      // ``ALLOCATE(s)`` of a scalar record applies its defaults inside the runtime call, which the builder drops.
+      bool const allocates = name == "_FortranAAllocatableAllocate" || name == "_FortranAPointerAllocate";
+      if (!allocates && !isInitializeCall(call)) return;
+      mlir::Value const boxed = peelFirConverts(call.getArgs()[0]);
+      mlir::Type type = unwrapFIRWrappers(boxed.getType());
+      if (auto seq = mlir::dyn_cast<fir::SequenceType>(type)) {
+        if (allocates) return;  // arrays of records get their defaults where they are split
+        type = seq.getEleTy();
+      }
+      auto rec = mlir::dyn_cast<fir::RecordType>(type);
+      if (!rec) return;
+      llvm::SmallVector<FlatLeaf, 8> leaves;
+      llvm::SmallVector<std::string, 4> prefix;
+      collectFlatLeaves(rec, prefix, leaves, /*depth=*/0, /*partial=*/true);
+      for (auto& leaf : leaves) {
+        if (!componentDefault(module, rec, leaf.path)) continue;
+        std::string variable = "?";
+        mlir::Value root = boxed;
+        if (auto embox = root.getDefiningOp<fir::EmboxOp>()) root = embox.getMemref();
+        if (auto decl = root.getDefiningOp<hlfir::DeclareOp>())
+          variable = demangleVarName(decl.getUniqName());
+        else if (auto member = root.getDefiningOp<hlfir::DesignateOp>(); member && member.getComponentAttr())
+          variable = member.getComponentAttr().getValue().str();
+        call.emitError() << "hlfir-flatten-structs: the default of component '" << llvm::join(leaf.path, "%")
+                         << "' of variable '" << variable << "' (type '" << rec.getName() << "') is not applied"
+                         << (allocates ? " by ALLOCATE of a scalar record" : ": the record could not be flattened")
+                         << (allocates ? ". Remove the default and assign the component in the kernel"
+                                       : ". Assign the component in the kernel");
+        signalPassFailure();
+        return;
+      }
+    });
   }
 
   /// Decompose every struct-valued ``hlfir.assign`` in ``func`` into
@@ -2813,7 +3392,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   /// bridge cannot lower for a SoA split -- are dropped.
   ///
   /// :returns: true if at least one local AoR member was rewritten.
-  static bool splitLocalAoRScalarMembers(mlir::func::FuncOp func) {
+  bool splitLocalAoRScalarMembers(mlir::func::FuncOp func) {
     auto& block = func.front();
     auto* ctx = func.getContext();
     auto idxTy = mlir::IndexType::get(ctx);
@@ -2831,6 +3410,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     };
     struct PathInfo {
       hlfir::DeclareOp rootDecl;
+      fir::RecordType elemRec;
       unsigned rank = 0;
       // inner member name -> (scalar type, access sites).
       std::map<std::string, std::pair<mlir::Type, llvm::SmallVector<Site, 8>>> members;
@@ -2855,6 +3435,20 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (argDeclResults.contains(v)) return;  // dummy case
       auto rootDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
       if (!rootDecl || !mlir::isa_and_nonnull<fir::AllocaOp>(rootDecl.getMemref().getDefiningOp())) return;
+      // A rebindable POINTER root is NOT owned storage: its alloca holds a
+      // DESCRIPTOR that ``p => target`` overwrites, so the element access
+      // ``p(i,j,k)%lon`` reads whatever the rebind last associated -- not a
+      // per-member buffer this pass could own.  Splitting it here mints an
+      // allocatable companion (``p_lon``) that nothing ever allocates, and it
+      // does so BEFORE ``hlfir-rewrite-pointer-assigns`` can collapse the
+      // rebind onto its real source; the combined effect is a read-only
+      // transient of unbound shape symbols that DaCe constant-folds to 0.0
+      // (the ICON divide_flux_area silent-zero bug).  Leave such roots to the
+      // pointer path: the rewrite tags a section rebind as a view_alias, and
+      // ``traceLocalPointerRebindSource`` resolves the alias to the source
+      // component so the flatten pass sees a DIRECT component read.
+      if (auto attrs = rootDecl.getFortranAttrs())
+        if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return;
       auto refTy = mlir::dyn_cast<fir::ReferenceType>(elemDg.getResult().getType());
       if (!refTy) return;
       auto elemRec = mlir::dyn_cast<fir::RecordType>(refTy.getEleTy());
@@ -2870,6 +3464,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       RPKey const k{v.getAsOpaquePointer(), std::vector<std::string>(walkedPath.rbegin(), walkedPath.rend())};
       auto& pi = byPath[k];
       pi.rootDecl = rootDecl;
+      pi.elemRec = elemRec;
       pi.rank = elemDg.getIndices().size();
       auto& mem = pi.members[innerName];
       mem.first = matchedTy;
@@ -2998,6 +3593,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         auto one64 = ab.create<mlir::arith::ConstantOp>(aloc, i64Ty, ab.getI64IntegerAttr(1));
         auto zeroIdx = ab.create<mlir::arith::ConstantOp>(aloc, idxTy, ab.getIndexAttr(0));
         llvm::SmallVector<mlir::Value, 4> extents;
+        llvm::SmallVector<mlir::Value, 8> pairs;  // (lower bound, extent) per dim
+        bool shifted = false;
         for (unsigned d = 0; d < rank; ++d) {
           auto [lo, hi] = rt.bounds[d];
           auto diff = ab.create<mlir::arith::SubIOp>(aloc, hi, lo);
@@ -3005,6 +3602,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           auto extIdx = ab.create<fir::ConvertOp>(aloc, idxTy, ext64);
           auto cmp = ab.create<mlir::arith::CmpIOp>(aloc, mlir::arith::CmpIPredicate::sgt, extIdx, zeroIdx);
           extents.push_back(ab.create<mlir::arith::SelectOp>(aloc, cmp, extIdx, zeroIdx));
+          shifted |= traceConstInt(lo) != 1;
+          pairs.append({ab.create<fir::ConvertOp>(aloc, idxTy, lo), extents.back()});
         }
         // The bridge recognises an allocatable's storage by an allocmem
         // whose ``uniq_name`` is ``<decl-uniq_name>.alloc`` (see
@@ -3014,9 +3613,18 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         auto am = ab.create<fir::AllocMemOp>(aloc, arrTy, /*uniq_name=*/llvm::StringRef(allocName), mlir::ValueRange{},
                                              extents);
         am->setAttr("fir.must_be_heap", ab.getBoolAttr(true));
-        auto shapeA = ab.create<fir::ShapeOp>(aloc, shapeTy, extents);
+        mlir::Value shapeA;
+        if (shifted)
+          shapeA = ab.create<fir::ShapeShiftOp>(aloc, fir::ShapeShiftType::get(ctx, rank), pairs);
+        else
+          shapeA = ab.create<fir::ShapeOp>(aloc, shapeTy, extents);
         auto eboxA = ab.create<fir::EmboxOp>(aloc, boxTy, am, shapeA);
         ab.create<fir::StoreOp>(aloc, eboxA, decl.getResult(0));
+        // ``ALLOCATE`` applies the component defaults.
+        auto fresh = ab.create<fir::LoadOp>(aloc, decl.getResult(0));
+        if (!assignDefaults(ab, aloc, func->getParentOfType<mlir::ModuleOp>(), pi.elemRec,
+                            {CompanionLeaf{{innerName}, fresh}}))
+          signalPassFailure();
 
         // (c) inline freemem just before the original Deallocate call (if
         // any -- a kernel that never deallocates simply leaks, as the
@@ -3076,7 +3684,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       progress = false;
       llvm::SmallVector<mlir::Operation*, 16> nowDead;
       func.walk([&](mlir::Operation* op) {
-        if (mlir::isa<hlfir::DesignateOp, fir::ConvertOp, fir::LoadOp, fir::EmboxOp, fir::ShapeOp, fir::ZeroOp>(op) &&
+        if (mlir::isa<hlfir::DesignateOp, fir::ConvertOp, fir::LoadOp, fir::EmboxOp, fir::ShapeOp, fir::ShapeShiftOp,
+                      fir::ZeroOp>(op) &&
             op->use_empty())
           nowDead.push_back(op);
       });
@@ -3109,7 +3718,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   /// inlined dummy that aliased the pointer route to the one companion.
   ///
   /// :returns: true if at least one member was rewritten.
-  static bool splitLocalNoAllocAoRMembers(mlir::func::FuncOp func) {
+  bool splitLocalNoAllocAoRMembers(mlir::func::FuncOp func) {
     auto& block = func.front();
     auto* ctx = func.getContext();
     auto idxTy = mlir::IndexType::get(ctx);
@@ -3200,6 +3809,15 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (argDeclResults.contains(v)) return;  // dummy case
       auto rootDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
       if (!rootDecl || !mlir::isa_and_nonnull<fir::AllocaOp>(rootDecl.getMemref().getDefiningOp())) return;
+      // An associated POINTER member shares its target's storage, which a companion of its own would not.
+      if (throughAssociatedPointerMember(func, ld.getMemref())) {
+        innerDg.emitError() << "hlfir-flatten-structs: '" << demangleVarName(rootDecl.getUniqName()) << "%"
+                            << llvm::join(walkedPath.rbegin(), walkedPath.rend(), "%") << "%" << innerName
+                            << "' goes through an associated POINTER member of a local record, which is unsupported: "
+                               "access the target directly";
+        signalPassFailure();
+        return;
+      }
       // Per-member: only the ACCESSED member must be a flat leaf -- other
       // members (an EXTENDS parent record, an unaccessed allocatable, ...) are
       // irrelevant to THIS member's companion (each access is its own site).
@@ -3478,6 +4096,14 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       auto rootDecl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(v.getDefiningOp());
       if (!rootDecl) return;
       if (!mlir::isa_and_nonnull<fir::AllocaOp>(rootDecl.getMemref().getDefiningOp())) return;
+      // A rebindable POINTER root is not an owned local AoR: ``p => s%c(:,:,:,k)``
+      // rebinds a DESCRIPTOR, so the element access reads the source component,
+      // not a per-member buffer this lane (or ``splitLocalNoAllocAoRMembers``)
+      // could own.  Leaving it to ``hlfir-rewrite-pointer-assigns`` is what makes
+      // the accesses collapse onto the real component; flagging it here would
+      // reject a shape the pointer path lowers correctly.
+      if (auto attrs = rootDecl.getFortranAttrs())
+        if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer)) return;
       // Verify the element record type holds only scalar leaves -- mirrors
       // the dummy-case scalarOnly check so we only fire on the genuine
       // ``t_tangent_vectors{v1: f64, v2: f64}``-style pattern.
@@ -3560,7 +4186,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   ///
   /// **Caller contract:** at every call site, the caller binds each
   /// per-symbol dummy to the array element corresponding to that
-  /// symbol's runtime value (time-level rotation stays in the driver).
+  /// symbol's runtime value (time-level rotation stays in the driver).  The
+  /// selected elements are distinct.
   /// The bridge does not encode the rotation -- it splits the IR into
   /// per-symbol lanes and leaves the lane-to-element mapping to the
   /// bindings layer.
@@ -3639,17 +4266,38 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       return {};
     };
 
-    // Key: (root, access-order member path, index-symbol name).
+    // The Fortran text of an index the bindings can bind a dummy to: a variable or a constant element of an array
+    // (``nold(1)``). Empty for anything else, which would name no one element.
+    auto bufferIndexExpr = [](mlir::Value idx) -> std::string {
+      auto load = peelFirConverts(idx).getDefiningOp<fir::LoadOp>();
+      if (!load) return {};
+      auto dg = load.getMemref().getDefiningOp<hlfir::DesignateOp>();
+      if (!dg || dg.getComponentAttr() || dg.getIndices().empty()) return traceToDecl(idx);
+      std::string subs;
+      for (auto sub : dg.getIndices()) {
+        std::optional<int64_t> const c = traceConstInt(sub);
+        if (!c) return {};
+        subs += (subs.empty() ? "" : ", ") + std::to_string(*c);
+      }
+      std::string const base = traceToDecl(dg.getMemref());
+      return base.empty() ? base : base + "(" + subs + ")";
+    };
+
+    // Key: (root, access-order member path, index expression).
     struct Key {
       void* root;
       std::vector<std::string> path;
-      std::string sym;
+      std::string expr;
       bool operator<(const Key& o) const {
         if (root != o.root) return root < o.root;
         if (path != o.path) return path < o.path;
-        return sym < o.sym;
+        return expr < o.expr;
       }
     };
+    // The index variable behind each expression: two distinct ones on a path make it a double buffer.
+    std::map<std::string, std::string> symOf;
+    // Paths also indexed by an expression that names no one element.
+    std::map<std::pair<void*, std::vector<std::string>>, std::set<std::string>> opaque;
     std::map<Key, llvm::SmallVector<hlfir::DesignateOp, 4>> sites;
     llvm::SmallPtrSet<mlir::Operation*, 32> deadOps;
     // Base address (declared-variable memref) of each buffer-index symbol, for
@@ -3709,10 +4357,17 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           symAddr[sym] = m;
         }
       }
+      std::vector<std::string> path(walkedPath.rbegin(), walkedPath.rend());
+      std::string expr = bufferIndexExpr(elemDg.getIndices()[0]);
+      if (expr.empty()) {
+        opaque[{v.getAsOpaquePointer(), std::move(path)}].insert(sym);
+        return;
+      }
+      symOf[expr] = sym;
       Key key;
       key.root = v.getAsOpaquePointer();
-      key.path.assign(walkedPath.rbegin(), walkedPath.rend());
-      key.sym = std::move(sym);
+      key.path = std::move(path);
+      key.expr = std::move(expr);
       sites[std::move(key)].push_back(elemDg);
       deadOps.insert(chainDead.begin(), chainDead.end());
     });
@@ -3732,8 +4387,19 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // through to the regular AoR flatten path in
     // ``planAndReplaceStructArgs``.
     std::map<std::pair<void*, std::vector<std::string>>, std::set<std::string>> symsPerPath;
-    for (auto& kv : sites) {
-      symsPerPath[{kv.first.root, kv.first.path}].insert(kv.first.sym);
+    for (auto& kv : sites) symsPerPath[{kv.first.root, kv.first.path}].insert(symOf[kv.first.expr]);
+    for (auto& [path, syms] : opaque) {
+      auto it = symsPerPath.find(path);
+      if (it == symsPerPath.end()) continue;
+      std::set<std::string> all = it->second;
+      all.insert(syms.begin(), syms.end());
+      if (all.size() < 2) continue;
+      func.emitError("double-buffer time levels of `" + llvm::join(path.second, "%") +
+                     "` are also indexed by an expression of `" + *syms.begin() +
+                     "`: each time-level dummy is bound to one element, so index it by a variable or a constant "
+                     "element of an index array");
+      signalPassFailure();
+      return false;
     }
 
     // In-kernel time-level-swap REJECT.  The split binds each per-symbol lane
@@ -3803,62 +4469,31 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       block.insertArgument(newIdx, refElem, argDecl.getLoc());
       auto newArg = block.getArgument(newIdx);
 
+      // Named after the index variable, or after the whole expression where one array holds several (``n(1)``,
+      // ``n(2)``).
+      std::string const& expr = kv.first.expr;
+      std::string suffix = symOf[expr];
+      if (llvm::count_if(sites, [&](const auto& other) {
+            return other.first.root == kv.first.root && other.first.path == kv.first.path &&
+                   symOf[other.first.expr] == suffix;
+          }) > 1) {
+        suffix.clear();
+        for (char const ch : expr)
+          if (std::isalnum(static_cast<unsigned char>(ch)))
+            suffix += ch;
+          else if (!suffix.empty() && suffix.back() != '_')
+            suffix += '_';
+        while (!suffix.empty() && suffix.back() == '_') suffix.pop_back();
+      }
       std::string name = demangledBase;
       for (auto& p : kv.first.path) name += "_" + p;
-      name += "_" + kv.first.sym;
+      name += "_" + suffix;
 
-      // The real Fortran source this per-symbol lane stands for:
-      // ``<base>%<path...>(<sym>)`` (e.g. ``p%prog(nnow)``).  The flatten-plan
-      // recorder reads this off the declare so the binding aliases the actual
-      // storage instead of the synthetic dummy name (which is not a real
-      // Fortran-side variable).
-      // Render the real Fortran source INDEX for the ``<base>(<idx>)`` caller
-      // path.  The lane ``sym`` (``traceToDecl`` of the index) is the declared
-      // NAME -- ``nnow`` for a scalar buffer symbol, or the array base ``nold``
-      // for an array-element buffer index (ICON ``INTEGER :: nold(10)`` accessed
-      // as ``p_prog(nold(1))``).  For the caller alias the index must keep any
-      // constant element subscript, else the binding aliases the whole ``nold``
-      // array -- an illegal vector-subscripted pointer component.  A plain
-      // scalar symbol falls through to ``traceToDecl`` (renders to itself).
-      auto renderBufferIndexExpr = [&](mlir::Value idx) -> std::string {
-        mlir::Value v = idx;
-        // The AoR index is ``convert*(load(designate(base, const...)))`` -- the
-        // loaded integer is widened (i32->i64) by one or more ``fir.convert``s
-        // before it subscripts ``p_prog``.  Peel the converts, then the load,
-        // to reach the ``hlfir.designate`` that carries the element subscript
-        // (mirrors the symAddr walk above).
-        while (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(v.getDefiningOp())) v = cv.getValue();
-        if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(v.getDefiningOp())) v = ld.getMemref();
-        if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(v.getDefiningOp())) {
-          if (!dg.getComponentAttr() && !dg.getIndices().empty()) {
-            std::string base = traceToDecl(dg.getMemref());
-            std::string subs;
-            for (auto s : dg.getIndices()) {
-              std::optional<int64_t> c = traceConstInt(s);
-              if (!c) {
-                base.clear();  // non-constant subscript -- fall back to the bare symbol
-                break;
-              }
-              subs += (subs.empty() ? "" : ", ");
-              subs += std::to_string(*c);
-            }
-            if (!base.empty()) {
-              base += "(";
-              base += subs;
-              base += ")";
-              return base;
-            }
-          }
-        }
-        return traceToDecl(idx);
-      };
-      std::string const idxExpr =
-          kv.second.empty() ? kv.first.sym : renderBufferIndexExpr(kv.second[0].getIndices()[0]);
-
+      // The caller-side source of this dummy is ``<base>%<path>(<idx>)``.
       std::string sourceExpr = demangledBase;
       for (size_t i = 0; i < kv.first.path.size(); ++i) {
         sourceExpr += "%" + kv.first.path[i];
-        if (i + 1 == kv.first.path.size()) sourceExpr += "(" + idxExpr + ")";
+        if (i + 1 == kv.first.path.size()) sourceExpr += "(" + expr + ")";
       }
 
       mlir::NamedAttrList attrs;
@@ -4111,7 +4746,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       auto idx = entry.first;
       auto& p = entry.second;
       if (p.jagged) {
-        replaceStructArgJagged(func, idx, p.argDecl, p.rec, p.jaggedEleTy, p.jaggedExtents);
+        if (!replaceStructArgJagged(func, idx, p.argDecl, p.rec, p.jaggedEleTy, p.jaggedExtents)) signalPassFailure();
         // Jagged path is not represented in the plan yet.
         continue;
       }
@@ -4121,8 +4756,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         // matching FlattenEntry so the bindings emitter can
         // alias every leaf via its full ``%``-path.
         std::string const intentStrNested = extractIntent(p.argDecl.getFortranAttrs());
-        recordNestedStructArgEntry(p.argDecl, p.leaves, intentStrNested);
-        replaceStructArgNested(func, idx, p.argDecl, p.leaves);
+        recordNestedStructArgEntry(p.argDecl, p.rec, p.leaves, intentStrNested);
+        if (!replaceStructArgNested(func, idx, p.argDecl, p.rec, p.leaves)) signalPassFailure();
         continue;
       }
       // Record the entry BEFORE the declare is erased.  If
@@ -4165,9 +4800,21 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         signalPassFailure();
         continue;
       }
+      // The padded companion has one length for all records.
+      auto const sized = llvm::find_if(p.aosAllocMembers,
+                                       [&](const std::string& m) { return queriesRecordExtent(func, p.argDecl, m); });
+      if (sized != p.aosAllocMembers.end()) {
+        p.argDecl->emitError("SIZE, or an array expression, of the allocatable or pointer member '" + *sized +
+                             "' of a record of dummy '" + demangleVarName(p.argDecl.getUniqName()) +
+                             "' is unsupported as a value: the records are padded to the longest one. It may only "
+                             "bound a DO over that member's elements. Pass the lengths as an argument");
+        signalPassFailure();
+        continue;
+      }
       for (auto& m : p.aosAllocMembers) recordAosAllocEntry(p.argDecl, p.rec, m, intentStr, p.outerShape);
       recordStructArgEntry(p.argDecl, p.rec, intentStr, p.outerIsArray, p.outerShape, aosAllocSet);
-      replaceStructArg(func, idx, p.argDecl, p.rec, p.outerIsArray, p.outerShape, aosAllocSet);
+      if (!replaceStructArg(func, idx, p.argDecl, p.rec, p.outerIsArray, p.outerShape, aosAllocSet))
+        signalPassFailure();
     }
     return true;
   }
@@ -4176,7 +4823,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   // Struct dummy arguments
   // -------------------------------------------------------------------
 
-  static void replaceStructArg(mlir::func::FuncOp func, unsigned argIdx, hlfir::DeclareOp argDecl, fir::RecordType rec,
+  static bool replaceStructArg(mlir::func::FuncOp func, unsigned argIdx, hlfir::DeclareOp argDecl, fir::RecordType rec,
                                bool outerIsArray = false, llvm::ArrayRef<int64_t> outerShape = {},
                                const llvm::StringSet<>& aosAllocMembers = {}) {
     auto& block = func.front();
@@ -4190,6 +4837,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // by 1, so we insert sequentially at argIdx+1, argIdx+2, ...
     llvm::StringMap<mlir::Value> memberBase;
     llvm::StringMap<mlir::Value> aosAllocFlatBase;
+    llvm::StringMap<mlir::Value> aosAllocCap;
     llvm::StringSet<> concatMembers;
     unsigned memberCount = 0;
     for (auto& pair : rec.getTypeList()) {
@@ -4282,8 +4930,11 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
         auto newDecl =
             b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{boxTy, refTy}, mlir::ValueRange{dataArg, shape}, attrs);
+        stampOuterLowerBounds(argDecl, outerShape.size(), newDecl);
 
         aosAllocFlatBase[memName] = newDecl.getResult(0);
+        aosAllocCap[memName] = capVal;
+        concatMembers.insert(memName);
         continue;
       }
 
@@ -4388,6 +5039,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       }
       auto newDecl =
           b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{firstResultTy, refTy}, mlir::ValueRange(operands), attrs);
+      stampOuterLowerBounds(argDecl, outerShape.size(), newDecl);
 
       memberBase[memName] = newDecl.getResult(0);
       ++memberCount;
@@ -4400,6 +5052,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // (``A(i)``) are still alive.
     for (auto& kv : aosAllocFlatBase) {
       stripReallocOnAosMember(argDecl, kv.first());
+      rewriteAosWholeMemberAssign(argDecl, kv.first(), kv.second, /*M=*/0, aosAllocCap[kv.first()]);
       collapseAosAllocReads(argDecl, kv.first(), kv.second);
     }
 
@@ -4459,7 +5112,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
             if (auto cdg = mlir::dyn_cast<hlfir::DesignateOp>(cu)) designates.push_back(cdg);
         }
       }
-      for (auto dg : designates) rewriteDesignate(dg, memberBase, concatMembers);
+      for (auto& kv : aosAllocFlatBase) memberBase[kv.first()] = kv.second;
+      for (auto dg : designates)
+        if (!rewriteDesignate(dg, memberBase, concatMembers)) return false;
       // Drop now-dead inlined alias declares so ``argDecl`` becomes erasable
       // (the alias is the only remaining user keeping the block arg live).
       for (auto adcl : aliasDecls)
@@ -4468,13 +5123,17 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       rewriteChainsRootedAt(argDecl, memberBase);
     }
 
+    // ``INTENT(OUT)`` applies the component defaults on entry.
+    if (!seedDefaults(argDecl, rec, companionsOf(rec, memberBase))) return false;
+
     // Erase the old declare; if other ops still reference its results
     // something went sideways and we leave the block arg in place rather
     // than breaking the IR.
-    if (!argDecl.getResult(0).use_empty() || !argDecl.getResult(1).use_empty()) return;
+    if (!argDecl.getResult(0).use_empty() || !argDecl.getResult(1).use_empty()) return true;
     argDecl.erase();
-    if (!block.getArgument(argIdx).use_empty()) return;
+    if (!block.getArgument(argIdx).use_empty()) return true;
     block.eraseArgument(argIdx);
+    return true;
   }
 
   /// Replace a NESTED struct dummy arg with one block arg per flat
@@ -4495,8 +5154,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   /// any inlined-callee alias of it) and rewrites it via the shared
   /// ``rewriteChainsRootedAt`` helper.  Erases the old declare and
   /// the original block arg if all uses cleared.
-  static void replaceStructArgNested(mlir::func::FuncOp func, unsigned argIdx, hlfir::DeclareOp argDecl,
-                                     llvm::ArrayRef<FlatLeaf> leaves) {
+  static bool replaceStructArgNested(mlir::func::FuncOp func, unsigned argIdx, hlfir::DeclareOp argDecl,
+                                     fir::RecordType rec, llvm::ArrayRef<FlatLeaf> leaves) {
     auto& block = func.front();
     auto loc = argDecl.getLoc();
     auto* ctx = func.getContext();
@@ -4539,7 +5198,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (auto seq = mlir::dyn_cast<fir::SequenceType>(leafTy)) {
         llvm::SmallVector<int64_t, 4> exts;
         for (auto d : seq.getShape()) {
-          if (d == fir::SequenceType::getUnknownExtent()) return;
+          if (d == fir::SequenceType::getUnknownExtent()) return true;
           exts.push_back(d);
         }
         leafShape = emitStaticShape(b, loc, exts);
@@ -4575,20 +5234,26 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // matching flat companion.
     rewriteChainsRootedAt(argDecl, leafBase);
 
+    llvm::SmallVector<CompanionLeaf, 8> companions;
+    for (auto& leaf : leaves) companions.push_back({leaf.path, leafBase[llvm::join(leaf.path, "_")]});
+    // ``INTENT(OUT)`` applies the component defaults on entry.
+    if (!seedDefaults(argDecl, rec, companions)) return false;
+
     // Erase the original struct declare + block arg if all uses
     // cleared.  If something still references the old declare,
     // leave both in place so the IR stays valid.
-    if (!argDecl.getResult(0).use_empty() || !argDecl.getResult(1).use_empty()) return;
+    if (!argDecl.getResult(0).use_empty() || !argDecl.getResult(1).use_empty()) return true;
     argDecl.erase();
-    if (!block.getArgument(argIdx).use_empty()) return;
+    if (!block.getArgument(argIdx).use_empty()) return true;
     block.eraseArgument(argIdx);
+    return true;
   }
 
   /// Pack a jagged scalar-struct argument (1-D array members of same scalar
   /// type with differing extents) into a single 2-D companion of shape
   /// ``[numMembers x max(extents)]``.  Access to member `m` at index `j`
   /// becomes ``combined(rowIdx(m), j)``  --  an ELLPACK-style padded view.
-  static void replaceStructArgJagged(mlir::func::FuncOp func, unsigned argIdx, hlfir::DeclareOp argDecl,
+  static bool replaceStructArgJagged(mlir::func::FuncOp func, unsigned argIdx, hlfir::DeclareOp argDecl,
                                      fir::RecordType rec, mlir::Type eleTy, llvm::ArrayRef<int64_t> extents) {
     auto& block = func.front();
     auto loc = argDecl.getLoc();
@@ -4667,10 +5332,14 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(u)) designates.push_back(dg);
     for (auto dg : designates) rewriteDesignate(dg, memberBase);
 
-    if (!argDecl.getResult(0).use_empty() || !argDecl.getResult(1).use_empty()) return;
+    // ``INTENT(OUT)`` applies the component defaults on entry.
+    if (!seedDefaults(argDecl, rec, companionsOf(rec, memberBase))) return false;
+
+    if (!argDecl.getResult(0).use_empty() || !argDecl.getResult(1).use_empty()) return true;
     argDecl.erase();
-    if (!block.getArgument(argIdx).use_empty()) return;
+    if (!block.getArgument(argIdx).use_empty()) return true;
     block.eraseArgument(argIdx);
+    return true;
   }
 
   // -------------------------------------------------------------------
@@ -4803,6 +5472,129 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   // -------------------------------------------------------------------
   // AoS + allocatable helpers (Phase 5c-A)
   // -------------------------------------------------------------------
+
+  /// The variable a subscript or a stored value reads: the ref behind its converts and load, null otherwise.
+  static mlir::Value loadedVariable(mlir::Value v) {
+    v = peelFirConverts(v);
+    auto load = v.getDefiningOp<fir::LoadOp>();
+    return load ? load.getMemref() : mlir::Value();
+  }
+
+  /// Whether ``extent`` only bounds ``do j = .., size(A(i)%member)`` loops whose bodies write nothing but
+  /// ``A(i)%member(j)`` and read nothing else at a subscript that depends on ``j``.  Then the padded iterations only
+  /// touch padding, which is never copied back.
+  static bool boundsOnlyItsOwnElements(mlir::Value extent, hlfir::DesignateOp member) {
+    auto record = member.getMemref().getDefiningOp<hlfir::DesignateOp>();
+    llvm::SmallVector<mlir::Value, 4> work{extent};
+    while (!work.empty()) {
+      mlir::Value const value = work.pop_back_val();
+      for (mlir::OpOperand& use : value.getUses()) {
+        if (auto convert = mlir::dyn_cast<fir::ConvertOp>(use.getOwner())) {
+          work.push_back(convert.getResult());
+          continue;
+        }
+        auto loop = mlir::dyn_cast<fir::DoLoopOp>(use.getOwner());
+        if (!loop || use.getOperandNumber() != 1) return false;
+        mlir::Value const counter = doVariable(loop);
+        // After the loop the variable holds the padded length, until another DO over it stores its own.
+        auto const seesPaddedValue = [&](mlir::Operation* user) {
+          if (!mlir::isa<fir::LoadOp>(user) || loop->isAncestor(user)) return false;
+          for (auto other = user->getParentOfType<fir::DoLoopOp>(); other;
+               other = other->getParentOfType<fir::DoLoopOp>())
+            if (doVariable(other) == counter && !other->isAncestor(loop)) return false;
+          return true;
+        };
+        if (!counter || llvm::any_of(counter.getUsers(), seesPaddedValue)) return false;
+        bool const harmless =
+            !loop.getBody()
+                 ->getParentOp()
+                 ->walk([&](mlir::Operation* op) {
+                   if (mlir::isa<fir::CallOp>(op)) return mlir::WalkResult::interrupt();
+                   if (auto store = mlir::dyn_cast<fir::StoreOp>(op))
+                     return store.getMemref() == counter ? mlir::WalkResult::advance() : mlir::WalkResult::interrupt();
+                   // Another array may be no longer than this record's member.
+                   if (auto element = mlir::dyn_cast<hlfir::DesignateOp>(op);
+                       element &&
+                       llvm::any_of(element.getIndices(),
+                                    [&](mlir::Value v) { return dependsOnCounter(v, loop, counter); }) &&
+                       !isOwnElement(element, member, record, counter))
+                     return mlir::WalkResult::interrupt();
+                   auto assign = mlir::dyn_cast<hlfir::AssignOp>(op);
+                   if (!assign) return mlir::WalkResult::advance();
+                   auto element = assign.getLhs().getDefiningOp<hlfir::DesignateOp>();
+                   bool const own = element && element.getIndices().size() == 1 &&
+                                    loadedVariable(element.getIndices().front()) == counter &&
+                                    isOwnElement(element, member, record, counter);
+                   return own ? mlir::WalkResult::advance() : mlir::WalkResult::interrupt();
+                 })
+                 .wasInterrupted();
+        if (!harmless) return false;
+      }
+    }
+    return true;
+  }
+
+  /// The DO variable of ``loop``: flang stores the iteration argument into it first.  Null when it stores nothing.
+  static mlir::Value doVariable(fir::DoLoopOp loop) {
+    for (auto& op : *loop.getBody())
+      if (auto store = mlir::dyn_cast<fir::StoreOp>(op)) return store.getMemref();
+    return {};
+  }
+
+  /// Whether ``value`` changes with the iterations of ``loop``, over the DO variable ``counter``.
+  static bool dependsOnCounter(mlir::Value value, fir::DoLoopOp loop, mlir::Value counter) {
+    if (value == loop.getInductionVar() || loadedVariable(value) == counter) return true;
+    auto* const def = value.getDefiningOp();
+    return def && llvm::any_of(def->getOperands(), [&](mlir::Value v) { return dependsOnCounter(v, loop, counter); });
+  }
+
+  /// Whether ``value`` is the DO variable ``counter``, plus or minus a constant.
+  static bool isCounterOffset(mlir::Value value, mlir::Value counter) {
+    value = peelFirConverts(value);
+    if (loadedVariable(value) == counter) return true;
+    if (auto add = value.getDefiningOp<mlir::arith::AddIOp>())
+      return (traceConstInt(add.getRhs()) && isCounterOffset(add.getLhs(), counter)) ||
+             (traceConstInt(add.getLhs()) && isCounterOffset(add.getRhs(), counter));
+    auto sub = value.getDefiningOp<mlir::arith::SubIOp>();
+    return sub && traceConstInt(sub.getRhs()) && isCounterOffset(sub.getLhs(), counter);
+  }
+
+  /// Whether ``element`` is of ``A(i)%member``, the member and record of ``member``, at the DO variable ``counter``
+  /// shifted by a constant.
+  static bool isOwnElement(hlfir::DesignateOp element, hlfir::DesignateOp member, hlfir::DesignateOp record,
+                           mlir::Value counter) {
+    if (element.getIndices().size() != 1 || !isCounterOffset(element.getIndices().front(), counter)) return false;
+    auto load = element.getMemref().getDefiningOp<fir::LoadOp>();
+    auto other = load ? load.getMemref().getDefiningOp<hlfir::DesignateOp>() : hlfir::DesignateOp();
+    if (!other || other.getComponentAttr() != member.getComponentAttr()) return false;
+    auto otherRecord = other.getMemref().getDefiningOp<hlfir::DesignateOp>();
+    if (!otherRecord || otherRecord.getMemref() != record.getMemref() ||
+        otherRecord.getIndices().size() != record.getIndices().size())
+      return false;
+    return llvm::all_of(llvm::zip(otherRecord.getIndices(), record.getIndices()), [](auto pair) {
+      mlir::Value const a = loadedVariable(std::get<0>(pair));
+      return a && a == loadedVariable(std::get<1>(pair));
+    });
+  }
+
+  /// Whether the body asks for the size of the member of a record of ``decl`` and takes it as a value: the padded
+  /// companion would answer with the longest record.
+  static bool queriesRecordExtent(mlir::func::FuncOp func, hlfir::DeclareOp decl, llvm::StringRef memName) {
+    return func
+        .walk([&](fir::BoxDimsOp dims) {
+          auto load = dims.getVal().getDefiningOp<fir::LoadOp>();
+          auto member = load ? load.getMemref().getDefiningOp<hlfir::DesignateOp>() : hlfir::DesignateOp();
+          auto comp = member ? member.getComponentAttr() : mlir::StringAttr();
+          if (!comp || comp.getValue() != memName || dims.getResult(1).use_empty()) return mlir::WalkResult::advance();
+          auto record = member.getMemref().getDefiningOp<hlfir::DesignateOp>();
+          if (!record || record.getIndices().empty() || !isDeclOrAlias(record.getMemref(), decl) ||
+              boundsOnlyItsOwnElements(dims.getResult(1), member))
+            return mlir::WalkResult::advance();
+          return mlir::WalkResult::interrupt();
+        })
+        .wasInterrupted();
+  }
+
   //
   // ``aosAllocUniformConstSize(decl, memName)`` walks every
   // ``fir.allocmem`` op whose target traces back through ``embox`` /
@@ -4853,10 +5645,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   ///   single scalar index per outer dim).  Section-form parent
   ///   designates (``A(1:N)%w``) are a different shape and not
   ///   handled here.
-  /// * Only walks element-form INNER designates
-  ///   (``loaded(j)``).  Whole-component reads
-  ///   (``hlfir.assign x to <designate of A(i){w}>``) take a
-  ///   separate section-rewrite path that's not yet wired.
+  /// * Walks INNER element and section designates (``loaded(j)``,
+  ///   ``loaded(1:n)``).  Whole-component assigns take the separate
+  ///   ``rewriteAosWholeMemberAssign`` path.
   /// * If any reader is a ``fir.box_addr`` rather than a
   ///   designate (the path the existing pointer rewrite
   ///   handles), the chain is left alone  --  the bridge's
@@ -4864,36 +5655,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   ///   ``fir.ptr<...>`` that doesn't match the static 2D
   ///   companion.  Future TODO if real code hits this.
   static void collapseAosAllocReads(hlfir::DeclareOp decl, llvm::StringRef memName, mlir::Value flatBase) {
-    // Phase 5c-B: also recognise inlined-callee aliased declares.
-    // When ``hlfir-inline-all`` splices a module-contained
-    // ``call kernel(A)`` body into the caller, the kernel's
-    // ``A`` dummy becomes a fresh ``hlfir.declare %caller_A_decl
-    // dummy_scope %dsc {uniq_name="..."}`` aliasing the same
-    // storage.  Designates inside the inlined kernel body are
-    // rooted at the alias's results, not ``decl``'s  --  without
-    // following alias chains we'd miss every read inside the
-    // inlined call.
-    auto isDeclOrAlias = [&](mlir::Value v) -> bool {
-      for (int i = 0; i < kFlattenMaxDepth && v; ++i) {
-        if (v == decl.getResult(0) || v == decl.getResult(1)) return true;
-        auto* d = v.getDefiningOp();
-        if (!d) return false;
-        if (auto inner = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-          v = inner.getMemref();
-          continue;
-        }
-        if (auto eb = mlir::dyn_cast<fir::EmboxOp>(d)) {
-          v = eb.getMemref();
-          continue;
-        }
-        if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-          v = cv.getValue();
-          continue;
-        }
-        return false;
-      }
-      return false;
-    };
     // Resolve dimension ``dim`` of the packed companion to the extent
     // value baked into its declare's shape op.  Used to redirect a
     // ``size(A(i)%member)`` query onto the companion's matching dim --
@@ -4934,7 +5695,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         if (!compAttr || compAttr.getValue() != memName) return;
         auto parent = mlir::dyn_cast_or_null<hlfir::DesignateOp>(memDg.getMemref().getDefiningOp());
         if (!parent) return;
-        if (!isDeclOrAlias(parent.getMemref())) return;
+        if (!isDeclOrAlias(parent.getMemref(), decl)) return;
         // parent must be element-form (no triplets).
         for (bool const t : parent.getIsTriplet())
           if (t) return;
@@ -4971,26 +5732,17 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
             continue;
           }
           auto inner = mlir::dyn_cast<hlfir::DesignateOp>(u);
-          if (!inner) continue;
-          // Element form (no triplets, has indices).
-          bool anyTrip = false;
-          for (bool const t : inner.getIsTriplet())
-            if (t) {
-              anyTrip = true;
-              break;
-            }
-          if (anyTrip) continue;
-          if (inner.getIndices().empty()) continue;
+          if (!inner || inner.getIndices().empty()) continue;
 
           mlir::OpBuilder b(inner);
-          llvm::SmallVector<mlir::Value, 4> mergedIdx;
-          for (auto v : outerIdx) mergedIdx.push_back(toIndexValue(b, inner.getLoc(), v));
-          for (auto v : inner.getIndices()) mergedIdx.push_back(toIndexValue(b, inner.getLoc(), v));
+          llvm::SmallVector<mlir::Value, 8> mergedIdx(outerIdx.begin(), outerIdx.end());
+          llvm::SmallVector<bool, 6> triplets(outerIdx.size(), false);
+          appendDesignateSubscripts(inner, mergedIdx, triplets);
+          for (auto& v : mergedIdx) v = toIndexValue(b, inner.getLoc(), v);
 
-          // Build the new designate.  Result type stays
-          // the inner designate's result type (element ref).
-          auto newDg = b.create<hlfir::DesignateOp>(inner.getLoc(), inner.getResult().getType(), flatBase,
-                                                    mlir::ValueRange{mergedIdx});
+          auto newDg =
+              createDesignate(b, inner.getLoc(), inner.getResult().getType(), flatBase, mergedIdx, triplets,
+                              inner.getShape(), /*component=*/{}, /*componentShape=*/{}, inner.getComplexPartAttr());
           inner.getResult().replaceAllUsesWith(newDg.getResult());
           eraseInner.push_back(inner);
         }
@@ -5015,6 +5767,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   /// the bare flat declare (the whole 2D), and the scalar ``rhs``
   /// gets broadcast across ALL rows  --  silently corrupting
   /// previously-written rows.
+  ///
+  /// A dummy's rows have unknown lengths below ``runtimeCap``, so only a scalar, whose excess lands in padding
+  /// the caller never reads, is rewritten there.
   ///
   /// Element-form assigns (``A(i)%w(j) = ...``) are NOT in scope
   /// here  --  those go through the element designate + the
@@ -5084,7 +5839,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
   }
 
   static void rewriteAosWholeMemberAssign(hlfir::DeclareOp decl, llvm::StringRef memName, mlir::Value flatBase,
-                                          int64_t M) {
+                                          int64_t M, mlir::Value runtimeCap = {}) {
     if (auto func = decl->getParentOfType<mlir::func::FuncOp>()) {
       llvm::SmallVector<hlfir::AssignOp, 4> dead;
       func.walk([&](hlfir::AssignOp op) {
@@ -5099,11 +5854,12 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         if (!compAttr || compAttr.getValue() != memName) return;
         auto parent = mlir::dyn_cast_or_null<hlfir::DesignateOp>(memDg.getMemref().getDefiningOp());
         if (!parent) return;
-        if (parent.getMemref() != decl.getResult(0) && parent.getMemref() != decl.getResult(1)) return;
+        if (!isDeclOrAlias(parent.getMemref(), decl)) return;
         // parent must be element-form (no triplets).
         for (bool const t : parent.getIsTriplet())
           if (t) return;
         if (parent.getIndices().empty()) return;
+        if (runtimeCap && !isSimpleScalar(fir::unwrapRefType(op.getRhs().getType()))) return;
 
         // Per-instance section bound.  When the outer index
         // is a compile-time constant we can match it to a
@@ -5115,7 +5871,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         // cap when the index is symbolic or no matching
         // allocate is found.
         int64_t sectionBound = M;
-        if (parent.getIndices().size() == 1) {
+        if (!runtimeCap && parent.getIndices().size() == 1) {
           if (auto pi = traceConstInt(parent.getIndices().front())) {
             if (auto specific = aosAllocSizeAt(decl, memName, *pi)) sectionBound = *specific;
           }
@@ -5125,8 +5881,9 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         mlir::OpBuilder b(op);
         auto loc = op.getLoc();
         auto idxTy = b.getIndexType();
-        auto c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
-        auto cBound = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(sectionBound));
+        mlir::Value const c1 = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(1));
+        mlir::Value bound = runtimeCap;
+        if (!bound) bound = b.create<mlir::arith::ConstantOp>(loc, idxTy, b.getIndexAttr(sectionBound));
 
         llvm::SmallVector<mlir::Value, 6> indices;
         llvm::SmallVector<bool, 4> tripletFlags;
@@ -5134,20 +5891,17 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           indices.push_back(toIndexValue(b, loc, v));
           tripletFlags.push_back(false);
         }
-        indices.push_back(c1.getResult());
-        indices.push_back(cBound.getResult());
-        indices.push_back(c1.getResult());
+        indices.append({c1, bound, c1});
         tripletFlags.push_back(true);
 
         // Result type: box<array<sectionBound x T>>  --  a row
         // view shaped to match the per-instance live region.
-        auto flatTy = mlir::cast<fir::ReferenceType>(flatBase.getType()).getEleTy();
-        auto flatSeq = mlir::cast<fir::SequenceType>(flatTy);
-        auto eleTy = flatSeq.getEleTy();
-        auto rowSeqTy = fir::SequenceType::get({sectionBound}, eleTy);
+        auto eleTy = memberElementType(flatBase.getType());
+        auto rowSeqTy =
+            fir::SequenceType::get({runtimeCap ? fir::SequenceType::getUnknownExtent() : sectionBound}, eleTy);
         auto boxTy = fir::BoxType::get(rowSeqTy);
 
-        auto newShape = b.create<fir::ShapeOp>(loc, mlir::ValueRange{cBound.getResult()}).getResult();
+        auto newShape = b.create<fir::ShapeOp>(loc, mlir::ValueRange{bound}).getResult();
 
         auto sectionDg = b.create<hlfir::DesignateOp>(loc,
                                                       /*resultType0=*/boxTy,
@@ -5365,6 +6119,100 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     return maxSeen;
   }
 
+  /// The constant size ``M`` when the static ``(N, M)`` companion stands for every access to ``decl(i...) % memName``:
+  /// lower bound 1, element accesses only, and no length query unless every row is ``M`` long. The runtime-sized
+  /// flattening handles the rest.
+  static std::optional<int64_t> staticAosSize(hlfir::DeclareOp decl, llvm::StringRef memName) {
+    auto const maxSize = aosAllocMaxConstSize(decl, memName);
+    auto func = decl->getParentOfType<mlir::func::FuncOp>();
+    if (!maxSize || !func) return std::nullopt;
+    bool sameSize = true;
+    bool needsLength = false;
+    auto const onlyFreed = [](mlir::Operation* u) { return mlir::isa<fir::FreeMemOp>(u); };
+    mlir::WalkResult const result = func.walk([&](hlfir::DesignateOp memDg) -> mlir::WalkResult {
+      auto comp = memDg.getComponentAttr();
+      if (!comp || comp.getValue() != memName) return mlir::WalkResult::advance();
+      auto parent = mlir::dyn_cast_or_null<hlfir::DesignateOp>(memDg.getMemref().getDefiningOp());
+      if (!parent || !isDeclOrAlias(parent.getMemref(), decl)) return mlir::WalkResult::advance();
+      for (auto* u : memDg.getResult().getUsers()) {
+        if (auto store = mlir::dyn_cast<fir::StoreOp>(u)) {
+          auto am = allocmemBehind(store.getValue());
+          if (!am) continue;  // descriptor reset after ``DEALLOCATE``
+          sameSize &= traceConstInt(am.getShape().front()) == maxSize;
+          auto embox = store.getValue().getDefiningOp<fir::EmboxOp>();
+          if (!embox) return mlir::WalkResult::interrupt();
+          if (auto lbs = shiftLowerBounds(embox.getShape()))
+            if (llvm::any_of(*lbs, [](mlir::Value lb) { return traceConstInt(lb) != 1; }))
+              return mlir::WalkResult::interrupt();
+        } else if (auto load = mlir::dyn_cast<fir::LoadOp>(u)) {
+          for (auto* lu : load->getUsers()) {
+            if (mlir::isa<hlfir::DesignateOp>(lu)) continue;
+            if (mlir::isa<fir::BoxDimsOp>(lu)) {
+              needsLength = true;
+              continue;
+            }
+            // Anything but ``DEALLOCATE`` reads the member whole, asks ``ALLOCATED`` or passes it on.
+            auto addr = mlir::dyn_cast<fir::BoxAddrOp>(lu);
+            if (!addr || !llvm::all_of(addr->getUsers(), onlyFreed)) return mlir::WalkResult::interrupt();
+          }
+        } else if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(u); assign && assign.getLhs() == memDg.getResult()) {
+          if (parent.getIndices().size() != 1 || !traceConstInt(parent.getIndices().front())) needsLength = true;
+        } else {
+          return mlir::WalkResult::interrupt();
+        }
+      }
+      return mlir::WalkResult::advance();
+    });
+    if (result.wasInterrupted() || (needsLength && !sameSize)) return std::nullopt;
+    return maxSize;
+  }
+
+  /// A local array of records that neither companion form can represent would fail later without naming the member.
+  void diagnoseRaggedLocals(hlfir::DeclareOp decl) {
+    if (!mlir::isa_and_nonnull<fir::AllocaOp>(decl.getMemref().getDefiningOp())) return;
+    bool outerIsArray = false;
+    llvm::SmallVector<int64_t, 4> outerShape;
+    auto rec = peelToRecord(decl.getResult(0).getType(), outerIsArray, outerShape);
+    if (!rec || !outerIsArray) return;
+    for (auto& pair : rec.getTypeList()) {
+      if (!isAllocatableArrayMember(pair.second) || !aosAllocMaxConstSize(decl, pair.first) ||
+          staticAosSize(decl, pair.first) || raggedAosMemberFlattenable(decl, pair.first))
+        continue;
+      decl.emitError() << "hlfir-flatten-structs: member '" << pair.first << "' of the array of records '"
+                       << demangleVarName(decl.getUniqName())
+                       << "' is used whole, asked for its length or allocated with a lower bound other than 1, which "
+                          "needs ALLOCATE bounds known before the first ALLOCATE and the same lower bound at every one";
+      signalPassFailure();
+      return;
+    }
+  }
+
+  /// A runtime-sized array of records that stays whole has no storage in the SDFG, so writes through its members
+  /// would be lost.
+  void diagnoseUnsplitRuntimeRecords(hlfir::DeclareOp decl) {
+    auto alloca = mlir::dyn_cast_or_null<fir::AllocaOp>(decl.getMemref().getDefiningOp());
+    if (!alloca) return;
+    bool outerIsArray = false;
+    llvm::SmallVector<int64_t, 4> outerShape;
+    if (!peelToRecord(decl.getResult(0).getType(), outerIsArray, outerShape)) return;
+    if (isIndirectStructLocal(decl.getResult(0).getType())) return;
+    if (alloca.getNumOperands() == 0 && !llvm::is_contained(outerShape, fir::SequenceType::getUnknownExtent())) return;
+    llvm::SmallVector<mlir::Value, 8> values{decl.getResult(0), decl.getResult(1)};
+    for (size_t i = 0; i < values.size(); ++i)
+      for (auto* user : values[i].getUsers()) {
+        auto dg = mlir::dyn_cast<hlfir::DesignateOp>(user);
+        if (!dg) continue;
+        if (auto member = dg.getComponentAttr()) {
+          dg.emitError() << "hlfir-flatten-structs: member '" << member.getValue() << "' of the runtime-sized record "
+                         << "array '" << demangleVarName(decl.getUniqName())
+                         << "' cannot be flattened, so writes to it would be lost";
+          signalPassFailure();
+          return;
+        }
+        values.push_back(dg.getResult());
+      }
+  }
+
   static bool isLocallyFlattenable(hlfir::DeclareOp decl) {
     auto* def = decl.getMemref().getDefiningOp();
     auto alloca = mlir::dyn_cast_or_null<fir::AllocaOp>(def);
@@ -5387,11 +6235,10 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // ONLY when (a) no member is an allocatable array -- the Phase-5c
     // alloc-member AoS path still needs a static outer extent to size its 2D
     // companion -- (b) the declare's shape is a plain ``fir.shape`` so the
-    // extents are recoverable, and (c) every member is directly flattenable
-    // (the single-level companion path threads the runtime extents; the
-    // nested-leaf path still bakes static shapes, so a runtime-sized nested
-    // struct stays deferred).  Otherwise fall through to the loud downstream
-    // path rather than emit a mistyped companion.
+    // extents are recoverable.  Both the single-level and nested-leaf
+    // companion paths thread runtime outer extents; member extents remain
+    // static.  Otherwise fall through to the loud downstream path rather
+    // than emit a mistyped companion.
     bool runtimeSized = alloca.getNumOperands() != 0;
     for (auto d : outerShape)
       if (d == fir::SequenceType::getUnknownExtent()) runtimeSized = true;
@@ -5399,7 +6246,6 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       for (auto& pair : rec.getTypeList())
         if (isAllocatableArrayMember(pair.second)) return false;
       if (!decl.getShape() || !decl.getShape().getDefiningOp<fir::ShapeOp>()) return false;
-      if (!allMembersFlattenable(rec)) return false;
     }
     // Phase 5c-A: AoS + allocatable member.  Permitted when every
     // ``allocate(A(i)%<member>(M))`` site uses the SAME compile-
@@ -5413,8 +6259,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     if (outerIsArray) {
       for (auto& pair : rec.getTypeList()) {
         if (!isAllocatableArrayMember(pair.second)) continue;
-        if (!aosAllocMaxConstSize(decl, pair.first).has_value() && !raggedAosMemberFlattenable(decl, pair.first))
-          return false;
+        if (!staticAosSize(decl, pair.first) && !raggedAosMemberFlattenable(decl, pair.first)) return false;
       }
     }
     if (allMembersFlattenable(rec)) return true;
@@ -5440,59 +6285,15 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // miscompile.  A box leaf is a rebindable descriptor, not owned static
     // storage (cf. ``isIndirectStructLocal``); defer the whole struct to the
     // loud downstream path rather than half-flatten it.
-    return std::all_of(leaves.begin(), leaves.end(),
-                       [](const auto& leaf) { return !mlir::isa<fir::BaseBoxType>(leaf.leafTy); });
+    // Under runtime outer extents a box leaf is an array of descriptors, which must be refused here so that the caller
+    // names the member.
+    return std::all_of(leaves.begin(), leaves.end(), [&](const auto& leaf) {
+      return !mlir::isa<fir::BaseBoxType>(runtimeSized ? fir::unwrapSequenceType(leaf.leafTy) : leaf.leafTy);
+    });
   }
 
-  /// A struct local with component defaults (``type(t) :: q`` where ``t`` has
-  /// ``logical :: is_init = .false.``) is initialised by a ``fir.copy`` from
-  /// flang's constant ``<type>.DerivedInit`` global.  Once every other use of
-  /// the struct moved to the flat companions, that copy is all that keeps the
-  /// storage alive: replace it by one assign per scalar leaf whose default is a
-  /// constant.  A leaf without a default stays undefined, as in Fortran.
-  static void seedLeafDefaults(hlfir::DeclareOp decl, llvm::ArrayRef<CompanionLeaf> leaves) {
-    // The nested rewrite leaves the intermediate record designates (``q%c``) dead.
-    for (auto res : decl->getResults())
-      for (auto* u : llvm::make_early_inc_range(res.getUsers()))
-        if (mlir::isa<hlfir::DesignateOp>(u) && u->use_empty()) u->erase();
-    llvm::SmallVector<fir::CopyOp, 1> copies;
-    for (auto res : decl->getResults())
-      for (auto* u : res.getUsers()) {
-        auto cp = mlir::dyn_cast<fir::CopyOp>(u);
-        if (!cp || cp.getDestination() != res) return;
-        copies.push_back(cp);
-      }
-    auto module = decl->getParentOfType<mlir::ModuleOp>();
-    for (auto cp : copies) {
-      auto addr = cp.getSource().getDefiningOp<fir::AddrOfOp>();
-      auto init = addr ? module.lookupSymbol<fir::GlobalOp>(addr.getSymbol()) : fir::GlobalOp();
-      if (!init || !init.getConstant()) return;
-    }
-    for (auto cp : copies) {
-      auto addr = cp.getSource().getDefiningOp<fir::AddrOfOp>();
-      auto init = module.lookupSymbol<fir::GlobalOp>(addr.getSymbol());
-      mlir::OpBuilder b(cp);
-      for (auto& leaf : leaves) {
-        if (mlir::isa<fir::SequenceType>(fir::unwrapRefType(leaf.base.getType()))) continue;
-        auto val = hlfir_bridge::componentInitValue(init, leaf.path);
-        if (!val || !hlfir_bridge::scalarConstantValue(val)) continue;
-        b.create<hlfir::AssignOp>(cp.getLoc(), cloneConstantChain(b, val), leaf.base);
-      }
-      cp.erase();
-      if (addr->use_empty()) addr->erase();
-    }
-  }
-
-  /// Clone a ``fir.convert* (arith.constant)`` chain (a component default in a
-  /// global's body) to ``b``'s insertion point.
-  static mlir::Value cloneConstantChain(mlir::OpBuilder& b, mlir::Value v) {
-    auto* def = v.getDefiningOp();
-    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(def))
-      return b.create<fir::ConvertOp>(cv.getLoc(), cv.getType(), cloneConstantChain(b, cv.getValue()));
-    return b.clone(*def)->getResult(0);
-  }
-
-  static void splitLocal(hlfir::DeclareOp decl) {
+  /// :returns: false if a component default could not be moved onto the companions.
+  static bool splitLocal(hlfir::DeclareOp decl) {
     mlir::OpBuilder b(decl);
     auto* ctx = b.getContext();
     auto loc = decl.getLoc();
@@ -5551,14 +6352,38 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       llvm::SmallVector<std::string, 4> prefix;
       llvm::SmallVector<int64_t, 4> initialDims(outerShape.begin(), outerShape.end());
       llvm::SmallVector<FlatLeaf, 8> leaves;
-      if (!collectFlatLeaves(rec, prefix, initialDims, leaves)) return;
+      auto refuse = [&]() {
+        decl.emitError() << "hlfir-flatten-structs: a member of the local record '"
+                         << demangleVarName(decl.getUniqName())
+                         << "' has a shape that cannot be flattened, so writes to it would be lost";
+        return false;
+      };
+      if (!collectFlatLeaves(rec, prefix, initialDims, leaves)) return refuse();
 
       llvm::StringMap<mlir::Value> leafBase;
       llvm::SmallVector<CompanionLeaf, 8> companions;
+      bool const outerDynamic = llvm::is_contained(outerShape, fir::SequenceType::getUnknownExtent());
       for (auto& leaf : leaves) {
         auto memTy = leaf.leafTy;
-        auto newAlloca = b.create<fir::AllocaOp>(loc, memTy);
         auto declTy = fir::ReferenceType::get(memTy);
+        // As in the single-level path, a runtime-sized outer array needs a
+        // box variable form and live extents on both the alloca and declare.
+        // The leaf type is outer dims followed by static member dims.
+        mlir::Type res0Ty = declTy;
+        llvm::SmallVector<mlir::Value, 6> fullExtVals;
+        if (outerDynamic) {
+          fullExtVals = outerExtentValues(decl);
+          if (fullExtVals.size() != outerShape.size()) return refuse();
+          auto seq = mlir::dyn_cast<fir::SequenceType>(memTy);
+          if (!seq || seq.getShape().size() < outerShape.size()) return refuse();
+          for (auto d : seq.getShape().drop_front(outerShape.size())) {
+            if (d == fir::SequenceType::getUnknownExtent()) return refuse();
+            fullExtVals.push_back(b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(d)));
+          }
+          res0Ty = fir::BoxType::get(memTy);
+        }
+        auto newAlloca =
+            outerDynamic ? makeCompanionAlloca(b, loc, memTy, fullExtVals) : b.create<fir::AllocaOp>(loc, memTy);
         std::string suffix;
         std::string joinedKey;
         for (unsigned i = 0; i < leaf.path.size(); ++i) {
@@ -5570,23 +6395,26 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
           joinedKey += leaf.path[i];
         }
 
-        // Array leaves need a fir.shape operand on the declare.
-        // ``hlfir.declare op of array entity with a raw address
-        // base must have a shape operand``.  We derive extents
-        // from the leaf type itself; static extents only.
+        // Array leaves need a fir.shape operand on the declare.  Reuse live
+        // outer extents for a dynamic companion; preserve the static path.
         mlir::Value leafShape;
         if (auto seq = mlir::dyn_cast<fir::SequenceType>(memTy)) {
-          llvm::SmallVector<int64_t, 4> exts;
-          bool allStatic = true;
-          for (auto d : seq.getShape()) {
-            if (d == fir::SequenceType::getUnknownExtent()) {
-              allStatic = false;
-              break;
+          if (outerDynamic) {
+            auto shapeTy = fir::ShapeType::get(ctx, fullExtVals.size());
+            leafShape = b.create<fir::ShapeOp>(loc, shapeTy, fullExtVals);
+          } else {
+            llvm::SmallVector<int64_t, 4> exts;
+            bool allStatic = true;
+            for (auto d : seq.getShape()) {
+              if (d == fir::SequenceType::getUnknownExtent()) {
+                allStatic = false;
+                break;
+              }
+              exts.push_back(d);
             }
-            exts.push_back(d);
+            if (!allStatic) return refuse();
+            leafShape = emitStaticShape(b, loc, exts);
           }
-          if (!allStatic) return;  // dynamic extent unsupported
-          leafShape = emitStaticShape(b, loc, exts);
         }
 
         llvm::SmallVector<mlir::Value, 2> operands{newAlloca};
@@ -5598,7 +6426,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
         attrs.append("uniq_name", mlir::StringAttr::get(ctx, mintCompanionName(companionName)));
         attrs.append(declareSegments(b, /*hasShape=*/leafShape != nullptr));
         auto newDecl =
-            b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{declTy, declTy}, mlir::ValueRange(operands), attrs);
+            b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{res0Ty, declTy}, mlir::ValueRange(operands), attrs);
         leafBase[joinedKey] = newDecl.getResult(0);
         companions.push_back({leaf.path, newDecl.getResult(0)});
       }
@@ -5610,14 +6438,14 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // (``replaceStructArgNested``)  --  both sides build the same
       // ``leafBase`` and need the same chain-rewrite logic.
       rewriteChainsRootedAt(decl, leafBase);
-      if (!outerIsArray) seedLeafDefaults(decl, companions);
+      if (!seedDefaults(decl, rec, companions)) return false;
 
       if (decl.getResult(0).use_empty() && decl.getResult(1).use_empty()) {
         auto* allocaOp = decl.getMemref().getDefiningOp();
         decl.erase();
         if (allocaOp && allocaOp->use_empty()) allocaOp->erase();
       }
-      return;
+      return true;
     }
 
     // Single-level path  --  every member is flat directly.
@@ -5637,9 +6465,10 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
       // the kernel's ``allocate(A(i)%w(M))`` becomes a
       // semantic no-op).
       if (isAllocatableArrayMember(memTy) && outerIsArray) {
-        auto sizeOpt = aosAllocMaxConstSize(decl, memName);
+        auto sizeOpt = staticAosSize(decl, memName);
         if (!sizeOpt) {
-          // Runtime or multi-dimensional extents: the ELLPACK companion sized before the first ALLOCATE.
+          // Runtime or multi-dimensional extents, or a use that needs each row's bounds: the ELLPACK companion sized
+          // before the first ALLOCATE.
           flattenRaggedAosMember(decl, memName, mintCompanionName(baseName + "_" + memName));
           continue;
         }
@@ -5671,6 +6500,7 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
         llvm::SmallVector<mlir::Value, 2> const ops{newAlloca.getResult(), memberShape};
         auto newDecl = b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{refTy, refTy}, mlir::ValueRange{ops}, attrs);
+        stampOuterLowerBounds(decl, outerShape.size(), newDecl);
         memberBase[memName] = newDecl.getResult(0);
         concatMembers.insert(memName);  // tells designate rewriter
                                         // to merge outer + inner indices
@@ -5873,6 +6703,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
 
       auto newDecl =
           b.create<hlfir::DeclareOp>(loc, mlir::TypeRange{res0Ty, res1Ty}, mlir::ValueRange(operands), attrs);
+      // A concat companion has a shape of its own. The others reuse the record array's.
+      if (concat) stampOuterLowerBounds(decl, outerShape.size(), newDecl);
 
       memberBase[memName] = newDecl.getResult(0);
     }
@@ -5930,7 +6762,8 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // the nested path (``rewriteChainsRootedAt``), which already seeds both.
     collectFrom(decl.getResult(0));
     if (decl.getResult(1) != decl.getResult(0)) collectFrom(decl.getResult(1));
-    for (auto dg : designates) rewriteDesignate(dg, memberBase, concatMembers);
+    for (auto dg : designates)
+      if (!rewriteDesignate(dg, memberBase, concatMembers)) return false;
     for (auto a : aliasDecls)
       if (a.getResult(0).use_empty() && a.getResult(1).use_empty()) a.erase();
     // Sweep wrapper ops in REVERSE so each step's only users
@@ -5938,19 +6771,14 @@ struct FlattenStructsPass : public mlir::PassWrapper<FlattenStructsPass, mlir::O
     // try to erase its source.
     for (auto* w : llvm::reverse(wrapperOps))
       if (llvm::all_of(w->getResults(), [](mlir::Value v) { return v.use_empty(); })) w->erase();
-    if (!outerIsArray) {
-      llvm::SmallVector<CompanionLeaf, 8> companions;
-      for (auto& pair : rec.getTypeList())
-        if (auto it = memberBase.find(pair.first); it != memberBase.end())
-          companions.push_back({{pair.first}, it->second});
-      seedLeafDefaults(decl, companions);
-    }
+    if (!seedDefaults(decl, rec, companionsOf(rec, memberBase))) return false;
 
     if (decl.getResult(0).use_empty() && decl.getResult(1).use_empty()) {
       auto* allocaOp = decl.getMemref().getDefiningOp();
       decl.erase();
       if (allocaOp && allocaOp->use_empty()) allocaOp->erase();
     }
+    return true;
   }
 };
 

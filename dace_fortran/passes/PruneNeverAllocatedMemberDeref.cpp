@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 // PruneNeverAllocatedMemberDeref.cpp  --  erase a structured ``fir.if`` guard
-// whose body unconditionally dereferences an ALLOCATABLE / POINTER record
-// member that the whole module never allocates and never lets escape.
+// whose body unconditionally dereferences a polymorphic ALLOCATABLE / POINTER
+// record member that the whole module never allocates and never lets escape.
+// A member of another type, or of an object a dummy argument passes in, is the
+// caller's to allocate.
 // ============================================================================
 //
 // Merging a large USE-closure into one translation unit pulls in
@@ -39,7 +41,7 @@
 // The prune is keyed on that invariant, never on the branch condition or a
 // member name:
 //
-//   For each ALLOCATABLE / POINTER, record-typed struct-member slot type M
+//   For each polymorphic ALLOCATABLE / POINTER struct-member slot type M
 //   reachable in the module (keyed by parent RecordType + member name):
 //     * allocated(M) := some designate of M has its descriptor ref written
 //                       (``fir.store`` into the slot) -- covers explicit
@@ -50,7 +52,7 @@
 //                       an opaque callee could allocate it (this is also how
 //                       the allocatable runtime intrinsics take the slot).
 //     if NOT allocated(M) and NOT escapes(M):
-//       for every designate of M that sits in the ENTRY block of a result-less
+//       for every designate of M, on a non-dummy object, that sits in the ENTRY block of a result-less
 //       ``fir.if`` with no ``else`` region, erase that whole ``fir.if``.
 //
 // The escape trace stops at ``fir.load`` of the descriptor ref: the loaded box
@@ -58,9 +60,9 @@
 // callee cannot re-allocate the caller's slot -- only a write through the slot
 // address can.  Any unrecognised consumer of the descriptor ref is treated
 // conservatively as an escape, so a slot is pruned only when every use of it
-// module-wide is a plain read.  Restricting M to record-typed members keeps the
-// pass to the "opaque, never-constructed object" shape and away from ordinary
-// numeric allocatables.
+// module-wide is a plain read.  Restricting M to polymorphic record members,
+// which no caller can hand to the SDFG, keeps the pass to the "opaque,
+// never-constructed object" shape.
 //
 // Requiring the designate to sit in the ENTRY block of the guard is what makes
 // "the body unconditionally dereferences M" a syntactic check: the entry block
@@ -78,6 +80,7 @@
 // record allocatable/pointer member read inside such a guard.
 // ============================================================================
 
+#include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIRAttr.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
@@ -102,6 +105,22 @@ bool isAllocatableOrPointer(hlfir::DesignateOp dg) {
   if (!attrs) return false;
   return bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable) ||
          bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::pointer);
+}
+
+/// Whether the object ``v`` belongs to comes in through a dummy argument.
+bool rootsAtDummy(mlir::Value v) {
+  while (v) {
+    v = peelBoxReinterpret(v);
+    auto* def = v.getDefiningOp();
+    if (!def) return mlir::isa<mlir::BlockArgument>(v);
+    if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(def))
+      v = dc.getMemref();
+    else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def))
+      v = dg.getMemref();
+    else
+      return false;
+  }
+  return false;
 }
 
 /// Trace the descriptor ref forward.  Returns true if the slot could be
@@ -160,9 +179,8 @@ struct PruneNeverAllocatedMemberDerefPass
   llvm::StringRef getArgument() const final { return "hlfir-prune-never-allocated-member-deref"; }
   llvm::StringRef getDescription() const final {
     return "Erase a result-less fir.if guard whose entry block unconditionally "
-           "dereferences an allocatable/pointer record member that the module "
-           "never allocates and never lets escape (Fortran-standard UB under "
-           "the well-defined-input assumption).";
+           "dereferences a polymorphic allocatable/pointer member of a non-dummy "
+           "object that the module never allocates and never lets escape.";
   }
 
   void runOnOperation() override {
@@ -170,9 +188,9 @@ struct PruneNeverAllocatedMemberDerefPass
 
     // Group every record-member designate by (parent RecordType, member name)
     // so allocation / escape is judged over the whole slot type, module-wide.
-    // A member is a prune CANDIDATE only when it is an allocatable / pointer
-    // record-typed slot; a member is only prunable when NO designate of that
-    // slot type is written or escapes.
+    // A member is a prune CANDIDATE only when it is a polymorphic allocatable /
+    // pointer slot, which no caller can hand to the SDFG; a member is only
+    // prunable when NO designate of that slot type is written or escapes.
     llvm::StringMap<llvm::SmallVector<hlfir::DesignateOp, 2>> designatesBySlot;
     llvm::StringMap<bool> candidate;
 
@@ -184,10 +202,11 @@ struct PruneNeverAllocatedMemberDerefPass
       if (!rec) return;
       std::string const key = (rec.getName() + "::" + compAttr.getValue()).str();
       designatesBySlot[key].push_back(dg);
-      // Candidate = allocatable/pointer member whose pointee is itself a record
-      // (the "opaque object" shape); plain numeric allocatables are out of
-      // scope for this prune.
-      if (isAllocatableOrPointer(dg) && mlir::isa<fir::RecordType>(unwrapFIRWrappers(dg.getResult().getType())))
+      // Candidate = polymorphic allocatable/pointer member whose pointee is a
+      // record (the "opaque object" shape); every other member is out of scope
+      // for this prune.
+      if (isAllocatableOrPointer(dg) && mlir::isa<fir::ClassType>(fir::unwrapRefType(dg.getResult().getType())) &&
+          mlir::isa<fir::RecordType>(unwrapFIRWrappers(dg.getResult().getType())))
         candidate[key] = true;
     });
 
@@ -205,9 +224,11 @@ struct PruneNeverAllocatedMemberDerefPass
           break;
         }
       if (unsafe) continue;
-      for (hlfir::DesignateOp const dg : kv.second)
+      for (hlfir::DesignateOp dg : kv.second) {
+        if (rootsAtDummy(dg.getMemref())) continue;
         if (fir::IfOp guard = enclosingUnconditionalGuard(dg))
           if (guardSet.insert(guard.getOperation()).second) guards.push_back(guard);
+      }
     }
 
     if (guards.empty()) return;

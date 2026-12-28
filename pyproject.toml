@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dace-fortran"
-version = "1.7.1"
+version = "1.7.2"
 description = "Fortran (HLFIR) frontend for the DaCe data-centric framework"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -60,6 +60,9 @@ testing = [
 ]
 # mpi4py builds against the system MPI: ``MPICC=mpicc uv sync --group mpi``.
 mpi = ["mpi4py"]
+# The ICON end-to-end runs read and compare ICON NetCDF output (scripts/run_icon_solve_nh_atmosphere_e2e.py,
+# tests/icon/full/compare_icon_*.py).
+icon = ["netCDF4"]
 # Pinned so a local ``pre-commit run`` agrees with the CI ``format`` job (see .pre-commit-config.yaml).
 linting = [
     "pre-commit",

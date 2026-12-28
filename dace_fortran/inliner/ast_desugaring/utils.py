@@ -127,6 +127,14 @@ def find_named_ancestor(node: Base) -> NAMED_STMTS_OF_INTEREST_TYPES | None:
     return ast_utils.atmost_one(ast_utils.children_of_type(anc, NAMED_STMTS_OF_INTEREST_CLASSES))
 
 
+def find_ancestor(node: Base, classes: type | tuple[type, ...]) -> Base | None:
+    """Nearest strict ancestor of ``node`` that is an instance of ``classes``, or None."""
+    anc = node.parent
+    while anc is not None and not isinstance(anc, classes):
+        anc = anc.parent
+    return anc
+
+
 def lineage(anc: Base, des: Base) -> tuple[Base, ...] | None:
     """Path from anc to des, or None if des is not a descendant of anc."""
     if anc is des:

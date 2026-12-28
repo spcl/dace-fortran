@@ -81,6 +81,18 @@ inline constexpr const char* kShapeHintAttr = "hlfir_bridge.shape_hint";
 /// flattened dim.
 inline constexpr const char* kLbHintAttr = "hlfir_bridge.lb_hint";
 
+/// StringAttr on a kernel local that stands for state of the caller no binding can hand back: why, for the
+/// variable's ``unbindable_reason``.
+inline constexpr const char* kUnbindableAttr = "hlfir_bridge.unbindable";
+
+/// Module ArrayAttr of StringAttrs: why the bindings refuse a DEALLOCATE or a conditional pointer association of the
+/// caller's that they cannot hand back.
+inline constexpr const char* kCallerDeallocationsAttr = "hlfir_bridge.caller_deallocations";
+
+/// Module ArrayAttr of [module, name] StringAttr pairs: the record arrays the host allocates, whose members
+/// hlfir-flatten-structs holds flattened from index 1. The bindings stop when one has another lower bound.
+inline constexpr const char* kHostRecordArraysAttr = "hlfir_bridge.host_record_arrays";
+
 /// Extract the short Fortran name from Flang's mangled name (e.g. "_QFcompute_z_v_grad_wEnproma" -> "nproma"); consults
 /// a thread-local override map (set by extract_vars) to avoid inlined-dummy vs caller-scope short-name collisions.
 std::string extractName(const std::string& mangled);
@@ -98,6 +110,7 @@ void clearManglingOverrides();
 /// Set the entry procedure's F-scope name; extractName consults it to scope-qualify non-entry-scope declares on demand.
 /// Set once per build after set_entry_symbol; cleared with the override map each fresh extract. Per thread.
 void setEntryScope(const std::string& scope);
+std::string getEntryScope();
 
 /// Set of short names colliding across F-scopes; extractName qualifies as <scope>_<short> only for names in this set,
 /// keeping unambiguous ones bare. Per thread, cleared each fresh extract.
@@ -204,6 +217,16 @@ struct ShapeOperandInfo {
 /// Single decoder for the AnyShapeOrShiftType shape operand of hlfir.declare/fir.declare; the one source of truth
 /// extent/lower-bound helpers share instead of re-matching ShapeOp/ShapeShiftOp by hand.
 ShapeOperandInfo classifyShapeOperand(mlir::Value shape);
+
+/// The shape operand holding the declared bounds of the component ``dg`` designates.  flang puts it on
+/// ``component_shape`` when the member is subscripted (``s%w(0)``) and on ``shape`` when it is named whole (``s%w``).
+/// Without subscripts ``shape`` is the member's only for one record: over an array of them it is the records' shape.
+inline mlir::Value componentBoundsShape(hlfir::DesignateOp dg) {
+  if (dg.getComponentShape() || !dg.getIndices().empty()) return dg.getComponentShape();
+  mlir::Type base = dg.getMemref().getType();
+  if (auto box = mlir::dyn_cast<fir::BaseBoxType>(base)) base = box.getEleTy();
+  return mlir::isa<fir::RecordType>(fir::unwrapRefType(base)) ? dg.getShape() : mlir::Value();
+}
 
 /// Extract extent SSA values from a fir.shape or fir.shape_shift; empty if neither (or null).
 llvm::SmallVector<mlir::Value, 4> extractExtents(mlir::Value shape);

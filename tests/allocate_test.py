@@ -15,7 +15,9 @@ subroutine main(d)
 end subroutine main"""
     sdfg = build_sdfg(src, tmp_path, name="main").build()
     a = np.full([4, 5], 42, order="F", dtype=np.float64)
-    sdfg(d=a)
+    # Deferred-shape dummy: lower bounds bind explicitly (allocate(d(4, 5))
+    # is 1-based, so both offsets are 1).
+    sdfg(d=a, offset_d_d0=np.int64(1), offset_d_d1=np.int64(1))
     assert a[0, 0] == 42
     assert a[1, 0] == 5.5
     assert a[2, 0] == 42
@@ -46,6 +48,34 @@ end module
         NotImplementedError, match=r"ALLOCATE of the component 'msg' of an array element.*keep_external"
     ):
         build_sdfg(src, tmp_path, name="setup", entry="comm::setup").build()
+
+
+def test_allocating_a_member_of_one_array_element_sizes_that_element(tmp_path):
+    """``ALLOCATE(send(i) % msg(i, ...))`` of a local record array sizes one element's member: the
+    flattened ``send_msg`` companion is padded, and a table keeps each element's own extents."""
+    src = """
+module comm
+  implicit none
+  type packet
+    complex(8), allocatable :: msg(:, :)
+  end type
+contains
+  subroutine setup(n, total)
+    integer, intent(in) :: n
+    integer, intent(out) :: total
+    type(packet), allocatable :: send(:)
+    allocate(send(n))
+    allocate(send(1) % msg(2, 5))
+    allocate(send(n) % msg(n, 3))
+    total = size(send(1) % msg, 1) + 10 * size(send(1) % msg, 2) &
+          + 100 * size(send(n) % msg, 1) + 1000 * size(send(n) % msg, 2)
+  end subroutine
+end module
+"""
+    total = np.zeros(1, dtype=np.int32)
+    build_sdfg(src, tmp_path, name="setup", entry="comm::setup").build()(n=4, total=total)
+    # Extents (2, 5) of the first element and (4, 3) of the last.
+    assert total[0] == 2 + 10 * 5 + 100 * 4 + 1000 * 3
 
 
 @pytest.mark.parametrize("flag", [0, 1])
@@ -192,3 +222,18 @@ end subroutine
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_pointer_allocate_with_source_raises(tmp_path):
+    """``ALLOCATE(p, SOURCE=s)`` of a POINTER stays a runtime call, so the copy of ``s`` has no lowering."""
+    src = """
+subroutine main(s, d)
+  double precision, intent(in) :: s(4)
+  double precision, intent(out) :: d(4)
+  double precision, pointer :: p(:)
+  allocate (p, source=s)
+  d = p
+  deallocate (p)
+end subroutine main"""
+    with pytest.raises(Exception, match="_FortranAPointerAllocateSource"):
+        build_sdfg(src, tmp_path, name="main").build()

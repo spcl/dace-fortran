@@ -43,12 +43,16 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
+#include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Value.h"
 
@@ -65,6 +69,39 @@ inline mlir::Value peelFirConverts(mlir::Value v) {
     v = cv.getValue();
   }
   return v;
+}
+
+/// True when ``call`` goes to a registered external that only reads operand ``index``: ``Intent.IN``, or passed by
+/// value.  The flags of ``hlfir.external_read_only`` count the signature's arguments, and
+/// ``hlfir-marshal-external-structs`` has since replaced each record by its members (``hlfir.aos_marshal_groups``).
+/// Any other callee may write every reference it gets.
+inline bool externalOnlyReads(fir::CallOp call, unsigned index) {
+  auto const callee = call.getCallee();
+  auto module = call->getParentOfType<mlir::ModuleOp>();
+  auto const registry = module->getAttrOfType<mlir::DictionaryAttr>("hlfir.external_read_only");
+  if (!callee || !registry) return false;
+  llvm::StringRef const symbol = callee->getRootReference().getValue();
+  mlir::DenseBoolArrayAttr flags;
+  for (auto const& entry : registry) {
+    llvm::StringRef const name = entry.getName().getValue();
+    if (symbol == name || symbol.ends_with(("P" + name).str()))
+      flags = mlir::dyn_cast<mlir::DenseBoolArrayAttr>(entry.getValue());
+  }
+  if (!flags) return false;
+  llvm::ArrayRef<int64_t> groups;  // flat [start, count, ...]
+  if (auto fn = module.lookupSymbol<mlir::func::FuncOp>(symbol))
+    if (auto attr = fn->getAttrOfType<mlir::DenseI64ArrayAttr>("hlfir.aos_marshal_groups")) groups = attr.asArrayRef();
+  int64_t at = 0;
+  for (bool const readOnly : flags.asArrayRef()) {
+    int64_t width = 1;
+    if (!groups.empty() && groups.front() == at) {
+      width = groups[1];
+      groups = groups.drop_front(2);
+    }
+    at += width;
+    if (static_cast<int64_t>(index) < at) return readOnly;
+  }
+  return false;
 }
 
 /// Fold a value to a constant integer through ``arith.constant`` /
@@ -140,6 +177,36 @@ inline std::optional<llvm::SmallVector<mlir::Value, 4>> shiftLowerBounds(mlir::V
     return lbs;
   }
   return std::nullopt;
+}
+
+/// The declare a designate, load or convert chain starts at, null when it starts elsewhere.
+inline hlfir::DeclareOp traceToRootDeclare(mlir::Value v) {
+  for (int i = 0; i < 128 && v; ++i) {
+    auto* d = v.getDefiningOp();
+    if (!d) return {};
+    if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d))
+      v = cv.getValue();
+    else if (auto ld = mlir::dyn_cast<fir::LoadOp>(d))
+      v = ld.getMemref();
+    else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d))
+      v = dg.getMemref();
+    else
+      return mlir::dyn_cast<hlfir::DeclareOp>(d);
+  }
+  return {};
+}
+
+/// The function part of a ``_QF<encl>E<name>`` uniq_name for a temp local to the function around ``op``:
+/// ``_QPfn`` -> ``fn``, ``_QMmodPfn`` -> ``mod_fn``.
+inline std::string enclosingScopeName(mlir::Operation* op) {
+  auto fn = op->getParentOfType<mlir::func::FuncOp>();
+  if (!fn) return "anon";
+  std::string const sym = fn.getSymName().str();
+  if (sym.rfind("_QP", 0) == 0) return sym.substr(3);
+  if (sym.rfind("_QM", 0) != 0) return sym;
+  auto const p = sym.find('P', 3);
+  if (p == std::string::npos) return sym.substr(3);
+  return sym.substr(3, p - 3) + "_" + sym.substr(p + 1);
 }
 
 }  // namespace hlfir_bridge

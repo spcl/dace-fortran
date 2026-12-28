@@ -29,10 +29,10 @@ def test_cpp_not_equal_selects_its_arm():
 
 def test_inplace_rewrite_keeps_the_file_mode(tmp_path):
     path = tmp_path / "kernel.f90"
-    path.write_text("x = y**2.0\n")
+    path.write_text("real(wp) :: x\n")
     path.chmod(0o644)
-    assert preprocess_cli.main(["--in", str(path), "--inplace", "--rewrite-integer-powers"]) == 0
-    assert path.read_text() == "x = (y*y)\n"
+    assert preprocess_cli.main(["--in", str(path), "--inplace", "--normalize-kind"]) == 0
+    assert path.read_text() == "real(8) :: x\n"
     assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
 

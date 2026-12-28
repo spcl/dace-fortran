@@ -11,11 +11,12 @@ from collections.abc import Container
 from typing import Any
 
 import dace
-from dace import SDFG, dtypes, symbolic
+from dace import SDFG, dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.replace import replace_in_codeblock, tokenize_cpp
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from ordered_set import OrderedSet
 
 from dace_fortran.dace_types import connectors, explicit_cf_compatible
@@ -91,7 +92,12 @@ def assignment_tasklet(state: SDFGState, lhs: str, rhs: str) -> None:
     class ReadsToConnectors(ast.NodeTransformer):
         def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
             if isinstance(node.value, ast.Name) and node.value.id in arrays:
-                return connector(node.value.id, ast.unparse(node))
+                data = node.value.id
+                if not any(isinstance(n, ast.Name) and n.id in arrays for n in ast.walk(node.slice)):
+                    return connector(data, ast.unparse(node))
+                # An index read from a container (``a[ip[0]]``) is no memlet subset: the tasklet indexes the whole array
+                whole = connector(data, f"{data}[{subsets.Range.from_array(arrays[data])}]")
+                return ast.Subscript(value=whole, slice=self.visit(node.slice), ctx=ast.Load())
             return self.generic_visit(node)
 
         def visit_Name(self, node: ast.Name) -> ast.AST:
@@ -174,21 +180,42 @@ def last_value_read_after_loop(sdfg: SDFG, name: str) -> bool:
     )
 
 
+def promote_scalars(sdfg: SDFG) -> set[str]:
+    """Run ScalarToSymbolPromotion on ``sdfg`` and return the names it gave an entry value for want of one.
+
+    Only right after the pass do its entry values stand alone: simplify fuses the edge that holds them with the next
+    ones, and an assignment of the program then looks the same.
+    """
+    before = sdfg.start_block
+    ScalarToSymbolPromotion().apply_pass(sdfg, {})
+    start = sdfg.start_block
+    if start is before or not start.label.startswith(PROMOTED_INIT_STATE):
+        return set()
+    return {name for edge in sdfg.out_edges(start) for name in edge.data.assignments}
+
+
 def drop_undefined_init(sdfg: SDFG, name: str) -> None:
     """Forget the entry value ScalarToSymbolPromotion gave ``name`` to keep it out of the signature.
 
     A read reaching that value sees Fortran's undefined variable, so the value means nothing. As a scalar write it
     would be an access outside the loop that owns ``name``, and LoopToMap would refuse to privatize it per iteration.
     """
-    start = sdfg.start_block
-    if start.label == PROMOTED_INIT_STATE:
-        for edge in sdfg.out_edges(start):
-            edge.data.assignments.pop(name, None)
+    for edge in sdfg.out_edges(sdfg.start_block):
+        if edge.data.assignments.get(name) == "0":
+            del edge.data.assignments[name]
 
 
 @explicit_cf_compatible
 class DemoteNonStructuralSymbols(ppl.Pass):
-    """Demote every interstate-assigned symbol that no iteration domain or data access reads to a scalar."""
+    """Demote every interstate-assigned symbol that no iteration domain or data access reads to a scalar.
+
+    :param undefined: symbols of the outermost SDFG whose entry value stands for an undefined variable
+                      (:func:`promote_scalars`).
+    """
+
+    def __init__(self, undefined: Container[str] = ()) -> None:
+        super().__init__()
+        self.undefined = undefined
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -209,7 +236,8 @@ class DemoteNonStructuralSymbols(ppl.Pass):
                 structural = structural if structural is not None else structural_symbols(sd)
                 if name in structural or last_value_read_after_loop(sd, name):
                     continue
-                drop_undefined_init(sd, name)
+                if sd is sdfg and name in self.undefined:
+                    drop_undefined_init(sd, name)
                 demote_symbol(sd, name)
                 demoted += 1
                 # A demotion adds tasklets and accesses whose subscripts can name other candidates.

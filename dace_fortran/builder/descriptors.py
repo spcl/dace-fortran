@@ -11,6 +11,7 @@ classification.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -21,10 +22,15 @@ from dace import SDFG
 from dace_fortran.builder.access import (
     apply_reserved,
     cc_alias_view_spec,
+    element_region,
+    element_storage_name,
     resolve_object_member,
     resolve_object_member_expr,
 )
 from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
+
+#: The symbol an ``ALLOCATE`` binds for one extent of its array.
+_EXTENT_RE = re.compile(r"_d\d+$")
 
 if TYPE_CHECKING:
     from dace_fortran.builder import SDFGBuilder
@@ -55,7 +61,7 @@ _MEMBER_REF_EXPR = re.compile(r"[A-Za-z_]\w*(?:\s*%\s*[A-Za-z_]\w*)+(?:\[[^\]]*\
 #: heuristic), which drops their store and no-ops the loop.  Not Fortran-derived
 #: flat member names (those never start with ``__``), so excluding them narrows
 #: the alias heuristic to its real domain rather than special-casing.
-_SYNTH_SCALAR_PREFIXES = ("__sc_", "__al_", "__brk_", "__brkc_")
+_SYNTH_SCALAR_PREFIXES = ("__sc_", "__al_", "__brk_", "__brkc_", "__req_")
 
 
 def _is_synth_scalar(name: str) -> bool:
@@ -499,9 +505,16 @@ DTYPE = {
 
 
 def dt(s: str) -> dace.typeclass:
-    """Map a Fortran type string to its DaCe ``typeclass`` (default ``float64``)."""
+    """Map a Fortran type string to its DaCe ``typeclass`` (unknown strings raise)."""
+    # An assumed-length CHARACTER dummy retains only its first byte for the stripped character-runtime plumbing;
+    # character data itself is not modelled.
+    if s.startswith("!fir.boxchar<"):
+        return cast(dace.typeclass, DTYPE["uint8"])
     # ``dace.float64`` & co. are declared as array classes for annotations; at runtime they are typeclasses.
-    return cast(dace.typeclass, DTYPE.get(s, dace.float64))
+    try:
+        return cast(dace.typeclass, DTYPE[s])
+    except KeyError:
+        raise NotImplementedError(f"unsupported Fortran dtype {s!r}: no DaCe typeclass mapping") from None
 
 
 def sdfg_name(builder: SDFGBuilder) -> str:
@@ -547,6 +560,33 @@ def _fortran_strides(dims: Sequence[Any]) -> list[Any]:
         strides.append(acc)
         acc = acc * d
     return strides
+
+
+def _written_after_allocate(nodes: Sequence[NodeLike]) -> dict[str, set[str]]:
+    """``{extent: names}`` for every ``<arr>_d<i>`` an ``ALLOCATE`` binds: the names written after it in program order,
+    or anywhere in a loop around it."""
+    after: dict[str, set[str]] = {}
+
+    def walk(children: Sequence[NodeLike]) -> tuple[set[str], set[str]]:
+        written: set[str] = set()
+        bound: set[str] = set()
+        for c in children:
+            names = {str(a).split("[", 1)[0].strip() for a in c.call_args or []} | {c.target, c.loop_iter}
+            for later in after.values():
+                later |= names
+            if c.kind == "assign" and _EXTENT_RE.search(c.target):
+                after.setdefault(c.target, set())
+                bound.add(c.target)
+            inner_written, inner_bound = walk([*c.children, *c.else_children])
+            if c.kind in ("loop", "while"):
+                for extent in inner_bound:
+                    after[extent] |= names | inner_written
+            written |= names | inner_written
+            bound |= inner_bound
+        return written, bound
+
+    walk(nodes)
+    return after
 
 
 def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
@@ -622,6 +662,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
     ptr_rebind_src = {t: next(iter(s)) for t, s in rebind_srcs.items() if len(s) == 1}
 
     shape_syms = {}
+    resized = _written_after_allocate(builder.ast)
     for v in builder.arrays.values():
         syms = list(v.shape_symbols)
         # Whole-array pointer-rebind view (``p => a`` / ``p => s%w``): the
@@ -653,6 +694,13 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             and len(syms) == len(builder.arrays[ptr_rebind_src[v.fortran_name]].shape_symbols)
         ):
             syms = list(builder.arrays[ptr_rebind_src[v.fortran_name]].shape_symbols)
+        # Section view whose full ``:`` dim did not render in the bridge: the
+        # view dim spans the whole source dim, so take the source's extent.
+        if v.role == "view_alias" and ":" in syms and v.view_source in builder.arrays:
+            src_syms = builder.arrays[v.view_source].shape_symbols
+            sliced_dims = [i for i, sub in enumerate(v.view_subset) if ":" in sub]
+            src_ext = [f"{v.view_source}_d{i}" if s == "?" else s for i, s in enumerate(src_syms)]
+            syms = [src_ext[sliced_dims[d]] if s == ":" else s for d, s in enumerate(syms)]
         for dim, s in enumerate(syms):
             if s == "?":
                 syms[dim] = f"{v.fortran_name}_d{dim}"
@@ -661,6 +709,13 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         # pointer object's name.  Rewrite them to the real SDFG symbol so the
         # registration loop below sees a registered name.
         syms = [resolve_object_member_expr(builder, str(s)) for s in syms]
+        # Fortran fixes an extent at the ALLOCATE: one whose variables change later is the value bound there.
+        for d, s in enumerate(syms):
+            extent = f"{v.fortran_name}_d{d}"
+            if extent in resized and resized[extent] & {
+                str(x) for x in dace.symbolic.pystr_to_symbolic(s).free_symbols
+            }:
+                syms[d] = extent
         shape_syms[v.fortran_name] = syms
         # A SEPARATE ``fir.box_dims`` synthetic ``<name>_d<i>`` -- minted by an
         # inlined ``SIZE(arr, i+1)`` (e.g. the ``init_zero_3d_dp`` zero-fill) and
@@ -748,6 +803,8 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         names = re.findall(r"[A-Za-z_]\w*", s)
         return s if names and all(n in sdfg.symbols or n in ("max", "min") for n in names) else None
 
+    storage_views: dict[str, SyntheticVar] = {}
+    whole_view_offsets: dict[str, str] = {}
     for v in builder.arrays.values():
         if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype):
             continue
@@ -894,26 +951,19 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                             f"int_floor(({hi}) - ({lo}) - 1 + {sec_stride}, {sec_stride})"
                         )
                     view_strides.append(src_strides[src_d] * sec_stride)
-            # Only honour the derived strides if their length matches
-            # the view's rank.  ``view_reshape`` cases use a
-            # ``fir.convert`` to flatten the section (rank reduction
-            # beyond just scalar dims), so the per-surviving-section-
-            # dim stride list has more entries than the view has dims.
-            # In those cases the section is contiguous in storage and
-            # ``[1, ...]`` is correct.
-            if len(view_strides) != len(dims):
-                view_strides = [1] * len(dims) if len(dims) > 0 else None
-            else:
-                dims = [section_extents.get(d, extent) for d, extent in enumerate(dims)]
-            # An assumed-size dummy has no extent of its own: aliasing a whole actual (``ind(*)`` <- ``igk(n, nks)``)
-            # or, by sequence association, an element of one (``ind(*)`` <- ``igk(1, ik)``), its last dimension is
-            # what the actual's storage from that element on leaves after the leading ones.
-            last = len(dims) - 1
             element_actual = (
                 src_dims is not None
                 and len(v.view_subset) == len(src_dims)
                 and all(sub and ":" not in sub for sub in v.view_subset)
             )
+            # An array element as actual: the dummy takes the storage from there on, column-major over its own shape.
+            # A flattening ``fir.convert`` yields more strides than the view has dims. The section is then contiguous.
+            if len(view_strides) != len(dims):
+                view_strides = _fortran_strides(dims) if element_actual and len(dims) > 1 else [1] * len(dims)
+            else:
+                dims = [section_extents.get(d, extent) for d, extent in enumerate(dims)]
+            # An assumed-size dummy takes its last extent from what the actual's storage leaves.
+            last = len(dims) - 1
             if (
                 src_dims
                 and (v.view_subset == [""] or element_actual)
@@ -935,6 +985,15 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 dtype=dt(v.dtype),
                 strides=view_strides,
             )
+            # No subset of the source names the elements from inside a column on. A rank-1 view of the whole source
+            # does: the link from it is exact, and the one from the source covers everything.
+            if element_actual and src_dims:
+                source = [_dim(s) for s in src_dims]
+                if element_region(v.view_subset, source, math.prod(dims)) is None:
+                    storage = element_storage_name(v.fortran_name)
+                    sdfg.add_view(storage, shape=[math.prod(source)], dtype=dt(v.dtype), strides=[1])
+                    storage_views[storage] = _synth_view_alias(builder.arrays[v.view_source], storage)
+                    shape_syms[storage] = [str(math.prod(source))]
         else:
             # Length-1 transient arrays become Scalars for better
             # compatibility with DaCe transformations (which often
@@ -985,26 +1044,40 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
             if sym_name not in sdfg.symbols:
                 sdfg.add_symbol(sym_name, dace.int64)
             if v.bounds_remap_view:
-                # The view's OWN access offset is its Fortran lower bound,
-                # which the mark pass pins to 1 (``p(1:n*k) => ...``): a
-                # ``p(i)`` / ``p(i, j)`` access subtracts 1 to reach the
-                # 0-based view element.  The per-rebind SOURCE column
-                # offset (``a(:, c0:c1)``) is carried by the
-                # original->view linking memlet's source subset (see
+                # The view's OWN access offset is its Fortran lower bound: the
+                # remap shape-shift's per-dim lb, surfaced by extract_vars as
+                # ``lower_bounds`` (``p(1:n*k) => ...`` pins them to 1; a
+                # ``p(-1:0, 0:1) => ...`` remap carries -1 / 0).  A
+                # ``p(i)`` / ``p(i, j)`` access subtracts it to reach the
+                # 0-based view element.  The per-rebind SOURCE column offset
+                # (``a(:, c0:c1)``) is carried by the original->view linking
+                # memlet's source subset (see
                 # ``VarInfo.bounds_remap_source_subset`` / access.py), NOT
-                # here -- so every dim's access offset is the constant 1 (an offset of 0 would land every
-                # ``p(i)`` write one slot past its element).
-                builder.offset_values[sym_name] = 1
+                # here.  An unknown bound stays FREE: never bake 1, which
+                # would silently misindex a non-default remap lb.
+                lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
+                builder.offset_values[sym_name] = _offset_value(lb)
                 continue
-            lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "1"
+            # A dim the VarInfo has no bound for is NOT known to be 1-based:
+            # struct-member companions list only the bounds they recovered
+            # (record dims, ...), and a deferred member desc is runtime-bounded.
+            # Keep its offset free and caller-bindable rather than baking 1.
+            lb = v.lower_bounds[d] if d < len(v.lower_bounds) else "?"
             offset = _offset_value(lb)
             if offset is None and v.role == "view_alias" and v.view_subset == [""]:
-                # Whole-array ``p => a`` takes a's bounds: ICON's ``p_pat => p_patch % comm_pat_e`` left
-                # free bound the alias's offset to 0 and shifted every ``pelist_recv(np)`` read by one.
-                offset = f"offset_{v.view_source}_d{d}"
-                if offset not in sdfg.symbols:
-                    sdfg.add_symbol(offset, dace.int64)
+                whole_view_offsets[sym_name] = f"offset_{v.view_source}_d{d}"
             builder.offset_values[sym_name] = offset
+
+    # Whole-array ``p => a`` takes a's bounds: ICON's ``p_pat => p_patch % comm_pat_e`` left free bound the alias's
+    # offset to 0 and shifted every ``pelist_recv(np)`` read by one. After the loop, when the source's bound is known:
+    # a constant one has no symbol left for the alias to name.
+    for sym_name, source_offset in whole_view_offsets.items():
+        source_bound = builder.offset_values.get(source_offset)
+        if source_bound is None and source_offset not in sdfg.symbols:
+            sdfg.add_symbol(source_offset, dace.int64)
+        builder.offset_values[sym_name] = source_offset if source_bound is None else source_bound
+
+    builder.arrays.update(storage_views)
 
     # Scalars that are the TARGET of a scalar POINTER rebind (``tmp => x``)
     # must be materialised as a length-1 ARRAY, not a ``Scalar``: the rebind
@@ -1017,7 +1090,9 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
         a.view_source for a in builder.arrays.values() if a.role == "view_alias" and a.view_source in builder.scalars
     }
     for v in builder.scalars.values():
-        if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype):
+        # A polymorphic object has no value descriptor; only its flattened
+        # numeric members participate in the SDFG.
+        if _is_flang_internal(v.fortran_name) or is_character_dtype(v.dtype) or v.dtype.startswith("!fir.class<"):
             continue
         if v.fortran_name in scalar_view_sources and v.fortran_name not in sdfg.arrays:
             # length-1 Array view source (see note above).  Local target ->
@@ -1178,17 +1253,19 @@ def auto_declare_synth(builder: SDFGBuilder, name: str, ctx: Ctx) -> None:
     # ``__brk_<N>`` is the pre-body snapshot of a PURE-SCALAR / counter-only
     # break continuation (no array reads) -- a plain symbol assignment is
     # exact, so it is a SYMBOL too.
-    is_sym = name.startswith(("__brk_", "__al_"))
+    is_sym = name.startswith(("__brk_", "__al_", "__req_"))
     # ``__brkc_<N>`` is the array-dependent break continuation (see
     # dispatch.cpp): a tasklet writes the boolean into it and the break
     # guard reads it by its BARE name.  It is a SCALAR transient (verified
     # that a scalar reads correctly on a ConditionalBlock branch /
     # interstate edge -- no length-1 array needed).
-    v = SyntheticVar(fortran_name=name, dtype="int32", role="symbol" if is_sym else "scalar")
+    # ``__req_<N>`` is a value an ALLOCATE guard tasklet reads.
+    dtype = "int64" if name.startswith("__req_") else "int32"
+    v = SyntheticVar(fortran_name=name, dtype=dtype, role="symbol" if is_sym else "scalar")
     if is_sym:
         builder.symbols[name] = v
         if name not in ctx.sdfg.symbols:
-            ctx.sdfg.add_symbol(name, dace.int32)
+            ctx.sdfg.add_symbol(name, getattr(dace, dtype))
     else:
         builder.scalars[name] = v
         if name not in ctx.sdfg.arrays:

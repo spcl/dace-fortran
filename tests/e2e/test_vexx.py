@@ -68,21 +68,19 @@ def binding_entry(sdfg, plan, src_path: Path, out: Path, lib_name: str):
 
     fn = lib.load().run_vexx_dace_c
     fn.restype = None
-    fn.argtypes = [ctypes.c_int] * 5 + [ctypes.c_void_p, ctypes.c_void_p]
+    fn.argtypes = [ctypes.c_int] * 8 + [ctypes.c_void_p, ctypes.c_void_p]
     return fn
 
 
 def test_vexx_pipeline_numerical_e2e(tmp_path, e2e_cpu_args):
     """Pre- vs post-optimize bit-exact, and post-optimize vs gfortran to fp64 precision."""
-    lda, n, m, npol, max_ibands = 4, 4, 1, 1, 1
-
-    # gfortran reference (identity on the no-op path -- see the borrowed test's docstring).
-    _, init, run = vexx._compile_reference(tmp_path)
-    init(lda, n, m, npol, max_ibands)
+    lda, n, m, npol, max_ibands = vexx.EXCHANGE_DIMS[:5]
     psi_ref, hpsi_ref = vexx._make_random_inputs(lda, npol, max_ibands)
+    hpsi_in = hpsi_ref.copy(order="F")
     psi_pre, hpsi_pre = psi_ref.copy(order="F"), hpsi_ref.copy(order="F")
     psi_dace, hpsi_dace = psi_ref.copy(order="F"), hpsi_ref.copy(order="F")
-    run(lda, n, m, psi_ref.ctypes.data, hpsi_ref.ctypes.data)
+    vexx.run_exchange_reference(tmp_path, vexx.EXCHANGE_DIMS, psi_ref, hpsi_ref)
+    assert np.all(np.abs(hpsi_ref - hpsi_in)[:n, :m] > 1e-6), "the reference did not take the exchange path"
 
     src = vexx._make_paw_flag_public(vexx._preprocess(vexx._SRC.read_text()))
     src_path = tmp_path / "qe.f90"
@@ -105,10 +103,10 @@ def test_vexx_pipeline_numerical_e2e(tmp_path, e2e_cpu_args):
 
     sdfg.name = "vexx_bp_k_gpu"
     pre_fn = binding_entry(preopt, plan, src_path, tmp_path / "preopt", "vexx_lib_preopt")
-    pre_fn(lda, n, m, npol, max_ibands, psi_pre.ctypes.data, hpsi_pre.ctypes.data)
+    pre_fn(*vexx.EXCHANGE_DIMS, psi_pre.ctypes.data, hpsi_pre.ctypes.data)
 
     opt_fn = binding_entry(sdfg, plan, src_path, tmp_path / "opt", "vexx_lib")
-    opt_fn(lda, n, m, npol, max_ibands, psi_dace.ctypes.data, hpsi_dace.ctypes.data)
+    opt_fn(*vexx.EXCHANGE_DIMS, psi_dace.ctypes.data, hpsi_dace.ctypes.data)
 
     # The pipeline reorders statements and forms maps but never reassociates arithmetic, and the
     # e2e flags pin FMA contraction off -- so anything short of bit-identical is a bug.

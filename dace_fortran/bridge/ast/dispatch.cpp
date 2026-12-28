@@ -1,9 +1,11 @@
 // Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ast_helpers.h carries cross-TU API + thread-local state shared by ast/*.cpp.
+#include <cctype>
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -16,6 +18,7 @@
 #include "bridge/trace_utils.h"
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -173,8 +176,11 @@ static void appendSynthAssign(std::vector<ASTNode>& out, mlir::Value result, mli
   out.push_back(std::move(a));
 }
 // 0-based per-dim DaCe subset strings for a section designate (defined in extract_vars.cpp); feeds a
-// section-reduction's VIEW source.
-std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec);
+// section-reduction's VIEW source.  ``sourceOffsets`` (optional) is one offset term per source dim: when
+// given, the subset is rendered relative to the source's 0-based buffer (``(lo)-off:(hi)-off+1``).
+std::vector<std::string> renderDesignateSubsetStrings(hlfir::DesignateOp sec,
+                                                      llvm::ArrayRef<std::string> sourceOffsets = {},
+                                                      bool signedEnds = false);
 // Lowers a fir.call parked in an scf.while BEFORE region; without this the pure-value guard would silently drop it
 // (fir.call carries no MemoryEffectOpInterface). Defined after the call builders + IoState/FftPlanInfo.
 static void dispatchScfWhileCall(fir::CallOp call, std::vector<ASTNode>& out);
@@ -186,7 +192,7 @@ static bool isArrayElementLoad(mlir::Value v) {
   for (int i = 0; i < 32 && v; ++i) {
     auto* d = v.getDefiningOp();
     if (!d) break;
-    if (mlir::isa<hlfir::DesignateOp>(d)) return true;
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) return !isModuleRecordScalarMember(dg);
     if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
       v = cv.getValue();
       continue;
@@ -236,11 +242,16 @@ static void setDoLoopBounds(ASTNode& n, fir::DoLoopOp doLoop) {
   }
 }
 
+// The nodes of a run of ops.  A ``scf.while`` region lowers its assigns through this, as a plain block does.
+static std::vector<ASTNode> buildOps(llvm::iterator_range<mlir::Block::iterator> ops);
+
+// Numbers the ``__brk_<n>`` / ``__brkc_<n>`` names, from zero in every build.
+static thread_local int kBrkCounter = 0;
+
 std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshots& snapshots) {
   std::vector<ASTNode> out;
   // Snapshot scf.condition's break value at body START, before an in-body scf.if mutates it, into __brk_<N>; without it
   // the break re-evaluates post-mutation values and fires one iteration early (NPB LU ssor convergence check).
-  static thread_local int kBrkCounter = 0;
   std::string brkSynthName;
   ASTNode deferredSnap;  // break-condition snapshot deferred past the block's switch chain (see below)
   bool haveDeferredSnap = false;
@@ -371,52 +382,7 @@ std::vector<ASTNode> walkSCFBeforeRegion(mlir::Block& block, const YieldSnapshot
       continue;
     }
     if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op)) {
-      // Routes through the normal assign dispatcher so copy/memset/reduction/elemental shapes stay recognised inside
-      // the loop.
-      auto src = assign.getOperand(0);
-      auto dst = assign.getOperand(1);
-      bool const dst_is_array = isArrayRef(dst.getType());
-      bool const src_is_array = isArrayRef(src.getType());
-      // Whole-array elementwise assign (``a = a*2``) in a do-while: RHS is an hlfir.elemental (array-typed, not a copy)
-      // -- buildCopyNode would traceToDecl it to an empty name and crash. Mirror the structured dispatch: MERGE-libcall
-      // check first, else buildElementalAssign.
-      if (auto* sop = src.getDefiningOp()) {
-        if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(sop)) {
-          auto merge_built = buildMergeLibcall(assign, elem);
-          if (!merge_built.empty()) {
-            for (auto& n : merge_built) out.push_back(std::move(n));
-          } else {
-            for (auto& n : buildElementalAssign(assign, elem)) out.push_back(std::move(n));
-          }
-          continue;
-        }
-        // Scalar-reducing intrinsic RHS (``tmp = MAXVAL(a)``): LiftReductionOperands hoists an inline reduction to this
-        // shape inside a do-while body. Route through the same reduce lowering the structured dispatch uses, else it
-        // renders as "?" and emit_scalar_assign aborts.
-        {
-          bool redMatched = false;
-          auto redNodes = buildReductionAssignNodes(assign, sop, redMatched);
-          if (redMatched) {
-            for (auto& n : redNodes) out.push_back(std::move(n));
-            continue;
-          }
-        }
-      }
-      if (dst_is_array && src_is_array) {
-        out.push_back(buildCopyNode(assign));
-      } else if (dst_is_array && !src_is_array && isConstantZero(src)) {
-        // A section zero-fill (``a(:, :, blockno) = 0``) must write only the section via loop-based broadcast -- a
-        // whole-array memset would clobber out-of-section elements (ICON rot_vec_v case). Only a whole-array dest
-        // becomes a memset.
-        std::vector<ASTNode> secNodes;
-        if (auto sec = asSectionDesignate(dst)) secNodes = buildSectionScalarAssign(assign, sec);
-        if (!secNodes.empty())
-          for (auto& sn : secNodes) out.push_back(std::move(sn));
-        else
-          out.push_back(buildMemsetNode(assign));
-      } else {
-        out.push_back(buildAssignNode(assign));
-      }
+      for (auto& n : buildOps({op.getIterator(), std::next(op.getIterator())})) out.push_back(std::move(n));
       continue;
     }
     if (auto st = mlir::dyn_cast<fir::StoreOp>(op)) {
@@ -1220,46 +1186,38 @@ static ASTNode buildLapackCallNode(fir::CallOp call, const std::string& routine)
   return n;
 }
 
-/// Slot index (1-based) + declared extent of an MPI request argument so the emitter can size the shared _mpireq_<base>
-/// transient and address the right slot; without it every reqs(k) collapses onto _mpireq_reqs[0] and MPI_Waitall
-/// silently drops receives.
-static std::pair<std::string, std::string> mpiRequestSlotExtent(mlir::Value reqVal) {
-  std::string slot = "1";
-  mlir::Value base = reqVal;
-  if (auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(reqVal.getDefiningOp())) {
-    auto idxs = dg.getIndices();
-    if (idxs.size() == 1) slot = buildExpr(idxs[0], 0);
-    base = dg.getMemref();
+static std::string mpiScalarElementSubset(mlir::Value v);
+
+/// Slot index (1-based) of an MPI request argument ``reqs(k)`` so the emitter writes the request handle into
+/// ``reqs[k-1]``; "1" for a scalar request.
+static std::string mpiRequestSlot(mlir::Value reqVal) {
+  auto dg = mlir::dyn_cast_or_null<hlfir::DesignateOp>(reqVal.getDefiningOp());
+  if (!dg || dg.getIndices().empty()) return "1";
+  auto const triplets = dg.getIsTriplet();
+  auto const idxs = dg.getIndices();
+  if (triplets.size() != 1) throw std::runtime_error("MPI request: multi-index request element/section is unsupported");
+  if (!triplets[0]) {
+    if (idxs.size() != 1) throw std::runtime_error("MPI request: malformed scalar request element");
+    std::string const element = mpiScalarElementSubset(reqVal);
+    if (element.empty()) throw std::runtime_error("MPI request: cannot resolve request-element subscript");
+    return "(" + element + ") + 1";
   }
-  std::string extent = "1";
-  mlir::Type ty = base.getType();
-  for (int i = 0; i < 4; ++i) {
-    if (auto refTy = mlir::dyn_cast<fir::ReferenceType>(ty)) {
-      ty = refTy.getEleTy();
-      continue;
-    }
-    if (auto boxTy = mlir::dyn_cast<fir::BaseBoxType>(ty)) {
-      ty = boxTy.getEleTy();
-      continue;
-    }
-    if (auto heapTy = mlir::dyn_cast<fir::HeapType>(ty)) {
-      ty = heapTy.getEleTy();
-      continue;
-    }
-    break;
-  }
-  if (auto seqTy = mlir::dyn_cast<fir::SequenceType>(ty)) {
-    auto shape = seqTy.getShape();
-    if (shape.size() == 1 && shape[0] != fir::SequenceType::getUnknownExtent()) extent = std::to_string(shape[0]);
-  }
-  return {slot, extent};
+  if (idxs.size() != 3 || traceConstInt(idxs[2]) != 1)
+    throw std::runtime_error("MPI request: only unit-stride one-dimensional request sections are supported");
+  std::string const first = buildIndexExpr(idxs[0], 0);
+  std::string const name = traceToDecl(reqVal);
+  if (first.empty() || first == "?" || name.empty())
+    throw std::runtime_error("MPI request: cannot resolve request-section lower bound");
+  std::string const offset = rootLowerBound(dg.getMemref(), name, 0);
+  return "((" + first + ") - (" + offset + ")) + 1";
 }
 
 /// Builds an mpicall ASTNode for MPI point-to-point. call_args: send/recv=[buffer,partner,tag],
 /// isend/irecv=[buffer,partner,tag,request], wait=[request], +trailing comm if non-default (opaque(MPI_Comm) _comm
 /// connector). ABI: send(buf,count,dt,dest,tag,comm,ierr), recv(buf,count,dt,src,tag,comm,status,ierr), isend/irecv add
-/// request before ierr, wait(request,status,ierr). count/datatype/status/ierr not modelled (derived from buffer memlet
-/// / MPI_STATUS_IGNORE).
+/// request before ierr, wait(request,status,ierr). datatype/status/ierr not modelled (derived from the buffer /
+/// MPI_STATUS_IGNORE). The builder cuts each buffer to options mpi_count / mpi_count1, starting at mpi_buf_start /
+/// mpi_buf_start1 for an element actual.
 
 // The value stored into alloca ``ref`` (definition further down); recovers the value written into a materialised
 // by-value scalar.
@@ -1343,28 +1301,32 @@ static std::string traceMpiCountExpr(mlir::Value ref) {
   return std::string{};
 }
 
-/// DaCe-0-based subset string for a collective-buffer operand (Fortran section offset + optional MPI count); empty =>
-/// whole array (emitter's _buf_memlet fallback). Pass countOp only when count IS the buffer's element extent
-/// (bcast/allreduce); alltoall's count is PER-RANK so pass null there.
-static std::string collectiveBufferSubset(mlir::Value bufOp, mlir::Value countOp) {
-  // A Fortran array SECTION already carries offset+extent as clean symbolic bounds -- prefer it over the count arg's
-  // materialised scalar.
-  if (hlfir::DesignateOp sec = traceSectionDesignate(bufOp)) {
-    auto parts = renderDesignateSubsetStrings(sec);
-    std::string joined;
-    for (auto& p : parts) {
-      if (!joined.empty()) joined += ", ";
-      joined += p;
-    }
-    if (!joined.empty()) return joined;
+/// A runtime MPI count (Waitall's count, an element actual's count): a literal, else the named variable it reads, else
+/// its stored expression. The literal goes first: its by-value temp would otherwise name a compiler temporary.
+static std::string mpiCountName(mlir::Value ref) {
+  std::string const expr = traceMpiCountExpr(ref);
+  if (!expr.empty() && llvm::all_of(expr, [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
+    return expr;
+  std::string const decl = traceToDecl(ref);
+  if (!decl.empty() && !llvm::StringRef(decl).starts_with("__")) return decl;
+  return expr;
+}
+
+/// DaCe-0-based subset string for a buffer operand that is a Fortran array SECTION, counted from the source's lower
+/// bounds; empty => whole array.
+static std::string collectiveBufferSubset(mlir::Value bufOp) {
+  hlfir::DesignateOp sec = traceSectionDesignate(bufOp);
+  if (!sec) return std::string{};
+  std::string const name = traceToDecl(bufOp);
+  if (name.empty()) throw std::runtime_error("MPI: cannot resolve the source array of a buffer section");
+  std::vector<std::string> offsets;
+  for (unsigned dim = 0; dim < sec.getIsTriplet().size(); ++dim) {
+    std::string const offset = rootLowerBound(sec.getMemref(), name, dim);
+    offsets.push_back(offset == "1" ? std::string{} : offset);
   }
-  // Whole-array buffer with an explicit count -> "0:count"; empty when not cleanly recoverable, emitter marshals the
-  // full declared extent.
-  if (countOp) {
-    std::string const count = traceMpiCountExpr(countOp);
-    if (!count.empty()) return "0:" + count;
-  }
-  return std::string{};
+  std::string subset = llvm::join(renderDesignateSubsetStrings(sec, offsets, /*signedEnds=*/true), ", ");
+  if (subset.empty()) throw std::runtime_error("MPI: cannot render the bounds of a section of '" + name + "'");
+  return subset;
 }
 
 /// DaCe-0-based subset of a SCALAR-ELEMENT point-to-point operand (``neighbors(i)`` -> ``(i) - 1``) so the
@@ -1379,14 +1341,13 @@ static std::string mpiScalarElementSubset(mlir::Value v) {
       if (idxs.empty()) return std::string{};  // component / whole-array designate
       for (bool const t : dg.getIsTriplet())
         if (t) return std::string{};  // an array section, not a single element
-      std::string joined;
-      for (auto idx : idxs) {
-        std::string const e = buildIndexExpr(idx, 0);
-        if (e.empty() || e == "?") return std::string{};
-        if (!joined.empty()) joined += ", ";
-        joined += "(" + e + ") - 1";
-      }
-      return joined;
+      std::string const name = traceToDecl(v);
+      if (name.empty()) return std::string{};
+      std::string const element = subscriptedElement(dg, name);
+      std::string const prefix = name + "[";
+      if (!llvm::StringRef(element).starts_with(prefix) || element.size() < prefix.size() + 2)
+        throw std::runtime_error("MPI: cannot render a scalar element's source subset");
+      return element.substr(prefix.size(), element.size() - prefix.size() - 1);
     }
     if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
       v = cv.getValue();
@@ -1401,7 +1362,7 @@ static std::string mpiScalarElementSubset(mlir::Value v) {
   return std::string{};
 }
 
-static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
+static ASTNode decodeMpiOperands(fir::CallOp call, const std::string& mpiOp) {
   ASTNode n;
   n.kind = "mpicall";
   n.callee = mpiOp;
@@ -1416,23 +1377,39 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   if (mpiOp == "mpi_wait") {
     if (args.empty()) throw std::runtime_error("MPI mpi_wait: no request argument");
     n.call_args = {resolve(args[0], "request")};
+    n.options["mpi_req_slot"] = mpiRequestSlot(args[0]);
     return n;
   }
 
   if (mpiOp == "mpi_waitall") {
-    // MPI_Waitall(count, array_of_requests, array_of_statuses, ierr): threads completion through the per-request-name
-    // opaque transient (same as mpi_wait); count/statuses not modelled (dataflow token + __mpi_order chain order the
-    // waitall after its producers).
+    // MPI_Waitall(count, array_of_requests, array_of_statuses, ierr): the requests are the Fortran INTEGER handles the
+    // isend/irecv producers wrote; statuses are ignored.
     if (args.size() < 2) throw std::runtime_error("MPI mpi_waitall: expected (count, requests, ...)");
     n.call_args = {resolve(args[1], "requests")};
-    // Waits on ``count`` (args[0]) requests; emitter reads _mpireq_<base>[0:count] so MPI_Waitall gets the real count,
-    // not a collapsed 1. Unnamed by-ref literal count -> buildExpr renders "?" and the emitter falls back to the
-    // emitted post count.
-    std::string const reqCount = traceToDecl(args[0]);
-    n.options["mpi_req_count"] = reqCount.empty() ? buildExpr(args[0], 0) : reqCount;
-    n.options["mpi_req_extent"] = mpiRequestSlotExtent(args[1]).second;
+    // Waits on ``count`` (args[0]) requests: a named count (ICON's p_irequest) or a folded literal.
+    std::string reqCount = mpiCountName(args[0]);
+    if (reqCount.empty()) throw std::runtime_error("MPI mpi_waitall: cannot resolve the request count");
+    if (std::string const element = mpiScalarElementSubset(args[0]); !element.empty()) reqCount += "[" + element + "]";
+    n.options["mpi_req_count"] = reqCount;
+    n.options["mpi_req_first"] = "(" + mpiRequestSlot(args[1]) + ") - 1";
     return n;
   }
+
+  // Subset of buffer operand ``k`` (0 or 1) and, in options, the count that limits it. An element actual
+  // (``recv_buf(1, irs)``) has no subset: it passes ``count`` elements from that element on by sequence association.
+  auto bufferArg = [&](unsigned k, mlir::Value buf, mlir::Value countRef) -> std::string {
+    std::string const suffix = k == 0 ? "" : std::to_string(k);
+    std::string count = mpiCountName(countRef);
+    if (count.empty())
+      throw std::runtime_error("MPI " + mpiOp + ": cannot resolve the count of buffer " + resolve(buf, "buffer"));
+    n.options["mpi_count" + suffix] = count;
+    if (std::string const element = mpiScalarElementSubset(countRef); !element.empty())
+      n.options["mpi_count_subset" + suffix] = element;
+    std::string const element = mpiScalarElementSubset(buf);
+    if (element.empty()) return collectiveBufferSubset(buf);
+    n.options["mpi_buf_start" + suffix] = element;
+    return std::string{};
+  };
 
   if (mpiOp == "mpi_alltoall") {
     // MPI_Alltoall(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm, ierr)
@@ -1441,16 +1418,18 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const sendbuf = resolve(args[0], "sendbuf");
     std::string const recvbuf = resolve(args[3], "recvbuf");
     n.call_args = {sendbuf, recvbuf};
-    // Section offset only -> 0-based subset; alltoall count is PER-RANK (buffer holds count*comm_size elements) so it's
-    // NOT folded in -- Alltoall derives per-rank count from buffer_size/comm_size itself.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}),
-                          collectiveBufferSubset(args[3], mlir::Value{})};
+    // Both counts are per rank: the builder multiplies them by the communicator size.
+    n.call_arg_subsets = {bufferArg(0, args[0], args[1]), bufferArg(1, args[3], args[4])};
     // comm decoding -- same rule as send/recv.  Append on a runtime/user comm.
     std::string const commName = traceToDecl(args[6]);
     std::string const low = llvm::StringRef(commName).lower();
     bool const isDefault =
         commName.empty() || low.rfind("__", 0) == 0 || low.find("mpi_comm_world") != std::string::npos;
-    if (!isDefault) n.call_args.push_back(commName);
+    if (!isDefault) {
+      n.call_args.push_back(commName);
+      if (std::string const subset = mpiScalarElementSubset(args[6]); !subset.empty())
+        n.options["mpi_comm_subset"] = subset;
+    }
     return n;
   }
 
@@ -1460,7 +1439,10 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const name = traceToDecl(v);
     std::string const low = llvm::StringRef(name).lower();
     bool const isDefault = name.empty() || low.rfind("__", 0) == 0 || low.find("mpi_comm_world") != std::string::npos;
-    return isDefault ? std::string{} : name;
+    if (isDefault) return std::string{};
+    // ``comms(k)``: the handle is that element.
+    if (std::string const subset = mpiScalarElementSubset(v); !subset.empty()) n.options["mpi_comm_subset"] = subset;
+    return name;
   };
 
   if (mpiOp == "mpi_barrier") {
@@ -1480,9 +1462,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const recvbuf = resolve(args[1], "recvbuf");
     std::string const op = traceToDecl(args[4]);  // MPI_MAX / MPI_MIN / MPI_SUM / ...
     n.call_args = {sendbuf, recvbuf, op};
-    // Section offset + Fortran count -> 0-based buffer subsets (op arg carries no subset); empty => whole-array
-    // fallback.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2]), collectiveBufferSubset(args[1], args[2]), ""};
+    n.call_arg_subsets = {bufferArg(0, args[0], args[2]), bufferArg(1, args[1], args[2]), ""};
     std::string const c = commArg(args[5]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1495,9 +1475,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     std::string const buffer = resolve(args[0], "buffer");
     std::string const root = resolve(args[3], "root");
     n.call_args = {buffer, root};
-    // Section offset + Fortran count -> 0-based buffer subset (root arg carries no subset); empty => whole-array
-    // fallback.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), ""};
+    n.call_arg_subsets = {bufferArg(0, args[0], args[1]), mpiScalarElementSubset(args[3])};
     std::string const c = commArg(args[4]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1507,6 +1485,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     // MPI_Comm_rank(comm, rank, ierr) -- query this process's rank into ``rank``.
     if (args.size() < 2) throw std::runtime_error("MPI mpi_comm_rank: expected (comm, rank, ...)");
     n.call_args = {resolve(args[1], "rank")};
+    n.call_arg_subsets = {mpiScalarElementSubset(args[1])};
     std::string const c = commArg(args[0]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1516,6 +1495,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     // MPI_Comm_size(comm, size, ierr) -- query the communicator's rank count.
     if (args.size() < 2) throw std::runtime_error("MPI mpi_comm_size: expected (comm, size, ...)");
     n.call_args = {resolve(args[1], "size")};
+    n.call_arg_subsets = {mpiScalarElementSubset(args[1])};
     std::string const c = commArg(args[0]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1525,6 +1505,8 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     // MPI_Comm_split(comm, color, key, newcomm, ierr) -- split into sub-comms.
     if (args.size() < 4) throw std::runtime_error("MPI mpi_comm_split: expected (comm, color, key, newcomm, ...)");
     n.call_args = {resolve(args[1], "color"), resolve(args[2], "key"), resolve(args[3], "newcomm")};
+    n.call_arg_subsets = {mpiScalarElementSubset(args[1]), mpiScalarElementSubset(args[2]),
+                          mpiScalarElementSubset(args[3])};
     std::string const c = commArg(args[0]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1536,6 +1518,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     if (args.size() < 2) throw std::runtime_error("MPI mpi_abort: expected (comm, errorcode, ...)");
     std::string const errorcode = traceToDecl(args[1]);
     n.call_args = {errorcode};  // "" when the errorcode is a literal
+    n.call_arg_subsets = {mpiScalarElementSubset(args[1])};
     if (errorcode.empty()) {
       std::string const lit = traceMpiCountExpr(args[1]);
       n.options["mpi_errorcode"] = lit.empty() ? "1" : lit;
@@ -1551,10 +1534,10 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
       throw std::runtime_error("MPI mpi_gatherv: unexpected argument count " + std::to_string(args.size()));
     n.call_args = {resolve(args[0], "sendbuf"), resolve(args[3], "recvbuf"), resolve(args[4], "recvcounts"),
                    resolve(args[5], "displs"), resolve(args[7], "root")};
-    // Send/recv buffers keep any section offset; per-rank counts live in recvcounts/displs so no whole-buffer count
-    // folding. Root may be an array element (rare) -> element subset.
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], mlir::Value{}),
-                          collectiveBufferSubset(args[3], mlir::Value{}), "", "", mpiScalarElementSubset(args[7])};
+    // The receive counts are recvcounts/displs, so only the send buffer has a count of its own. Root may be an
+    // array element (rare) -> element subset.
+    n.call_arg_subsets = {bufferArg(0, args[0], args[1]), collectiveBufferSubset(args[3]), "", "",
+                          mpiScalarElementSubset(args[7])};
     std::string const c = commArg(args[8]);
     if (!c.empty()) n.call_args.push_back(c);
     return n;
@@ -1565,7 +1548,8 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
     if (args.size() < 8)
       throw std::runtime_error("MPI mpi_gather: unexpected argument count " + std::to_string(args.size()));
     n.call_args = {resolve(args[0], "sendbuf"), resolve(args[3], "recvbuf"), resolve(args[6], "root")};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), collectiveBufferSubset(args[3], mlir::Value{}),
+    // Both counts are per rank: the builder multiplies the receive count by the communicator size.
+    n.call_arg_subsets = {bufferArg(0, args[0], args[1]), bufferArg(1, args[3], args[4]),
                           mpiScalarElementSubset(args[6])};
     std::string const c = commArg(args[7]);
     if (!c.empty()) n.call_args.push_back(c);
@@ -1578,7 +1562,7 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
       throw std::runtime_error("MPI mpi_reduce: unexpected argument count " + std::to_string(args.size()));
     std::string const op = traceToDecl(args[4]);  // MPI_SUM / MPI_MAX / ... handle name
     n.call_args = {resolve(args[0], "sendbuf"), resolve(args[1], "recvbuf"), op, resolve(args[5], "root")};
-    n.call_arg_subsets = {collectiveBufferSubset(args[0], args[2]), collectiveBufferSubset(args[1], args[2]), "",
+    n.call_arg_subsets = {bufferArg(0, args[0], args[2]), bufferArg(1, args[1], args[2]), "",
                           mpiScalarElementSubset(args[5])};
     std::string const c = commArg(args[6]);
     if (!c.empty()) n.call_args.push_back(c);
@@ -1602,17 +1586,133 @@ static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
   n.call_args = {buf, partner, tag};
   // Renders an indexed scalar dest/src/tag (``neighbors(i)``) as an element subset so the memlet reads element [i-1],
   // not the whole array. Parallel to the first three call_args; the request/comm tail carries no subset.
-  n.call_arg_subsets = {collectiveBufferSubset(args[0], args[1]), mpiScalarElementSubset(args[3]),
+  n.call_arg_subsets = {bufferArg(0, args[0], args[1]), mpiScalarElementSubset(args[3]),
                         mpiScalarElementSubset(args[4])};
   if (mpiOp == "mpi_isend" || mpiOp == "mpi_irecv") {
     if (args.size() < 7) throw std::runtime_error("MPI " + mpiOp + ": expected a request argument");
     n.call_args.push_back(resolve(args[6], "request"));
-    // Preserves the request slot reqs(k) so this isend/irecv writes to _mpireq_<base>[k-1], not slot 0.
-    auto se = mpiRequestSlotExtent(args[6]);
-    n.options["mpi_req_slot"] = se.first;
-    n.options["mpi_req_extent"] = se.second;
+    // The request slot reqs(k): this isend/irecv writes its handle to reqs[k-1], not slot 0.
+    n.options["mpi_req_slot"] = mpiRequestSlot(args[6]);
   }
-  if (!isDefault) n.call_args.push_back(commName);
+  if (!isDefault) {
+    n.call_args.push_back(commName);
+    if (std::string const subset = mpiScalarElementSubset(args[5]); !subset.empty())
+      n.options["mpi_comm_subset"] = subset;
+  }
+  return n;
+}
+
+static bool mayReadThrough(mlir::Value ref);
+static mlir::Value storageRoot(mlir::Value ref);
+
+/// The ``ierr = MPI_SUCCESS`` that follows a call, or nullopt. The DaCe nodes return no error code, and MPI aborts on
+/// an error by default, so a call that returns has succeeded. A local nothing reads gets no store.
+static std::optional<ASTNode> mpiSuccessStore(fir::CallOp call, const std::string& mpiOp) {
+  static const std::map<std::string, unsigned> operands = {
+      {"mpi_send", 7},     {"mpi_recv", 8},      {"mpi_isend", 8},     {"mpi_irecv", 8},
+      {"mpi_wait", 3},     {"mpi_waitall", 4},   {"mpi_barrier", 2},   {"mpi_bcast", 6},
+      {"mpi_reduce", 8},   {"mpi_allreduce", 7}, {"mpi_alltoall", 8},  {"mpi_gather", 9},
+      {"mpi_gatherv", 10}, {"mpi_comm_rank", 3}, {"mpi_comm_size", 3}, {"mpi_comm_split", 5}};
+  auto args = call.getArgOperands();
+  auto const full = operands.find(mpiOp);
+  // ``mpi_abort`` does not return. A call without ``ierr`` is one operand short; test stubs also omit the status of
+  // ``mpi_wait``.
+  if (full == operands.end() || (args.size() != full->second && !(mpiOp == "mpi_wait" && args.size() == 2)))
+    return std::nullopt;
+  mlir::Value ierr = args.back();
+  while (auto convert = ierr.getDefiningOp<fir::ConvertOp>()) ierr = convert.getValue();
+  if (ierr.getDefiningOp<fir::AbsentOp>()) return std::nullopt;
+  mlir::Value const root = storageRoot(ierr);
+  if (!mlir::isa<mlir::BlockArgument>(root) && !root.getDefiningOp<fir::AddrOfOp>() && !mayReadThrough(root))
+    return std::nullopt;
+  ASTNode n;
+  n.kind = "assign";
+  captureElementDesignateWrite(ierr, n);
+  if (n.target.empty()) throw std::runtime_error("MPI " + mpiOp + ": cannot resolve the ierr argument to a name");
+  n.expr = "0";
+  return n;
+}
+
+/// Whether the program reads the storage behind ``ref`` outside its MPI calls. The caller of the entry reads a dummy.
+static bool mayReadThrough(mlir::Value ref) {
+  for (auto* user : ref.getUsers()) {
+    if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(user)) {
+      if (assign.getRhs() == ref) return true;
+    } else if (auto call = mlir::dyn_cast<fir::CallOp>(user)) {
+      auto callee = call.getCallee();
+      if (!callee || !callee->getRootReference().getValue().contains_insensitive("mpi_")) return true;
+    } else if (mlir::isa<fir::LoadOp, hlfir::DesignateOp, hlfir::DeclareOp, fir::DeclareOp, fir::ConvertOp,
+                         fir::BoxAddrOp, fir::EmboxOp, fir::ReboxOp>(user)) {
+      for (mlir::Value const result : user->getResults()) {
+        bool const address = fir::isa_ref_type(result.getType()) || mlir::isa<fir::BaseBoxType>(result.getType());
+        if (address ? mayReadThrough(result) : !result.use_empty()) return true;
+      }
+    } else if (!mlir::isa<fir::BoxDimsOp>(user)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The storage ``ref`` points into: a block argument, a module global's address or a local.
+static mlir::Value storageRoot(mlir::Value ref) {
+  while (auto* def = ref.getDefiningOp()) {
+    if (!mlir::isa<fir::LoadOp, hlfir::DesignateOp, hlfir::DeclareOp, fir::DeclareOp, fir::ConvertOp, fir::BoxAddrOp,
+                   fir::EmboxOp, fir::ReboxOp, hlfir::CopyInOp>(def))
+      break;
+    ref = def->getOperand(0);
+  }
+  return ref;
+}
+
+static bool statusIsRead(mlir::Value ref) {
+  ref = storageRoot(ref);
+  if (auto address = ref.getDefiningOp<fir::AddrOfOp>()) {
+    bool read = false;
+    address->getParentOfType<mlir::func::FuncOp>().walk([&](fir::AddrOfOp other) {
+      if (other.getSymbol() == address.getSymbol()) read |= mayReadThrough(other.getResult());
+    });
+    return read;
+  }
+  return mlir::isa<mlir::BlockArgument>(ref) || mayReadThrough(ref);
+}
+
+/// The operands of the call, plus the two this version cannot lower: a byte-count datatype (counts are elements of the
+/// buffer) and a status the program reads (no status is set). The builder refuses both.
+static ASTNode buildMpiCallNode(fir::CallOp call, const std::string& mpiOp) {
+  ASTNode n = decodeMpiOperands(call, mpiOp);
+  auto args = call.getArgOperands();
+
+  llvm::SmallVector<unsigned, 2> datatypes;
+  if (mpiOp == "mpi_send" || mpiOp == "mpi_isend" || mpiOp == "mpi_recv" || mpiOp == "mpi_irecv" ||
+      mpiOp == "mpi_bcast")
+    datatypes = {2};
+  else if (mpiOp == "mpi_allreduce" || mpiOp == "mpi_reduce")
+    datatypes = {3};
+  else if (mpiOp == "mpi_alltoall" || mpiOp == "mpi_gather")
+    datatypes = {2, 5};
+  else if (mpiOp == "mpi_gatherv")
+    datatypes = {2, 6};
+  for (unsigned const k : datatypes) {
+    if (k >= args.size()) continue;
+    std::string name = llvm::StringRef(traceToDecl(args[k])).lower();
+    // A folded parameter has no name: the values are Open MPI's for the two byte-count types.
+    if (name.empty() || llvm::StringRef(name).starts_with("__") || name.find("assoc_scalar") != std::string::npos) {
+      std::string const folded = traceMpiCountExpr(args[k]);
+      name = folded == "1" ? "mpi_byte" : folded == "2" ? "mpi_packed" : "";
+    }
+    if (name == "mpi_byte" || name == "mpi_packed") n.options["mpi_datatype"] = name;
+  }
+
+  unsigned const status = mpiOp == "mpi_wait" ? 1 : mpiOp == "mpi_waitall" ? 2 : mpiOp == "mpi_recv" ? 6 : 0;
+  // ``ierr`` is the last operand: a call without a status argument has it at that position.
+  if (status != 0 && status + 1 < args.size()) {
+    std::string const sentinel = traceMpiCountExpr(args[status]);
+    std::string const name = llvm::StringRef(traceToDecl(args[status])).lower();
+    bool const ignored =
+        sentinel == "-1" || sentinel == "1" || name == "mpi_status_ignore" || name == "mpi_statuses_ignore";
+    if (!ignored && statusIsRead(args[status])) n.options["mpi_status"] = name;
+  }
   return n;
 }
 
@@ -2314,6 +2414,7 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
   std::string const mpiOp = mpiCalleeTag(n.callee);
   if (!mpiOp.empty()) {
     nodes.push_back(buildMpiCallNode(call, mpiOp));
+    if (auto store = mpiSuccessStore(call, mpiOp)) nodes.push_back(std::move(*store));
     return;
   }
   // FFTW3 plan-create/execute/destroy triple: only execute emits an fftcall ASTNode (create/destroy absorbed -- the FFT
@@ -2398,14 +2499,14 @@ static void dispatchCallOp(fir::CallOp call, std::vector<ASTNode>& nodes, IoStat
       return;
     }
   }
-  // An ALLOCATE(..., SOURCE=...) hlfir-lower-allocate-source left as a runtime call (a scalar or polymorphic
-  // allocatable, a lower bound other than 1): its copy has no model here, and dropping it would lose the source's
-  // values
-  // n.callee is the printed symbol reference (``@_FortranA...``)
-  if (n.callee == "@_FortranAAllocatableAllocateSource")
+  // An ALLOCATE(..., SOURCE=...) that hlfir-lower-allocate-source left as a runtime call has no model here, and
+  // dropping it would lose the source's values: a POINTER (never lowered), a scalar or polymorphic allocatable, a
+  // lower bound other than 1, a CUDA ``Sync`` variant. n.callee is the printed symbol reference (``@_FortranA...``).
+  if (n.callee.compare(0, 10, "@_FortranA") == 0 && n.callee.find("AllocateSource") != std::string::npos)
     throw std::runtime_error(
-        "ALLOCATE(..., SOURCE=...) of a scalar or polymorphic allocatable, or with a lower bound "
-        "other than 1, is not supported");
+        "ALLOCATE(..., SOURCE=...) of a scalar or polymorphic allocatable, of a pointer or from "
+        "a lower bound other than 1 is not supported: left as the runtime call " +
+        n.callee.substr(1));
   // Fortran I/O runtime call: advances the open/read/write/close state machine (see recognizeIoCall); consumed here
   // either way.
   if (n.callee.find("_FortranAio") != std::string::npos) {
@@ -2544,7 +2645,9 @@ static std::vector<ASTNode> buildDdotDynamicSliceNodes(const std::string& tgt, m
   return {z, lp, wb};
 }
 
-std::vector<ASTNode> buildAST(mlir::Block& block) {
+std::vector<ASTNode> buildAST(mlir::Block& block) { return buildOps({block.begin(), block.end()}); }
+
+static std::vector<ASTNode> buildOps(llvm::iterator_range<mlir::Block::iterator> ops) {
   std::vector<ASTNode> nodes;
 
   // Binds/advances the alloc-alias for an ALLOCATE-bound store into an allocatable's box descriptor; targets the site's
@@ -2580,7 +2683,8 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
       for (unsigned ci = 0; ci < classes.size(); ++ci)
         for (auto site : classes[ci])
           if (site.getOperation() == allocmem.getOperation()) cls = ci;
-      bufName = allocAliasName(raw, cls);
+      // A caller's buffer keeps its name: an alias would be unallocated on the path that skips the ALLOCATE.
+      bufName = keepsCallerBuffer(decl) ? raw : allocAliasName(raw, cls);
     } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(memDef); dg && dg.getComponentAttr()) {
       // Derived-type-component ALLOCATE (``ALLOCATE(dfft%nl(...))``): the allocatable's box lives in a
       // designate{"field"}, not a declare, so the declare path above misses it and the statement was being silently
@@ -2681,6 +2785,38 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
     for (auto sz : allocmem.getShape())
       forEachConstIndexedElement(
           sz, [](const std::string& arr, const std::vector<int64_t>& idxs) { internPosSymbol(arr, idxs); });
+    // The buffer and offset of an array the caller owns stay the caller's, so an ALLOCATE of it has to give the same
+    // lower bound. A declared array keeps that buffer only if the kernel frees it. Whether a component is the caller's
+    // the builder knows from its flattened array.
+    auto const decl = mlir::dyn_cast<hlfir::DeclareOp>(memDef);
+    if (!decl || keepsCallerBuffer(decl)) {
+      auto const shift =
+          mlir::dyn_cast_or_null<fir::ShapeShiftOp>(embox.getShape() ? embox.getShape().getDefiningOp() : nullptr);
+      auto const seq = mlir::dyn_cast<fir::SequenceType>(allocmem.getInType());
+      for (unsigned d = 0; seq && d < seq.getShape().size(); ++d) {
+        ASTNode g;
+        g.kind = "lbound_guard";
+        g.condition = "1";
+        if (shift) {
+          mlir::Value const v = shift->getOperand(2 * d);
+          if (auto const c = traceConstInt(v)) {
+            g.condition = std::to_string(*c);
+          } else {
+            g.condition = traceExtentExpr(v);
+            if (g.condition.empty() || llvm::StringRef(g.condition).contains("__sym_")) {
+              g.condition = buildExpr(v, 0);
+              collectReadAccesses(v, g.accesses, 0);
+            }
+            // Refused by the builder where the array is the caller's.
+            if (g.condition.empty()) g.condition = "?";
+          }
+        }
+        g.target = "offset_" + raw + "_d" + std::to_string(d);
+        g.expr = "dace-fortran: in-kernel ALLOCATE of '" + raw + "', a caller-owned array (dimension " +
+                 std::to_string(d) + ") ";
+        nodes.push_back(std::move(g));
+      }
+    }
     return raw;
   };
   auto emitAllocStateChange = [&](const std::string& name, int value) {
@@ -2694,7 +2830,7 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
   IoState io_state;  // threaded across this block's ``_FortranAio*`` calls
   // FFT plan info keyed by plan variable name (see ``fftw3CalleeTag``).
   std::map<std::string, FftPlanInfo> fft_plans;
-  for (auto& op : block) {
+  for (auto& op : ops) {
     // Binds/advances the alloc-alias for this allocatable, then emits <name>_allocated = 1 so downstream ALLOCATED(arr)
     // reads see the right value; allocatables are otherwise treated as live for the whole scope.
     if (auto allocName = bindAllocSite(&op); !allocName.empty()) {
@@ -2846,6 +2982,15 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
     if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op)) {
       auto src = assign.getOperand(0);
       auto dst = assign.getOperand(1);
+
+      // A complex part is written one element at a time: the other forms below would replace the whole element.
+      if (auto part = dst.getDefiningOp<hlfir::DesignateOp>(); part && part.getComplexPart()) {
+        if (isArrayRef(dst.getType()) || isArrayRef(src.getType()))
+          throw std::runtime_error("assigning the real or imaginary part of the whole array or section " +
+                                   traceToDecl(dst) + " is not supported: write it in a loop");
+        nodes.push_back(buildAssignNode(assign));
+        continue;
+      }
 
       // Fortran-runtime transformational intrinsics return a scalar (_FortranANorm2_*, detected directly) or a heap
       // array whose descriptor lives in an alloca passed as arg0 (_FortranASpread/_FortranAEoshiftVector/etc, reached
@@ -3001,7 +3146,11 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                 n.target_is_array = true;
                 n.call_args.push_back(srcName);
                 n.call_arg_subsets.push_back(srcSub);
-                if (auto c = traceConstInt(rtargs[2])) n.reduce_axes.push_back(*c - 1);
+                auto const dim = traceConstInt(rtargs[2]);
+                if (!dim)
+                  throw std::runtime_error("SPREAD into '" + dstName +
+                                           "': a DIM known only at run time is not lowered");
+                n.reduce_axes.push_back(*dim - 1);
                 nodes.push_back(std::move(n));
                 goto runtime_call_handled;
               }
@@ -3229,10 +3378,15 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
                   dim.strideExpr.empty() ? std::to_string(dim.strideConst) : "(" + dim.strideExpr + ")";
               idx.push_back(k == 1 ? dim.lo : "(" + dim.lo + " + " + std::to_string(k - 1) + " * " + stride + ")");
             }
-            if (dst_dims.empty() && reshape_extents.empty()) idx.push_back(std::to_string(k));
+            // A whole destination counts its elements from its declared lower bounds.
+            auto whole = [&](int64_t position) {
+              auto const lower = declaredLowerBound(dst, dst_name, static_cast<unsigned>(idx.size()));
+              idx.push_back(positionToIndex(std::to_string(position), lower));
+            };
+            if (dst_dims.empty() && reshape_extents.empty()) whole(k);
             int64_t flat = k - 1;
             for (int64_t const extent : reshape_extents) {
-              idx.push_back(std::to_string(flat % extent + 1));
+              whole(flat % extent + 1);
               flat /= extent;
             }
             return idx;
@@ -3356,7 +3510,8 @@ std::vector<ASTNode> buildAST(mlir::Block& block) {
               auto mask_src = sd->getOperand(0);
               if (auto* ms = mask_src.getDefiningOp()) {
                 if (auto elem_src = mlir::dyn_cast<hlfir::ElementalOp>(ms)) {
-                  auto built = buildElementalCountLibcall(assign, elem_src);
+                  auto built = buildElementalCountLibcall(assign, elem_src,
+                                                          sd->getNumOperands() > 1 ? sd->getOperand(1) : mlir::Value());
                   if (!built.empty()) {
                     for (auto& n : built) nodes.push_back(std::move(n));
                     libMatched = true;
@@ -3639,6 +3794,7 @@ std::vector<ASTNode> extractAST(mlir::ModuleOp module, const std::string& entry_
   kUnrenderableOps.clear();
   kPendingSwitchResults.clear();
   kAllocaCounter = 0;
+  kBrkCounter = 0;
   kAllocaMap.clear();
   kHlfirExprToTransient.clear();
   kCondReductionScalars.clear();

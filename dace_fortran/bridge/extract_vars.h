@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "flang/Optimizer/Dialect/FIROps.h"
+#include "flang/Optimizer/HLFIR/HLFIROps.h"
 #include "mlir/IR/BuiltinOps.h"
 
 namespace hlfir_bridge {
@@ -79,11 +80,17 @@ struct VarInfo {
   int aos_outer_rank = 0;
   bool global_alloc_inside = false;
   bool member_alloc_inside = false;
+  /// The struct is neither ALLOCATABLE nor POINTER, so it has no presence to test.
+  bool aos_struct_static = false;
   /// aos_struct_pointer/aos_member_pointer flag a Fortran POINTER (vs ALLOCATABLE) struct/component; binding must guard
   /// with associated() not allocated() (wrong intrinsic is a hard type error), falling back to a degenerate buffer
   /// instead of an undefined size() when unassociated.
   bool aos_struct_pointer = false;
   bool aos_member_pointer = false;
+  /// Lower bounds the kernel's ALLOCATE gives a caller's array, which its offsets are baked from.
+  std::vector<std::string> alloc_lower_bounds;
+  /// Why no bindings can be generated for this argument, empty when they can.
+  std::string unbindable_reason;
   /// Per-source-dim subset the bounds-remap view covers, as 0-based DaCe subset strings (e.g. {"0:nrows",
   /// "(c0)-1:(c0)-1+ncols"} for p(1:n*k) => a(:, c0:c1)); empty for a whole-array reinterpretation. access.py uses it
   /// to keep the column offset symbolic in the original->view memlet.
@@ -202,6 +209,10 @@ bool needsAllocatedTracker(const std::string& declUniqName, mlir::ModuleOp modul
 /// ...; shared by extractVariables (registers synthetic VarInfos) and extractAST (keeps the trace-utils alias map in
 /// sync).
 std::string allocAliasName(const std::string& fortran, unsigned site);
+
+/// Whether ``op`` declares an array of the caller that the kernel deallocates: its re-ALLOCATEs keep the caller's
+/// buffer.
+bool keepsCallerBuffer(hlfir::DeclareOp op);
 
 /// Every fir.allocmem whose uniq_name is ``<declName>.alloc``, in IR walk order; uses the prebuilt ``idx`` when given
 /// instead of a module walk.

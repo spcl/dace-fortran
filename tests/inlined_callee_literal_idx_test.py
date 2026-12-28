@@ -1,14 +1,10 @@
-"""Lower-bound inference through an inlined subroutine call.
+"""Lower-bound handling through an inlined subroutine call.
 
 Pinpointed in ``velocity_full`` bisection: ICON passes a literal (e.g. ``-5``)
 to an inlined callee, which stashes it into a local and indexes through it.
-After ``hlfir-inline-all`` + ``hlfir-flatten-structs`` the designate index
-becomes ``fir.load %local_decl`` rather than ``arith.constant -5``, so
-``inferLowerBoundsFromLiteralAccesses`` misses it, the bridge defaults
-``offset_arr_d0 = 1``, and ``arr(-5)`` lowers to ``arr[-6]`` -> runtime segfault.
-
-Pins the inference to follow the inline-callee load/store chain.  Currently
-only matches a direct ``arith.constant``; documents the gap as a regression gate.
+Literals never become the bound (issue #26): the offset stays free and the
+caller binds the true lb, so ``arr(-5)`` can never silently lower with a
+wrong default again.
 """
 
 from pathlib import Path
@@ -46,22 +42,20 @@ end module outer_mod
 
 def test_inlined_callee_propagates_negative_literal(tmp_path: Path):
     """Literal ``-5`` passed to an inlined callee, stashed into a local, then indexed:
-    inference must trace the ``fir.load``/store chain to recover ``-5`` for ``offset_arr_d0``."""
+    the offset stays free (issue #26: literals never become bounds) and the caller
+    binds the true lb explicitly."""
     sdfg_dir = tmp_path / "sdfg"
     sdfg_dir.mkdir(parents=True, exist_ok=True)
     sdfg = build_sdfg(_SRC, sdfg_dir, name="outer", entry="outer_mod::outer").build()
     sdfg.validate()
 
-    inferred_offset = dict(getattr(sdfg, "_fortran_offset_values", sdfg.constants)).get("offset_arr_d0")
-    assert inferred_offset == -5, (
-        f"expected offset_arr_d0 == -5 (literal propagated through "
-        f"inlined subroutine + load/store chain); got {inferred_offset}.  "
-        f"This is the bridge gap identified in velocity_full bisection."
+    assert "offset_arr_d0" in sdfg.arglist(), (
+        f"expected offset_arr_d0 to be free on SDFG signature; arglist: {list(sdfg.arglist().keys())}"
     )
 
     arr = np.asfortranarray(np.array([100, 200, 300, 400, 500], dtype=np.int32))  # 5 elements
     out = np.zeros(1, dtype=np.int32, order="F")
-    sdfg(arr=arr, out=out, arr_d0=np.int64(5))
+    sdfg(arr=arr, out=out, arr_d0=np.int64(5), offset_arr_d0=np.int64(-5))
     assert out[0] == 100, f"arr(-5) (first element with lb=-5) should be 100; got {out[0]}"
 
 

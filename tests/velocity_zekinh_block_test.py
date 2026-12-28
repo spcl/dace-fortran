@@ -71,8 +71,10 @@ def test_velocity_zekinh_block_builds_and_calls(tmp_path: Path):
     # start_block(4) -> first valid block; end_block(-5) -> last cell block.
     start_block = np.zeros(33, dtype=np.int32, order="F")
     end_block = np.zeros(33, dtype=np.int32, order="F")
-    # offset_d0 specialises to 1 for start_block (only positive literal seen)
-    # and -5 for end_block (negative-literal inference fires).  So
+    # offset_d0 specialises to 1 for start_block (only positive literal seen,
+    # so the default lb == 1 stands) while end_block keeps a free offset the
+    # caller binds to the true lower bound (issue #26: no literal folding --
+    # the test's true lb is -5, passed explicitly below).  So
     # buf[3]=start_block(4) and buf[0]=end_block(-5).
     start_block[3] = 1
     end_block[0] = nblks_c
@@ -109,6 +111,12 @@ def test_velocity_zekinh_block_builds_and_calls(tmp_path: Path):
         offset_p_patch_cells_edge_idx_d1=np.int64(1),
         offset_p_patch_cells_edge_blk_d0=np.int64(1),
         offset_p_patch_cells_edge_blk_d1=np.int64(1),
+        # True lower bounds bound explicitly by the caller (issue #26: never
+        # folded from kernel literals, never silently defaulted to 1).
+        # end_block's true lb is -5; start_block and bln_c_s dim-1 are 1-based.
+        offset_p_patch_cells_end_block_d0=np.int64(-5),
+        offset_p_patch_cells_start_block_d0=np.int64(1),
+        offset_p_int_e_bln_c_s_d1=np.int64(1),
     )
 
     _numpy_reference(

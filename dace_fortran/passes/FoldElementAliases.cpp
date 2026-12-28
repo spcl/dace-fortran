@@ -48,9 +48,11 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include "passes/Passes.h"
+#include "passes/subscript_snapshot.h"
 
 namespace hlfir_bridge {
 
@@ -124,12 +126,32 @@ struct FoldElementAliasesPass : public mlir::PassWrapper<FoldElementAliasesPass,
     c.erase();
   }
 
+  /// Fix the subscripts of every element or section bound to an inlined dummy, an ASSOCIATE name or a copy-in.  The
+  /// later passes and the bridge evaluate them where the alias is used.
+  void keepSubscripts(mlir::func::FuncOp func) {
+    llvm::SmallVector<hlfir::DesignateOp, 16> bound;
+    func.walk([&](hlfir::DesignateOp dg) {
+      llvm::SmallVector<mlir::Operation*, 8> work(dg->user_begin(), dg->user_end());
+      while (!work.empty()) {
+        auto* const user = work.pop_back_val();
+        if (mlir::isa<hlfir::DeclareOp, hlfir::CopyInOp>(user)) return bound.push_back(dg);
+        if (mlir::isa<fir::ConvertOp, fir::EmboxOp, fir::ReboxOp, fir::BoxAddrOp>(user))
+          work.append(user->user_begin(), user->user_end());
+      }
+    });
+    if (bound.empty()) return;
+    SubscriptSnapshots snapshots(func, "_at_", snapshotCount);
+    for (auto dg : bound) snapshots.keep(dg, SubscriptSnapshots::usesOf(dg.getResult()));
+  }
+
   void runOnOperation() override {
     llvm::SmallVector<fir::ConvertOp, 8> toScalar;
     getOperation().walk([&](fir::ConvertOp c) {
       if (matchArrayToScalar(c)) toScalar.push_back(c);
     });
     for (auto c : toScalar) rewriteToFirstElement(c);
+
+    for (auto func : getOperation().getOps<mlir::func::FuncOp>()) keepSubscripts(func);
 
     llvm::SmallVector<hlfir::DeclareOp, 16> toErase;
 
@@ -203,6 +225,9 @@ struct FoldElementAliasesPass : public mlir::PassWrapper<FoldElementAliasesPass,
 
     for (auto d : toErase) d.erase();
   }
+
+ private:
+  unsigned snapshotCount = 0;
 };
 
 }  // namespace

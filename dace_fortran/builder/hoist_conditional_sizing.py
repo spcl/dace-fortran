@@ -27,6 +27,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
+from dace.symbolic import free_symbols_and_functions
 
 
 def _block_accesses_array(block: ControlFlowBlock, access_states: set[SDFGState]) -> bool:
@@ -175,7 +176,16 @@ def _arm_sizing_prefix(
     # prefix and consumed in remainder (e.g. a nested branch condition ``if_cond_*`` or loop variable), which
     # would leak that symbol into ``sdfg.free_symbols``.
     prefix_defs = _prefix_defined_symbols(prefix, arm)
-    non_size_defs = prefix_defs - sizes
+    # A symbol an extent is computed from (``qgm_d0 = nij``) is part of the sizing: the prefix always runs first under
+    # the same condition, and it is defined at entry afterwards.
+    feeds = {
+        name
+        for edge in arm.all_interstate_edges()
+        for key, value in edge.data.assignments.items()
+        if key in sizes
+        for name in free_symbols_and_functions(value)
+    }
+    non_size_defs = prefix_defs - sizes - feeds
     if non_size_defs and (non_size_defs & _remainder_free_symbols(remainder, arm)):
         return None
 

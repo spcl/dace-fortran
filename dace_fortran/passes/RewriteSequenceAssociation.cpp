@@ -245,13 +245,14 @@ std::optional<int64_t> traceStoredConstant(mlir::Value memref) {
 /// ``integer, parameter :: NMAX = 50`` references  --  flang lowers
 /// these to a ``fir.address_of @<global>`` + ``fir.load`` chain.  The
 /// global's body is a tiny region whose terminating ``fir.has_value``
-/// op carries the initial value.
+/// op carries the initial value.  A module or SAVE
+/// variable also has one, which says nothing about its value later.
 std::optional<int64_t> traceGlobalInitialiser(mlir::SymbolRefAttr name, mlir::Operation* anchor) {
   auto module = anchor->getParentOfType<mlir::ModuleOp>();
   if (!module) return std::nullopt;
   auto sym = module.lookupSymbol(name.getLeafReference());
   auto global = mlir::dyn_cast_or_null<fir::GlobalOp>(sym);
-  if (!global) return std::nullopt;
+  if (!global || global.getConstant() != true) return std::nullopt;
   if (global.getRegion().empty()) return std::nullopt;
   for (auto& op : global.getRegion().front()) {
     if (auto hv = mlir::dyn_cast<fir::HasValueOp>(op)) return traceConstIndex(hv.getResval());
@@ -415,33 +416,40 @@ mlir::Value peelExtentClamp(mlir::Value v) {
   return extent ? extent : v;
 }
 
-/// Lower bound and extent of one parent dimension.  A null lower bound means 1.
-struct ParentDim {
+/// Lower bound and extent of one array dimension.  A null lower bound means 1.
+struct Dim {
   mlir::Value lb;
   mlir::Value extent;
 };
 
-/// The dimensions of the array an element designate indexes, read from its ``hlfir.declare`` shape operand
-/// (``fir.shape`` or ``fir.shape_shift``).  Empty when the parent is no declared array with a shape operand
-/// (a component of a derived type, a loaded allocatable box).
-llvm::SmallVector<ParentDim, 4> parentDims(hlfir::DesignateOp eltDg) {
-  auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(eltDg.getMemref().getDefiningOp());
-  if (!decl || !decl.getShape()) return {};
-  auto* shapeDef = decl.getShape().getDefiningOp();
-  llvm::SmallVector<ParentDim, 4> dims;
+/// The dimensions a ``fir.shape`` / ``fir.shape_shift`` gives, empty for any other value.
+llvm::SmallVector<Dim, 4> dimsOf(mlir::Value shapeVal) {
+  auto* shapeDef = shapeVal ? shapeVal.getDefiningOp() : nullptr;
+  llvm::SmallVector<Dim, 4> dims;
   if (auto shape = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeDef)) {
     for (mlir::Value const e : shape.getExtents()) dims.push_back({mlir::Value{}, peelExtentClamp(e)});
   } else if (auto shift = mlir::dyn_cast_or_null<fir::ShapeShiftOp>(shapeDef)) {
     for (auto [lb, e] : llvm::zip_equal(shift.getOrigins(), shift.getExtents()))
       dims.push_back({lb, peelExtentClamp(e)});
   }
+  return dims;
+}
+
+/// The dimensions of the array an element designate indexes, read from the shape operand of its ``hlfir.declare`` or,
+/// for an array member, of the designate itself.  Empty when there is none (a loaded allocatable box).
+llvm::SmallVector<Dim, 4> parentDims(hlfir::DesignateOp eltDg) {
+  mlir::Value shape = eltDg.getComponentShape();
+  if (!eltDg.getComponentAttr())
+    if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(eltDg.getMemref().getDefiningOp()))
+      shape = decl.getShape();
+  auto dims = dimsOf(shape);
   if (dims.size() != eltDg.getIndices().size()) return {};
   return dims;
 }
 
 /// True when the ``n`` elements from the parent element on stay inside the parent's first dimension, proven
 /// from constants: then the section ``parent(e0:e0+n-1, e1, ...)`` names exactly the associated elements.
-bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::ArrayRef<ParentDim> dims, std::optional<int64_t> n) {
+bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::ArrayRef<Dim> dims, std::optional<int64_t> n) {
   if (eltDg.getIndices().size() == 1) return true;
   if (!n || dims.empty()) return false;
   auto e0 = traceConstIndex(eltDg.getIndices()[0]);
@@ -479,6 +487,25 @@ bool collectElementUses(hlfir::DeclareOp decl, llvm::SmallVectorImpl<hlfir::Desi
   return true;
 }
 
+/// Whether the elements from ``v`` on are contiguous in the bridge's storage, so that a dummy of rank 2 or more can be
+/// a view with column-major strides over its own shape.  Not behind a copy-in, which the bridge reads as its strided
+/// section, nor in a member of an array element, which it flattens with the record dimensions leading.
+bool isContiguousStorage(mlir::Value v) {
+  bool member = false;
+  while (auto* def = v.getDefiningOp()) {
+    if (mlir::isa<hlfir::CopyInOp>(def)) return false;
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def)) {
+      if (member && !dg.getIndices().empty()) return false;
+      member = member || static_cast<bool>(dg.getComponentAttr());
+    } else if (!mlir::isa<hlfir::DeclareOp, fir::ConvertOp, fir::BoxAddrOp, fir::LoadOp, fir::EmboxOp, fir::ReboxOp>(
+                   def)) {
+      break;
+    }
+    v = def->getOperand(0);
+  }
+  return true;
+}
+
 struct RewriteSequenceAssociationPass
     : public mlir::PassWrapper<RewriteSequenceAssociationPass, mlir::OperationPass<mlir::ModuleOp>> {
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
@@ -496,15 +523,87 @@ struct RewriteSequenceAssociationPass
     getOperation().walk([&](fir::ConvertOp c) {
       if (matchSeqAdapter(c)) targets.push_back(c);
     });
-    for (auto c : targets) rewrite(c);
+    for (auto c : targets)
+      if (mlir::failed(rewrite(c))) {
+        signalPassFailure();
+        return;
+      }
+    if (mlir::failed(foldNestedSections())) signalPassFailure();
   }
 
  private:
+  /// Rewrite every section taken directly of a section into one section of the latter's parent.  Removing a dummy's
+  /// declare above leaves such chains, and everything downstream reads a designate's indices against its memref's
+  /// declare, so the outer offset would be lost.  Element designates stay: the bridge composes one level.
+  mlir::LogicalResult foldNestedSections() {
+    llvm::SmallVector<hlfir::DesignateOp, 16> sections;
+    getOperation().walk<mlir::WalkOrder::PreOrder>([&](hlfir::DesignateOp dg) {
+      if (llvm::is_contained(dg.getIsTriplet(), true)) sections.push_back(dg);
+    });
+    // Program order folds a parent before its children, so one step reaches the root of any chain.
+    for (auto dg : sections) {
+      mlir::Value memref = dg.getMemref();
+      while (auto cv = memref.getDefiningOp<fir::ConvertOp>()) memref = cv.getValue();
+      auto parent = memref.getDefiningOp<hlfir::DesignateOp>();
+      if (!parent || !llvm::is_contained(parent.getIsTriplet(), true)) continue;
+      if (dg.getComponentAttr() || parent.getComponentAttr() || dg.getComplexPart() || parent.getComplexPart() ||
+          !dg.getSubstring().empty() || !parent.getSubstring().empty())
+        return dg.emitError(
+            "hlfir-rewrite-sequence-association: a section of a section with a component, complex part or substring "
+            "cannot be folded");
+
+      mlir::OpBuilder b(dg);
+      auto loc = dg.getLoc();
+      auto c1 = b.create<mlir::arith::ConstantOp>(loc, b.getIndexType(), b.getIndexAttr(1)).getResult();
+      auto const outerIdx = parent.getIndices();
+      auto const innerIdx = dg.getIndices();
+      auto const innerTriplets = dg.getIsTriplet();
+      llvm::SmallVector<mlir::Value, 12> indices;
+      llvm::SmallVector<bool, 4> isTriplet;
+      unsigned outer = 0;
+      unsigned inner = 0;
+      size_t dim = 0;
+      for (bool const sliced : parent.getIsTriplet()) {
+        if (!sliced) {
+          indices.push_back(outerIdx[outer++]);
+          isTriplet.push_back(false);
+          continue;
+        }
+        if (dim >= innerTriplets.size())
+          return dg.emitError("hlfir-rewrite-sequence-association: a section has another rank than its parent section");
+        mlir::Value const lo = toIndexValue(b, loc, outerIdx[outer]);
+        mlir::Value const stride = toIndexValue(b, loc, outerIdx[outer + 2]);
+        outer += 3;
+        // Position ``p`` of the parent section is element ``lo + (p - 1) * stride`` of its own parent.
+        auto position = [&](mlir::Value p) -> mlir::Value {
+          mlir::Value const steps = b.create<mlir::arith::SubIOp>(loc, toIndexValue(b, loc, p), c1);
+          return b.create<mlir::arith::AddIOp>(loc, lo, b.create<mlir::arith::MulIOp>(loc, steps, stride));
+        };
+        bool const triplet = innerTriplets[dim++];
+        indices.push_back(position(innerIdx[inner]));
+        if (triplet) {
+          indices.push_back(position(innerIdx[inner + 1]));
+          indices.push_back(b.create<mlir::arith::MulIOp>(loc, toIndexValue(b, loc, innerIdx[inner + 2]), stride));
+          inner += 3;
+        } else {
+          inner += 1;
+        }
+        isTriplet.push_back(triplet);
+      }
+      if (dim != innerTriplets.size())
+        return dg.emitError("hlfir-rewrite-sequence-association: a section has another rank than its parent section");
+      dg.getIndicesMutable().assign(indices);
+      dg.setIsTriplet(isTriplet);
+      dg.getMemrefMutable().assign(parent.getMemref());
+    }
+    return mlir::success();
+  }
+
   /// Replace each ``formal(i)`` in ``uses`` by the parent element at offset ``i - 1`` from ``eltDg`` in array
   /// element order: carry the offset through the leading dimensions, ``j_d = lb_d + (o_d mod ext_d)``,
   /// ``o_{d+1} = o_d div ext_d``, with ``o_0 = (i - 1) + (e_0 - lb_0)`` and ``o_d`` gaining ``e_d - lb_d``; the last
   /// dimension takes ``e_last + o_last``.  Offsets are nonnegative, so signed division and remainder are exact.
-  static void delineariseElementUses(hlfir::DesignateOp eltDg, llvm::ArrayRef<ParentDim> dims,
+  static void delineariseElementUses(hlfir::DesignateOp eltDg, llvm::ArrayRef<Dim> dims,
                                      llvm::ArrayRef<hlfir::DesignateOp> uses) {
     size_t const rank = dims.size();
     for (auto use : uses) {
@@ -529,7 +628,7 @@ struct RewriteSequenceAssociationPass
       }
       llvm::SmallVector<bool, 4> const isTriplet(rank, false);
       auto element = b.create<hlfir::DesignateOp>(
-          loc, use.getResult().getType(), eltDg.getMemref(), mlir::StringAttr{}, mlir::Value{},
+          loc, use.getResult().getType(), eltDg.getMemref(), eltDg.getComponentAttr(), eltDg.getComponentShape(),
           mlir::ValueRange{indices}, b.getDenseBoolArrayAttr(isTriplet), mlir::ValueRange{}, mlir::BoolAttr{},
           mlir::Value{}, mlir::ValueRange{}, fir::FortranVariableFlagsAttr{});
       use.getResult().replaceAllUsesWith(element.getResult());
@@ -537,9 +636,9 @@ struct RewriteSequenceAssociationPass
     }
   }
 
-  static void rewrite(fir::ConvertOp conv) {
+  static mlir::LogicalResult rewrite(fir::ConvertOp conv) {
     auto eltDg = matchSeqAdapter(conv);
-    if (!eltDg) return;
+    if (!eltDg) return mlir::success();
 
     // Step 1: find the hlfir.declare that consumes the convert.
     // There should be exactly one (the formal's declare).
@@ -550,7 +649,7 @@ struct RewriteSequenceAssociationPass
         break;
       }
     }
-    if (!formalDecl) return;
+    if (!formalDecl) return mlir::success();
 
     // Step 2: pull the formal's declared length from the declare's
     // shape.  Folds to a compile-time constant when possible (the
@@ -558,12 +657,21 @@ struct RewriteSequenceAssociationPass
     // constant arithmetic); otherwise we fall back to the runtime
     // extent value and emit a ``box<array<?xT>>`` section.
     auto shapeVal = formalDecl.getShape();
-    if (!shapeVal) return;
+    if (!shapeVal) return mlir::success();
     auto shapeOp = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeVal.getDefiningOp());
-    if (!shapeOp || shapeOp.getExtents().size() != 1) return;
+    if (dimsOf(shapeVal).size() > 1) {
+      // The bridge makes a dummy of rank 2 or more a view from the element on, so the adapter stays.
+      if (isContiguousStorage(eltDg.getResult())) return mlir::success();
+      auto const uniq = formalDecl.getUniqName().str();
+      return conv.emitError("hlfir-rewrite-sequence-association: an array element is passed to the dummy ``")
+             << uniq.substr(uniq.rfind('E') + 1)
+             << "`` of rank 2 or more, and the storage behind it is not contiguous (a strided section, or a member "
+                "of an array of records)";
+    }
+    if (!shapeOp) return mlir::success();
     mlir::Value const extentVal = shapeOp.getExtents()[0];
     auto Nopt = traceConstIndex(extentVal);
-    if (Nopt && *Nopt <= 0) return;
+    if (Nopt && *Nopt <= 0) return mlir::success();
 
     // Step 3: pull the element start index from the source
     // designate.  ``hlfir.designate`` for an element form has one
@@ -573,10 +681,10 @@ struct RewriteSequenceAssociationPass
     // pass the remaining indices through unchanged  --  Fortran's
     // column-major contiguity makes that the dimension the formal
     // strides over.
-    if (eltDg.getIndices().empty()) return;
+    if (eltDg.getIndices().empty()) return mlir::success();
     if (!eltDg.getIsTriplet().empty())
       for (bool const t : eltDg.getIsTriplet())
-        if (t) return;
+        if (t) return mlir::success();
     mlir::Value const lo = eltDg.getIndices()[0];
 
     // Delinearised variant: a multi-dimensional parent whose associated elements may run past its first dimension
@@ -596,7 +704,7 @@ struct RewriteSequenceAssociationPass
         formalDecl.erase();
         conv.erase();
         if (eltDg.getResult().use_empty()) eltDg.erase();
-        return;
+        return mlir::success();
       }
     }
 
@@ -640,15 +748,15 @@ struct RewriteSequenceAssociationPass
         tripletOps.push_back(toIndexValue(b, loc, eltDg.getIndices()[i]));
         isTriplet.push_back(false);
       }
-      auto sectionDg = b.create<hlfir::DesignateOp>(loc, boxTy, eltDg.getMemref(), mlir::StringAttr{}, mlir::Value{},
-                                                    mlir::ValueRange{tripletOps}, b.getDenseBoolArrayAttr(isTriplet),
-                                                    mlir::ValueRange{}, mlir::BoolAttr{}, sectionShape,
-                                                    mlir::ValueRange{}, fir::FortranVariableFlagsAttr{});
+      auto sectionDg = b.create<hlfir::DesignateOp>(
+          loc, boxTy, eltDg.getMemref(), eltDg.getComponentAttr(), eltDg.getComponentShape(),
+          mlir::ValueRange{tripletOps}, b.getDenseBoolArrayAttr(isTriplet), mlir::ValueRange{}, mlir::BoolAttr{},
+          sectionShape, mlir::ValueRange{}, fir::FortranVariableFlagsAttr{});
       auto boxAddr = b.create<fir::BoxAddrOp>(loc, refTy, sectionDg.getResult());
       formalDecl.getMemrefMutable().assign(boxAddr.getResult());
       conv.erase();
       if (eltDg.getResult().use_empty()) eltDg.erase();
-      return;
+      return mlir::success();
     }
 
     // Step 4: build the section designate over the parent array.
@@ -705,8 +813,8 @@ struct RewriteSequenceAssociationPass
     auto sectionDg = b.create<hlfir::DesignateOp>(loc,
                                                   /*resultType0=*/boxTy,
                                                   /*memref=*/parent,
-                                                  /*component=*/mlir::StringAttr{},
-                                                  /*component_shape=*/mlir::Value{},
+                                                  /*component=*/eltDg.getComponentAttr(),
+                                                  /*component_shape=*/eltDg.getComponentShape(),
                                                   /*indices=*/mlir::ValueRange{tripletOps},
                                                   /*is_triplet=*/b.getDenseBoolArrayAttr(isTriplet),
                                                   /*substring=*/mlir::ValueRange{},
@@ -754,6 +862,7 @@ struct RewriteSequenceAssociationPass
     formalDecl.erase();
     conv.erase();
     if (eltDg.getResult().use_empty()) eltDg.erase();
+    return mlir::success();
   }
 };
 

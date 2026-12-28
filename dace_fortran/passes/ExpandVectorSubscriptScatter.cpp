@@ -57,6 +57,7 @@
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm_compat.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -67,10 +68,110 @@
 #include "mlir/Pass/Pass.h"
 #include "passes/PassUtils.h"
 #include "passes/Passes.h"
+#include "passes/lower_bounds.h"
 
 namespace hlfir_bridge {
 
 namespace {
+
+/// The storage a value reads or writes.  Objects are dummies, locals and module variables.  Two of them share memory
+/// only when both are reached through a POINTER or TARGET.
+struct Storage {
+  llvm::DenseSet<const void*> objects;
+  bool aliasable = false;
+  bool unknown = false;
+  /// The component of a record object that an assignment writes (``a`` of ``s%a(i)%b``), null for a whole object.
+  mlir::StringAttr component;
+
+  bool mayOverlap(const Storage& other) const {
+    return unknown || other.unknown || (aliasable && other.aliasable) ||
+           llvm::any_of(objects, [&](const void* o) { return other.objects.contains(o); });
+  }
+
+  /// Record ``value`` if it is an object itself, and the POINTER / TARGET marks of its defining op.
+  void note(mlir::Value value) {
+    auto* const def = value.getDefiningOp();
+    if (!def) {
+      auto arg = mlir::cast<mlir::BlockArgument>(value);
+      if (mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp())) objects.insert(value.getAsOpaquePointer());
+      return;
+    }
+    if (mlir::isa<fir::AllocaOp, fir::AllocMemOp>(def)) objects.insert(value.getAsOpaquePointer());
+    if (auto addr = mlir::dyn_cast<fir::AddrOfOp>(def))
+      objects.insert(addr.getSymbol().getRootReference().getAsOpaquePointer());
+    std::optional<fir::FortranVariableFlagsEnum> flags;
+    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) flags = decl.getFortranAttrs();
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def)) flags = dg.getFortranAttrs();
+    auto const pointerOrTarget = fir::FortranVariableFlagsEnum::pointer | fir::FortranVariableFlagsEnum::target;
+    if (flags && bitEnumContainsAny(*flags, pointerOrTarget)) aliasable = true;
+    if (auto box = mlir::dyn_cast<fir::BaseBoxType>(value.getType()))
+      if (mlir::isa<fir::PointerType>(box.getEleTy())) aliasable = true;
+  }
+};
+
+/// Whether ``dg`` reads a component of a record in ``written`` other than the one written: distinct storage.
+bool readsOtherComponent(hlfir::DesignateOp dg, const Storage& written) {
+  if (!dg.getComponentAttr() || !written.component || dg.getComponentAttr() == written.component) return false;
+  Storage base;
+  for (mlir::Value v = dg.getMemref(); v; v = v.getDefiningOp()->getOperand(0)) {
+    base.note(v);
+    if (!base.objects.empty()) break;
+    auto* const def = v.getDefiningOp();
+    // An element of an array of records is still the record itself, a component is not.
+    if (auto inner = mlir::dyn_cast_or_null<hlfir::DesignateOp>(def); inner && inner.getComponentAttr()) return false;
+    if (!mlir::isa_and_present<hlfir::DesignateOp, hlfir::DeclareOp, fir::LoadOp, fir::ConvertOp, fir::EmboxOp,
+                               fir::ReboxOp, fir::BoxAddrOp>(def))
+      return false;
+  }
+  return llvm::any_of(base.objects, [&](const void* o) { return written.objects.contains(o); });
+}
+
+/// Everything ``value`` is computed from, index arrays included.  A call may read any variable.  With ``written``, the
+/// other components of the record it writes are left out.
+Storage readBy(mlir::Value value, const Storage* written = nullptr) {
+  Storage out;
+  llvm::SmallVector<mlir::Value, 16> work{value};
+  llvm::DenseSet<mlir::Value> seen;
+  while (!work.empty()) {
+    mlir::Value const v = work.pop_back_val();
+    if (!seen.insert(v).second) continue;
+    out.note(v);
+    auto* const def = v.getDefiningOp();
+    // An extent or bound query reads the descriptor, not the data.
+    if (!def || mlir::isa<fir::BoxDimsOp>(def)) continue;
+    def->walk([&](mlir::Operation* op) {
+      if (mlir::isa<fir::CallOp>(op)) out.unknown = true;
+      auto dg = mlir::dyn_cast<hlfir::DesignateOp>(op);
+      bool const elsewhere = dg && written && readsOtherComponent(dg, *written);
+      for (mlir::Value operand : op->getOperands())
+        if (!elsewhere || operand != dg.getMemref()) work.push_back(operand);
+    });
+  }
+  return out;
+}
+
+/// The object an assignment to ``entity`` writes, following its base only.  Fills ``subscripts`` on the way.
+Storage writtenThrough(mlir::Value entity, llvm::SmallVectorImpl<mlir::Value>& subscripts) {
+  Storage out;
+  for (mlir::Value v = entity; v;) {
+    out.note(v);
+    auto* const def = v.getDefiningOp();
+    if (def && mlir::isa<fir::AllocaOp, fir::AllocMemOp, fir::AddrOfOp>(def)) return out;
+    if (!def && !out.objects.empty()) return out;
+    if (!def) break;
+    if (!mlir::isa<hlfir::DesignateOp, hlfir::DeclareOp, hlfir::CopyInOp, fir::LoadOp, fir::ConvertOp, fir::EmboxOp,
+                   fir::ReboxOp, fir::BoxAddrOp>(def))
+      break;
+    if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def)) {
+      subscripts.append(dg.getIndices().begin(), dg.getIndices().end());
+      // The walk ends at the object, so the last component seen is the outermost one.
+      if (dg.getComponentAttr()) out.component = dg.getComponentAttr();
+    }
+    v = def->getOperand(0);
+  }
+  out.unknown = true;
+  return out;
+}
 
 struct ExpandVectorSubscriptScatterPass
     : public mlir::PassWrapper<ExpandVectorSubscriptScatterPass, mlir::OperationPass<mlir::ModuleOp>> {
@@ -214,92 +315,52 @@ struct ExpandVectorSubscriptScatterPass
     mlir::Value const mappedExtent = map.lookupOrDefault(extent);
     auto c1 = b.create<mlir::arith::ConstantOp>(loc, b.getIndexAttr(1));
 
-    // --- Step 2: when the source is an ``hlfir.expr`` (i.e. a
-    //     gather like ``c(read_idx)`` consumed directly by the
-    //     scatter), Fortran 2003 semantics REQUIRE the RHS to be
-    //     evaluated to a temporary BEFORE any LHS element is
-    //     written  --  otherwise overlapping ``a(write_idx) =
-    //     a(read_idx)`` produces wrong results when ``read_idx``
-    //     and ``write_idx`` aliase.  Materialise into a transient
-    //     scatter-source temp ``<dst>_scatter_<id>`` here.  When
-    //     the source is already a contiguous ref, no temp is
-    //     needed (no aliasing risk: caller hands us a buffer).
-    mlir::Value srcRefBase;
-    // Aliasing analysis: the scatter-source temp is only needed
-    // when the LHS and RHS root declares are the SAME variable
-    // (Fortran 2003 evaluation-order semantics  --  overlapping
-    // ``a(write_idx) = a(read_idx)``).  Distinct declares (the
-    // strict-no-aliasing assumption applies to distinct names)
-    // can use the fused single-loop scatter directly, with any
-    // extent.  Walk both region bodies to find the root declare
-    // each side references.
-    auto traceRoot = [](mlir::Value v) -> hlfir::DeclareOp {
-      for (int i = 0; i < 128 && v; ++i) {
-        auto* d = v.getDefiningOp();
-        if (!d) return {};
-        if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-          v = cv.getValue();
-          continue;
-        }
-        if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
-          v = ld.getMemref();
-          continue;
-        }
-        if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
-          v = dg.getMemref();
-          continue;
-        }
-        if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) return dc;
-        return {};
-      }
-      return {};
-    };
-    // LHS root: the elemental_addr body yields a designate of the
-    // destination  --  chase through to its declare.
-    hlfir::DeclareOp lhsRoot;
+    // --- Step 2: Fortran evaluates the RHS before writing the LHS, so a source
+    //     that may share the destination's storage (``a(write_idx) =
+    //     a(read_idx)``, or through a POINTER / TARGET) is evaluated into a
+    //     transient ``<dst>_scatter_<id>`` first.  Any other source is read in
+    //     the scatter loop itself.
+    mlir::Value lhsEntity;
     for (auto& inner : eaddr.getBody().front())
-      if (auto y = mlir::dyn_cast<hlfir::YieldOp>(inner)) {
-        lhsRoot = traceRoot(y.getEntity());
-        break;
-      }
-    // RHS root: the data array the gather reads.  Trace it from the
-    // element VALUE the gather elemental yields -- the same way the
-    // LHS root is chased -- so the DATA-array designate is followed
-    // and the index-array designate is never mistaken for the source.
-    // ``traceRoot`` walks ``designate.getMemref``, so the index
-    // operand (an ``hlfir.apply`` of a separate index elemental) is
-    // off the traced chain by construction.  This must not depend on
-    // flang hoisting the index computation into its own elemental --
-    // a correctness-critical alias check can't rest on IR layout.
-    // Fall back to the first data designate only if the elemental has
-    // no element-value terminator to trace.
-    hlfir::DeclareOp rhsRoot;
-    if (auto* def = srcVal.getDefiningOp()) {
-      if (auto elem = mlir::dyn_cast<hlfir::ElementalOp>(def)) {
-        auto& region = elem.getRegion();
-        if (!region.empty())
-          for (auto& inner : region.front())
-            if (auto y = mlir::dyn_cast<hlfir::YieldElementOp>(inner)) {
-              rhsRoot = traceRoot(y.getElementValue());
-              break;
-            }
-        if (!rhsRoot)
-          elem.walk([&](hlfir::DesignateOp dg) {
-            if (rhsRoot) return;
-            if (auto r = traceRoot(dg.getMemref())) rhsRoot = r;
-          });
-      } else {
-        rhsRoot = traceRoot(srcVal);
-      }
+      if (auto y = mlir::dyn_cast<hlfir::YieldOp>(inner)) lhsEntity = y.getEntity();
+    if (!lhsEntity) return op.emitError("hlfir-expand-vector-subscript-scatter: destination region has no yield");
+
+    llvm::SmallVector<mlir::Value, 4> subscripts;
+    Storage const dst = writtenThrough(lhsEntity, subscripts);
+    hlfir::DeclareOp lhsRoot = traceToRootDeclare(lhsEntity);
+    std::string dstName = "expr";
+    if (lhsRoot) {
+      auto const un = lhsRoot.getUniqName().str();
+      dstName = un.substr(un.rfind('E') + 1);  // npos + 1 == 0
     }
-    bool const aliases = lhsRoot && rhsRoot && lhsRoot == rhsRoot;
-    // Materialise a scatter-source temp only when the source is a
-    // gather expression AND the roots alias.  Constant extent uses
-    // a static-shape temp; symbolic extent uses a dynamic-shape
-    // alloca with the runtime extent threaded through the shape
-    // operand (the gather/scatter loops already use ``mappedExtent``
-    // as their bound, so the temp size matches by construction).
-    if (srcIsExpr && aliases) {
+    for (mlir::Value subscript : subscripts) {
+      Storage const read = readBy(subscript, &dst);
+      if (llvm::any_of(read.objects, [&](const void* o) { return dst.objects.contains(o); }))
+        return op.emitError("hlfir-expand-vector-subscript-scatter: the vector subscript of ``")
+               << dstName << "`` reads ``" << dstName << "`` itself, which is not supported";
+    }
+
+    /// Element ``position`` of the source ``value``.
+    auto element = [&](mlir::Value value, mlir::Value position) -> mlir::Value {
+      if (srcIsExpr)
+        return b.create<hlfir::ApplyOp>(loc, eleTy, value, mlir::ValueRange{position}, mlir::ValueRange{}).getResult();
+      auto const subs = subscriptsAt(b, loc, value, mlir::ValueRange{position});
+      auto addr = b.create<hlfir::DesignateOp>(loc, fir::ReferenceType::get(eleTy), value, mlir::ValueRange{subs});
+      return b.create<fir::LoadOp>(loc, addr.getResult()).getResult();
+    };
+
+    // A source section computed inside the cloned rhs region resolves through ``map``.
+    mlir::Value source = map.lookupOrDefault(srcVal);
+    bool const needsTemp = dst.mayOverlap(readBy(srcVal));
+    if (needsTemp && srcIsScalar) {
+      // The bridge evaluates a load where its value is used, inside the loop: store the scalar once before it.
+      std::string const uniqName =
+          "_QF" + enclosingScopeName(op) + "E" + dstName + "_scatter_" + std::to_string(kScatterCounter++);
+      auto alloca = b.create<fir::AllocaOp>(loc, eleTy);
+      auto temp = b.create<hlfir::DeclareOp>(loc, alloca.getResult(), uniqName, /*shape=*/mlir::Value{});
+      b.create<hlfir::AssignOp>(loc, source, temp.getResult(0));
+      source = b.create<fir::LoadOp>(loc, temp.getResult(0));
+    } else if (needsTemp) {
       // Derive a "<dest>_scatter_<id>" uniq_name.  The scatter
       // temp belongs to the caller's local scope so the bridge's
       // extract_vars treats it like any other local transient.
@@ -316,46 +377,6 @@ struct ExpandVectorSubscriptScatterPass
             enclName = sym.substr(3);
         } else {
           enclName = sym;
-        }
-      }
-      // Walk the elemental_addr body to find the destination
-      // array name (mirrors ExpandVectorSubscriptGather' source name
-      // walk; the arg roles are reversed but the chain shape is
-      // identical: yield -> designate -> declare).
-      std::string dstName = "expr";
-      {
-        auto& eblock = eaddr.getBody().front();
-        for (auto& inner : eblock) {
-          auto y = mlir::dyn_cast<hlfir::YieldOp>(inner);
-          if (!y) continue;
-          mlir::Value v = y.getEntity();
-          for (int i = 0; i < 128 && v; ++i) {
-            auto* d = v.getDefiningOp();
-            if (!d) break;
-            if (auto cv = mlir::dyn_cast<fir::ConvertOp>(d)) {
-              v = cv.getValue();
-              continue;
-            }
-            if (auto ld = mlir::dyn_cast<fir::LoadOp>(d)) {
-              v = ld.getMemref();
-              continue;
-            }
-            if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(d)) {
-              v = dg.getMemref();
-              continue;
-            }
-            if (auto dc = mlir::dyn_cast<hlfir::DeclareOp>(d)) {
-              auto un = dc.getUniqName().str();
-              auto p = un.rfind('E');
-              if (p != std::string::npos)
-                dstName = un.substr(p + 1);
-              else
-                dstName = un;
-              break;
-            }
-            break;
-          }
-          break;
         }
       }
       // Static vs dynamic extent.  The fresh shape is built from
@@ -394,7 +415,6 @@ struct ExpandVectorSubscriptScatterPass
                                              /*typeparams=*/mlir::ValueRange{},
                                              /*uniqName=*/b.getStringAttr(uniqName));
       }
-      srcRefBase = declOp.getResult(0);
 
       // Gather loop: ``tmp[i] = apply(elem, i)``.
       auto gloop = b.create<fir::DoLoopOp>(loc, c1, mappedExtent, c1,
@@ -404,23 +424,13 @@ struct ExpandVectorSubscriptScatterPass
         mlir::OpBuilder::InsertionGuard const gg(b);
         b.setInsertionPointToStart(gloop.getBody());
         mlir::Value const giv = gloop.getInductionVar();
-        mlir::Value const mappedSrc = map.lookupOrDefault(srcVal);
-        auto applied = b.create<hlfir::ApplyOp>(loc, eleTy, mappedSrc, mlir::ValueRange{giv},
-                                                /*typeparams=*/mlir::ValueRange{});
-        auto dst = b.create<hlfir::DesignateOp>(loc, fir::ReferenceType::get(eleTy), srcRefBase, mlir::ValueRange{giv});
-        b.create<hlfir::AssignOp>(loc, applied.getResult(), dst.getResult());
+        mlir::Value const value = element(source, giv);
+        auto slot = b.create<hlfir::DesignateOp>(loc, fir::ReferenceType::get(eleTy), declOp.getResult(0),
+                                                 mlir::ValueRange{giv});
+        b.create<hlfir::AssignOp>(loc, value, slot.getResult());
       }
-    } else {
-      // Either the source is already a contiguous ref (no
-      // aliasing risk by ABI) or the gather expression and the
-      // scatter destination are distinct variables  --  under the
-      // strict-no-aliasing assumption the fused single-loop
-      // scatter is correct.  ``srcRefBase`` stays the original
-      // source value; the scatter loop below reads it
-      // per-iteration via ``hlfir.apply`` (expr) or
-      // ``designate + load`` (ref).  Resolve through ``map`` so a source section
-      // computed inside the (now-cloned) rhs region reads from the cloned value.
-      srcRefBase = map.lookupOrDefault(srcVal);
+      source = declOp.getResult(0);
+      srcIsExpr = false;
     }
 
     // --- Step 3: scatter loop.
@@ -430,29 +440,9 @@ struct ExpandVectorSubscriptScatterPass
     b.setInsertionPointToStart(sloop.getBody());
     mlir::Value const iv = sloop.getInductionVar();
 
-    // Source read.  Three shapes converge here:
-    //   * scatter-source temp materialised above (aliased gather
-    //     case)  --  ``srcRefBase`` is a fresh ``fir.ref<array<NxT>>``
-    //     declare; read by designate + load.
-    //   * non-aliased gather expression  --  ``srcRefBase`` is the
-    //     original ``hlfir.expr`` value; read by ``hlfir.apply``.
-    //   * contiguous source ref  --  ``srcRefBase`` is the original
-    //     ``fir.ref<array<...>>``; read by designate + load.
-    bool const readByApply = srcIsExpr && !aliases;
-    mlir::Value srcLoadVal;
-    if (srcIsScalar) {
-      // Broadcast: every scattered element gets the same once-evaluated scalar.
-      srcLoadVal = map.lookupOrDefault(srcVal);
-    } else if (readByApply) {
-      mlir::Value const mappedSrc = map.lookupOrDefault(srcVal);
-      auto applied = b.create<hlfir::ApplyOp>(loc, eleTy, mappedSrc, mlir::ValueRange{iv},
-                                              /*typeparams=*/mlir::ValueRange{});
-      srcLoadVal = applied.getResult();
-    } else {
-      auto srcAddr =
-          b.create<hlfir::DesignateOp>(loc, fir::ReferenceType::get(eleTy), srcRefBase, mlir::ValueRange{iv});
-      srcLoadVal = b.create<fir::LoadOp>(loc, srcAddr.getResult()).getResult();
-    }
+    // Source read: the temp materialised above, the gather expression or the
+    // source array, element by element.  A scalar is broadcast.
+    mlir::Value const srcLoadVal = srcIsScalar ? source : element(source, iv);
 
     // Destination: clone elemental_addr body inline.
     auto& eblock = eaddr.getBody().front();

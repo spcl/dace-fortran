@@ -71,6 +71,7 @@ from dace_fortran.inliner.ast_desugaring import (
 from dace_fortran.inliner.ast_desugaring.monomorphize_rewrite import monomorphize_auto
 from dace_fortran.inliner.ast_utils import atmost_one, children_of_type, singular
 from dace_fortran.llvm_toolchain import require_flang
+from dace_fortran.preprocess import with_generic_specifics
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,7 @@ class ParseConfig:
 
     __slots__ = (
         "ast_checkpoint_dir",
+        "bodies_elsewhere",
         "config_injections",
         "consolidate_global_data",
         "do_not_prune",
@@ -287,6 +289,7 @@ class ParseConfig:
     make_noop: list[types.SPEC]
     drop_noop_calls: set[str]
     ast_checkpoint_dir: Path | None
+    bodies_elsewhere: set[types.SPEC]
     consolidate_global_data: bool
     rename_uniquely: bool
     do_not_prune_type_components: bool
@@ -351,6 +354,8 @@ class ParseConfig:
         self.do_not_prune = do_not_prune
         self.do_not_rename = do_not_rename
         self.make_noop = make_noop
+        # Stubs of external functions: the real body is linked in later and may write anything.
+        self.bodies_elsewhere = set()
         #: Lower-cased names of the EXPLICIT make_noop procedures (snapshotted
         #: before :func:`inline_to_ast` merges the do_not_emit / external-function
         #: stubs in).  A call to one of these is a semantic no-op and is
@@ -905,27 +910,10 @@ def _resolve_dont_inline_names(external_functions: Iterable[ExternalFunction], d
 
 
 def _external_noop_specs(ast: f03.Program, names: Iterable[str]) -> list[types.SPEC]:
-    """Resolve a caller-supplied list of *external* procedure names to the
-    ``make_noop`` specs that stub them.
-
-    A name matches a subprogram either exactly or as the generic it belongs to
-    -- ICON's generic interfaces expand to ``<generic>_<suffix>`` specifics
-    (``sync_patch_array`` -> ``sync_patch_array_3d_dp`` ...), so a single
-    ``sync_patch_array`` entry stubs the whole family.  Stubbing (emptying the
-    body) keeps the call site valid while dropping the procedure's internals --
-    e.g. the halo-exchange ``%exchange_data`` type-bound call that has no
-    Fortran source -- so they are never inlined.  The list is passed in by the
-    caller (not hardcoded here)."""
-    targets = {n.lower() for n in names}
-    if not targets:
-        return []
-    specs: list[types.SPEC] = []
-    for fn in walk(ast, (f03.Subroutine_Stmt, f03.Function_Stmt)):
-        spec = analysis.ident_spec(fn)
-        nm = spec[-1].lower()
-        if nm in targets or any(nm.startswith(t + "_") for t in targets):
-            specs.append(spec)
-    return specs
+    """``make_noop`` specs of the subprograms in ``names`` and of the specifics of a generic among them."""
+    targets = with_generic_specifics(ast.tofortran(), names)
+    specs = (analysis.ident_spec(fn) for fn in walk(ast, (f03.Subroutine_Stmt, f03.Function_Stmt)))
+    return [spec for spec in specs if spec[-1] in targets]
 
 
 def _function_result_name(fn: f03.Function_Stmt) -> str:
@@ -1106,8 +1094,8 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     # that assumes a single Specification_Part / Execution_Part.
     ast = desugaring.coalesce_split_specification_parts(ast)
     ast = desugaring.deconstruct_enums(ast)
-    ast = desugaring.deconstruct_associations(ast)
-    ast = cleanup.remove_access_and_bind_statements(ast)
+    ast = desugaring.deconstruct_associations(ast, cfg.bodies_elsewhere)
+    ast = cleanup.remove_access_and_bind_statements(ast, keep_data_bindings=cfg.keep_bind_c)
     ast = desugaring.deconstruct_goto_statements(ast)
     ast = desugaring.deconstruct_external_statements(ast)
     # NOTE: We need a coarse pruning as early (and as often) as reasonably
@@ -1119,7 +1107,6 @@ def run_fparser_transformations(ast: f03.Program, cfg: ParseConfig, *, optimize:
     _checkpoint_ast(cfg, "ast_v1.f90", ast)
 
     logger.debug("FParser Op: Removing remote indirections from AST...")
-    ast = desugaring.convert_data_statements_into_assignments(ast)
     ast = cleanup.correct_for_function_calls(ast)
     ast = desugaring.deconstruct_statement_functions(ast)
     ast = desugaring.deconstruct_procedure_calls(ast)
@@ -1572,6 +1559,7 @@ def inline_to_ast(
             # subtracted from the resolved noop set here.
             noop_specs = [s for s in _external_noop_specs(ast, dont_inline) if s not in cfg.entry_points]
             cfg.make_noop = list(cfg.make_noop or []) + noop_specs
+            cfg.bodies_elsewhere = set(_external_noop_specs(ast, {c.name.lower() for c in external_functions}))
         ast = run_fparser_transformations(ast, cfg, optimize=optimize)
         # NAMELIST statements survive pruning but may name variables pruning
         # dropped; rewrite them to the surviving declarations (or drop empties).

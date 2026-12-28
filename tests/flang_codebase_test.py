@@ -66,15 +66,27 @@ def test_mpi_stub_source_and_flags():
     assert (Path(inc_flag[2:]) / "mpif-config.h").is_file()
 
 
-def test_patch_mpi_sizeof_substitutes_static_byte_count():
-    """``CALL MPI_SIZEOF(x, sz, err)`` becomes a static assignment.
-    Pure text transform -- no upstream dependencies."""
-    before = "    CALL MPI_SIZEOF(rrg, p_real_byte, p_error)\n    CALL MPI_SIZEOF(ii4, p_int_i4_byte, p_error)\n"
-    after = patch_mpi_sizeof(before)
-    assert "CALL MPI_SIZEOF" not in after
-    # rrg -> double (8); ii4 -> single (4)
-    assert "p_real_byte = 8" in after
-    assert "p_int_i4_byte = 4" in after
+# Reproducer (never remove): patch_mpi_sizeof guessed 4 or 8 bytes from the argument's name
+def test_patch_mpi_sizeof_takes_the_size_from_the_declared_type(tmp_path):
+    """The patched call gives the byte size of one element, whatever the argument is called."""
+    source = """
+program p
+  implicit none
+  integer :: n
+  real(8) :: rsp(3)
+  integer :: sz(2), err
+  CALL MPI_SIZEOF(n, sz, err)
+  print *, sz(1), err
+  CALL MPI_SIZEOF(rsp, sz, err)
+  print *, sz(1), err
+end program p
+"""
+    patched = tmp_path / "p.F90"
+    patched.write_text(patch_mpi_sizeof(source))
+    assert "CALL MPI_SIZEOF" not in patched.read_text()
+    subprocess.check_call(["gfortran", str(patched), "-o", "a.out"], cwd=tmp_path)
+    out = subprocess.check_output([str(tmp_path / "a.out")], text=True).split()
+    assert out == ["4", "0", "8", "0"]
 
 
 def test_patch_mpi_sizeof_noop_on_unrelated_source():
@@ -223,7 +235,7 @@ if __name__ == "__main__":
         test_library_stubs_registry_keys()
         test_flang_bug_patches_registry_keys()
         test_mpi_stub_source_and_flags()
-        test_patch_mpi_sizeof_substitutes_static_byte_count()
+        test_patch_mpi_sizeof_takes_the_size_from_the_declared_type(Path(tempfile.mkdtemp(dir=tmp)))
         test_patch_mpi_sizeof_noop_on_unrelated_source()
         test_prepare_translation_unit_rejects_unknown_stub()
         test_prepare_translation_unit_rejects_unknown_patch()

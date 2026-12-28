@@ -10,29 +10,30 @@ is the predicate ``emit_assign`` uses to pick between them.
 from __future__ import annotations
 
 import re
-from collections.abc import Container, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from collections.abc import Container, Mapping, Sequence
+from typing import TYPE_CHECKING, cast
 
 from dace import Memlet
 
 from dace_fortran.builder.access import (
     acc,
     build_memlet_index,
-    cc_alias_view_spec,
     get_access,
     indirect_host,
     rename_iters,
-    resolve_full_dim_markers,
     resolve_object_member,
     resolve_object_member_expr,
     resolve_section_alias,
+    view_link_spec,
+    write_node,
 )
-from dace_fortran.builder.records import AccessLike, NodeLike, SyntheticVar, VarLike
+from dace_fortran.builder.records import AccessLike, NodeLike
 from dace_fortran.dace_types import MapRanges, connectors
 
 if TYPE_CHECKING:
     from dace.sdfg.nodes import AccessNode
     from dace.sdfg.state import SDFGState
+    from dace.subsets import Subset
 
     from dace_fortran.builder import SDFGBuilder
 
@@ -57,73 +58,13 @@ def _is_len1_scalar_view(builder: SDFGBuilder, nm: str) -> bool:
     return a is not None and a.role == "view_alias" and list(a.shape_symbols) == ["1"]
 
 
-class ViewLink(NamedTuple):
-    source: str
-    source_subset: str
-    view_subset: str
-
-
-def _view_link_spec(builder: SDFGBuilder, state: SDFGState, target: str) -> ViewLink | None:
-    """Resolve ``(src, src_subset, view_subset)`` for a View ``target``'s source
-    linking memlet, or ``None`` if not a View.  Normalises all three View flavours
-    (complex-component alias, ``bounds_remap_view``, plain ``view_alias``) so the
-    read-link and write-back paths agree on the same subsets."""
-    v: VarLike | None
-    if target in builder.complex_component_aliases:
-        v = cc_alias_view_spec(builder, target)
-    else:
-        v = builder.arrays.get(target)
-    if v is None:
-        return None
-    if v.bounds_remap_view and v.bounds_remap_source and v.bounds_remap_source in state.parent.arrays:
-        v = SyntheticVar(
-            role="view_alias",
-            view_source=v.bounds_remap_source,
-            view_subset=list(v.bounds_remap_source_subset) or [""],
-            fortran_name=v.fortran_name,
-        )
-    if v.role != "view_alias":
-        return None
-    if not v.view_source or v.view_source not in state.parent.arrays:
-        return None
-    src = v.view_source
-    if len(v.view_subset) == 1 and v.view_subset[0] == "":
-        src_dims = [str(d) for d in state.parent.arrays[src].shape]
-        src_subset = ", ".join(f"0:{d}" for d in src_dims)
-    else:
-        src_shape = [str(d) for d in state.parent.arrays[src].shape]
-        src_subset = ", ".join(resolve_full_dim_markers(v.view_subset, src_shape))
-    view_dims = [str(d) for d in state.parent.arrays[target].shape]
-    view_subset = ", ".join(f"0:{d}" for d in view_dims)
-    return ViewLink(src, src_subset, view_subset)
-
-
-def ensure_view_writeback_link(builder: SDFGBuilder, state: SDFGState, write_node: AccessNode, target: str) -> None:
-    """Add the missing view -> source writeback link when a fresh write-side
-    access node is created for a view alias (else ``get_view_edge`` sees no
-    edge and validation fails).  Two rules keep it happy: use a FRESH source
-    node, not the cached one (else ``src->view_read->tasklet->view_write->src``
-    cycles); and drop ``target`` from the per-state cache after, so later reads
-    mint a new read-side view instead of reusing this write node."""
-    spec = _view_link_spec(builder, state, target)
-    if spec is None:
-        return
-    src, src_subset, view_subset = spec
-    src_node = state.add_access(src)
-    cache = builder.access_caches.get(state)
-    if cache is not None:
-        cache[src] = src_node
-        cache.pop(target, None)
-    state.add_edge(write_node, None, src_node, None, Memlet(data=src, subset=src_subset, other_subset=view_subset))
-
-
 def ensure_view_read_link(builder: SDFGBuilder, state: SDFGState, read_node: AccessNode, target: str) -> None:
     """Install the source -> view linking memlet on a GIVEN read node of View
     ``target`` (read-direction counterpart of ``ensure_view_writeback_link``).
     Needed when a library node's input is a View (e.g. in-place FFT over
     ``bounds_remap_view``): sharing ``acc()``'s cached read node with the
     matching write would self-cycle, so this uses a FRESH node on both ends."""
-    spec = _view_link_spec(builder, state, target)
+    spec = view_link_spec(builder, state, target)
     if spec is None:
         return
     src, src_subset, view_subset = spec
@@ -291,17 +232,7 @@ def emit_tasklet(
         eff_sc = resolve_object_member(builder, sc) or sc
         state.add_edge(r, None, t, f"_in_{sc}", Memlet(data=eff_sc, subset="0"))
 
-    # Write-side access-node selection for the tasklet's output edge.
-    # ``builder.access_caches[state][name]`` caches the "live sink" -- the node later
-    # reads pull from.  A NEW node (not the cached sink) is needed when: (1) the
-    # write pairs with a read of the SAME name in the SAME tasklet (e.g.
-    # ``i = i + 1``, ``d(1) = d(1)*2.0``) -- reusing it would put an in-edge and
-    # an out-edge on one node, a cycle DaCe's validator rejects; (2) the cached
-    # sink was already read by an earlier tasklet in this state -- sharing would
-    # let the scheduler reorder the write before that read.  Otherwise reuse the
-    # cached sink (multiple in-edges are legal).  Section-alias targets retarget
-    # to the source array (the dummy has no SDFG descriptor); cache/self-update
-    # bookkeeping keys off the source name.
+    # Section aliases and rebind members write their source's storage.
     v_target = builder.arrays.get(target)
     eff_target = target
     if v_target is not None and v_target.role == "section_alias":
@@ -312,35 +243,19 @@ def emit_tasklet(
         obj_real = resolve_object_member(builder, target)
         if obj_real is not None:
             eff_target = obj_real
-    cache = builder.access_caches.get(state)
-    is_self_update = (target in r_scl) or (target in reads_by_name) or (eff_target in reads_by_name)
-    cached_has_readers = False
-    if cache is not None and eff_target in cache:
-        cached_has_readers = state.out_degree(cache[eff_target]) > 0
-    # View-edge rule: READ links source->view (``acc()``'s edge), WRITE links
-    # view->source (writeback edge).  A WRITE to a View must go through
-    # ``ensure_view_writeback_link``, not ``acc()`` -- else the write never
-    # propagates to the parent (parent looks uninitialised).  Covers the
-    # pure-write case; self-update/cached-reader branch above handles RMW.
-    v_eff = builder.arrays.get(eff_target)
-    is_view_write = v_eff is not None and (v_eff.bounds_remap_view or v_eff.role == "view_alias")
-    if is_view_write or is_self_update or cached_has_readers:
-        w = state.add_access(eff_target)
-        if cache is not None:
-            cache[eff_target] = w
-        ensure_view_writeback_link(builder, state, w, eff_target)
-    else:
-        w = acc(builder, state, eff_target)
 
     if target in builder.scalars or eff_target in builder.scalars:
         # Scalar target: no buildable index, subset is always element 0.
-        state.add_edge(t, f"_out_{target}", w, None, Memlet(data=eff_target, subset="0"))
+        memlet = Memlet(data=eff_target, subset="0")
     else:
         write_ac = get_access(accesses, target, is_read=False)
         assert write_ac is not None, f"no write access recorded for {target!r}"
         eff_nm, eff_ac = resolve_section_alias(builder, target, write_ac)
         ix = build_memlet_index(builder, eff_nm, eff_ac, iter_map, indirect_syms)
-        state.add_edge(t, f"_out_{target}", w, None, Memlet(f"{eff_nm}[{ix}]"))
+        memlet = Memlet(f"{eff_nm}[{ix}]")
+    state.add_edge(
+        t, f"_out_{target}", write_node(builder, state, eff_target, cast("Subset", memlet.subset)), None, memlet
+    )
 
 
 def add_whole_array_fill(
@@ -351,24 +266,29 @@ def add_whole_array_fill(
     *,
     label: str,
     output_node: AccessNode | None = None,
+    scalars: Mapping[str, AccessNode] | None = None,
 ) -> None:
-    """Write ``value`` (an expression reading no data) to every element of ``name``, of extents ``shape``.
+    """Write ``value`` to every element of ``name``, of extents ``shape``. The only data ``value`` may read are the
+    ``scalars``, each through the connector ``_in_<name>``.
 
     The map covers the whole array, so the outer memlet is the full range. Stating it beats
     ``propagate_memlet``, which resolves every symbol defined at the map -- O(SDFG) per fill, a third of a
     large build (QE ``h_psi``).
     """
     ranges: MapRanges = {f"__i{k}": f"0:{extent}" for k, extent in enumerate(shape)}
-    _, _, map_exit = state.add_mapped_tasklet(
+    _, map_entry, map_exit = state.add_mapped_tasklet(
         name=label,
         map_ranges=ranges,
-        inputs={},
+        inputs={f"_in_{nm}": Memlet(f"{node.data}[0]") for nm, node in (scalars or {}).items()},
         code=f"_out = {value}",
         outputs={"_out": Memlet(f"{name}[{', '.join(ranges)}]")},
+        input_nodes={node.data: node for node in (scalars or {}).values()},
         output_nodes={name: output_node} if output_node is not None else None,
         external_edges=True,
         propagate=False,
     )
+    for edge in state.in_edges(map_entry):
+        edge.data = Memlet(f"{edge.data.data}[0]")
     full_range = ", ".join(f"0:{extent}" for extent in shape)
     for edge in state.out_edges(map_exit):
         edge.data = Memlet(f"{name}[{full_range}]")
@@ -424,6 +344,10 @@ def emit_scalar_assign(builder: SDFGBuilder, state: SDFGState, target: str, valu
     if tgt_var is not None and tgt_var.role == "view_alias" and tgt_var.view_source == src_name:
         return
 
+    # ``x = x`` moves nothing.
+    if src_name == target:
+        return
+
     if tgt_is_array:
         assert tgt_var is not None
         is_whole_array_copy = src_name in builder.arrays and re.fullmatch(r"[A-Za-z_]\w*", src_name) is not None
@@ -433,30 +357,26 @@ def emit_scalar_assign(builder: SDFGBuilder, state: SDFGState, target: str, valu
                 # Plain whole-array copy (pointer-rebind RewritePointerAssigns didn't
                 # collapse): AccessNode(src) -> AccessNode(tgt), full-shape subsets, no tasklet.
                 read = acc(builder, state, src_name)
-                write = state.add_access(target)
-                cache = builder.access_caches.get(state)
-                if cache is not None:
-                    cache[target] = write
-                ensure_view_writeback_link(builder, state, write, target)
+                write = write_node(builder, state, target)
                 subset = ",".join(f"0:{s}" for s in src_var.shape_symbols)
                 state.add_edge(read, None, write, None, Memlet(f"{src_name}[{subset}]"))
                 return
 
-        # Whole-array fill: CONSTANT scalar -> multi-dim array (``ALLOCATE x; x
-        # = 0`` zero-init prologues).  Fires for any RHS reading no data -- real
-        # literal, complex literal (``1j``'s ``j`` excluded, see ``_IDENT_RE``),
-        # or a complex128 cast.  ``add_mapped_tasklet`` wires the empty-input +
-        # indexed-output edges itself.
+        # One value for every element (``x = 0``, complex literals, ``x = s``): a RHS reading no array.
         _val_toks = _ident_tokens(src_name)
-        _reads_data = bool(_val_toks & (set(builder.arrays) | set(builder.scalars) | set(builder.symbols)))
-        if not _reads_data:
+        filled = sorted(
+            (nm for nm in _val_toks if nm in builder.scalars or _is_len1_scalar_view(builder, nm)),
+            key=len,
+            reverse=True,
+        )
+        if not (_val_toks & set(builder.arrays)) - set(filled):
             dims = state.sdfg.arrays[target].shape
-            w = state.add_access(target)
-            cache = builder.access_caches.get(state)
-            if cache is not None:
-                cache[target] = w
-            ensure_view_writeback_link(builder, state, w, target)
-            add_whole_array_fill(state, target, dims, src_name, label=f"set_{target}", output_node=w)
+            scalars = {nm: acc(builder, state, nm) for nm in filled}
+            code = src_name
+            for nm in filled:
+                code = re.sub(rf"\b{re.escape(nm)}\b", f"_in_{nm}", code)
+            w = write_node(builder, state, target)
+            add_whole_array_fill(state, target, dims, code, label=f"set_{target}", output_node=w, scalars=scalars)
             return
 
     tokens = _ident_tokens(value)
@@ -489,22 +409,8 @@ def emit_scalar_assign(builder: SDFGBuilder, state: SDFGState, target: str, valu
         eff_nm = resolve_object_member(builder, nm) or nm
         state.add_edge(r, None, t, f"_in_{nm}", Memlet(data=eff_nm, subset="0"))
 
-    # Self-update (``i = i + 1``): read and write need DIFFERENT access nodes
-    # so the state stays a DAG (no cycle on one node).  Same applies when an
-    # EARLIER tasklet in this state already read or wrote ``target`` via the cached node.
-    # Velocity-tendencies triggers this across two lines:
-    # ``max_vcfl_dyn = MAX(p_diag%max_vcfl_dyn, ...)`` then
-    # ``p_diag%max_vcfl_dyn = max_vcfl_dyn`` (2nd write's target was 1st read).
-    cache = builder.access_caches.get(state)
-    cached_is_used = cache is not None and target in cache and state.degree(cache[target]) > 0
-    if (target in reads) or cached_is_used:
-        a = state.add_access(target)
-        if cache is not None:
-            cache[target] = a
-        ensure_view_writeback_link(builder, state, a, target)
-    else:
-        a = acc(builder, state, target)
-    state.add_edge(t, "_out", a, None, Memlet(data=target, subset="0"))
+    memlet = Memlet(data=target, subset="0")
+    state.add_edge(t, "_out", write_node(builder, state, target, cast("Subset", memlet.subset)), None, memlet)
 
 
 def _cc_elem_subset(name: str, elem_exprs: Sequence[str]) -> str:
@@ -608,8 +514,4 @@ def emit_complex_component_assign(
     for sc in sorted(r_scl):
         r = acc(builder, state, sc)
         state.add_edge(r, None, t, f"_in_{sc}", Memlet(data=sc, subset="0"))
-    # Fresh write node so ``view_read -> tasklet -> view_write`` is a clean RMW
-    # chain; ``ensure_view_writeback_link`` wires the view -> source direction.
-    wz = state.add_access(name)
-    state.add_edge(t, "_out_z", wz, None, Memlet(f"{name}[{elem_sub}]"))
-    ensure_view_writeback_link(builder, state, wz, name)
+    state.add_edge(t, "_out_z", write_node(builder, state, name), None, Memlet(f"{name}[{elem_sub}]"))

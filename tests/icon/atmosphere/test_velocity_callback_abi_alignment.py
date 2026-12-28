@@ -40,7 +40,7 @@ def _type_members(tu: Path) -> dict:
     types, cur, members = {}, None, []
     for ln in tu.read_text().splitlines():
         if cur is None:
-            m = re.match(r"\s*TYPE\s*::\s*(\w+)\s*$", ln, re.IGNORECASE)
+            m = re.match(r"\s*TYPE\s*(?:,\s*BIND\(C\)\s*)?::\s*(\w+)\s*$", ln, re.IGNORECASE)
             if m:
                 cur, members = m.group(1), []
             continue

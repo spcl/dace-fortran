@@ -3,12 +3,7 @@
 """Fortran-source-level pre-processor.
 
 Text-only rewrites that must run before ``flang-new -fc1 -emit-hlfir`` sees
-the source, since they change what flang accepts or which arithmetic a
-backend picks:
-
-* ``rewrite_integer_powers`` -- ``x**2.0`` -> ``(x*x)``.  Unconditional in
-  ``compile_to_hlfir``: algebraically exact, avoids a backend-dependent
-  ``pow()`` vs ``x*x`` rounding diff against the gfortran reference.
+the source, since they change what flang accepts:
 
 * ``strip_openmp_directives`` -- drops OpenMP/OpenACC sentinels and the ICON
   ``omp_definitions.inc`` include.  Unconditional in
@@ -21,7 +16,7 @@ backend picks:
   (``compile_to_hlfir(..., preprocess=True)``).
 
 SED-style text rewrites, not a Fortran parser -- deliberately narrow
-(single-identifier IF guards; powers with a primary base only) and brittle
+(single-identifier IF guards, kind aliases in the usual spellings) and brittle
 by construction.  Comment/string safety shared via ``_scan_line``.
 """
 
@@ -35,18 +30,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from dace_fortran.external_functions import ExternalFunction
-
-# Whole-number REAL exponent only (``**2.0``, ``**2.0_JPRB``) -- backends are
-# free to round ``pow(x, 2.0)`` differently from gfortran's ``x*x``.
-# Bare-integer ``x**2`` (flang lowers it bit-identically to gfortran already)
-# and fractional powers (``**0.5``) are left alone.  Requires a digit before
-# the dot so a bare integer never matches.
-_REAL_EXP = r"\d+\.\d*(?:[eEdD][+-]?\d+)?(?:_[A-Za-z]\w*|_\d+)?"
-_INT_POW_RE = re.compile(r"\*\*\s*(?:\(\s*(" + _REAL_EXP + r")\s*\)|(" + _REAL_EXP + r")(?![\w.]))")
-
-# Identifier + ``(`` -- a call/array ref; a power base containing one must
-# not be duplicated.
-_CALL_IN_BASE = re.compile(r"[A-Za-z_]\w*\s*\(")
 
 _BARE_IF_RE = re.compile(r"\b(IF\s*\(\s*)([A-Za-z_]\w*)(\s*\))", re.IGNORECASE)
 
@@ -94,107 +77,6 @@ def _scan_line(body: str) -> ScannedLine:
         else:
             i += 1
     return ScannedLine(n, spans)
-
-
-class PowerBase(NamedTuple):
-    begin: int
-    end: int
-
-
-def _extract_power_base(code: str, star: int) -> PowerBase | None:
-    """Base (left primary) of a ``**`` operator: scans leftward over a
-    parenthesised group, identifier, array/function reference
-    (``name(...)``), or ``%`` component chain (``a%b(i)%c``).  Returns
-    ``(begin, end)`` slice, or ``None`` when no base is found or parens are
-    unbalanced.
-    """
-    i = star
-    while i > 0 and code[i - 1] in " \t":
-        i -= 1
-    end = i
-    while True:
-        if i > 0 and code[i - 1] == ")":
-            depth, k = 0, i
-            while k > 0:
-                k -= 1
-                if code[k] == ")":
-                    depth += 1
-                elif code[k] == "(":
-                    depth -= 1
-                    if depth == 0:
-                        break
-            if depth != 0:
-                return None  # unbalanced -- refuse to rewrite
-            i = k  # now at the matching '('
-            while i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_"):
-                i -= 1  # consume the array/function name, if any
-        elif i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_"):
-            while i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_"):
-                i -= 1
-        else:
-            break
-        if i > 0 and code[i - 1] == "%":
-            i -= 1  # designator chain -- keep walking the components
-            continue
-        break
-    return None if i == end else PowerBase(i, end)
-
-
-def _real_exp_int_value(tok: str) -> int | None:
-    """Integer value of a REAL-literal exponent token (``2.0`` -> 2), or
-    ``None`` when it isn't a whole number >= 1 (``2.5``, ``0.0``).
-    """
-    mant = re.sub(r"(_[A-Za-z]\w*|_\d+)$", "", tok)
-    try:
-        val = float(mant.replace("d", "e").replace("D", "e"))
-    except ValueError:
-        return None
-    return int(val) if val >= 1 and val == int(val) else None
-
-
-def rewrite_integer_powers(source: str) -> str:
-    """Expand integer-valued REAL-literal powers to repeated multiply:
-    ``base**2.0`` -> ``(base*base)``.
-
-    Adds a single outer paren pair -- ``_extract_power_base`` always returns
-    a Fortran primary, so this preserves precedence in any context
-    (``2.0*x**2.0`` -> ``2.0*(x*x)``, ``-x**2.0`` -> ``-(x*x)``).
-    Bare-integer ``x**2`` (flang already lowers it bit-identically to
-    gfortran) and fractional powers (``**0.5``) are never touched, nor is a
-    base containing a function/array ref (duplicating it could call twice).
-    Overlapping (stacked ``a**2.0**2.0``) matches are skipped.  Idempotent.
-    """
-    out = []
-    for line in source.splitlines(keepends=True):
-        nl = line[len(line.rstrip("\r\n")) :]
-        body = line[: len(line) - len(nl)]
-        cut, strings = _scan_line(body)  # string-aware, shared
-        code, tail = body[:cut], body[cut:]
-        edits: list[tuple[int, int, str]] = []
-        for m in _INT_POW_RE.finditer(code):
-            if any(s <= m.start() < e for s, e in strings):
-                continue  # ``**`` inside a character literal
-            n = _real_exp_int_value(m.group(1) or m.group(2))
-            if n is None:
-                continue
-            span = _extract_power_base(code, m.start())
-            if span is None:
-                continue
-            begin, base_end = span
-            if edits and begin < edits[-1][1]:
-                continue  # overlaps a stacked power -- leave both
-            base = code[begin:base_end]
-            if _CALL_IN_BASE.search(base):
-                # Base has a call/array ref (``f(x)``) -- duplicating could call
-                # twice; the inliner also shares the callee's accumulator across
-                # copies (observed: ``custom_sum(d)**2.0`` -> 2500 not 625).
-                continue
-            repl = "(" + "*".join(base for _ in range(n)) + ")"
-            edits.append((begin, m.end(), repl))
-        for begin, fin, repl in reversed(edits):  # right-to-left: stable idx
-            code = code[:begin] + repl + code[fin:]
-        out.append(code + tail + nl)
-    return "".join(out)
 
 
 #: OpenMP/OpenACC/CUDA-Fortran sentinel (``!$omp``/``!$acc``/``!$cuf``) at
@@ -324,24 +206,19 @@ _TYPE_PAREN_RE = re.compile(
 # Leading word boundary keeps the match off the middle of identifiers.
 _LITERAL_KIND_RE = re.compile(r"\b(\d+(?:\.\d*)?(?:[eEdD][+-]?\d+)?)_([A-Za-z_]\w*)\b")
 
-# ``INTEGER, PARAMETER :: sym = <int>`` locally-bound form -- caught aliases
-# are dropped from substitution (local binding wins).  Non-integer RHS
-# (``SELECTED_REAL_KIND(...)``) doesn't match, so it falls through to the
-# rewrite -- the intended case.
-_PARAM_BIND_RE = re.compile(r"\bINTEGER\b[^:\n]*::\s*([A-Za-z_]\w*)\s*=\s*(\d+)\b", re.IGNORECASE)
+# (pattern, group of the alias): the places where a name stands for a kind.
+_KIND_POSITIONS = ((_KIND_EQ_RE, 2), (_TYPE_PAREN_RE, 3), (_LITERAL_KIND_RE, 2))
+
+_NAME_RE = re.compile(r"[A-Za-z_]\w*")
 
 
-def _local_kind_bindings(source: str) -> dict:
-    """Locally-defined ``INTEGER, PARAMETER :: sym = <int>`` bindings, as
-    ``{lowercase-symbol: int}``.  Only literal-integer RHS is captured;
-    other forms (intrinsics) fall through to the alias-substitution path.
-    """
-    out: dict = {}
-    for raw in source.splitlines():
-        m = _PARAM_BIND_RE.search(_code_of(raw))
-        if m:
-            out.setdefault(m.group(1).lower(), int(m.group(2)))
-    return out
+def _bound_names(source: str) -> set[str]:
+    """Lower-cased names that stand anywhere but in a kind position: declared, imported or used as a value."""
+    bound: set[str] = set()
+    for code in scan_code_lines(source):
+        kinds = {m.span(group) for pattern, group in _KIND_POSITIONS for m in pattern.finditer(code)}
+        bound.update(m.group().lower() for m in _NAME_RE.finditer(code) if m.span() not in kinds)
+    return bound
 
 
 def normalize_kind_parameters(source: str, *, kind_map: dict | None = None, passthrough: bool = False) -> str:
@@ -349,27 +226,23 @@ def normalize_kind_parameters(source: str, *, kind_map: dict | None = None, pass
     literal kind ints (default fp64 ``8``) at every use site
     (``REAL(KIND=wp)``, ``1.0_wp``).
 
-    flang only resolves a kind alias when its defining constants module is in
-    the TU; a single-file slice (probe / extracted kernel) lacks it and flang
-    errors out.  Locally-bound ``INTEGER, PARAMETER`` aliases are skipped
-    (flang already handles those).  Idempotent and no-op-safe -- safe to
-    leave default-on even when an upstream pipeline resolves kinds itself.
+    flang only resolves a kind alias when its definition is in the TU; a
+    single-file slice (probe / extracted kernel) lacks it and flang errors
+    out.  A name the source declares, imports or uses as a value is left to
+    flang.  Idempotent and no-op-safe -- safe to leave default-on even when
+    an upstream pipeline resolves kinds itself.
 
-    ``kind_map`` overrides/extends the default alias table (per-alias
-    ``None`` leaves it untouched); ``passthrough=True`` disables the rewrite
-    entirely.
+    ``kind_map`` gives the kind per alias, also for an alias the source binds
+    (an fp32 build); ``None`` keeps the alias.  ``passthrough=True`` disables
+    the rewrite entirely.
     """
     if passthrough:
         return source
 
-    aliases = dict(_DEFAULT_KIND_ALIASES)
-    if kind_map:
-        for k, v in kind_map.items():
-            aliases[k.lower()] = v
-    # Drop aliases the caller opted out of and any locally-bound ones.
-    aliases = {k: v for k, v in aliases.items() if v is not None}
-    for nm in _local_kind_bindings(source):
-        aliases.pop(nm, None)
+    bound = _bound_names(source)
+    aliases = {name: kind for name, kind in _DEFAULT_KIND_ALIASES.items() if name not in bound}
+    aliases.update({name.lower(): kind for name, kind in (kind_map or {}).items()})
+    aliases = {name: kind for name, kind in aliases.items() if kind is not None}
     if not aliases:
         return source
 
@@ -551,7 +424,15 @@ _INTRINSIC_MODULES = frozenset(
 USE_RE = re.compile(r"^\s*use\b(?:\s*,\s*(?:non_)?intrinsic\s*::|\s*::|(?=\s))\s*([A-Za-z]\w*)", re.IGNORECASE)
 #: ``module <name>`` opener, not ``module procedure``/``subroutine``/``function``. Code part of a line.
 MODULE_OPEN_RE = re.compile(r"^\s*module\s+(?!procedure\b|subroutine\b|function\b)([A-Za-z]\w*)\s*$", re.IGNORECASE)
-_MODULE_END_RE = re.compile(r"^\s*end\s*module\b", re.IGNORECASE)
+_MODULE_END_STRICT_RE = re.compile(r"^\s*end\s*module(\s+[A-Za-z]\w*)?\s*$", re.IGNORECASE)
+
+
+def is_module_end(code: str, modname: str) -> bool:
+    """Whether ``code`` closes module ``modname``: ``END MODULE [name]``, ``END`` or ``END <modname>``."""
+    if _MODULE_END_STRICT_RE.match(code):
+        return True
+    words = code.split()
+    return bool(words) and words[0].upper() == "END" and [w.lower() for w in words[1:]] in ([], [modname])
 
 
 def _code_of(line: str) -> str:
@@ -641,7 +522,21 @@ def _module_blocks(text: str) -> Iterator[ModuleBlock]:
         while start > last_end and _PREAMBLE_LINE_RE.match(lines[start - 1]):
             start -= 1
         i += 1
-        while i < n and not _MODULE_END_RE.match(_code_of(lines[i].rstrip("\r\n"))):
+        # A bare ``END`` closes the module only outside its procedures and their interface blocks.
+        depth = 0
+        in_iface = 0
+        while i < n:
+            c = _code_of(lines[i].rstrip("\r\n"))
+            if _INTERFACE_OPEN_RE.match(c):
+                in_iface += 1
+            elif _INTERFACE_END_RE.match(c):
+                in_iface = max(0, in_iface - 1)
+            elif in_iface == 0 and PROC_OPEN_RE.match(c):
+                depth += 1
+            elif in_iface == 0 and depth > 0 and _PROC_END_RE.match(c):
+                depth -= 1
+            elif depth == 0 and is_module_end(c, name):
+                break
             i += 1
         end = min(i, n - 1)
         # Balance cpp conditionals split across the block boundary (see _balance_cpp).
@@ -667,15 +562,15 @@ def _used_modules(text: str) -> list:
     return out
 
 
-#: ``SUBROUTINE``/``FUNCTION`` opener (prefix keywords + typed-function
-#: forms), capturing the name.  Shared by the procedure indexer and the body stubber.
-_PROC_OPEN_RE = re.compile(
-    r"^\s*(?:RECURSIVE\s+|PURE\s+|ELEMENTAL\s+|IMPURE\s+)*"
-    r"(?:SUBROUTINE|FUNCTION|REAL\s*FUNCTION|"
-    r"INTEGER\s*FUNCTION|LOGICAL\s*FUNCTION|"
-    r"DOUBLE\s+PRECISION\s+FUNCTION|"
-    r"(?:REAL|INTEGER|LOGICAL|COMPLEX|CHARACTER)\s*\(\s*[^)]*\)\s+FUNCTION)\s+"
-    r"([A-Za-z]\w*)",
+_PARENS = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+_PROC_PREFIX = (
+    r"(?:recursive|non_recursive|pure|impure|elemental|module"
+    r"|(?:integer|real|complex|logical|character|type|class|double\s*precision|double\s*complex)"
+    r"(?:\s*\*\s*(?:\d+|" + _PARENS + r"))?(?:\s*" + _PARENS + r")?)"
+)
+#: ``SUBROUTINE``/``FUNCTION`` opener, capturing the name.
+PROC_OPEN_RE = re.compile(
+    r"^\s*(?:" + _PROC_PREFIX + r"\s*)*(?:subroutine|function)\s+([A-Za-z]\w*)",
     re.IGNORECASE,
 )
 
@@ -718,6 +613,66 @@ _SPEC_LINE_RE = re.compile(
 )
 
 
+#: ``interface <generic>``. Operators and assignment have no name a user can register.
+_GENERIC_INTERFACE_RE = re.compile(r"^\s*interface\s+([A-Za-z]\w*)\s*$", re.IGNORECASE)
+_SPECIFIC_LIST_RE = re.compile(r"^\s*(?:module\s+)?procedure\b\s*(?:::)?(.*)$", re.IGNORECASE)
+#: ``generic [, access] :: <name> => <binding>, ...`` of a derived type.
+_GENERIC_BINDING_RE = re.compile(r"^\s*generic\b[^:]*::\s*([A-Za-z]\w*)\s*=>(.*)$", re.IGNORECASE)
+#: ``procedure [(iface)] [, attr] :: <binding> [=> <procedure>], ...`` of a derived type.
+_TYPE_BINDING_RE = re.compile(r"^\s*procedure\b\s*(?:\([^)]*\))?([^:]*)::(.*)$", re.IGNORECASE)
+
+
+def _statements(source: str) -> Iterator[str]:
+    """The statements of ``source``: continuations joined, ``;`` split, comments, strings and cpp lines dropped."""
+    continued = ""
+    for code in scan_code_lines(source):
+        code = code.strip()
+        if not code or code.startswith("#"):
+            continue
+        statement = continued + code.removeprefix("&")
+        if statement.endswith("&"):
+            continued = statement[:-1]
+            continue
+        continued = ""
+        yield from statement.split(";")
+
+
+def _listed_names(listing: str) -> list[str]:
+    return [name for item in listing.split(",") if (name := item.strip().lower())]
+
+
+def with_generic_specifics(source: str, names: Iterable[str]) -> set[str]:
+    """The lower-cased ``names`` plus the specifics ``source`` declares for every generic among them, through a
+    generic ``INTERFACE`` or a type-bound ``GENERIC`` (``sync_patch_array`` -> ``sync_patch_array_3d_dp``)."""
+    targets = {n.lower() for n in names}
+    specifics: dict[str, set[str]] = {}
+    bound_generics: dict[str, set[str]] = {}
+    bound_procedures: dict[str, set[str]] = {}
+    generic: str | None = None
+    for stmt in _statements(source):
+        if m := _GENERIC_INTERFACE_RE.match(stmt):
+            generic = m.group(1).lower()
+        elif _INTERFACE_END_RE.match(stmt):
+            generic = None
+        elif generic is not None:
+            if m := _SPECIFIC_LIST_RE.match(stmt):
+                specifics.setdefault(generic, set()).update(_listed_names(m.group(1)))
+            elif m := PROC_OPEN_RE.match(stmt):
+                specifics.setdefault(generic, set()).add(m.group(1).lower())
+        elif m := _GENERIC_BINDING_RE.match(stmt):
+            bound_generics.setdefault(m.group(1).lower(), set()).update(_listed_names(m.group(2)))
+        elif (m := _TYPE_BINDING_RE.match(stmt)) and "deferred" not in m.group(1).lower():
+            for item in _listed_names(m.group(2)):
+                binding, arrow, procedure = (part.strip() for part in item.partition("=>"))
+                bound_procedures.setdefault(binding, set()).add(procedure if arrow else binding)
+    found = set(targets)
+    for name in targets:
+        found |= specifics.get(name, set())
+        for binding in bound_generics.get(name, set()):
+            found |= bound_procedures.get(binding, set())
+    return found
+
+
 #: Directives that survive in a dropped body: they keep the conditionals balanced and the macros defined.
 _STUB_KEPT_DIRECTIVES = frozenset({"if", "ifdef", "ifndef", "elif", "else", "endif", "define", "undef"})
 
@@ -736,10 +691,9 @@ def _cpp_directives(lines: Sequence[str]) -> list[str | None]:
 
 
 def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
-    """Empty the executable body of every procedure matching ``names`` --
-    exactly, or as the generic an ICON interface dispatches over
-    (``sync_patch_array`` -> ``sync_patch_array_3d_dp``) -- keeping its
-    opener, spec part, and matching ``END``.
+    """Empty the executable body of every procedure in ``names`` and of the
+    specifics of a generic among them, keeping its opener, spec part, and
+    matching ``END``.
 
     Regex-merge analogue of the fparser inliner's ``make_noop``
     (:func:`dace_fortran.fparser_inliner._external_noop_specs`): dummy
@@ -748,13 +702,9 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
     internal ``CONTAINS`` subprograms.  Case-insensitive; names come from the
     caller's policy.
     """
-    targets = {n.lower() for n in names}
+    targets = with_generic_specifics(text, names)
     if not targets:
         return text
-
-    def _is_target(nm: str) -> bool:
-        nm = nm.lower()
-        return nm in targets or any(nm.startswith(t + "_") for t in targets)
 
     lines = text.splitlines(keepends=True)
     directives = _cpp_directives(lines)
@@ -762,8 +712,8 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
     i, n = 0, len(lines)
     while i < n:
         code = _code_of(lines[i].rstrip("\r\n"))
-        m = _PROC_OPEN_RE.match(code)
-        if not m or not _is_target(m.group(1)):
+        m = PROC_OPEN_RE.match(code)
+        if not m or m.group(1).lower() not in targets:
             out.append(lines[i])
             i += 1
             continue
@@ -795,7 +745,7 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
                 continue
             if c.strip():
                 if not continued:
-                    if _PROC_END_RE.match(c) or _CONTAINS_RE.match(c) or _PROC_OPEN_RE.match(c):
+                    if _PROC_END_RE.match(c) or _CONTAINS_RE.match(c) or PROC_OPEN_RE.match(c):
                         break
                     if not _SPEC_LINE_RE.match(c):
                         break  # first executable statement -- body ends here
@@ -809,7 +759,7 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
             c = _code_of(lines[i].rstrip("\r\n"))
             if directives[i] in _STUB_KEPT_DIRECTIVES:
                 out.append(lines[i])
-            if _PROC_OPEN_RE.match(c):
+            if PROC_OPEN_RE.match(c):
                 depth += 1
             elif _PROC_END_RE.match(c):
                 depth -= 1
@@ -819,6 +769,21 @@ def _stub_procedure_bodies(text: str, names: Iterable[str]) -> str:
                     break
             i += 1
     return "".join(out)
+
+
+#: Suffixes of the files a module search reads.
+SOURCE_SUFFIXES = (".f90", ".F90", ".incf")
+#: Suffix of a translation unit the bridge writes: a later build into the same directory must not read it.
+GENERATED_TU_SUFFIX = ".dace_tu.F90"
+
+
+def _fortran_files(path: str | Path) -> list[Path]:
+    """``path`` itself if it is a file, else every Fortran source below it that the bridge did not write."""
+    path = Path(path)
+    if path.is_file():
+        return [path]
+    found = [f for suffix in SOURCE_SUFFIXES for f in path.rglob(f"*{suffix}")]
+    return sorted(f for f in found if not f.name.endswith(GENERATED_TU_SUFFIX))
 
 
 def merge_used_modules(
@@ -841,8 +806,6 @@ def merge_used_modules(
     internals never enter the TU.  ``external_functions`` gets an EMITted
     external call, ``do_not_emit`` gets the call DROPped.
     """
-    from pathlib import Path
-
     from dace_fortran.external_functions import dont_inline_names, validate
 
     validate(external_functions, do_not_emit)
@@ -851,11 +814,7 @@ def merge_used_modules(
     in_source = {nm for nm, _ in _module_blocks(source)}
     index: dict = {}
     for d in search_dirs:
-        d = Path(d)
-        files = (
-            [d] if d.is_file() else sorted(list(d.rglob("*.f90")) + list(d.rglob("*.F90")) + list(d.rglob("*.incf")))
-        )
-        for f in files:
+        for f in _fortran_files(d):
             try:
                 txt = f.read_text()
             except (OSError, UnicodeDecodeError):
@@ -915,23 +874,16 @@ def _index_procedures_in_modules(search_dirs: Sequence[str | Path]) -> dict[str,
     module_name_lower}``.  Sibling of :func:`merge_used_modules`'s scan;
     feeds :func:`replace_external_with_modules`.
     """
-    from pathlib import Path
-
     index: dict = {}
     for d in search_dirs:
-        d = Path(d)
-        if d.is_file():
-            files = [d]
-        else:
-            files = sorted(list(d.rglob("*.f90")) + list(d.rglob("*.F90")) + list(d.rglob("*.incf")))
-        for f in files:
+        for f in _fortran_files(d):
             try:
                 txt = f.read_text()
             except (OSError, UnicodeDecodeError):
                 continue
             for mod_name, blk in _module_blocks(txt):
                 for raw in blk.splitlines():
-                    m = _PROC_OPEN_RE.match(_code_of(raw))
+                    m = PROC_OPEN_RE.match(_code_of(raw))
                     if m:
                         index.setdefault(m.group(1).lower(), mod_name)
     return index
@@ -960,6 +912,16 @@ def _scope_already_uses(scope_lines: Iterable[str], mod_name: str) -> bool:
         if m and m.group(1).lower() == target:
             return True
     return False
+
+
+def _statement_end(lines: Sequence[str], start: int) -> int:
+    """Index of the line after the free-form statement that opens on line ``start``, continuation lines included."""
+    for i in range(start, len(lines)):
+        code = _code_of(lines[i]).strip()
+        # Comment, blank and cpp lines may stand between the lines of one statement.
+        if code and not code.startswith("#") and not code.endswith("&"):
+            return i + 1
+    return len(lines)
 
 
 def replace_external_with_modules(source: str, *, search_dirs: Sequence[str | Path] = ()) -> str:
@@ -992,7 +954,7 @@ def replace_external_with_modules(source: str, *, search_dirs: Sequence[str | Pa
     cur_open = None
     for i, raw in enumerate(lines):
         code = _code_of(raw)
-        if _PROC_OPEN_RE.match(code):
+        if PROC_OPEN_RE.match(code):
             if cur_open is not None:
                 scopes.append((cur_open, i))
             cur_open = i
@@ -1061,7 +1023,7 @@ def replace_external_with_modules(source: str, *, search_dirs: Sequence[str | Pa
             body_indent = opener_indent + "  "
             synth_use_lines.append(f"{body_indent}USE {mod}, ONLY: {', '.join(names)}\n")
         if synth_use_lines:
-            insert_at_idx[opener_idx + 1] = synth_use_lines
+            insert_at_idx[_statement_end(lines, opener_idx)] = synth_use_lines
         for idx in ext_line_idxs:
             delete_idx.add(idx)
 
@@ -1179,7 +1141,7 @@ def rewrite_string_enum_to_integer(source: str) -> tuple:
     cur_name = None
     for i, raw in enumerate(lines):
         code = _code_of(raw)
-        m = _PROC_OPEN_RE.match(code)
+        m = PROC_OPEN_RE.match(code)
         if m:
             if cur_open is not None:
                 scopes.append((cur_open, i, cur_name))
@@ -1318,11 +1280,7 @@ def fparser_merge(
 
     src_map: dict[str, str] = {}
     for d in search_dirs:
-        d = Path(d)
-        files = (
-            [d] if d.is_file() else sorted(list(d.rglob("*.f90")) + list(d.rglob("*.F90")) + list(d.rglob("*.incf")))
-        )
-        for f in files:
+        for f in _fortran_files(d):
             try:
                 src_map.setdefault(str(f), f.read_text())
             except (OSError, UnicodeDecodeError):
@@ -1377,8 +1335,7 @@ def preprocess_fortran_source(
        ICON include (bridge runs no cpp, no ``-fopenmp``).
     3. ``normalize_kind_parameters`` -- unresolved kind aliases -> literal
        ints (``kind_map`` overrides; ``kind_passthrough=True`` skips it).
-    4. ``rewrite_integer_powers`` -- ``x**2.0`` -> ``x*x``.
-    5. ``preprocess_fortran`` (if ``if_intvar``) -- opt-in ``IF (intvar)``
+    4. ``preprocess_fortran`` (if ``if_intvar``) -- opt-in ``IF (intvar)``
        rewrite.
 
     ``external_names``: kept external (not inlined) at the merge stage in
@@ -1405,7 +1362,6 @@ def preprocess_fortran_source(
             raise ValueError(f"merge_engine must be a MergeEngine, got {merge_engine!r}")
     source = strip_openmp_directives(source)
     source = normalize_kind_parameters(source, kind_map=kind_map, passthrough=kind_passthrough)
-    source = rewrite_integer_powers(source)
     if if_intvar:
         source = preprocess_fortran(source)
     return source

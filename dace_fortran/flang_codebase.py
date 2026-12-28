@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .llvm_toolchain import intrinsic_modules_path, require_flang
-from .preprocess import merge_used_modules
+from .preprocess import GENERATED_TU_SUFFIX, merge_used_modules
 
 # ---------------------------------------------------------------------------
 # 1. Library stubs.
@@ -229,8 +229,8 @@ LIBRARY_STUBS: dict[str, LibraryStub] = {
 
 # ``CALL MPI_SIZEOF(arg, sz, err)`` -- flang's generic resolution
 # can't disambiguate the overload set in OpenMPI's ``mpif-sizeof.h``.
-# Real callers use this only to learn the byte size of a built-in
-# type, which is statically known, so we substitute the constant.
+# ``STORAGE_SIZE`` gives the same byte size of one element from the
+# argument's declared type.
 _MPI_SIZEOF_RE = re.compile(
     r"(\s*)CALL\s+MPI_SIZEOF\s*\(\s*([A-Za-z_]\w*)\s*,\s*"
     r"([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\)",
@@ -239,18 +239,13 @@ _MPI_SIZEOF_RE = re.compile(
 
 
 def patch_mpi_sizeof(source: str) -> str:
-    """Replace ``CALL MPI_SIZEOF(arg, sz, err)`` with a static
-    assignment ``sz = <bytes>; err = 0``.  The byte count is inferred
-    from the argument name (``*i4`` / ``*sp`` -> 4, anything else
-    -> 8 since ICON / IFS / ECRAD use double precision everywhere).
-    Project-independent: any code using OpenMPI's ``MPI_SIZEOF`` hits
-    the same flang false positive."""
+    """Replace ``CALL MPI_SIZEOF(arg, sz, err)`` with
+    ``sz = STORAGE_SIZE(arg) / 8; err = 0``. Project-independent: any code
+    using OpenMPI's ``MPI_SIZEOF`` hits the same flang false positive."""
 
     def _replace(m: re.Match) -> str:
         indent, arg, sz, err = m.group(1), m.group(2), m.group(3), m.group(4)
-        small = any(k in arg.lower() for k in ("i4", "sp"))
-        sz_val = 4 if small else 8
-        return f"{indent}{sz} = {sz_val}; {err} = 0  ! flang stub for MPI_SIZEOF({arg})"
+        return f"{indent}{sz} = STORAGE_SIZE({arg}) / 8; {err} = 0  ! flang stub for MPI_SIZEOF({arg})"
 
     return _MPI_SIZEOF_RE.sub(_replace, source)
 
@@ -444,7 +439,7 @@ def emit_hlfir_from_codebase(
 
     :param entry_source: Fortran source of the entry point.
     :param out_path: where flang writes the ``.hlfir``.  The composed
-        ``.F90`` is written next to it as ``out_path.with_suffix('.F90')``.
+        source is written next to it with the suffix :data:`~dace_fortran.preprocess.GENERATED_TU_SUFFIX`.
     :returns: ``out_path`` on success.
     :raises subprocess.CalledProcessError: if flang's exit code is
         non-zero (its stderr is forwarded so the failure is visible).
@@ -462,7 +457,7 @@ def emit_hlfir_from_codebase(
         cache_dir=cache_dir,
         openmpi_include=openmpi_include,
     )
-    tu_path = out_path.with_suffix(".F90")
+    tu_path = out_path.with_suffix(GENERATED_TU_SUFFIX)
     tu_path.write_text(tu_source)
     # Run flang with ``cwd = out_path.parent`` so its default module
     # search (which includes ".") doesn't pick up stale gfortran-format

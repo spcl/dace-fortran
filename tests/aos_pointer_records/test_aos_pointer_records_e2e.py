@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """E2e numerical correctness for the AoS-of-pointer-records lift.
 
 Each probe under ``tests/aos_pointer_records/`` builds an SDFG via the bridge
@@ -148,6 +150,55 @@ def test_wp_kind_alias_numerical(tmp_path):
     np.testing.assert_allclose(qsum_sdfg, qsum_ref, rtol=1e-12, atol=1e-12)
 
 
+# Reproducer: ICON solve_nh at 4+ ranks, ``double free or corruption`` after the halo exchange (ault 933777)
+def test_targets_of_different_extents_keep_their_own_extents(tmp_path):
+    """``f(1)%p => w(4, 6, 3); f(2)%p => z(4, 3:5, 3)``: ``SIZE(f(n)%p, 2)`` is each
+    target's own level count, and the update stays inside each target.  The concat
+    and every copy used to take ``w``'s extents: ``SIZE(f(2)%p, 2)`` said 6 and the
+    copy-out wrote 6 levels into the 3-level ``z``, past its allocation."""
+    src_text = (_HERE / "aos_mixed_extent_targets_probe.f90").read_text()
+    sdfg = _sdfg(src_text, tmp_path / "sdfg", "m::run", "run")
+
+    rng = np.random.default_rng(5)
+    w = np.asfortranarray(rng.standard_normal((4, 6, 3)))
+    z = np.asfortranarray(rng.standard_normal((4, 3, 3)))
+    w_out, z_out = w.copy(order="F"), z.copy(order="F")
+    sizes = np.zeros(2, dtype=np.int32)
+
+    sdfg(w=w_out, z=z_out, nf=np.int32(2), sizes=sizes)
+
+    assert sizes.tolist() == [6, 3]
+    np.testing.assert_array_equal(w_out, w + (1000 + np.arange(1, 7))[None, :, None])
+    np.testing.assert_array_equal(z_out, z + (2000 + np.arange(1, 4))[None, :, None])
+
+
+# Reproducer: ICON solve_nh build, ``no source for the free symbol 'recv3_dp_d0'`` (ault 933834)
+# Reproducer: copy-out at the end of the ``IF (PRESENT(r1))`` block lost the exchange loop's writes (ault 933837)
+def test_rebind_to_an_absent_optional_field_is_dropped(tmp_path):
+    """``IF (PRESENT(r3)) f(3)%p => r3`` with ``r3`` absent: the branch is dead, so the
+    concat must not take ``r3``'s extents.  It used to read them anyway, which left
+    ``r3_d0..r3_d2`` as free SDFG symbols nothing could bind."""
+    src_text = (_HERE / "aos_optional_targets_probe.f90").read_text()
+    sdfg = _sdfg(src_text, tmp_path / "sdfg", "m::run", "run")
+    assert not {"r3_d0", "r3_d1", "r3_d2"} & set(sdfg.free_symbols)
+
+    rng = np.random.default_rng(7)
+    w, z, rho, ex = (np.asfortranarray(rng.standard_normal(s)) for s in ((4, 6, 3), (4, 3, 3), (4, 5, 3), (4, 5, 3)))
+    w_out, z_out, rho_out, ex_out = (a.copy(order="F") for a in (w, z, rho, ex))
+    sizes2, sizes3 = np.zeros(2, dtype=np.int32), np.zeros(3, dtype=np.int32)
+
+    sdfg(w=w_out, z=z_out, rho=rho_out, ex=ex_out, sizes2=sizes2, sizes3=sizes3)
+
+    assert sizes2.tolist() == [6, 3]
+    assert sizes3.tolist() == [5, 5, 6]
+    # ``w`` is field 1 of the first call and field 3 of the second: two rounded adds, in that order.
+    k6 = np.arange(1, 7)[None, :, None]
+    np.testing.assert_array_equal(w_out, (w + (1000 + k6)) + (3000 + k6))
+    np.testing.assert_array_equal(z_out, z + (2000 + np.arange(1, 4))[None, :, None])
+    np.testing.assert_array_equal(rho_out, rho + (1000 + np.arange(1, 6))[None, :, None])
+    np.testing.assert_array_equal(ex_out, ex + (2000 + np.arange(1, 6))[None, :, None])
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -157,6 +208,8 @@ if __name__ == "__main__":
         test_target_and_alias_stay_coherent_numerical,
         test_assumed_shape_target_numerical,
         test_wp_kind_alias_numerical,
+        test_targets_of_different_extents_keep_their_own_extents,
+        test_rebind_to_an_absent_optional_field_is_dropped,
     ):
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp))

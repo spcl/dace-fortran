@@ -388,12 +388,32 @@ def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe:
     alias_map = analysis.alias_specs(ast)
     survivors: set[types.SPEC] = set(keepers)
     keeper_nodes = [alias_map[k] for k in keepers]
+    constructed: set[types.SPEC] = set()
     assert all(isinstance(k, PRUNABLE_OBJECT_CLASSES) for k in keeper_nodes)
+
+    def _keep_constructed(tdef: f03.Derived_Type_Def) -> None:
+        """A structure constructor gives the components by position, so it uses all of them, inherited ones too."""
+        for comp in walk(tdef, f03.Component_Decl):
+            survivors.add(analysis.ident_spec(comp))
+            _keep_from(comp.parent.parent)
+        stmt = ast_utils.singular(ast_utils.children_of_type(tdef, f03.Derived_Type_Stmt))
+        for attr in walk(stmt, f03.Type_Attr_Spec):
+            if attr.children[0] == "EXTENDS":
+                base_spec = analysis.find_real_ident_spec(
+                    attr.children[1].string, analysis.ident_spec(stmt)[:-1], alias_map
+                )
+                survivors.add(base_spec)
+                _keep_from(alias_map[base_spec].parent)
+                _keep_constructed(alias_map[base_spec].parent)
 
     def _keep_from(node: Base) -> None:
         for nm in walk(node, f03.Name):
             loc = analysis.search_real_local_alias_spec(nm, alias_map)
-            scope_spec = analysis.search_scope_spec(nm.parent)
+            # A subscript is not the first part of its reference, where no scope can be asked: ask above the reference.
+            anchor = nm.parent
+            while isinstance(anchor.parent, (f03.Part_Ref, f03.Data_Ref)):
+                anchor = anchor.parent
+            scope_spec = analysis.search_scope_spec(anchor)
             if not loc or not scope_spec:
                 continue
             nm_spec = analysis.ident_spec(alias_map[loc])
@@ -421,12 +441,32 @@ def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe:
                 if isinstance(anc_node, PRUNABLE_OBJECT_CLASSES):
                     _keep_from(anc_node.parent)
 
+            constructs = (
+                isinstance(nm.parent, (f03.Structure_Constructor, f03.Part_Ref, f03.Function_Reference))
+                and nm is nm.parent.children[0]
+                and isinstance(alias_map.get(nm_spec), f03.Derived_Type_Stmt)
+            )
+            if constructs and nm_spec not in constructed:
+                constructed.add(nm_spec)
+                _keep_constructed(alias_map[nm_spec].parent)
+
             if not nm_spec or nm_spec not in alias_map or nm_spec in survivors:
                 continue
             survivors.add(nm_spec)
             keep_node = alias_map[nm_spec]
+            # A ``BIND(C)`` type mirrors a C struct, so it keeps its layout.
+            if isinstance(keep_node, f03.Derived_Type_Stmt) and any(
+                attr.children[0] == "BIND" for attr in walk(keep_node, f03.Type_Attr_Spec)
+            ):
+                _keep_constructed(keep_node.parent)
             if isinstance(keep_node, PRUNABLE_OBJECT_CLASSES):
                 _keep_from(keep_node.parent)
+                if isinstance(keep_node, f03.Entity_Decl):
+                    # The declaration names the type of the variable and the constants of its attributes.
+                    type_spec, attrs, _ = keep_node.parent.parent.children
+                    _keep_from(type_spec)
+                    if attrs:
+                        _keep_from(attrs)
             elif isinstance(keep_node, f03.Interface_Stmt):
                 # An UNRESOLVED generic INTERFACE reference (deconstruct_interface_calls couldn't
                 # pick a specific, e.g. a keyword-arg call to ICON's smooth_oncells) keeps the whole
@@ -451,6 +491,9 @@ def prune_unused_objects(ast: f03.Program, keepers: list[types.SPEC], f2py_safe:
 
     for k in keeper_nodes:
         _keep_from(k.parent)
+    # A DATA statement stays, so the variables it initialises and the constants it reads stay too.
+    for data in walk(ast, f03.Data_Stmt):
+        _keep_from(data)
 
     killed: set[types.SPEC] = set()
     for ns in sorted(set(ident_map.keys()) - survivors):

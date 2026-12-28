@@ -201,13 +201,16 @@ end module mod_init
 
 
 def test_e2e_written_global_writeback(tmp_path: Path):
-    """A kernel-written module global is written back to the host module variable on exit: after the call, host's counter holds the kernel's updated value."""
+    """A kernel-written module global is written back to the host module variable on exit: after the call, host's counter holds the kernel's updated value.
+
+    The kernel name is unique: the AoS test's ``bump`` has the same SONAME, and the loader would return that library.
+    """
     src = """
 module mod_acc
   implicit none
   real(8) :: counter = 100.0d0
 contains
-  subroutine bump(x, y)
+  subroutine bump_counter(x, y)
     real(8), intent(in) :: x(4)
     real(8), intent(out) :: y(4)
     integer :: i
@@ -215,7 +218,7 @@ contains
     do i = 1, 4
       y(i) = x(i) + counter
     end do
-  end subroutine bump
+  end subroutine bump_counter
 end module mod_acc
 """
     _e2e(
@@ -223,7 +226,7 @@ end module mod_acc
         "acc",
         src,
         kern_mod="mod_acc",
-        sub="bump",
+        sub="bump_counter",
         uses=[("mod_acc", "counter")],
         sets=[("counter", 100.0)],
         reads=["counter"],

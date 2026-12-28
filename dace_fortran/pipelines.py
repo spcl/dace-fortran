@@ -46,7 +46,8 @@ from dace.transformation.passes.length_one_array_scalar_conversion import Conver
 from dace.transformation.passes.scalar_fission import ScalarFission
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
-from dace_fortran.demote_symbols import DemoteNonStructuralSymbols, enclosing_loops
+from dace_fortran.array_placement import check_array_placement
+from dace_fortran.demote_symbols import DemoteNonStructuralSymbols, enclosing_loops, promote_scalars
 from dace_fortran.loop_unroll import ShortLoopUnroll
 from dace_fortran.omp_threads import BindOmpThreadCount
 from dace_fortran.persistent_transients import MakeTransientsPersistent
@@ -390,12 +391,13 @@ def optimize(
     UniqueLoopIterators().apply_pass(sdfg, {})
     fission_scalars(sdfg)
 
+    undefined = promote_scalars(sdfg)
     sdfg.simplify(validate=validate)
     sdfg.apply_transformations_repeated(StateFusionExtended, validate=validate)
 
     # After the last simplify, whose scalar-to-symbol promotion would undo it: a counter or guard that bounds no loop
     # and indexes no array becomes a scalar again, so the update below can turn into a reduction.
-    DemoteNonStructuralSymbols().apply_pass(sdfg, {})
+    DemoteNonStructuralSymbols(undefined).apply_pass(sdfg, {})
     # A demoted symbol is one name for every loop that assigned it; split it per write scope again, as the symbol
     # was private to each iteration, or LoopToMap sees one container shared by all those loops.
     fission_scalars(sdfg)
@@ -424,6 +426,8 @@ def optimize(
 
     if validate:
         sdfg.validate()
+    # Fusion and unrolling change where arrays are allocated, so what ``build`` checked is checked again.
+    check_array_placement(sdfg)
     if verify_inputs is not None and reference is not None:
         verify_numerics(reference, sdfg, verify_inputs)
     return sdfg

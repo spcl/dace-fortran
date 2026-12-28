@@ -1,5 +1,5 @@
 """Coverage for the Fortran source pre-processor: the ``IF (intvar)``
-rewrite, the ``x**2`` / ``x**3`` -> explicit-multiply expansion, the
+rewrite, the
 single/default REAL literal -> double-precision promotion, and the
 OpenMP / OpenACC sentinel + ``#ifdef`` block strip.
 """
@@ -9,11 +9,11 @@ from pathlib import Path
 
 from dace_fortran.preprocess import (
     MergeEngine,
+    _module_blocks,
     merge_used_modules,
     normalize_kind_parameters,
     preprocess_fortran,
     preprocess_fortran_source,
-    rewrite_integer_powers,
     strip_openmp_directives,
 )
 
@@ -108,50 +108,6 @@ SUBROUTINE plain(x)
 END SUBROUTINE
 """
     assert preprocess_fortran(src) == src
-
-
-# --------------------------------------------------------------------------
-# rewrite_integer_powers: integer-valued REAL exponents -> repeated multiplies;
-# bare integers/fractional powers untouched.
-# --------------------------------------------------------------------------
-
-
-def test_pow_real_two_and_three():
-    # minimal change: one outer pair only -- base is a primary, no per-factor wrapping needed
-    assert rewrite_integer_powers("y = x**2.0") == "y = (x*x)"
-    assert rewrite_integer_powers("y = x**3.0_JPRB") == "y = (x*x*x)"
-
-
-def test_pow_base_parenthesised_for_precedence():
-    # parenthesised base keeps its own parens; outer pair preserves precedence
-    assert rewrite_integer_powers("z = (a-b)**2.0") == "z = ((a-b)*(a-b))"
-    assert rewrite_integer_powers("f = 2.0*t**2.0 + a/b**2.0") == "f = 2.0*(t*t) + a/(b*b)"
-    assert rewrite_integer_powers("g = -x**2.0") == "g = -(x*x)"
-
-
-def test_pow_call_and_array_bases_left_untouched():
-    # duplicating a function/array ref would call it twice -- unsafe for impure
-    # functions and shared inlined accumulators; left for flang's own lowering
-    assert rewrite_integer_powers("h = arr(i,j)**2.0D0") == "h = arr(i,j)**2.0D0"
-    assert rewrite_integer_powers("k = s%m(2)%v**3.0") == "k = s%m(2)%v**3.0"
-    assert rewrite_integer_powers("q = custom_sum(d)**2.0") == "q = custom_sum(d)**2.0"
-    # A pure designator chain (no call/subscript) is still safe.
-    assert rewrite_integer_powers("w = a%b%c**2.0") == "w = (a%b%c*a%b%c)"
-
-
-def test_pow_leaves_bare_integer_and_fractional_alone():
-    # Bare integer exponent: flang lowers x**2 correctly itself.
-    assert rewrite_integer_powers("c = z**2") == "c = z**2"
-    # Genuine fractional powers must stay as pow().
-    assert rewrite_integer_powers("d = r**0.5_JPRB") == "d = r**0.5_JPRB"
-    assert rewrite_integer_powers("e = w**2.5") == "e = w**2.5"
-    assert rewrite_integer_powers("p = rho**0.78") == "p = rho**0.78"
-
-
-def test_pow_comment_untouched_and_idempotent():
-    assert rewrite_integer_powers("z = a**2.0  ! b**2.0 keep") == "z = (a*a)  ! b**2.0 keep"
-    once = rewrite_integer_powers("v = (p-q)**2.0 + zt**3.0_JPRB")
-    assert rewrite_integer_powers(once) == once
 
 
 # --------------------------------------------------------------------------
@@ -596,12 +552,11 @@ def test_handles_double_precision_alias_dp():
     assert "kind=8" in out
 
 
-def test_handles_selected_real_kind_rhs():
-    """``wp = SELECTED_REAL_KIND(...)`` doesn't match the integer-literal PARAMETER
-    regex, so the alias falls through to substitution -- the externally-defined case in disguise."""
+def test_alias_defined_by_the_source_is_left_to_flang():
+    """flang evaluates ``SELECTED_REAL_KIND``: a table width in its place could differ from it."""
     src = (
         "module m\n"
-        "  integer, parameter :: wp = SELECTED_REAL_KIND(15,300)\n"
+        "  integer, parameter :: wp = SELECTED_REAL_KIND(6,37)\n"
         "contains\n"
         "  subroutine k(x)\n"
         "    real(kind=wp), intent(out) :: x\n"
@@ -609,9 +564,7 @@ def test_handles_selected_real_kind_rhs():
         "  end subroutine\n"
         "end module\n"
     )
-    out = normalize_kind_parameters(src)
-    assert "kind=8" in out
-    assert "1.0_8" in out
+    assert normalize_kind_parameters(src) == src
 
 
 def test_preprocess_fortran_source_threads_kind_options(tmp_path):
@@ -628,7 +581,7 @@ def test_preprocess_fortran_source_threads_kind_options(tmp_path):
     # override: fp32
     out_fp32 = preprocess_fortran_source(src, search_dirs=[tmp_path], kind_map={"wp": 4})
     assert "KIND=4" in _kind(out_fp32)
-    # passthrough: untouched (OpenMP strip + integer-power rewrite are both no-ops here)
+    # passthrough: untouched
     assert "KIND=wp" in _kind(preprocess_fortran_source(src, search_dirs=[tmp_path], kind_passthrough=True))
 
 
@@ -636,3 +589,12 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_bare_end_module_does_not_absorb_the_next_module():
+    """Pre-F2008 ``END`` closes a module that holds a bare-``END`` procedure; the next module stays separate."""
+    text = (
+        "MODULE a\nCONTAINS\n  SUBROUTINE s\n    INTEGER :: i\n    IF (i > 0) THEN\n      i = 1\n    END IF\n  END\nEND\n"
+        "MODULE b\nEND MODULE b\n"
+    )
+    assert [name for name, _ in _module_blocks(text)] == ["a", "b"]

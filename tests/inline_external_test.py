@@ -1,8 +1,10 @@
+# Copyright 2025-2026 ETH Zurich and the dace-fortran authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end test for ``dace_fortran.external.inline_external``.
 
 Builds a callee SDFG, a caller that CALLs it as a registered external, then
 inlines the callee into the caller.  Verifies the ExternalCall node is
-replaced by a :class:`dace.sdfg.nodes.NestedSDFG` and the inlined caller
+replaced by a :class:`dace.sdfg.nodes.NestedSDFG` of a copy of the callee and the inlined caller
 matches a gfortran/f2py reference numerically.
 """
 
@@ -107,7 +109,7 @@ end module caller_mod
         n
         for state in caller_sdfg.states()
         for n in state.nodes()
-        if isinstance(n, NestedSDFG) and n.sdfg is callee_sdfg
+        if isinstance(n, NestedSDFG) and n.sdfg.name == callee_sdfg.name  # each call site nests a copy
     ]
     assert len(nested_sites) == 1
 
@@ -213,7 +215,7 @@ end module caller_mod
         n
         for state in caller_sdfg.states()
         for n in state.nodes()
-        if isinstance(n, NestedSDFG) and n.sdfg is callee_sdfg
+        if isinstance(n, NestedSDFG) and n.sdfg.name == callee_sdfg.name  # each call site nests a copy
     ]
     assert len(nested_after) == 1
 
@@ -226,6 +228,66 @@ end module caller_mod
     caller_sdfg(s_u=u_sdfg, s_v=v_sdfg)
     np.testing.assert_allclose(u_sdfg, expected, rtol=0, atol=0)
     np.testing.assert_allclose(v_sdfg, v, rtol=0, atol=0)
+
+
+def test_inline_external_wires_arguments_in_call_order(tmp_path):
+    """Reproducer: the callee's dummies ``(b, a)`` are not in name order, so wiring the call's ``_a0`` /
+    ``_a1`` by the sorted ``arglist()`` swapped them and the inlined call updated ``x`` instead of ``y``."""
+    callee_src = """
+module ax_mod
+contains
+subroutine add_twice(b, a, n)
+  use iso_c_binding
+  implicit none
+  integer(c_int), value :: n
+  real(c_double), intent(inout) :: b(n)
+  real(c_double), intent(in) :: a(n)
+  integer :: i
+  do i = 1, n
+    b(i) = b(i) + 2.0d0 * a(i)
+  end do
+end subroutine add_twice
+end module ax_mod
+"""
+    caller_src = """
+module caller_mod
+contains
+subroutine caller(y, x, n)
+  use iso_c_binding
+  implicit none
+  integer(c_int), value :: n
+  real(c_double), intent(inout) :: y(n)
+  real(c_double), intent(in) :: x(n)
+  interface
+    subroutine add_twice(b, a, n) bind(c, name="add_twice")
+      use iso_c_binding
+      integer(c_int), value :: n
+      real(c_double), intent(inout) :: b(n)
+      real(c_double), intent(in) :: a(n)
+    end subroutine
+  end interface
+  call add_twice(y, x, n)
+end subroutine caller
+end module caller_mod
+"""
+    clear_external_registry()
+    callee_sdfg = build_sdfg(callee_src, tmp_path / "callee", name="add_twice", entry="ax_mod::add_twice").build()
+    clear_external_registry()
+    try:
+        apply_external_functions([ExternalFunction("add_twice")])
+        caller_sdfg = build_sdfg(caller_src, tmp_path / "caller", name="caller", entry="caller_mod::caller").build()
+        assert inline_external(caller_sdfg, "add_twice", callee_sdfg=callee_sdfg) == 1
+    finally:
+        clear_external_registry()
+
+    x = np.array([1.0, 2.0, 3.0, 4.0], order="F")
+    y = np.array([10.0, 20.0, 30.0, 40.0], order="F")
+    expected_y = y + 2.0 * x
+    expected_x = x.copy()
+    caller_sdfg.validate()
+    caller_sdfg(y=y, x=x, n=np.int32(4))
+    np.testing.assert_array_equal(y, expected_y)
+    np.testing.assert_array_equal(x, expected_x)
 
 
 if __name__ == "__main__":

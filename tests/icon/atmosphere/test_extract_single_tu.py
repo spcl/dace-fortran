@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.icon._generated_names import with_names_in_order
 from tests.icon.atmosphere._atmo_harness import (
     KERNELS,
     SINGLE_TU_ARTIFACTS,
@@ -67,7 +68,8 @@ def test_extract_compiles_and_matches_committed(tmp_path, key, halo_mode, filena
     assert committed.is_file(), (
         f"{key}[{halo_mode}]: no committed artifact {committed.name}; save the extracted TU into this folder"
     )
-    assert Path(res["tu_path"]).read_text() == committed.read_text(), (
+    extracted = with_names_in_order(Path(res["tu_path"]).read_text())
+    assert extracted == with_names_in_order(committed.read_text()), (
         f"{key}[{halo_mode}]: extracted TU drifted from committed {committed.name}; regenerate it"
     )
 

@@ -84,6 +84,10 @@ def test_section_of_3d_pointer_member_inlined(tmp_path: Path):
         coeff_gc_d2=nblk,
         out_d0=n,
         out_d1=nblk,
+        # Deferred-shape POINTER member: lower bounds bind explicitly (1-based here).
+        offset_coeff_gc_d0=np.int64(1),
+        offset_coeff_gc_d1=np.int64(1),
+        offset_coeff_gc_d2=np.int64(1),
     )
 
     expected = gc[:, 0, :] * 10.0 + gc[:, 1, :]

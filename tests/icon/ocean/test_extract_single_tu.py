@@ -1,3 +1,5 @@
+# Copyright 2026 ETH Zurich and the dace-fortran authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """input -> single TU extraction gate for the ICON-O ocean kernels.
 
 Each numerically critical ocean kernel must extract from the real ICON source into a
@@ -5,7 +7,7 @@ self-contained, gfortran-compiling .f90 (checked into this folder); lowering to 
 is a separate concern handled elsewhere.
 
 Regenerates the single TU via the fparser inliner (merge closure -> cpp pre-pass -> prune ->
-gfortran -fsyntax-only) and asserts it compiles AND is byte-identical to the committed
+gfortran -fsyntax-only) and asserts it compiles AND is identical to the committed
 *_single_tu.f90 artifact, so the SDFG stage's input never silently drifts from the source.
 
 Slow (~137k-line merged closure) and memory-heavy (fparser peaks near 9GB): marked long,
@@ -16,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.icon._generated_names import with_names_in_order
 from tests.icon.ocean._ocean_harness import (
     KERNELS,
     SINGLE_TU_ARTIFACTS,
@@ -45,12 +48,13 @@ def test_extract_compiles_and_matches_committed(tmp_path, key, halo_mode, filena
     assert res["tu_lines"] is not None and res["tu_lines"] < 50_000, (
         f"{key}[{halo_mode}]: pruned TU is {res['tu_lines']} lines -- pruning did not converge"
     )
-    # Drift guard: the freshly extracted TU must equal the committed artifact.
+    # Drift guard: the freshly extracted TU must equal the committed artifact, up to the numbers in generated names.
     committed = _HERE / filename
     assert committed.is_file(), (
         f"{key}[{halo_mode}]: no committed artifact {committed.name}; save the extracted TU into this folder"
     )
-    assert Path(res["tu_path"]).read_text() == committed.read_text(), (
+    extracted = with_names_in_order(Path(res["tu_path"]).read_text())
+    assert extracted == with_names_in_order(committed.read_text()), (
         f"{key}[{halo_mode}]: extracted TU drifted from committed {committed.name}; regenerate it"
     )
 

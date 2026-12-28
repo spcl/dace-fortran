@@ -247,7 +247,16 @@ def test_module_global_ofsbeta_indirect_matches_reference(tmp_path: Path):
     ref.uspp_dx.paw_accum_g(becphi, d_ref, nat, nh, nkb)
 
     d_sdfg = deexx0.copy(order="F")
-    sdfg(becphi=becphi, deexx=d_sdfg, ofsbeta=ofsbeta, nat=np.int32(nat), nh=np.int32(nh), nkb=np.int32(nkb))
+    # Deferred-shape module global: lower bound binds explicitly (1-based here).
+    sdfg(
+        becphi=becphi,
+        deexx=d_sdfg,
+        ofsbeta=ofsbeta,
+        nat=np.int32(nat),
+        nh=np.int32(nh),
+        nkb=np.int32(nkb),
+        offset_ofsbeta_d0=np.int64(1),
+    )
 
     np.testing.assert_allclose(d_sdfg, d_ref, rtol=1e-12, atol=1e-12)
     assert not np.allclose(d_sdfg, deexx0)

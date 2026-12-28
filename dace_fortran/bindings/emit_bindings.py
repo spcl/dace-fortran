@@ -8,10 +8,12 @@ Real work lives in sibling modules (``flatten_plan.py`` data model,
 ``assemble_module``); this file is pure orchestration.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 from dace_fortran.bindings.acc_transfers import AccTransferPlan, Directive
 from dace_fortran.bindings.block_builders import (
+    Downcasts,
     assemble_module,
     build_c_interface,
     build_handle_state,
@@ -35,6 +37,7 @@ def emit_bindings(
     acc_residency: AccTransferPlan | None = None,
     init_symbols: tuple[str, ...] | None = None,
     directive: Directive = Directive.OPENACC,
+    downcasts: Downcasts | None = None,
 ) -> Path:
     """Emit a Fortran binding module for the built SDFG.
 
@@ -63,7 +66,24 @@ def emit_bindings(
 
     ``directive`` picks the language the staging is written in: OpenACC (nvfortran, ICON) or OpenMP offload
     (e.g. ROCm amdflang); the plan is the same.
+
+    ``downcasts`` reads members the host declares polymorphic through their concrete type
+    (:func:`block_builders.apply_downcasts`).
     """
+    refused = [*frozen.unbindable_locals, *(a.unbindable_reason for a in frozen.args if a.unbindable_reason)]
+    if refused:
+        raise ValueError(refused[0])
+    # A written symbol leaves in a ``__return_<i>`` array, which is no Fortran name: the wrapper uses ``<name>_out``.
+    returned = {a.sdfg_name: a.fortran_name for a in frozen.args if a.sdfg_name.startswith("__return_")}
+    if returned:
+        frozen = replace(
+            frozen,
+            args=tuple(replace(a, sdfg_name=returned.get(a.sdfg_name, a.sdfg_name)) for a in frozen.args),
+            symbol_outputs={returned.get(k, k): v for k, v in frozen.symbol_outputs.items()},
+            module_symbol_origins={returned.get(k, k): v for k, v in frozen.module_symbol_origins.items()},
+            module_symbol_members={returned.get(k, k): v for k, v in frozen.module_symbol_members.items()},
+        )
+        dace_arglist = tuple(returned.get(n, n) for n in dace_arglist)
     from dace_fortran.bindings.acc_transfers import plan_frozen_transfers
 
     out_file = Path(out_path)
@@ -82,5 +102,5 @@ def emit_bindings(
         ),
     }
     blocks = splice_acc_staging(blocks, iface.entry, acc_residency, directive)
-    out_file.write_text(assemble_module(iface, frozen, blocks, plan))
+    out_file.write_text(assemble_module(iface, frozen, blocks, plan, downcasts))
     return out_file
