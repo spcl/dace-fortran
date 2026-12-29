@@ -230,7 +230,7 @@ wheels = [
 
 [[package]]
 name = "dace-fortran"
-version = "2.0.0a10"
+version = "2.0.0a11"
 source = { editable = "." }
 dependencies = [
     { name = "fparser" },
