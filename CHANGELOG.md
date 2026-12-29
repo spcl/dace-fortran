@@ -9,6 +9,9 @@ whose CI is green).
 
 ## Unreleased
 
+- An accumulation at a vector subscript, `a(idx) = a(idx) + b`, no longer goes through a temporary array. The temporary
+  (new in 2.0.0a10) hid the accumulation from DaCe, and the loops around it stayed sequential (QE vexx, `addusxx_g`).
+
 ## 2.0.0a10 (2026-12-28)
 
 Upgrade notes: this release fixes silent wrong results of 2.0.0a9 (sections of dummies that are sections themselves).
