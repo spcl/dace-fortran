@@ -7,6 +7,9 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
 
 ## Unreleased
 
+- An accumulation at a vector subscript, `a(idx) = a(idx) + b`, no longer goes through a temporary array. The temporary
+  (new in 1.7.2) hid the accumulation from DaCe, and the loops around it stayed sequential.
+
 ## 1.7.2 (2026-12-28)
 
 Upgrade notes: this release fixes silent wrong results, among them ICON runs with MPI on 1.7.1. Some programs that ran

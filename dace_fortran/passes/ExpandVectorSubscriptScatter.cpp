@@ -126,9 +126,79 @@ bool readsOtherComponent(hlfir::DesignateOp dg, const Storage& written) {
   return llvm::any_of(base.objects, [&](const void* o) { return written.objects.contains(o); });
 }
 
+/// The reads of an array expression ``source`` that touch, at each position, only the element the scatter writes at
+/// that position (``a(idx)`` on the right of ``a(idx) = a(idx) + b``).  Fortran forbids two equal targets in one
+/// assignment (F2018 10.2.1.2), so no other position writes that element and the read needs no temporary.
+struct ReadsOfWrittenElement {
+  llvm::DenseSet<mlir::Value> positions;
+  mlir::Value written;
+  mlir::Value writtenPosition;
+
+  ReadsOfWrittenElement(mlir::Value source, mlir::Value writtenEntity, mlir::Value position)
+      : written(writtenEntity), writtenPosition(position) {
+    llvm::SmallVector<hlfir::ElementalOp, 4> work;
+    if (auto elemental = source.getDefiningOp<hlfir::ElementalOp>()) work.push_back(elemental);
+    while (!work.empty()) {
+      auto elemental = work.pop_back_val();
+      if (elemental.getIndices().size() != 1 || !positions.insert(elemental.getIndices()[0]).second) continue;
+      elemental.walk([&](hlfir::ApplyOp apply) {
+        auto inner = apply.getExpr().getDefiningOp<hlfir::ElementalOp>();
+        if (inner && llvm::all_of(inner->getUsers(), [&](mlir::Operation* user) { return appliedInPlace(user); }))
+          work.push_back(inner);
+      });
+    }
+  }
+
+  bool appliedInPlace(mlir::Operation* user) const {
+    if (mlir::isa<hlfir::DestroyOp>(user)) return true;
+    auto apply = mlir::dyn_cast<hlfir::ApplyOp>(user);
+    return apply && apply.getIndices().size() == 1 && positions.contains(apply.getIndices()[0]);
+  }
+
+  bool contains(hlfir::DesignateOp read) const {
+    Pairs pairs;
+    for (mlir::Value position : positions) pairs.emplace_back(position, writtenPosition);
+    return same(read.getResult(), written, pairs);
+  }
+
+ private:
+  using Pairs = llvm::SmallVector<std::pair<mlir::Value, mlir::Value>, 4>;
+
+  /// Whether ``a`` and ``b`` are one value when the loop positions in ``pairs`` are equal.
+  static bool same(mlir::Value a, mlir::Value b, Pairs& pairs) {
+    if (a == b || llvm::is_contained(pairs, std::make_pair(a, b))) return true;
+    auto* const x = a.getDefiningOp();
+    auto* const y = b.getDefiningOp();
+    if (!x || !y) return false;
+    auto applyX = mlir::dyn_cast<hlfir::ApplyOp>(x);
+    auto applyY = mlir::dyn_cast<hlfir::ApplyOp>(y);
+    if (applyX && applyY) return sameElement(applyX, applyY, pairs);
+    if (x->getNumRegions() != 0 || !(mlir::isa<fir::LoadOp>(x) || mlir::isMemoryEffectFree(x))) return false;
+    return mlir::cast<mlir::OpResult>(a).getResultNumber() == mlir::cast<mlir::OpResult>(b).getResultNumber() &&
+           mlir::OperationEquivalence::isEquivalentTo(
+               x, y, [&](mlir::Value l, mlir::Value r) { return mlir::success(same(l, r, pairs)); },
+               /*markEquivalent=*/nullptr, mlir::OperationEquivalence::IgnoreLocations);
+  }
+
+  /// Whether two array expressions have one value at the elements ``x`` and ``y`` ask for.
+  static bool sameElement(hlfir::ApplyOp x, hlfir::ApplyOp y, Pairs& pairs) {
+    auto exprX = x.getExpr().getDefiningOp<hlfir::ElementalOp>();
+    auto exprY = y.getExpr().getDefiningOp<hlfir::ElementalOp>();
+    if (!exprX || !exprY || x.getIndices().size() != 1 || y.getIndices().size() != 1) return false;
+    if (!same(x.getIndices()[0], y.getIndices()[0], pairs)) return false;
+    auto yieldX = mlir::dyn_cast<hlfir::YieldElementOp>(exprX.getRegion().front().back());
+    auto yieldY = mlir::dyn_cast<hlfir::YieldElementOp>(exprY.getRegion().front().back());
+    if (!yieldX || !yieldY) return false;
+    pairs.emplace_back(exprX.getIndices()[0], exprY.getIndices()[0]);
+    bool const equal = same(yieldX.getElementValue(), yieldY.getElementValue(), pairs);
+    pairs.pop_back();
+    return equal;
+  }
+};
+
 /// Everything ``value`` is computed from, index arrays included.  A call may read any variable.  With ``written``, the
-/// other components of the record it writes are left out.
-Storage readBy(mlir::Value value, const Storage* written = nullptr) {
+/// other components of the record it writes are left out, with ``inPlace`` the reads of the written element itself.
+Storage readBy(mlir::Value value, const Storage* written = nullptr, const ReadsOfWrittenElement* inPlace = nullptr) {
   Storage out;
   llvm::SmallVector<mlir::Value, 16> work{value};
   llvm::DenseSet<mlir::Value> seen;
@@ -142,7 +212,8 @@ Storage readBy(mlir::Value value, const Storage* written = nullptr) {
     def->walk([&](mlir::Operation* op) {
       if (mlir::isa<fir::CallOp>(op)) out.unknown = true;
       auto dg = mlir::dyn_cast<hlfir::DesignateOp>(op);
-      bool const elsewhere = dg && written && readsOtherComponent(dg, *written);
+      bool const elsewhere =
+          dg && ((written && readsOtherComponent(dg, *written)) || (inPlace && inPlace->contains(dg)));
       for (mlir::Value operand : op->getOperands())
         if (!elsewhere || operand != dg.getMemref()) work.push_back(operand);
     });
@@ -351,7 +422,8 @@ struct ExpandVectorSubscriptScatterPass
 
     // A source section computed inside the cloned rhs region resolves through ``map``.
     mlir::Value source = map.lookupOrDefault(srcVal);
-    bool const needsTemp = dst.mayOverlap(readBy(srcVal));
+    ReadsOfWrittenElement const inPlace(srcVal, lhsEntity, eaddr.getBody().front().getArgument(0));
+    bool const needsTemp = dst.mayOverlap(readBy(srcVal, nullptr, &inPlace));
     if (needsTemp && srcIsScalar) {
       // The bridge evaluates a load where its value is used, inside the loop: store the scalar once before it.
       std::string const uniqName =
