@@ -9,6 +9,12 @@ whose CI is green).
 
 ## Unreleased
 
+## 2.0.0a11 (2026-12-30)
+
+- An accumulation at a vector subscript, `a(idx) = a(idx) + b`, no longer goes through a temporary array. The temporary
+  (new in 2.0.0a10) hid the accumulation from DaCe, and the loops around it stayed sequential (QE vexx, `addusxx_g`).
+- Large programs build faster: the Quantum ESPRESSO test takes 33 to 50 minutes in CI, before 46 to over 60.
+
 ## 2.0.0a10 (2026-12-28)
 
 Upgrade notes: this release fixes silent wrong results of 2.0.0a9 (sections of dummies that are sections themselves).
