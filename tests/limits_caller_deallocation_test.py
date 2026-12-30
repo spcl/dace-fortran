@@ -101,6 +101,22 @@ CASES |= {
     ),
     "local_pointer_not_released": ("", LOCAL_POINTER, "    p => gp\n    out = sum(p)", None),
 }
+COMPONENT_SOURCE = """
+module m_component
+  implicit none
+  type holder
+    real(8), pointer :: w(:) => null()
+  end type
+  type(holder) :: kept
+contains
+  subroutine k(a, out)
+    real(8), target :: a(3)
+    real(8), intent(out) :: out
+    kept % w => a
+    out = kept % w(2)
+  end subroutine
+end module
+"""
 RELEASES_THROUGH_A_LOCAL_POINTER = {
     "always": "    p => gp\n    out = sum(p)\n    deallocate(p)",
     "in_a_branch": "    out = 1.0d0\n    if (out > 0.0d0) then\n      p => gp\n      deallocate(p)\n    end if",
@@ -148,6 +164,14 @@ def test_a_release_through_a_local_pointer_stops_the_build(tmp_path, case):
 @pytest.mark.parametrize("case", ASSOCIATIONS)
 def test_bindings_are_refused_for_an_assignment_of_the_callers_pointer(tmp_path, case):
     _expect_refusal(tmp_path, *ASSOCIATIONS[case], "the pointer '{}' is not handed back")
+
+
+# Reproducer (never remove): ICON's ocean solver, which keeps its arguments in a module record, was refused,
+# passes/RecordCallerDeallocations.cpp
+def test_an_assignment_of_a_pointer_component_warns(tmp_path, capfd):
+    sdfg = build_sdfg(COMPONENT_SOURCE, tmp_path, name="component", entry="m_component::k").build()
+    assert not get_frozen_signature(sdfg).unbindable_locals
+    assert "the pointer 'kept%w' is not handed back" in capfd.readouterr().err
 
 
 def _expect_refusal(tmp_path, dummies, declarations, body, lost, message):
