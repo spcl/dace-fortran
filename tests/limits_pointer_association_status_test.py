@@ -325,5 +325,40 @@ def test_a_pointer_to_an_element_of_an_unsplit_record_array_is_refused_by_name(t
         build_sdfg(_RECORD_ELEMENT, tmp_path, name="record_element", entry="m_record_element::k").build()
 
 
+_RELEASED = """
+module m_released
+  implicit none
+contains
+  subroutine always(r, y)
+    real(8), pointer :: r(:)
+    real(8), intent(out) :: y
+    y = 0.0d0
+    if (associated(r)) y = 1.0d0
+    y = y + 10.0d0 * r(2)
+    deallocate(r)
+    if (associated(r)) y = y + 100.0d0
+  end subroutine
+  subroutine if_associated(r, y)
+    real(8), pointer :: r(:)
+    real(8), intent(out) :: y
+    y = 1.0d0 + 10.0d0 * r(2)
+    if (associated(r)) deallocate(r)
+    if (associated(r)) y = y + 100.0d0
+  end subroutine
+end module
+"""
+
+
+# Reproducer (never remove): after ``DEALLOCATE(r)`` the kernel still answered what the caller passed,
+# passes/RewritePointerAssigns.cpp
+@pytest.mark.parametrize("kernel", ["always", "if_associated"])
+def test_a_released_pointer_of_the_caller_is_not_associated(tmp_path, kernel):
+    sdfg = build_sdfg(_RELEASED, tmp_path, name=f"released_{kernel}", entry=f"m_released::{kernel}").build()
+    y = np.zeros(1)
+    arguments = {"r": np.array([1.0, 2.0, 3.0]), "y": y, "offset_r_d0": 1, "r_allocated": np.int32(1)}
+    sdfg(**{name: value for name, value in arguments.items() if name in sdfg.arglist()})
+    assert y[0] == 21.0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

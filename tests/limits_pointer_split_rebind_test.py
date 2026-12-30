@@ -265,7 +265,7 @@ def test_an_access_the_assignment_may_not_reach_is_refused(tmp_path, kernel):
 # passes/RewritePointerAssigns.cpp
 def test_bindings_are_refused_when_the_callers_pointer_is_reassigned_after_a_read(tmp_path):
     frozen = get_frozen_signature(_build(tmp_path, "read_before"))
-    with pytest.raises(ValueError, match="'p' is associated with another target"):
+    with pytest.raises(ValueError, match="the pointer 'p' is not handed back"):
         emit_bindings(
             frozen, OriginalInterface(entry="read_before", args=()), FlattenPlan(entries=()), tmp_path / "b.f90"
         )

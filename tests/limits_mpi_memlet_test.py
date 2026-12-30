@@ -152,6 +152,31 @@ def test_a_wait_on_the_request_keeps_a_sized_buffer():
     assert "_in_buffer0" not in outer_wait.in_connectors
 
 
+SENT_TWICE = """
+subroutine k(counts, parallel){head}  integer, intent(in) :: counts(2), parallel
+  integer :: first, second, m
+  real(8), allocatable :: sbuf(:)
+  if (parallel > 0) then
+    m = counts(1)
+    allocate(sbuf(m))
+    sbuf = 1.0d0
+    call MPI_Isend(sbuf, m, MPI_DOUBLE_PRECISION, 0, 1, MPI_COMM_WORLD, first, ierr)
+    call MPI_Wait(first, MPI_STATUS_IGNORE, ierr)
+    call MPI_Isend(sbuf, m, MPI_DOUBLE_PRECISION, 0, 2, MPI_COMM_WORLD, {request}, ierr)
+  end if
+  call MPI_Wait({request}, MPI_STATUS_IGNORE, ierr)
+end subroutine
+"""
+
+
+# Reproducer (never remove): the wait of the first send counted for the second one on the same request, and the buffer
+# was freed while MPI sent it, builder/emit_library.py
+@pytest.mark.parametrize("request_name", ["first", "second"])
+def test_a_second_send_of_a_sized_buffer_completed_outside_its_branch_is_refused(tmp_path: Path, request_name):
+    with pytest.raises(NotImplementedError, match="known to complete"):
+        build(tmp_path, SENT_TWICE.format(head=HEAD, request=request_name))
+
+
 ICON_REQUEST_COPY = """
 subroutine k(r, counts, parallel){head}  real(8), intent(inout) :: r(8)
   integer, intent(in) :: counts(2), parallel

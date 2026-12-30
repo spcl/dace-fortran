@@ -995,9 +995,7 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
     def record_post(buffer: str, req: str) -> None:
         """Note that MPI owns ``buffer`` until a wait completes this call's request."""
         slot = f"({_opts.get('mpi_req_slot', '1')}) - 1"
-        post = MpiPost(storage_names(builder, buffer)[-1], req, slot)
-        if post not in builder.mpi_posts:
-            builder.mpi_posts.append(post)
+        builder.mpi_posts.append(MpiPost(storage_names(builder, buffer)[-1], req, slot, len(builder.mpi_posts)))
 
     def bind_symbol(prefix: str, expr: str, into: SDFGState | None = None) -> str:
         """``expr`` as a memlet bound: itself when an integer literal, else a symbol assigned on the edge into ``into``
@@ -1070,7 +1068,7 @@ def emit_mpi_op(builder: SDFGBuilder, ctx: Ctx, n: NodeLike, region: ControlFlow
         state.add_edge(staged_node, None, node, "_request", Memlet.from_array(staged, ctx.sdfg.arrays[staged]))
         # Every earlier post: the request flows through wrapper out-arguments and copies (ICON ``p_isend`` ->
         # ``p_request(i)``), so matching it is unreliable.
-        hold_buffers(node, [post.buffer for post in builder.mpi_posts])
+        hold_buffers(node, list(dict.fromkeys(post.buffer for post in builder.mpi_posts)))
         builder.mpi_waits[node] = MpiWait(req, *posted_range, count != "1", tuple(builder.mpi_posts))
         if count == "1":
             # status ignored (MPI_STATUS_IGNORE) -> write-only scratch.

@@ -342,6 +342,7 @@ class HLFIRModule {
       d["dtype"] = a.dtype;
       d["intent"] = a.intent;
       d["optional"] = a.optional;
+      d["alloc"] = a.alloc;
       d["rank"] = a.rank;
       nb::list sh;
       for (auto& s : a.shape_symbols) sh.append(s);

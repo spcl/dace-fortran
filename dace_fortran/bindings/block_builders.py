@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Collection, Container, Mapping, Sequence
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -316,6 +317,12 @@ def _optional_absent_scratch(sdfg_name: str) -> str:
     return f"{sdfg_name}__optabs"
 
 
+def _dummy_storage(a: OriginalArg, frozen: FrozenSignature) -> str:
+    """How the wrapper declares dummy ``a``: 'allocatable', 'pointer' or '' for a plain target. An interface written by
+    hand may leave the attribute out: a dummy whose status the kernel asks is then a POINTER."""
+    return a.alloc or ("pointer" if f"{a.name}_allocated" in frozen.free_symbols else "")
+
+
 def build_wrapper_head(
     frozen: FrozenSignature, iface: OriginalInterface, plan: FlattenPlan, enum_maps: dict | None = None
 ) -> str:
@@ -328,11 +335,6 @@ def build_wrapper_head(
     outer_dummy_set = set(outer_dummy_names)
     enum_args = _enum_args(iface, enum_maps or {})
 
-    # An arg declared POINTER upstream needs associated() on its presence fold,
-    # which is illegal on plain target -- mirror the POINTER attribute here.
-    _free_syms = set(frozen.free_symbols)
-    ptr_outer_args = {a.name for a in iface.args if f"{a.name}_allocated" in _free_syms}
-
     # Enum-mapped arg: SDFG side is INTEGER, caller surface stays CHARACTER(LEN=N).
     # Override fortran_type and drop target (character dummy needs no c_loc --
     # the converted INTEGER local is what reaches the SDFG).
@@ -342,10 +344,13 @@ def build_wrapper_head(
             max_len = max((len(lit) for lit in literals), default=1)
             return f"    character(len={max_len}), intent({a.intent or 'in'}) :: {a.name}"
         opt = ", optional" if a.optional else ""
-        attr = "pointer" if a.name in ptr_outer_args else "target"
+        storage = _dummy_storage(a, frozen)
+        attr = {"pointer": "pointer", "allocatable": "allocatable, target", "": "target"}[storage]
+        # INTENT(OUT) would free the caller's ALLOCATABLE at entry, and the kernel writes into its memory.
+        intent = "inout" if storage and a.intent == "out" else a.intent or "inout"
         return (
             f"    {a.fortran_type},"
-            f" intent({a.intent or 'inout'}), {attr}{opt} :: {a.name}"
+            f" intent({intent}), {attr}{opt} :: {a.name}"
             f"{_dim_spec(a.shape, {d.lower() for d in outer_dummy_names})}"
         )
 
@@ -565,6 +570,17 @@ def _allocate_bound_checks(
     return out
 
 
+def _allocated_check(actual: str, present: str) -> list[str]:
+    """A run-time stop where the caller passes ``actual`` unallocated: the kernel writes into the caller's memory and
+    cannot hand back its own."""
+    check = [
+        f"    if (.not. allocated({actual})) then",
+        f"      error stop '{actual}: allocate it before the call'",
+        "    end if",
+    ]
+    return check if not present else [f"    if ({present}) then", *("  " + line for line in check), "    end if"]
+
+
 def _require_bound_one(a: FrozenArg, actual: str) -> None:
     """Refuse an ALLOCATE from a bound other than 1 of a dummy the wrapper takes assumed-shape, which starts at 1
     whatever the caller allocated.
@@ -627,10 +643,22 @@ def build_wrapper_body(
         dummy = dummies.get(fa.fortran_name.lower())
         if fa.alloc_lower_bounds and dummy is not None and fa.sdfg_name not in frozen.module_symbol_origins:
             present = f"present({dummy.name})" if dummy.optional else ""
-            if f"{dummy.name}_allocated" in frozen.free_symbols:  # declared POINTER in the wrapper
-                body.extend(_allocate_bound_checks(fa, dummy.name, present, bound_names, is_pointer=True))
-            else:
+            storage = _dummy_storage(dummy, frozen)
+            if not storage:
                 _require_bound_one(fa, dummy.name)
+                continue
+            if storage == "allocatable" and f"{fa.sdfg_name}_allocated" not in frozen.free_symbols:
+                body.extend(_allocated_check(dummy.name, present))
+            # A free offset is bound from the actual, so any lower bound will do.
+            fixed_bounds = tuple(
+                "?" if f"offset_{fa.sdfg_name}_d{dim}" in frozen.free_symbols else bound
+                for dim, bound in enumerate(fa.alloc_lower_bounds)
+            )
+            body.extend(
+                _allocate_bound_checks(
+                    replace(fa, alloc_lower_bounds=fixed_bounds), dummy.name, present, bound_names, storage == "pointer"
+                )
+            )
     # Enum CHARACTER -> SELECT CASE -> INTEGER scratch; runs FIRST so the value is
     # ready before the symbol-population block (which may reference it).
     if enum_args:
@@ -2003,6 +2031,7 @@ def _build_symbol_assigns(
             flat_guard[flat] = guard
         if r.rank == 0 and len(r.flat_names) == 1 and r.read_exprs:
             scalar_member[r.flat_names[0]] = strip_index_args(r.read_exprs[0])
+    arg_is_pointer_local |= {dummy.name: dummy.alloc == "pointer" for dummy in iface.args if dummy.alloc}
     # Flat companion -> leaf member path (``p_patch%cells%end_block``) for
     # lower-bound offsets. The static struct_types layout backs
     # _struct_member_sources, but a hand-authored interface may leave it

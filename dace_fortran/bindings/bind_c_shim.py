@@ -208,6 +208,8 @@ def _emit_flat_arg(
     decls_ptr: list[str],
     decls_local: list[str],
     c_f_calls: list[str],
+    copy_in: list[str],
+    copy_out: list[str],
     call_args: list[str],
     extents: frozenset[str],
     written: frozenset[str],
@@ -246,9 +248,16 @@ def _emit_flat_arg(
         c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, [1])")
         call_args.append(f"{a.name}(1)")
         return
-    decls_local.append(f"  {a.fortran_type}, pointer :: {a.name}{_dim_spec(a.shape)}")
+    alias = a.name
+    if a.alloc == "allocatable":  # the wrapper takes no pointer for it
+        alias = f"{a.name}__c"
+        decls_local.append(f"  {a.fortran_type}, allocatable, target :: {a.name}{_dim_spec(a.shape)}")
+        copy_in.append(f"  allocate({a.name}, source={alias})")
+        if a.intent != "in":
+            copy_out.append(f"  {alias} = {a.name}")
+    decls_local.append(f"  {a.fortran_type}, pointer :: {alias}{_dim_spec(a.shape)}")
     shape_tok = "[" + ", ".join(ext_names) + "]" if is_dynamic else _shape_literal(a.shape)
-    c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, {shape_tok})")
+    c_f_calls.append(f"  call c_f_pointer({ptr_name}, {alias}, {shape_tok})")
     call_args.append(a.name)
 
 
@@ -818,7 +827,19 @@ def emit_bind_c_shim(
     written = frozenset(name.lower() for name in written_scalars)
     for a in iface.args:
         if a.struct_type is None:
-            _emit_flat_arg(a, header_args, decls_value, decls_ptr, decls_local, c_f_calls, call_args, extents, written)
+            _emit_flat_arg(
+                a,
+                header_args,
+                decls_value,
+                decls_ptr,
+                decls_local,
+                c_f_calls,
+                copy_in,
+                copy_out,
+                call_args,
+                extents,
+                written,
+            )
             continue
         st = iface.struct_types[a.struct_type]
         _emit_struct_arg(

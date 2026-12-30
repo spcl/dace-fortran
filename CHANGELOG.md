@@ -7,6 +7,22 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
 
 ## Unreleased
 
+## 1.7.4 (2026-12-30)
+
+- **Wrong results:** the bindings took an `ALLOCATABLE` or `POINTER` dummy as assumed-shape, so the kernel indexed the
+  caller's array from 1 wherever it starts. The wrapper now declares the dummy with its attribute. An `ALLOCATABLE`
+  that the kernel would allocate and the caller passes unallocated stops the program with its name.
+- **Wrong results:** `ASSOCIATED(p)` after `DEALLOCATE(p)` of a pointer of the caller answered as before the call.
+- The bindings refuse a kernel that associates or nullifies a pointer of the caller or of a module: the caller's pointer
+  silently kept its old target. A direct `sdfg()` call is not refused.
+  A pointer component of a record gives a warning, as ICON's ocean solver keeps its arguments in one.
+- An MPI buffer sized in a branch, sent twice on one request and completed only once inside the branch, was freed while
+  MPI still sent it. The build now stops, as for two different requests.
+- Known limit, silent: in a direct `sdfg()` call, a module pointer that one arm of an `IF` associates and the other arm
+  allocates. The arm with the `ALLOCATE` writes into the array passed for the pointer.
+- Known limit, silent: a procedure outside the kernel that gets a whole record is taken not to associate its pointer
+  components with something else.
+
 ## 1.7.3 (2026-12-30)
 
 - An accumulation at a vector subscript, `a(idx) = a(idx) + b`, no longer goes through a temporary array. The temporary
