@@ -34,6 +34,7 @@ import dace
 import dace_fortran
 from dace_fortran.bindings import FlattenPlan, build_fortran_library
 from dace_fortran.bindings.fortran_interface import build_auto_interface
+from dace_fortran.bindings.frozen_signature import refreeze
 from dace_fortran.flang_codebase import _DEFINE_RE, _INCLUDE_RE
 from scripts.icon_checkpoint_switches import check_switches_read_from_icon
 from scripts.icon_dirs import icon_mod_dirs, icon_search_dirs
@@ -273,6 +274,8 @@ def build_solve_nh_binding(
         if transform is not None:
             transform(sdfg)
             sdfg.validate()
+            # The binding stops passing what the transform made unused.
+            refreeze(sdfg)
 
         iface = build_auto_interface(sdfg._fortran_interface_raw, "solve_nh")
         plan = FlattenPlan.from_dict(sdfg._flatten_plan_raw or {})
