@@ -45,13 +45,13 @@ dace-fortran-preprocess = "dace_fortran.preprocess_cli:main"
 # The 2.x frontend builds SDFGs for DaCe extended (specialize_symbols is not in upstream DaCe 2.0.0b2); upstream DaCe
 # users stay on dace-fortran<2.
 [project.optional-dependencies]
-dace-extended = ["dace-extended>=1.2.0"]
+dace-extended = ["dace-extended>=1.2.1"]
 
 [dependency-groups]
 testing = [
     # CI and a checkout test against DaCe extended, which carries the DaCe-core pieces the frontend needs
     # (specialize_symbols, SDFG.set_symbol_scale). Groups are never published.
-    "dace-extended>=1.2.0",
+    "dace-extended>=1.2.1",
     "pytest",
     # tests/cshift imports sympy directly.
     "sympy",

@@ -9,6 +9,10 @@ whose CI is green).
 
 ## Unreleased
 
+- Requires dace-extended 1.2.1, which fixes wrong results of 1.2.0 (values read only by a later branch or loop header,
+  copies read after their source changes, and more, see its release notes).
+- `optimize` no longer carries its own versions of two DaCe fixes: constant tables and repeated `LoopToMap` questions.
+
 ## 2.0.0a11 (2026-12-30)
 
 - An accumulation at a vector subscript, `a(idx) = a(idx) + b`, no longer goes through a temporary array. The temporary

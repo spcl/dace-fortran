@@ -31,7 +31,9 @@ def trip_count(loop: LoopRegion, sdfg: SDFG) -> int | None:
 
 
 def remove_empty_loop(loop: LoopRegion) -> None:
-    """Replace ``loop``, which runs no iteration, by an empty state that leaves the start value in its variable."""
+    """Replace ``loop``, which runs no iteration, by an empty state that leaves the start value in its variable.
+
+    ``LoopUnroll`` drops that value (dace-extended 1.2.1)."""
     parent = loop.parent_graph
     is_start = parent.start_block is loop
     empty = parent.add_state(f"{loop.label}_empty", is_start_block=is_start)
