@@ -3434,6 +3434,8 @@ FortranInterfaceInfo extractFortranInterface(mlir::ModuleOp module, const std::s
     if (a.intent.empty() && hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::value))
       a.intent = "in";
     a.optional = hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::optional);
+    if (hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::allocatable)) a.alloc = "allocatable";
+    if (hasFortranAttr(decl.getFortranAttrs(), fir::FortranVariableFlagsEnum::pointer)) a.alloc = "pointer";
 
     // Peel box / ref / heap / pointer wrappers, then a SequenceType for
     // the rank, leaving the element (scalar or RecordType).

@@ -20,7 +20,9 @@ USE-renames of in-TU bodies, not undefined.
 from pathlib import Path
 
 import pytest
+from dace import SDFG
 
+from dace_fortran.pipelines import describe_loop, loops_in_order, optimize
 from tests.icon._halo_modes import _MPI_NOOP_IMPL, _MPI_STUB
 from tests.icon.ocean._ocean_e2e import run_kernel_e2e
 
@@ -65,10 +67,23 @@ _DO_NOT_EMIT = [
 ]
 
 
+#: Loops ``optimize`` leaves sequential, of 434: vertical recurrences and loops around scratch arrays they share.
+_MAX_SEQUENTIAL_LOOPS = 57
+
+
+def optimized(sdfg: SDFG) -> None:
+    """Hook of :func:`run_kernel_e2e`: compare the optimized SDFG."""
+    optimize(sdfg)
+    left = loops_in_order(sdfg)
+    assert len(left) <= _MAX_SEQUENTIAL_LOOPS, "\n".join([f"{len(left)} loops left", *map(describe_loop, left)])
+
+
 @pytest.mark.xdist_group("atmo_solve_nh_numerical")
-def test_solve_nh_numerical_e2e(tmp_path: Path):
+@pytest.mark.parametrize("hook", [None, "tests.icon.atmosphere.test_solve_nh_numerical_e2e:optimized"])
+def test_solve_nh_numerical_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str | None):
     """solve_nh -> SDFG on a degenerate valid mesh is BIT-EXACT vs stock gfortran solve_nh (velocity
-    + halo neutralised on both sides)."""
+    + halo neutralised on both sides), as built and optimized on four threads."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "4" if hook else "1")
     stub = tmp_path / "_mpi_stub.f90"
     stub.write_text(_MPI_STUB)
     noop = tmp_path / "_mpi_noop_impl.f90"
@@ -100,6 +115,7 @@ def test_solve_nh_numerical_e2e(tmp_path: Path):
         do_not_emit=_DO_NOT_EMIT,
         prelude_paths=[stub, noop],
         inject_use_mpi=True,
+        sdfg_hook=[hook] if hook else None,
     )
     assert res["passed"], f"solve_nh e2e did not run:\n{res['output'][-6000:]}"
     assert res["n_changed"] > 0, "solve_nh produced no output changes (kernel ran as a no-op?)"

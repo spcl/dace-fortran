@@ -101,6 +101,7 @@ struct FortranArgInfo {
   std::string dtype;   // element dtype, empty for a derived-type arg
   std::string intent;  // "in" / "out" / "inout" / ""
   bool optional = false;
+  std::string alloc;  // "allocatable" / "pointer" / ""
   int rank = 0;
   std::vector<std::string> shape_symbols;  // per-dim extent symbol / literal
   bool is_struct = false;

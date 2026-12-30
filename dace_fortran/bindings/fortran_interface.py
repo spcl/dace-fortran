@@ -106,6 +106,9 @@ class OriginalArg:
     optional: bool = False
     # fortran_type == 'type(<name>)' -> points at OriginalInterface.struct_types.
     struct_type: str | None = None
+    # 'allocatable' | 'pointer' of an array dummy, else ''. The wrapper declares it so: an assumed-shape dummy would
+    # start at 1 whatever the caller's array starts at.
+    alloc: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +171,7 @@ def build_auto_interface(raw: dict, entry: str) -> OriginalInterface:
                 intent=a["intent"],
                 optional=bool(a.get("optional", False)),
                 struct_type=struct_type,
+                alloc=a.get("alloc", "") if rank > 0 and struct_type is None else "",
             )
         )
     used_modules = {mod: tuple(syms) for mod, syms in raw["used_modules"].items()}
