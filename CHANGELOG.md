@@ -12,6 +12,16 @@ whose CI is green).
 - Requires dace-extended 1.2.1, which fixes wrong results of 1.2.0 (values read only by a later branch or loop header,
   copies read after their source changes, and more, see its release notes).
 - `optimize` no longer carries its own versions of two DaCe fixes: constant tables and repeated `LoopToMap` questions.
+- **Wrong results:** the bindings took an `ALLOCATABLE` or `POINTER` dummy as assumed-shape, so the kernel indexed the
+  caller's array from 1 wherever it starts. The wrapper now declares the dummy with its attribute. An `ALLOCATABLE`
+  that the kernel would allocate and the caller passes unallocated stops the program with its name.
+- **Wrong results:** `ASSOCIATED(p)` after `DEALLOCATE(p)` of a pointer of the caller answered as before the call.
+- The bindings refuse a kernel that associates or nullifies a pointer of the caller or of a module: the caller's pointer
+  silently kept its old target. A direct `sdfg()` call is not refused.
+- Known limit, silent: in a direct `sdfg()` call, a module pointer that one arm of an `IF` associates and the other arm
+  allocates. The arm with the `ALLOCATE` writes into the array passed for the pointer.
+- Known limit, silent: a procedure outside the kernel that gets a whole record is taken not to associate its pointer
+  components with something else.
 
 ## 2.0.0a11 (2026-12-30)
 

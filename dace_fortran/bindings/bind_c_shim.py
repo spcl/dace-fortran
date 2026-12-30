@@ -217,9 +217,16 @@ def _emit_flat_arg(a: OriginalArg, parts: _ShimParts, extents: frozenset[str], w
         parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, [1])")
         parts.call_args.append(f"{a.name}(1)")
         return
-    parts.decls_local.append(f"  {a.fortran_type}, pointer :: {a.name}{deferred_dims(len(a.shape))}")
+    alias = a.name
+    if a.alloc == "allocatable":  # the wrapper takes no pointer for it
+        alias = f"{a.name}__c"
+        parts.decls_local.append(f"  {a.fortran_type}, allocatable, target :: {a.name}{deferred_dims(a.rank)}")
+        parts.copy_in.append(f"  allocate({a.name}, source={alias})")
+        if a.intent != "in":
+            parts.copy_out.append(f"  {alias} = {a.name}")
+    parts.decls_local.append(f"  {a.fortran_type}, pointer :: {alias}{deferred_dims(len(a.shape))}")
     shape_tok = "[" + ", ".join(ext_names) + "]" if is_dynamic else _shape_literal(a.shape)
-    parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {a.name}, {shape_tok})")
+    parts.c_f_calls.append(f"  call c_f_pointer({ptr_name}, {alias}, {shape_tok})")
     parts.call_args.append(a.name)
 
 

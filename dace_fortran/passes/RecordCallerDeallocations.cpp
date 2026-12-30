@@ -1,9 +1,10 @@
 // Copyright 2026 ETH Zurich and the dace-fortran authors. All rights reserved.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ``hlfir-record-caller-deallocations``: the bindings free nothing of the caller's, so a DEALLOCATE of storage the
-// caller owns (module variable, dummy, component of either) that no ALLOCATE of the same storage accompanies would be
-// lost.  Each one is listed on the module, for the bindings to refuse.  Runs after inlining, when a callee's dummy
-// traces back to the storage it is bound to, and before any pass drops a deallocation.
+// ``hlfir-record-caller-deallocations``: the bindings free nothing of the caller's and leave its pointers as they are.
+// A DEALLOCATE of storage the caller owns (module variable, dummy, component of either) that no ALLOCATE of the same
+// storage accompanies would be lost, and so would the new target of a pointer of the caller.  Each one is listed on the
+// module, for the bindings to refuse.  Runs after inlining, when a callee's dummy traces back to the storage it is
+// bound to, and before any pass drops a deallocation.
 
 #include <map>
 #include <optional>
@@ -35,9 +36,10 @@ namespace {
 struct Storage {
   std::string key;   ///< one per storage: the module symbol or the dummy, then ``%component``...
   std::string name;  ///< its Fortran spelling
+  bool given;        ///< the kernel gets what is in it: no INTENT(OUT) dummy
 };
 
-/// The caller's storage ``ref`` reaches: a module variable, or a dummy that is neither INTENT(OUT) nor VALUE.
+/// The caller's storage ``ref`` reaches: a module variable, or a dummy without VALUE.
 std::optional<Storage> callerStorage(mlir::Value ref) {
   std::string path;
   hlfir::DeclareOp declare;  // the last one on the way: the root variable's
@@ -69,15 +71,15 @@ std::optional<Storage> callerStorage(mlir::Value ref) {
     llvm::StringRef const symbol = global.getSymbol().getRootReference().getValue();
     auto const parts = fir::NameUniquer::deconstruct(symbol).second;
     if (parts.modules.empty() || !parts.procs.empty()) return std::nullopt;  // a SAVE local
-    return Storage{symbol.str() + path, parts.name + path};
+    return Storage{symbol.str() + path, parts.name + path, /*given=*/true};
   }
   auto arg = mlir::dyn_cast<mlir::BlockArgument>(ref);
   if (!arg || !declare || !mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp())) return std::nullopt;
-  if (hasFortranAttr(declare.getFortranAttrs(),
-                     fir::FortranVariableFlagsEnum::intent_out | fir::FortranVariableFlagsEnum::value))
-    return std::nullopt;
+  auto const attrs = declare.getFortranAttrs();
+  if (hasFortranAttr(attrs, fir::FortranVariableFlagsEnum::value)) return std::nullopt;
   std::string const name = fir::NameUniquer::deconstruct(declare.getUniqName()).second.name;
-  return Storage{"dummy " + std::to_string(arg.getArgNumber()) + path, name + path};
+  return Storage{"dummy " + std::to_string(arg.getArgNumber()) + path, name + path,
+                 !hasFortranAttr(attrs, fir::FortranVariableFlagsEnum::intent_out)};
 }
 
 /// Whether ``box``, about to be stored into a descriptor, is that of newly allocated memory.
@@ -89,17 +91,40 @@ bool holdsNewMemory(mlir::Value box) {
   return mlir::isa_and_nonnull<fir::AllocMemOp>(memory.getDefiningOp());
 }
 
+/// Whether ``store`` writes the null descriptor an ``ALLOCATE`` of a pointer starts with.
+bool opensAllocation(fir::StoreOp store) {
+  for (mlir::Operation* op = store->getNextNode(); op && !mlir::isa<fir::StoreOp>(op); op = op->getNextNode()) {
+    auto call = mlir::dyn_cast<fir::CallOp>(op);
+    if (!call || !call.getCallee() || call.getArgs().empty()) continue;
+    mlir::Value slot = call.getArgs()[0];
+    while (auto convert = slot.getDefiningOp<fir::ConvertOp>()) slot = convert.getValue();
+    llvm::StringRef const name = call.getCallee()->getRootReference().getValue();
+    if (slot == store.getMemref())
+      return name.starts_with("_FortranAPointerSetBounds") || name.starts_with("_FortranAPointerAllocate");
+  }
+  return false;
+}
+
+/// Whether ``store`` is a pointer assignment or a ``nullify``.
+bool associates(fir::StoreOp store) {
+  auto box = mlir::dyn_cast<fir::BaseBoxType>(fir::unwrapRefType(store.getMemref().getType()));
+  return box && mlir::isa<fir::PointerType>(box.getEleTy()) && !opensAllocation(store);
+}
+
 /// What the kernel has done to one of the caller's storages on the paths that reach a point.
 struct Status {
-  bool untouched = true;     ///< some path has neither released nor allocated it
-  bool mayOwn = false;       ///< some path allocated it while untouched: a release may free the kernel's own memory
-  bool callerFreed = false;  ///< some path released the caller's and did not allocate it again
+  bool untouched = true;      ///< some path has neither released nor allocated it
+  bool mayOwn = false;        ///< some path allocated it while untouched: a release may free the kernel's own memory
+  bool callerFreed = false;   ///< some path released the caller's and did not allocate it again
+  bool reassociated = false;  ///< some path gave the pointer another target or none
 
   Status operator|(const Status& other) const {
-    return {untouched || other.untouched, mayOwn || other.mayOwn, callerFreed || other.callerFreed};
+    return {untouched || other.untouched, mayOwn || other.mayOwn, callerFreed || other.callerFreed,
+            reassociated || other.reassociated};
   }
   bool operator==(const Status& other) const {
-    return untouched == other.untouched && mayOwn == other.mayOwn && callerFreed == other.callerFreed;
+    return untouched == other.untouched && mayOwn == other.mayOwn && callerFreed == other.callerFreed &&
+           reassociated == other.reassociated;
   }
 };
 
@@ -116,20 +141,20 @@ State merge(State into, const State& other) {
   return into;
 }
 
-/// Follows the releases and allocations of the caller's storage along every path of a function.
+/// Follows the releases, allocations and associations of the caller's storage along every path of a function.
 class Releases {
  public:
   explicit Releases(mlir::func::FuncOp func) {
     func.walk([&](mlir::Operation* op) {
       auto event = eventOf(*op);
-      if (!event.release && !event.acquire) return;
+      if (!event.release && !event.acquire && !event.associate) return;
       events[op] = std::move(event);
       for (auto* p = op; p; p = p->getParentOp()) relevant.insert(p);
     });
   }
 
-  /// The keys released on the way, in the order they were first met, with their Fortran names.
-  llvm::SmallVector<Storage, 4> released;
+  /// The storages released and the pointers associated on the way, in the order they were first met.
+  llvm::SmallVector<Storage, 4> released, associated;
 
   /// The state after ``region`` when entered with ``in``, nullopt when no path falls out of it.
   std::optional<State> run(mlir::Region& region, State in) {
@@ -169,11 +194,11 @@ class Releases {
  private:
   /// What one operation does to the caller's storage.
   struct Event {
-    std::optional<Storage> release, acquire;
+    std::optional<Storage> release, acquire, associate;
     bool reallocates = false;
   };
 
-  llvm::StringSet<> seen;
+  llvm::StringSet<> seen, seenPointers;
   llvm::DenseMap<mlir::Operation*, Event> events;
   /// The events and every operation around one. The rest leaves the state alone: following it as well takes time
   /// exponential in the loop depth (QE h_psi).
@@ -218,7 +243,10 @@ class Releases {
     if (auto f = mlir::dyn_cast<fir::FreeMemOp>(op)) {
       release = f.getHeapref();
     } else if (auto store = mlir::dyn_cast<fir::StoreOp>(op)) {
-      if (holdsNewMemory(store.getValue())) acquire = store.getMemref();
+      if (holdsNewMemory(store.getValue()))
+        acquire = store.getMemref();
+      else if (associates(store))
+        event.associate = callerStorage(store.getMemref());
     } else if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op)) {
       // An assignment to a whole ALLOCATABLE leaves it allocated, and releases nothing the program could miss.
       if (assign.getRealloc()) acquire = assign.getLhs();
@@ -234,8 +262,10 @@ class Releases {
         acquire = call.getArgs()[0];
       if (name == "_FortranAMoveAlloc" && call.getArgs().size() > 1) release = call.getArgs()[1];  // FROM
     }
+    // What an INTENT(OUT) dummy had is gone at entry.
     if (release) event.release = callerStorage(release);
     if (acquire) event.acquire = callerStorage(acquire);
+    if (event.release && !event.release->given) event.release.reset();
     return event;
   }
 
@@ -243,6 +273,10 @@ class Releases {
     auto const it = events.find(&op);
     if (it == events.end()) return;
     Event const& event = it->second;
+    if (auto const& storage = event.associate) {
+      if (seenPointers.insert(storage->key).second) associated.push_back(*storage);
+      state[storage->key].reassociated = true;
+    }
     if (auto const& storage = event.release) {
       if (seen.insert(storage->key).second) released.push_back(*storage);
       Status& status = state[storage->key];
@@ -251,7 +285,7 @@ class Releases {
     }
     if (auto const& storage = event.acquire) {
       Status& status = state[storage->key];
-      status.callerFreed = false;
+      status.callerFreed = status.reassociated = false;
       if (!event.reallocates) {
         status.mayOwn |= status.untouched;
         status.untouched = false;
@@ -289,7 +323,8 @@ struct RecordCallerDeallocationsPass
 
   llvm::StringRef getArgument() const final { return "hlfir-record-caller-deallocations"; }
   llvm::StringRef getDescription() const final {
-    return "List the DEALLOCATEs of storage the caller owns that the bindings could not hand back.";
+    return "List the DEALLOCATEs and pointer assignments of the caller's storage that the bindings could not hand "
+           "back.";
   }
 
   void runOnOperation() override {
@@ -299,7 +334,7 @@ struct RecordCallerDeallocationsPass
       Releases releases(func);
       auto const exit = releases.run(func.getBody(), State{});
       if (!exit) return;
-      for (auto const& [key, name] : releases.released)
+      for (auto const& [key, name, given] : releases.released)
         if (auto const it = exit->find(key); it != exit->end() && it->second.callerFreed)
           reasons.push_back(mlir::StringAttr::get(
               module.getContext(),
@@ -308,6 +343,14 @@ struct RecordCallerDeallocationsPass
                   "so "
                   "the bindings would leave the caller's allocated, which is unsupported. Put the ALLOCATE after the "
                   "DEALLOCATE under the same IF, or leave the DEALLOCATE to the caller"));
+      for (auto const& [key, name, given] : releases.associated)
+        if (auto const it = exit->find(key); it != exit->end() && it->second.reassociated)
+          reasons.push_back(mlir::StringAttr::get(
+              module.getContext(),
+              "the pointer '" + name +
+                  "' is not handed back: the kernel associates or nullifies it, and the bindings would leave the "
+                  "caller's as it was, which is unsupported. Use a local pointer, associate it outside the kernel, or "
+                  "call the SDFG directly"));
     });
     if (!reasons.empty()) module->setAttr(kCallerDeallocationsAttr, mlir::ArrayAttr::get(module.getContext(), reasons));
   }

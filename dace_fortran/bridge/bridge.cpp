@@ -337,6 +337,7 @@ class HLFIRModule {
       d["dtype"] = a.dtype;
       d["intent"] = a.intent;
       d["optional"] = a.optional;
+      d["alloc"] = a.alloc;
       d["rank"] = a.rank;
       d["shape"] = a.shape_symbols;
       d["is_struct"] = a.is_struct;

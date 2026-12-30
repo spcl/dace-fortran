@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <optional>
 
-#include "bridge/trace_utils.h"  // kCallerDeallocationsAttr
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "flang/Optimizer/Dialect/FIRType.h"
 #include "flang/Optimizer/HLFIR/HLFIROps.h"
@@ -306,16 +305,6 @@ bool precedes(const mlir::DominanceInfo& dom, mlir::Operation* a, mlir::Operatio
 }
 
 // ``IF (c) p => a``: a pointer assignment that not every later access runs through.
-
-/// True when some call of the function skips ``op``.
-bool runsOnSomePathsOnly(mlir::Operation* op) {
-  mlir::Operation* top = op;
-  for (auto* up = op->getParentOp(); !mlir::isa<mlir::func::FuncOp>(up); top = up, up = up->getParentOp())
-    if (mlir::isa<fir::IfOp, fir::DoLoopOp, fir::IterWhileOp>(up)) return true;
-  auto func = mlir::cast<mlir::func::FuncOp>(top->getParentOp());
-  mlir::PostDominanceInfo const post(func);
-  return !post.postDominates(top->getBlock(), &func.getBody().front());
-}
 
 /// True when ``access`` can run after ``rebind``: later in the same block, in a block reachable from it, or in a loop
 /// around both.  The other arm of an IF cannot.
@@ -726,15 +715,6 @@ hlfir::DeclareOp localVariable(mlir::func::FuncOp func, llvm::StringRef stem, ml
                                      flags);
 }
 
-/// Add to the reasons for which the bindings refuse the kernel.  A direct ``sdfg()`` call is not affected.
-void refuseBinding(mlir::ModuleOp module, llvm::StringRef reason) {
-  llvm::SmallVector<mlir::Attribute, 4> reasons;
-  if (auto old = module->getAttrOfType<mlir::ArrayAttr>(hlfir_bridge::kCallerDeallocationsAttr))
-    llvm::append_range(reasons, old);
-  reasons.push_back(mlir::StringAttr::get(module.getContext(), reason));
-  module->setAttr(hlfir_bridge::kCallerDeallocationsAttr, mlir::ArrayAttr::get(module.getContext(), reasons));
-}
-
 // ``associated(p)``: the bridge renders it as ``<p>_allocated``, which only ALLOCATE and DEALLOCATE set.  The queries
 // of a pointer the kernel assigns or nullifies are answered here.
 
@@ -895,40 +875,43 @@ std::optional<Branch> branchOf(mlir::Operation* op) {
   return std::nullopt;
 }
 
-/// The IF that leaves the pointer at ``path`` associated: ``allocation`` is in its ``.NOT. ASSOCIATED`` arm, the other
-/// arm has it associated, and nothing else in the IF changes it.  Null when there is none.
-mlir::Operation* guardOf(fir::CallOp allocation, const SlotPath& path) {
-  mlir::Operation* const parent = allocation->getParentOp();
+/// The IF that leaves the pointer at ``path`` with one status whichever arm runs: ``call``, its ALLOCATE or
+/// DEALLOCATE, is in the arm where ASSOCIATED is false or true, and nothing else in the IF changes the pointer.  Null
+/// when there is none.
+mlir::Operation* guardOf(fir::CallOp call, const SlotPath& path) {
+  mlir::Operation* const parent = call->getParentOp();
   auto const branch = branchOf(parent);
   if (!branch) return nullptr;
-  bool const inTrue = branch->whenTrue == allocation->getParentRegion();
+  bool const frees = isPointerRuntimeCall(call, "Deallocate", path);
+  bool const inTrue = branch->whenTrue == call->getParentRegion();
   auto const here = asksAssociation(branch->condition, inTrue, path);
   auto const there = asksAssociation(branch->condition, !inTrue, path);
-  if (!here || here->second || !there || !there->second) return nullptr;
+  if (!here || here->second != frees || !there || there->second == frees) return nullptr;
   bool const changedAgain =
       parent
           ->walk([&](mlir::Operation* op) {
             auto st = mlir::dyn_cast<fir::StoreOp>(op);
-            auto call = mlir::dyn_cast<fir::CallOp>(op);
+            auto other = mlir::dyn_cast<fir::CallOp>(op);
             bool const changes = (st && isPointerAt(st.getMemref(), path) && !opensAllocation(st)) ||
-                                 (call && call != allocation && !isPointerRuntimeCall(op, "SetBounds", path) &&
-                                  llvm::any_of(call.getArgs(), [&](mlir::Value v) { return isPointerAt(v, path); }));
+                                 (other && other != call && !isPointerRuntimeCall(op, "SetBounds", path) &&
+                                  llvm::any_of(other.getArgs(), [&](mlir::Value v) { return isPointerAt(v, path); }));
             return changes ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
           })
           .wasInterrupted();
   return changedAgain ? nullptr : parent;
 }
 
-/// True when the SDFG does nothing in the arm of ``guard`` that holds ``allocation``: the runtime calls are dropped, so
-/// a loop may take the arm again although the bridge does not see that the pointer is now associated.
-bool onlyAllocates(mlir::Operation* guard, fir::CallOp allocation, const SlotPath& path) {
-  return !allocation->getParentRegion()
+/// True when the SDFG does nothing in the arm that holds ``call``, an ALLOCATE or DEALLOCATE: the runtime calls are
+/// dropped, so a loop may take the arm again although the bridge does not see the new status of the pointer.
+bool onlyRuntimeCalls(fir::CallOp call, const SlotPath& path) {
+  return !call->getParentRegion()
               ->walk([&](mlir::Operation* op) {
                 auto st = mlir::dyn_cast<fir::StoreOp>(op);
-                bool const more = (st && !opensAllocation(st)) ||
-                                  mlir::isa<hlfir::AssignOp, hlfir::CopyOutOp, fir::SaveResultOp>(op) ||
-                                  (mlir::isa<fir::CallOp>(op) && !isPointerRuntimeCall(op, "SetBounds", path) &&
-                                   !isPointerRuntimeCall(op, "Allocate", path));
+                bool const more =
+                    (st && !opensAllocation(st)) ||
+                    mlir::isa<hlfir::AssignOp, hlfir::CopyOutOp, fir::SaveResultOp>(op) ||
+                    (mlir::isa<fir::CallOp>(op) && !isPointerRuntimeCall(op, "SetBounds", path) &&
+                     !isPointerRuntimeCall(op, "Allocate", path) && !isPointerRuntimeCall(op, "Deallocate", path));
                 return more ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
               })
               .wasInterrupted();
@@ -939,16 +922,17 @@ Association associationAt(mlir::func::FuncOp func, mlir::Value slot, mlir::Opera
   auto const path = statusPath(slot);
   if (!path || depth > 16) return {Association::Unknown};
   StorageUses const uses = storageUses(func, *path);
-  // Only ALLOCATE and DEALLOCATE of an ALLOCATABLE: the bridge tracks those, and not the ones of a POINTER.
+  // Only ALLOCATE and DEALLOCATE of an ALLOCATABLE: the bridge tracks those, and of a POINTER only what a local has.
   auto const byAllocate = [](fir::StoreOp st) {
     auto embox = st.getValue().getDefiningOp<fir::EmboxOp>();
     return embox && embox.getMemref().getDefiningOp<fir::AllocMemOp>();
   };
   auto const allocates = [&](mlir::OpOperand* use) { return isPointerRuntimeCall(use->getOwner(), "Allocate", *path); };
+  auto const frees = [&](mlir::OpOperand* use) { return isPointerRuntimeCall(use->getOwner(), "Deallocate", *path); };
   // The null descriptor an ``ALLOCATE`` stores ahead of its runtime calls is no ``nullify``.
   auto const nullifies = [](fir::StoreOp st) { return isNullifyStatement(st) && !opensAllocation(st); };
   if (llvm::all_of(uses.rebinds, byAllocate) && llvm::none_of(uses.nullifies, nullifies) &&
-      llvm::none_of(uses.unseen, allocates))
+      llvm::none_of(uses.unseen, allocates) && !(isCallers(*path) && llvm::any_of(uses.unseen, frees)))
     return {Association::Keep};
 
   llvm::SmallVector<std::pair<mlir::Operation*, Association>, 8> events;
@@ -961,22 +945,23 @@ Association associationAt(mlir::func::FuncOp func, mlir::Value slot, mlir::Opera
   for (mlir::OpOperand* const use : uses.unseen) {
     mlir::Operation* const user = use->getOwner();
     if (isPointerRuntimeCall(user, "SetBounds", *path)) continue;
-    if (!allocates(use)) {
+    if (!allocates(use) && !frees(use)) {
       if (mayReassociate(use, slot)) add(user, {Association::Unknown});
       continue;
     }
-    auto allocation = mlir::cast<fir::CallOp>(user);
-    mlir::Operation* const guard = guardOf(allocation, *path);
+    Association const gives{frees(use) ? Association::Disassociated : Association::Associated};
+    auto call = mlir::cast<fir::CallOp>(user);
+    mlir::Operation* const guard = guardOf(call, *path);
     if (!guard) {
-      add(user, {Association::Associated});
+      add(user, gives);
       continue;
     }
     // The guard of a caller's pointer asking again, in a loop, when its arm does nothing in the SDFG.
     auto const branch = branchOf(guard);
-    auto asked = asksAssociation(branch->condition, branch->whenTrue != allocation->getParentRegion(), *path);
-    if (asked->first.getOperation() == at && isCallers(*path) && onlyAllocates(guard, allocation, *path)) continue;
-    // Past the IF the pointer is associated, whichever arm ran.
-    add(guard->isAncestor(at) ? user : guard, {Association::Associated});
+    auto asked = asksAssociation(branch->condition, branch->whenTrue != call->getParentRegion(), *path);
+    if (asked->first.getOperation() == at && isCallers(*path) && onlyRuntimeCalls(call, *path)) continue;
+    // Past the IF the pointer has the same status, whichever arm ran.
+    add(guard->isAncestor(at) ? user : guard, gives);
   }
   // The caller, or the previous call for a saved pointer, set the association of what is not a local variable.
   if (events.empty())
@@ -1445,12 +1430,6 @@ struct RewritePointerAssignsPass
       signalPassFailure();
       return;
     }
-    if (callerSeesAssociation(pointer))
-      refuseBinding(pointer->getParentOfType<mlir::ModuleOp>(),
-                    ("the pointer '" + name +
-                     "' is associated with another target in the kernel, and the new association is not handed back to "
-                     "the caller, which is unsupported. Call the SDFG directly, or associate it outside the kernel")
-                        .str());
     if (after.empty()) {
       for (fir::StoreOp st : rebinds) eraseWithDeadValues(st);
       return;
@@ -1494,11 +1473,6 @@ struct RewritePointerAssignsPass
       refuse("``" + target + "`` is assigned again, passed on or out of reach before a later read of ``" + name + "``");
       return;
     }
-    if (callerSeesAssociation(pointer))
-      refuseBinding(pointer->getParentOfType<mlir::ModuleOp>(),
-                    "the pointer '" + name +
-                        "' takes another pointer's target, and the new association is not handed back to the caller, "
-                        "which is unsupported. Call the SDFG directly, or associate it outside the kernel");
     for (fir::StoreOp st : rebinds) eraseWithDeadValues(st);
     // A local pointer that nothing reads any more needs no initial ``nullify`` either.
     auto const unread = [](hlfir::DeclareOp decl) {
@@ -1644,12 +1618,6 @@ struct RewritePointerAssignsPass
     // An untraceable rebind keeps its pointer declare, which extract_vars treats as a scalar passthrough.
     RebindChain chain = traceRebindChain(rebindStore.getValue());
     if (!chain.parent) return;
-    if (runsOnSomePathsOnly(rebindStore) && callerSeesAssociation(ptrDecl))
-      refuseBinding(ptrDecl->getParentOfType<mlir::ModuleOp>(),
-                    ("the pointer '" + variableName(ptrDecl) +
-                     "' is associated under a condition, and the new association is not handed back to the caller, "
-                     "which is unsupported. Call the SDFG directly, or associate it outside the kernel")
-                        .str());
     bool const proved = ptrDecl->hasAttr(kSourceNameAttr);
     // The accesses the assignment can reach, and whether it has certainly run at each: straight-line code after it, or
     // the condition it is under.  ``associated`` counts only where the assignment dominates it.
