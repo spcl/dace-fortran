@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Limit: an allocatable dummy the caller allocated from another bound than the kernel's ALLOCATE was misindexed."""
 
+import ctypes
 import subprocess
 
+import numpy as np
 import pytest
 
 from dace_fortran.bindings import OriginalArg, OriginalInterface
@@ -121,3 +123,82 @@ def test_the_wrapper_of_a_kernel_that_allocates_its_dummy_compiles(tmp_path, att
     sdfg = build_sdfg(source, tmp_path / "sdfg", name="filled", entry="filled").build()
 
     assert build_fortran_library(sdfg, out_dir=str(tmp_path / "lib")).so_path.is_file()
+
+
+SHIFTED = """
+subroutine shifted(n, x)
+  implicit none
+  integer, intent(in) :: n
+  real(8), {attribute}, intent(inout) :: x(:)
+  integer :: i
+  {allocation}
+  do i = 3, n
+    x(i) = 10 * i + x(i)
+  end do
+end subroutine shifted
+"""
+
+DRIVER = """
+program p
+  use iso_c_binding
+  use {name}_dace_bindings
+  implicit none
+  real(c_double), {attribute} :: x(:)
+  integer(c_int), target :: n = 5
+  integer :: i
+  {setup}
+  call {name}_dace(n, x)
+  do i = lbound(x, 1), ubound(x, 1)
+    write(*, '(i0, a, i0)') i, ' ', nint(x(i))
+  end do
+end program p
+"""
+
+CALLS = {
+    "allocatable": ("allocatable", ""),
+    "pointer": ("pointer", ""),
+    "allocated_by_the_kernel": ("allocatable", "if (.not. allocated(x)) allocate(x(n))"),
+}
+
+
+def _run(tmp_path, call: str, setup: str, name: str) -> subprocess.CompletedProcess[str]:
+    attribute, allocation = CALLS[call]
+    source = SHIFTED.format(attribute=attribute, allocation=allocation)
+    sdfg = build_sdfg(source, tmp_path / "sdfg", name=name, entry="shifted").build()
+    sdfg.name = name  # the driver spells it: no test suffix
+    library = build_fortran_library(sdfg, out_dir=str(tmp_path / "lib"))
+    driver, program = tmp_path / "driver.f90", tmp_path / "driver"
+    driver.write_text(DRIVER.format(attribute=attribute, setup=setup, name=name))
+    folder = library.so_path.parent
+    subprocess.run(
+        ["gfortran", f"-I{folder}", str(driver), str(library.so_path), f"-Wl,-rpath,{folder}", "-o", str(program)],
+        check=True,
+    )
+    return subprocess.run([str(program)], capture_output=True, text=True, check=False)
+
+
+# Reproducer (never remove): the wrapper took the dummy assumed-shape, so the kernel indexed the caller's array from 1,
+# bindings/block_builders.py
+@pytest.mark.parametrize("call", CALLS)
+def test_the_wrapper_keeps_the_callers_lower_bound(tmp_path, call):
+    result = _run(tmp_path, call, "allocate(x(2:6))\n  x = 1", f"shifted_{call}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["2 1", "3 31", "4 41", "5 51", "6 1"]
+
+
+# Reproducer (never remove): the kernel wrote to address 0, bindings/block_builders.py
+def test_an_unallocated_actual_the_kernel_would_allocate_stops_with_its_name(tmp_path):
+    result = _run(tmp_path, "allocated_by_the_kernel", "", "shifted_unallocated")
+    assert result.returncode != 0
+    assert "x: allocate it before the call" in result.stderr
+
+
+def test_the_c_shim_passes_an_allocatable_dummy_through(tmp_path):
+    source = SHIFTED.format(attribute="allocatable", allocation="")
+    sdfg = build_sdfg(source, tmp_path / "sdfg", name="shifted_c", entry="shifted").build()
+    library = build_fortran_library(sdfg, out_dir=str(tmp_path / "lib"), bind_c_shim=True)
+    x = np.ones(5)
+    size, address = ctypes.c_int(5), x.ctypes.data_as(ctypes.c_void_p)
+    assert library.bind_c_shim_f90 is not None
+    library.load()[library.bind_c_shim_f90.stem](size, size, address)
+    assert x.tolist() == [1.0, 1.0, 31.0, 41.0, 51.0]

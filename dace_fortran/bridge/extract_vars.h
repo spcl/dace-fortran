@@ -132,6 +132,7 @@ struct FortranArgInfo {
   std::string intent;     // ``in`` / ``out`` / ``inout`` / ``""``
   bool optional = false;  // dummy declared OPTIONAL (Fortran ``present(x)``
                           // companion ``<name>_present`` is a real symbol)
+  std::string alloc;      // "allocatable" / "pointer" / ""
   int rank = 0;
   std::vector<std::string> shape_symbols;  // per-dim extent symbol / literal
   bool is_struct = false;                  // derived-type dummy

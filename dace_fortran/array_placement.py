@@ -31,6 +31,7 @@ class MpiPost(NamedTuple):
     buffer: str
     request: str
     slot: str
+    number: int = 0  # tells apart two posts of one buffer on one request
 
 
 class MpiWait(NamedTuple):

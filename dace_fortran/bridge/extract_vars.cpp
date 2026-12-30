@@ -5202,6 +5202,8 @@ FortranInterfaceInfo extractFortranInterface(mlir::ModuleOp module, const std::s
       else if (bitEnumContainsAny(f, fir::FortranVariableFlagsEnum::intent_out))
         a.intent = "out";
       if (bitEnumContainsAny(f, fir::FortranVariableFlagsEnum::optional)) a.optional = true;
+      if (bitEnumContainsAny(f, fir::FortranVariableFlagsEnum::allocatable)) a.alloc = "allocatable";
+      if (bitEnumContainsAny(f, fir::FortranVariableFlagsEnum::pointer)) a.alloc = "pointer";
     }
     // VALUE is a by-value copy: without an INTENT the caller's actual is read only.
     if (auto fa = decl.getFortranAttrs();

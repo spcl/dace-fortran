@@ -283,7 +283,7 @@ _CALLERS_POINTER = """
 # passes/RewritePointerAssigns.cpp
 def test_bindings_are_refused_when_the_callers_pointer_takes_another_pointers_target(tmp_path):
     frozen = get_frozen_signature(_build(tmp_path, "callers_pointer", extra=_CALLERS_POINTER))
-    with pytest.raises(ValueError, match="'p' takes another pointer's target"):
+    with pytest.raises(ValueError, match="the pointer 'p' is not handed back"):
         emit_bindings(
             frozen, OriginalInterface(entry="callers_pointer", args=()), FlattenPlan(entries=()), tmp_path / "b.f90"
         )
