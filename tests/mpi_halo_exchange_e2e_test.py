@@ -15,6 +15,7 @@ Run the numeric test under mpirun with >= 2 ranks::
     mpirun --oversubscribe -n 3 python -m pytest -m mpi -p no:cacheprovider tests/mpi_halo_exchange_e2e_test.py
 """
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -285,7 +286,7 @@ def test_counted_call_moves_its_count_once_when_a_size_is_renamed(tmp_path: Path
     sdfg.expand_library_nodes()
     code = "\n".join(c.clean_code for c in sdfg.generate_code())
     assert "MPI_Type_vector" not in code
-    assert code.count("int(_count), MPI_DOUBLE") == 2
+    assert len(re.findall(r"MPI_(?:Irecv|Send)\([^;]*, MPI_DOUBLE,", code)) == 2
 
 
 def build_wrapped(tmp_path: Path):

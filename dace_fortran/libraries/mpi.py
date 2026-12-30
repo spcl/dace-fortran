@@ -9,9 +9,8 @@ from typing import Any
 
 import dace
 import dace.library
-from dace import Memlet
 from dace.codegen.targets.cpp import sym2cpp
-from dace.data import Array, Data
+from dace.data import Array
 from dace.libraries.comm import environments, utils
 from dace.libraries.comm.nodes.abort import Abort, ExpandAbortMPI
 from dace.libraries.comm.nodes.allreduce import Allreduce, ExpandAllreduceMPI
@@ -37,7 +36,6 @@ from dace.libraries.comm.nodes.recv import Recv
 from dace.libraries.comm.nodes.reduce import ExpandReduceMPI, Reduce
 from dace.libraries.comm.nodes.send import ExpandSendMPI, Send
 from dace.libraries.comm.nodes.wait import Wait, Waitall
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import CodeBlock, LibraryNode, Tasklet
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
@@ -105,37 +103,33 @@ def _reject_noncontiguous_buffers(node: Any, parent_sdfg: SDFG, parent_state: SD
             )
 
 
-def _counted_type(buffer: Data, edge: MultiConnectorEdge[Memlet]) -> str:
+def _counted_type(node: Any, parent_state: SDFGState, parent_sdfg: SDFG) -> str:
     """The MPI type of one element, for a call that moves ``_count`` elements from ``_buffer`` on.
 
     The lowering passes contiguous buffers only, in packed column-major arrays, where these elements stay one run. The
     memlet cannot always tell: a transformation may give one of its sizes another name. DaCe then describes the buffer
     as a single element of a vector type, and ``_count`` of those are ``_count`` times too many.
     """
+    (memlet,) = [e.data for e in parent_state.all_edges(node) if "_buffer" in (e.src_conn, e.dst_conn)]
+    assert memlet.data is not None
+    buffer = parent_sdfg.arrays[memlet.data]
     contiguous = not isinstance(buffer, Array) or buffer.is_packed_fortran_strides()
-    if not contiguous and not utils.is_access_contiguous(edge.data, buffer):
+    if not contiguous and not utils.is_access_contiguous(memlet, buffer):
         raise NotImplementedError(
-            f"MPI buffer {edge.data}: a transformation changed the layout of its array, so its elements are no longer "
+            f"MPI buffer {memlet}: a transformation changed the layout of its array, so its elements are no longer "
             "contiguous, which is unsupported"
         )
     return utils.MPI_DDT(buffer.dtype.base_type)
 
 
-def _buffer_edge(node: Any, parent_state: SDFGState) -> MultiConnectorEdge[Memlet]:
-    """The edge of the ``_buffer`` connector of a point-to-point ``node``."""
-    (edge,) = [e for e in parent_state.all_edges(node) if "_buffer" in (e.src_conn, e.dst_conn)]
-    return edge
-
-
 def _counted_post(node: Any, parent_state: SDFGState, parent_sdfg: SDFG) -> Tasklet:
     """``MPI_Isend`` or ``MPI_Irecv`` of ``_count`` elements."""
     node.validate(parent_sdfg, parent_state)
-    edge = _buffer_edge(node, parent_state)
     operation, peer = ("MPI_Isend", "_dest") if isinstance(node, Isend) else ("MPI_Irecv", "_src")
     nosync = isinstance(node, Isend) and node.nosync
     code = "" if nosync else gpu_buffers_ready(node, parent_sdfg, parent_state)
     code += f"""
-        _ierr = {operation}(_buffer, int(_count), {_counted_type(parent_sdfg.arrays[edge.data.data], edge)},
+        _ierr = {operation}(_buffer, int(_count), {_counted_type(node, parent_state, parent_sdfg)},
                  int({peer}), int(_tag), {mpi_communicator(node, parent_state)}, _request);
         """
     return mpi_request_connector(comm_tasklet(node, parent_state, code))
@@ -199,8 +193,7 @@ class ExpandFortranSendMPI(ExpandTransformation):
                 ExpandSendMPI.expansion, "MPI_Send", node, parent_state, parent_sdfg, n=n, **kwargs
             )
         node.validate(parent_sdfg, parent_state)
-        edge = _buffer_edge(node, parent_state)
-        mpi_dtype = _counted_type(parent_sdfg.arrays[edge.data.data], edge)
+        mpi_dtype = _counted_type(node, parent_state, parent_sdfg)
         code = gpu_buffers_ready(node, parent_sdfg, parent_state)
         code += f"""
             _ierr = MPI_Send(_buffer, int(_count), {mpi_dtype}, int(_dest), int(_tag),
@@ -430,8 +423,8 @@ class ExpandFortranRecvMPI(ExpandTransformation):
         buffer, count_str, ddt = buffer_info[0], buffer_info[1], buffer_info[3]
         assert buffer is not None
         if "_count" in node.in_connectors:
-            edge = _buffer_edge(node, parent_state)
-            vector_code, mpi_dtype, count_str, free = "", _counted_type(buffer, edge), "int(_count)", ""
+            mpi_dtype = _counted_type(node, parent_state, parent_sdfg)
+            vector_code, count_str, free = "", "int(_count)", ""
         else:
             vector_code, mpi_dtype, count_str, free = mpi_vector_datatype(
                 ddt, utils.MPI_DDT(buffer.dtype.base_type), count_str
