@@ -731,10 +731,9 @@ class SDFGBuilder:
         place_loop_local_arrays_on_stack(sdfg)
         reject_loop_iterator_assignments(sdfg)
         assign_invariant_extents_once(sdfg)
-        # Validate exactly what is returned.
+        size_arrays_where_allocated(sdfg)
+        # Validate exactly what is returned, once: on a large kernel this takes minutes.
         sdfg.validate()
-        if size_arrays_where_allocated(sdfg):
-            sdfg.validate()
         return sdfg
 
     def _add_written_symbol_outputs(self, sdfg: AutoDimSDFG) -> None:

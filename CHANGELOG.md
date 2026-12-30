@@ -9,6 +9,8 @@ whose CI is green).
 
 ## Unreleased
 
+- `build_sdfg` validates the SDFG once instead of twice, which takes minutes off a kernel as large as QE's `h_psi`.
+
 ## 2.0.0a12 (2026-12-30)
 
 - Requires dace-extended 1.2.1, which fixes wrong results of 1.2.0 (values read only by a later branch or loop header,
