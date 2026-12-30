@@ -7,6 +7,8 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
 
 ## Unreleased
 
+## 1.7.4 (2026-12-30)
+
 - **Wrong results:** the bindings took an `ALLOCATABLE` or `POINTER` dummy as assumed-shape, so the kernel indexed the
   caller's array from 1 wherever it starts. The wrapper now declares the dummy with its attribute. An `ALLOCATABLE`
   that the kernel would allocate and the caller passes unallocated stops the program with its name.
