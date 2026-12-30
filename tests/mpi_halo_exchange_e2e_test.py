@@ -506,8 +506,9 @@ def icon_real_exchange_source() -> str:
     return text[: text.index("MODULE mo_model_domain")] + _ICON_REAL_XCHG_DRIVER
 
 
+@pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.mpi
-def test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_point(tmp_path: Path):
+def test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_point(tmp_path: Path, optimized: bool):
     """ICON's own ``exchange_data_mult_mixprec`` and ``exchange_data_r3d``: every halo point of every field holds
     its peer's value at every level, including the extra level of the nlev + 1 field."""
     from dace.sdfg import utils
@@ -522,6 +523,8 @@ def test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_poi
             icon_real_exchange_source(), tmp_path / "real_xchg", name="real_xchg", entry="real_xchg_mod::real_xchg"
         ).build()
         s.name = "mpi_icon_real_xchg"
+        if optimized:
+            optimize(s)
         return s
 
     func = utils.distributed_compile(build_on_root(comm, build, broadcast=False), comm)
