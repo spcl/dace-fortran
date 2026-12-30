@@ -30,7 +30,7 @@ from collections.abc import Collection, Iterator, Mapping
 from typing import Any, NamedTuple, Union, cast
 
 import numpy as np
-from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, PremiseKind, data, dtypes, subsets
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg
@@ -121,6 +121,9 @@ def declare_small_dimensions(sdfg: SDFG, dims: Mapping[str, Collection[int]]) ->
     (``p_prog_w(nproma, nlevp1, nblks_c)``) to the block count: the caller names it. DaCe's GPU offload then keeps a map
     whose parameter indexes such a dimension on the host, around kernels over the columns and levels.
 
+    ``SMALL`` means fewer than 64, and the compiled program checks it on every call: do not name the blocks of a run
+    with a short ``nproma`` and many blocks.
+
     :param sdfg: the SDFG built from Fortran, in place.
     :param dims: array name to the 0-based dimensions that index blocks.
     :return: the symbols declared ``SMALL``.
@@ -131,7 +134,7 @@ def declare_small_dimensions(sdfg: SDFG, dims: Mapping[str, Collection[int]]) ->
         shape = sdfg.arrays[array].shape
         for position in positions:
             name = str(shape[position])
-            sdfg.set_symbol_scale(name, symbolic.Scale.SMALL)
+            sdfg.add_premise(name, PremiseKind.SMALL)
             declared.add(name)
     return declared
 

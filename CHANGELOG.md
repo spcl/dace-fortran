@@ -13,6 +13,8 @@ whose CI is green).
 
 - Requires dace-extended 1.2.1, which fixes wrong results of 1.2.0 (values read only by a later branch or loop header,
   copies read after their source changes, and more, see its release notes).
+- `declare_small_dimensions` states `PremiseKind.SMALL`, which dace-extended 1.2.2 keeps. The compiled program now stops
+  when such a dimension is 64 or larger.
 - `optimize` no longer carries its own versions of two DaCe fixes: constant tables and repeated `LoopToMap` questions.
 - **Wrong results:** the bindings took an `ALLOCATABLE` or `POINTER` dummy as assumed-shape, so the kernel indexed the
   caller's array from 1 wherever it starts. The wrapper now declares the dummy with its attribute. An `ALLOCATABLE`

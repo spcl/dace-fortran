@@ -50,7 +50,7 @@ dace-extended = ["dace-extended>=1.2.1"]
 [dependency-groups]
 testing = [
     # CI and a checkout test against DaCe extended, which carries the DaCe-core pieces the frontend needs
-    # (specialize_symbols, SDFG.set_symbol_scale). Groups are never published.
+    # (specialize_symbols, SDFG.add_premise). Groups are never published.
     "dace-extended>=1.2.1",
     "pytest",
     # tests/cshift imports sympy directly.
