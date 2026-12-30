@@ -18,6 +18,7 @@ whose CI is green).
 - **Wrong results:** `ASSOCIATED(p)` after `DEALLOCATE(p)` of a pointer of the caller answered as before the call.
 - The bindings refuse a kernel that associates or nullifies a pointer of the caller or of a module: the caller's pointer
   silently kept its old target. A direct `sdfg()` call is not refused.
+  A pointer component of a record gives a warning, as ICON's ocean solver keeps its arguments in one.
 - Known limit, silent: in a direct `sdfg()` call, a module pointer that one arm of an `IF` associates and the other arm
   allocates. The arm with the `ALLOCATE` writes into the array passed for the pointer.
 - Known limit, silent: a procedure outside the kernel that gets a whole record is taken not to associate its pointer

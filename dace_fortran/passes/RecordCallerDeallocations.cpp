@@ -19,6 +19,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -343,14 +344,20 @@ struct RecordCallerDeallocationsPass
                   "so "
                   "the bindings would leave the caller's allocated, which is unsupported. Put the ALLOCATE after the "
                   "DEALLOCATE under the same IF, or leave the DEALLOCATE to the caller"));
-      for (auto const& [key, name, given] : releases.associated)
-        if (auto const it = exit->find(key); it != exit->end() && it->second.reassociated)
+      for (auto const& [key, name, given] : releases.associated) {
+        auto const it = exit->find(key);
+        if (it == exit->end() || !it->second.reassociated) continue;
+        std::string const lost = "the pointer '" + name +
+                                 "' is not handed back: the kernel associates or nullifies it, and the bindings would "
+                                 "leave the caller's as it was";
+        // ICON's ocean solver keeps its arguments in components of a module record, for its own use.
+        if (llvm::StringRef(name).contains('%'))
+          llvm::errs() << "warning: " << lost << ". Associate it again after the call if the caller reads it\n";
+        else
           reasons.push_back(mlir::StringAttr::get(
-              module.getContext(),
-              "the pointer '" + name +
-                  "' is not handed back: the kernel associates or nullifies it, and the bindings would leave the "
-                  "caller's as it was, which is unsupported. Use a local pointer, associate it outside the kernel, or "
-                  "call the SDFG directly"));
+              module.getContext(), lost + ", which is unsupported. Use a local pointer, associate it outside the "
+                                          "kernel, or call the SDFG directly"));
+      }
     });
     if (!reasons.empty()) module->setAttr(kCallerDeallocationsAttr, mlir::ArrayAttr::get(module.getContext(), reasons));
   }
