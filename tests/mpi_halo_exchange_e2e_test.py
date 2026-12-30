@@ -15,11 +15,13 @@ Run the numeric test under mpirun with >= 2 ranks::
     mpirun --oversubscribe -n 3 python -m pytest -m mpi -p no:cacheprovider tests/mpi_halo_exchange_e2e_test.py
 """
 
+import re
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from dace_fortran.pipelines import optimize
 from tests._util import build_on_root, build_sdfg
 
 # Column k goes to neighbour nbr(k) with tag k; the slab from nbr(k) arrives into column k with tag 3 - k (that
@@ -260,6 +262,33 @@ end module
 """
 
 
+def test_counted_call_moves_its_count_once_when_a_size_is_renamed(tmp_path: Path):
+    """``optimize`` may give the size in a buffer memlet another name, so DaCe can no longer prove the slab contiguous
+    and describes it as one vector.  Each call still moves ``_count`` plain elements: ``_count`` vectors sent the square
+    of the count, and optimized ``solve_nh`` crashed in ICON."""
+    from dace import symbolic
+    from dace.libraries.comm.nodes.irecv import Irecv
+    from dace.libraries.comm.nodes.isend import Isend
+
+    from dace_fortran.libraries.mpi import FortranSend
+
+    sdfg = build_sdfg(_ICON_XCHG, tmp_path / "icon_xchg", name="icon_xchg", entry="icon_xchg_mod::xchg").build()
+    sdfg.add_symbol("nlev_copy", sdfg.symbols["nlev"])
+    renamed = 0
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, (Irecv, Isend, FortranSend)):
+                (edge,) = [e for e in state.all_edges(node) if "_buffer" in (e.src_conn, e.dst_conn)]
+                edge.data.subset.replace({symbolic.symbol("nlev"): symbolic.symbol("nlev_copy")})
+                assert not edge.data.subset.is_contiguous_subset(sdfg.arrays[edge.data.data])
+                renamed += 1
+    assert renamed == 2
+    sdfg.expand_library_nodes()
+    code = "\n".join(c.clean_code for c in sdfg.generate_code())
+    assert "MPI_Type_vector" not in code
+    assert len(re.findall(r"MPI_(?:Irecv|Send)\([^;]*, MPI_DOUBLE,", code)) == 2
+
+
 def build_wrapped(tmp_path: Path):
     """The wrapped-request halo SDFG, built."""
     s = build_sdfg(
@@ -278,8 +307,9 @@ def test_waitall_holds_a_send_buffer_whose_request_came_back_through_a_wrapper(t
     assert "sbuf" in held, f"the Waitall does not hold the wrapped Isend's buffer: {sorted(held)}"
 
 
+@pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.mpi
-def test_wrapped_send_buffer_reaches_both_neighbours(tmp_path: Path):
+def test_wrapped_send_buffer_reaches_both_neighbours(tmp_path: Path, optimized: bool):
     """With the Isend behind a wrapper, both columns hold the neighbour's matching slab on every rank."""
     from dace.sdfg import utils
     from mpi4py import MPI
@@ -291,6 +321,8 @@ def test_wrapped_send_buffer_reaches_both_neighbours(tmp_path: Path):
     def build():
         s = build_wrapped(tmp_path)
         s.name = "mpi_halo_wrapped"
+        if optimized:
+            optimize(s)
         return s
 
     func = utils.distributed_compile(build_on_root(comm, build, broadcast=False), comm)
@@ -362,8 +394,9 @@ def icon_pattern(me: int, size: int, npts: int) -> tuple[dict[int, list[int]], d
     return send, recv
 
 
+@pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.mpi
-def test_icon_exchange_with_every_peer_fills_each_halo_point(tmp_path: Path):
+def test_icon_exchange_with_every_peer_fills_each_halo_point(tmp_path: Path, optimized: bool):
     """Each halo point holds, at every level, the value its peer packed for it; points outside the halo keep
     their own values."""
     from dace.sdfg import utils
@@ -376,6 +409,8 @@ def test_icon_exchange_with_every_peer_fills_each_halo_point(tmp_path: Path):
     def build():
         s = build_sdfg(_ICON_XCHG, tmp_path / "icon_xchg", name="icon_xchg", entry="icon_xchg_mod::xchg").build()
         s.name = "mpi_icon_xchg"
+        if optimized:
+            optimize(s)
         return s
 
     func = utils.distributed_compile(build_on_root(comm, build, broadcast=False), comm)
@@ -471,8 +506,9 @@ def icon_real_exchange_source() -> str:
     return text[: text.index("MODULE mo_model_domain")] + _ICON_REAL_XCHG_DRIVER
 
 
+@pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.mpi
-def test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_point(tmp_path: Path):
+def test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_point(tmp_path: Path, optimized: bool):
     """ICON's own ``exchange_data_mult_mixprec`` and ``exchange_data_r3d``: every halo point of every field holds
     its peer's value at every level, including the extra level of the nlev + 1 field."""
     from dace.sdfg import utils
@@ -487,6 +523,8 @@ def test_icon_mult_exchange_of_fields_with_different_heights_fills_each_halo_poi
             icon_real_exchange_source(), tmp_path / "real_xchg", name="real_xchg", entry="real_xchg_mod::real_xchg"
         ).build()
         s.name = "mpi_icon_real_xchg"
+        if optimized:
+            optimize(s)
         return s
 
     func = utils.distributed_compile(build_on_root(comm, build, broadcast=False), comm)

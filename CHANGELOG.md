@@ -9,6 +9,11 @@ whose CI is green).
 
 ## Unreleased
 
+## 2.0.0a13 (2026-12-30)
+
+- **Crash or wrong results:** after `optimize`, `MPI_Isend`, `MPI_Irecv` and `MPI_Send` could transfer the square of their
+  count. DaCe then no longer proved the buffer contiguous and described it as one vector, of which the call sent `count`.
+  ICON's `solve_nh` crashed in its first time step.
 - `build_sdfg` validates the SDFG once instead of twice, which takes minutes off a kernel as large as QE's `h_psi`.
 
 ## 2.0.0a12 (2026-12-30)

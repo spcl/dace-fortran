@@ -193,7 +193,7 @@ def pytest_collection_modifyitems(config, items):
         if "icon_build" in getattr(item, "fixturenames", ()):  # uses the fixture
             item.add_marker(pytest.mark.long)
             item.add_marker(pytest.mark.xdist_group("icon_build"))
-        if item.nodeid in _MPI_NEEDS_EXTRA_RANKS:
+        if item.nodeid.partition("[")[0] in _MPI_NEEDS_EXTRA_RANKS:
             item.add_marker(pytest.mark.mpi_needs_extra_ranks)
 
 
