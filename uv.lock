@@ -202,7 +202,7 @@ wheels = [
 [[package]]
 name = "dace-extended"
 version = "2.0.0b4"
-source = { git = "https://github.com/spcl/dace.git?rev=58ac182db6267b2eb2144930c26aa9c6ed389a20#58ac182db6267b2eb2144930c26aa9c6ed389a20" }
+source = { git = "https://github.com/spcl/dace.git?rev=6a7709fa2f31c6709077792188dff48fe00771b6#6a7709fa2f31c6709077792188dff48fe00771b6" }
 dependencies = [
     { name = "astunparse" },
     { name = "cmake" },
@@ -287,7 +287,7 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dace-extended", marker = "extra == 'dace-extended'", git = "https://github.com/spcl/dace.git?rev=58ac182db6267b2eb2144930c26aa9c6ed389a20" },
+    { name = "dace-extended", marker = "extra == 'dace-extended'", git = "https://github.com/spcl/dace.git?rev=6a7709fa2f31c6709077792188dff48fe00771b6" },
     { name = "fparser", specifier = ">0.2" },
     { name = "nanobind" },
     { name = "networkx" },
@@ -300,7 +300,7 @@ provides-extras = ["dace-extended"]
 dev = [
     { name = "clang-format", specifier = "~=21.1" },
     { name = "coverage" },
-    { name = "dace-extended", git = "https://github.com/spcl/dace.git?rev=58ac182db6267b2eb2144930c26aa9c6ed389a20" },
+    { name = "dace-extended", git = "https://github.com/spcl/dace.git?rev=6a7709fa2f31c6709077792188dff48fe00771b6" },
     { name = "fprettify" },
     { name = "meson" },
     { name = "mypy", specifier = "==1.18.2" },
@@ -326,7 +326,7 @@ linting = [
 mpi = [{ name = "mpi4py" }]
 testing = [
     { name = "coverage" },
-    { name = "dace-extended", git = "https://github.com/spcl/dace.git?rev=58ac182db6267b2eb2144930c26aa9c6ed389a20" },
+    { name = "dace-extended", git = "https://github.com/spcl/dace.git?rev=6a7709fa2f31c6709077792188dff48fe00771b6" },
     { name = "meson" },
     { name = "ninja" },
     { name = "pytest" },
