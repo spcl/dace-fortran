@@ -96,6 +96,7 @@ from dace_fortran.builder.emit_tasklet import emit_scalar_assign
 from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES
 from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
+from dace_fortran.builder.view_interstate_reads import stage_view_reads_off_interstate_edges
 from dace_fortran.builder.zero_init import zero_init_unwritten_transients
 from dace_fortran.entry_names import split_qualified_entry
 from dace_fortran.specialize import specialize_symbols
@@ -1025,6 +1026,8 @@ class SDFGBuilder:
         self._seed_written_inits(ctx, sdfg)
         self.emit_nodes(ctx, self.ast, sdfg)
         ctx.flush(self)
+        # Its memlets name the offsets and the arrays as the builder does, so it runs before both are renamed below.
+        stage_view_reads_off_interstate_edges(self, sdfg)
         # User-source identifiers that collide with sympy module-level
         # names (``test`` / ``doctest`` are ``LazyFunction`` attributes
         # that crash sympify; bare letters like ``I`` resolve to
@@ -1127,7 +1130,7 @@ class SDFGBuilder:
         # Run BEFORE the FrozenSignature snapshot so the snapshot
         # captures the post-cleanup signature (matters for the
         # downstream codegen drift check).
-        run_post_gen_passes(self, sdfg)
+        run_post_gen_passes(sdfg)
         # Prune SoA companions left orphaned by a marshal-expansion
         # refusal (Phase 2.3.E v2 boundary): with no AccessNode and no
         # memlet referring to them they bloat the signature with kernel

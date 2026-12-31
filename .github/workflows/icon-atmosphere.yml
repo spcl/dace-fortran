@@ -15,6 +15,10 @@ on:
         description: "MPI ranks of both ICON runs, one of them does the output"
         required: false
         default: "3"
+      threads:
+        description: "OpenMP threads per rank"
+        required: false
+        default: "2"
       end_seconds:
         description: "Model time of both runs in seconds (the time step is 2 s)"
         required: false
@@ -69,6 +73,7 @@ jobs:
       env:
         EXP: ${{ inputs.exp }}
         NRANKS: ${{ inputs.nranks }}
+        OMP_NUM_THREADS: ${{ inputs.threads }}
         END_SECONDS: ${{ inputs.end_seconds }}
         OUTPUT_SECONDS: ${{ inputs.output_seconds }}
       run: |

@@ -286,6 +286,29 @@ def _make_experiment(
     return exp_dst
 
 
+def _point_run_script_at(script: str, icon_bin: Path, threads: str | None) -> str:
+    """ICON's generated run script with ``icon_bin`` as the model and, if given, ``threads`` OpenMP threads per rank: the
+    script exports a count of its own, which replaces the one in the environment.
+    """
+    lines = {r'MODEL=.*bin/icon".*': f'MODEL="{icon_bin}"'}
+    if threads is not None:
+        lines |= {rf"{name}=.*": f"{name}={threads}" for name in ("OMP_NUM_THREADS", "ICON_THREADS")}
+    for pattern, line in lines.items():
+        script, found = re.subn(
+            rf"^export {pattern}$", lambda _, line=line: f"export {line}", script, flags=re.MULTILINE
+        )
+        if not found:
+            raise RuntimeError(f"ICON's run script has no line 'export {pattern}' to replace by 'export {line}'")
+    return script
+
+
+def _check_thread_count(log: Path, threads: str) -> None:
+    """Raise unless ICON reports that it ran with ``threads`` OpenMP threads per rank."""
+    reported = set(re.findall(r"global_no_of_threads is\s+(\d+)", log.read_text(errors="replace")))
+    if reported != {threads}:
+        raise RuntimeError(f"asked for {threads} OpenMP threads per rank, ICON reports {sorted(reported)} in {log}")
+
+
 def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks: int) -> tuple[Path, int]:
     """Run the labelled ICON binary on the experiment; returns its log and exit code."""
     icon_bin = (build_dir / "bin" / f"icon.{label}").resolve()
@@ -323,11 +346,8 @@ def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks
     shutil.copy2(src_run_script, run_script)
     # The generated script names ${basedir}/bin/icon; point it at the labelled
     # binary so we never overwrite a running executable (text file busy).
-    run_script.write_text(
-        re.sub(
-            r'^export MODEL=.*bin/icon".*$', f'export MODEL="{icon_bin}"', run_script.read_text(), flags=re.MULTILINE
-        )
-    )
+    threads = os.environ.get("OMP_NUM_THREADS")
+    run_script.write_text(_point_run_script_at(run_script.read_text(), icon_bin, threads))
     log = build_dir / f"icon_run.{label}.log"
 
     # The run script itself calls the MPI launcher via $START; do not wrap it
@@ -346,6 +366,8 @@ def _run_icon(label: str, build_dir: Path, icon_src: Path, exp_name: str, nranks
             stderr=subprocess.STDOUT,
         )
     print(f"[run_icon:{label}] rc={rc}", flush=True)
+    if rc == 0 and threads is not None:
+        _check_thread_count(log, threads)
 
     if exp_dir.exists():
         shutil.move(exp_dir, exp_label_dir)
