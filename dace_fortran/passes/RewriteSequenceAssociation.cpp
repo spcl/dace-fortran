@@ -9,6 +9,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/Pass/Pass.h"
 #include "passes/PassUtils.h"
 #include "passes/Passes.h"
@@ -200,52 +201,120 @@ llvm::SmallVector<Dim, 4> parentDims(hlfir::DesignateOp eltDg) {
   return dims;
 }
 
-/// The one value ever written to the local scalar or expression temporary ``root`` or, for a dummy argument that
-/// nothing writes, ``root`` itself. Null when a write may be missed (a call, an address stored elsewhere) or several
-/// exist.
-mlir::Value onlyValue(mlir::Value root) {
-  llvm::SmallVector<mlir::Value, 4> written;
-  llvm::SmallVector<mlir::Value, 8> aliases{root};
-  auto temporary = root.getDefiningOp<hlfir::AssociateOp>();
-  if (temporary) {
-    written.push_back(temporary.getSource());
-    aliases.assign({temporary.getResult(0), temporary.getResult(1)});
+/// A scalar variable or a scalar member of a record variable.
+struct Variable {
+  const void* id = nullptr;    ///< the variable: its symbol for a global, else the value that defines its storage
+  mlir::StringAttr component;  ///< the member, null for the variable itself
+  mlir::Value root;
+  llvm::SmallVector<mlir::Value, 4> addresses;  ///< every address of the variable in the function
+};
+
+/// The variable behind the reference ``ref``, through re-declares.  No ``id`` for anything else, as an array element.
+Variable variableOf(mlir::Value ref) {
+  Variable var;
+  for (var.root = peelFirConverts(ref); auto* def = var.root.getDefiningOp(); var.root = peelFirConverts(var.root)) {
+    if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(def)) {
+      var.root = decl.getMemref();
+    } else if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(def);
+               dg && dg.getComponentAttr() && dg.getIndices().empty() && !var.component) {
+      var.component = dg.getComponentAttr();
+      var.root = dg.getMemref();
+    } else {
+      break;
+    }
   }
+  auto global = var.root.getDefiningOp<fir::AddrOfOp>();
+  auto func = global ? global->getParentOfType<mlir::func::FuncOp>() : mlir::func::FuncOp{};
+  auto arg = mlir::dyn_cast<mlir::BlockArgument>(var.root);
+  if (func) {
+    var.id = global.getSymbol().getAsOpaquePointer();
+    func.walk([&](fir::AddrOfOp other) {
+      if (other.getSymbol() == global.getSymbol()) var.addresses.push_back(other.getResult());
+    });
+  } else if (var.root.getDefiningOp<fir::AllocaOp>() ||
+             (arg && mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp()))) {
+    var.id = var.root.getAsOpaquePointer();
+    var.addresses.push_back(var.root);
+  }
+  return var;
+}
+
+/// What the function writes to a ``Variable``.
+struct Writes {
+  llvm::SmallVector<mlir::Value, 4> values;        ///< the values stored
+  llvm::SmallVector<mlir::Operation*, 4> writers;  ///< the stores and the calls that may write it
+};
+
+/// The writes to ``var``, nullopt when one may be missed (its address goes somewhere unknown).
+std::optional<Writes> writesTo(const Variable& var) {
+  Writes writes;
+  llvm::SmallVector<std::pair<mlir::Value, bool>, 8> aliases;  // and whether it is the record, not yet the member
+  for (mlir::Value const address : var.addresses) aliases.emplace_back(address, static_cast<bool>(var.component));
   for (size_t i = 0; i < aliases.size(); ++i) {
-    mlir::Value const alias = aliases[i];
+    auto const [alias, record] = aliases[i];
     for (mlir::OpOperand& use : alias.getUses()) {
       mlir::Operation* const op = use.getOwner();
-      if (mlir::isa<fir::LoadOp, hlfir::EndAssociateOp>(op)) continue;
+      auto store = mlir::dyn_cast<fir::StoreOp>(op);
+      auto assign = mlir::dyn_cast<hlfir::AssignOp>(op);
+      auto dg = mlir::dyn_cast<hlfir::DesignateOp>(op);
+      auto call = mlir::dyn_cast<fir::CallOp>(op);
+      if (mlir::isa<fir::LoadOp, hlfir::EndAssociateOp>(op) || (assign && assign.getRhs() == alias)) continue;
       if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(op); decl && decl.getMemref() == alias) {
-        aliases.append({decl.getResult(0), decl.getResult(1)});
+        aliases.emplace_back(decl.getResult(0), record);
+        aliases.emplace_back(decl.getResult(1), record);
       } else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(op); cv && mlir::isa<fir::ReferenceType>(cv.getType())) {
-        aliases.push_back(cv.getResult());
-      } else if (auto store = mlir::dyn_cast<fir::StoreOp>(op); store && store.getValue() != alias) {
-        written.push_back(store.getValue());
-      } else if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op); assign && assign.getRhs() != alias) {
-        written.push_back(assign.getRhs());
-      } else if (!assign) {
-        return {};
+        aliases.emplace_back(cv.getResult(), record);
+      } else if (record && dg && dg.getMemref() == alias && dg.getComponentAttr()) {
+        if (dg.getComponentAttr() == var.component) aliases.emplace_back(dg.getResult(), false);
+      } else if (!record && ((store && store.getMemref() == alias) || assign)) {
+        writes.values.push_back(store ? store.getValue() : assign.getRhs());
+        writes.writers.push_back(op);
+      } else if (call) {
+        if (!externalOnlyReads(call, use.getOperandNumber())) writes.writers.push_back(op);
+      } else {
+        return std::nullopt;
       }
     }
   }
-  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(root))
-    return written.empty() && mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp()) ? root : mlir::Value{};
-  return (temporary || root.getDefiningOp<fir::AllocaOp>()) && written.size() == 1 ? written.front() : mlir::Value{};
+  return writes;
 }
 
-/// ``argument + offset`` for a dummy argument that nothing writes, or ``offset`` alone when ``argument`` is null: the
-/// same number everywhere in the function.
-struct FixedSum {
-  mlir::Value argument;
+/// Whether none of ``writers`` runs between ``a`` and ``b``, two operations of which one always runs before the other.
+bool nothingBetween(mlir::Operation* a, mlir::Operation* b, llvm::ArrayRef<mlir::Operation*> writers) {
+  if (a == b || writers.empty()) return true;
+  mlir::Block* block = a->getBlock();
+  while (block && !block->findAncestorOpInBlock(*b))
+    block = block->getParentOp() ? block->getParentOp()->getBlock() : nullptr;
+  if (!block) return false;
+  mlir::Operation* first = block->findAncestorOpInBlock(*a);
+  mlir::Operation* last = block->findAncestorOpInBlock(*b);
+  if (last->isBeforeInBlock(first)) std::swap(first, last);
+  return llvm::all_of(writers, [&](mlir::Operation* writer) {
+    auto* at = block->findAncestorOpInBlock(*writer);
+    return !at || at->isBeforeInBlock(first) || last->isBeforeInBlock(at);
+  });
+}
+
+/// ``variable + offset`` with the value ``read`` finds in the variable, or ``offset`` alone.
+struct Sum {
+  const void* variable = nullptr;
+  mlir::StringAttr component;
   int64_t offset = 0;
+  mlir::Operation* read = nullptr;
+  llvm::SmallVector<mlir::Operation*, 4> writers;  ///< what may change the variable
+
+  /// Whether ``other`` has the same variable with the same value.
+  bool sameVariable(const Sum& other) const {
+    return variable == other.variable && component == other.component &&
+           (!variable || nothingBetween(read, other.read, writers));
+  }
 };
 
-/// ``v`` as a ``FixedSum``, through converts, the extent clamp, added constants and variables with a single value.
-std::optional<FixedSum> fixedSum(mlir::Value v) {
+/// ``v`` as a ``Sum``, through converts, the extent clamp, added constants and local variables written only once.
+std::optional<Sum> sumOf(mlir::Value v) {
   int64_t offset = 0;
   for (int i = 0; i < 32 && v; ++i) {
-    if (auto c = traceConstIndex(v)) return FixedSum{{}, offset + *c};
+    if (auto c = traceConstIndex(v)) return Sum{nullptr, {}, offset + *c};
     v = peelExtentClamp(v);
     auto* def = v.getDefiningOp();
     if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(def)) {
@@ -258,16 +327,17 @@ std::optional<FixedSum> fixedSum(mlir::Value v) {
       offset += rhs ? (minus ? -*rhs : *rhs) : *lhs;
       v = def->getOperand(rhs ? 0 : 1);
     } else if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(def)) {
-      mlir::Value root = ld.getMemref();
-      while (true) {
-        root = peelFirConverts(root);
-        auto decl = root.getDefiningOp<hlfir::DeclareOp>();
-        if (!decl) break;
-        root = decl.getMemref();
+      auto const var = variableOf(ld.getMemref());
+      if (auto temporary = var.root.getDefiningOp<hlfir::AssociateOp>()) {
+        v = temporary.getSource();
+        continue;
       }
-      mlir::Value const value = onlyValue(root);
-      if (value == root && value) return FixedSum{root, offset};
-      v = value;
+      auto const writes = var.id ? writesTo(var) : std::nullopt;
+      if (!writes) return std::nullopt;
+      if (!var.root.getDefiningOp<fir::AllocaOp>() || writes->values.size() != 1 || writes->writers.size() != 1 ||
+          !mlir::DominanceInfo().properlyDominates(writes->writers.front(), ld.getOperation()))
+        return Sum{var.id, var.component, offset, ld.getOperation(), writes->writers};
+      v = writes->values.front();
     } else {
       return std::nullopt;
     }
@@ -275,17 +345,52 @@ std::optional<FixedSum> fixedSum(mlir::Value v) {
   return std::nullopt;
 }
 
+/// The dimensions of an allocatable at the element designate ``eltDg``: those of the only ALLOCATE of the variable in
+/// the function, if it runs before every execution of ``eltDg``.  Empty when that is not certain.
+llvm::SmallVector<Dim, 4> allocatedDims(hlfir::DesignateOp eltDg) {
+  auto load = eltDg.getMemref().getDefiningOp<fir::LoadOp>();
+  if (!load || eltDg.getComponentAttr()) return {};
+  auto const var = variableOf(load.getMemref());
+  if (!var.id || var.component) return {};
+  auto func = eltDg->getParentOfType<mlir::func::FuncOp>();
+  llvm::SmallVector<mlir::Value, 8> aliases(var.addresses.begin(), var.addresses.end());
+  fir::StoreOp allocate;
+  fir::EmboxOp box;
+  for (size_t i = 0; i < aliases.size(); ++i) {
+    mlir::Value const alias = aliases[i];
+    for (mlir::Operation* const op : alias.getUsers()) {
+      if (mlir::isa<fir::LoadOp>(op)) continue;
+      if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(op)) {
+        aliases.append({decl.getResult(0), decl.getResult(1)});
+        continue;
+      }
+      auto store = mlir::dyn_cast<fir::StoreOp>(op);
+      auto stored =
+          store && store.getMemref() == alias ? store.getValue().getDefiningOp<fir::EmboxOp>() : fir::EmboxOp{};
+      if (!stored) return {};
+      if (peelFirConverts(stored.getMemref()).getDefiningOp<fir::ZeroOp>())
+        continue;  // DEALLOCATE, or not allocated yet
+      if (allocate) return {};
+      allocate = store;
+      box = stored;
+    }
+  }
+  if (!allocate || !mlir::DominanceInfo(func).properlyDominates(allocate.getOperation(), load.getOperation()))
+    return {};
+  return dimsOf(box.getShape());
+}
+
 /// True when the ``n`` elements from the parent element on provably stay inside the parent's first dimension: then the
 /// section ``parent(e0:e0+n-1, e1, ...)`` names exactly the associated elements.
-bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::ArrayRef<Dim> dims, mlir::Value n) {
+bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::SmallVector<Dim, 4> dims, mlir::Value n) {
   if (eltDg.getIndices().size() == 1) return true;
-  if (dims.empty()) return false;
-  auto count = fixedSum(n);
-  auto e0 = fixedSum(eltDg.getIndices()[0]);
-  auto lb0 = dims[0].lb ? fixedSum(dims[0].lb) : FixedSum{{}, 1};
-  auto ext0 = fixedSum(dims[0].extent);
-  if (!count || !e0 || !lb0 || !ext0 || e0->argument != lb0->argument || count->argument != ext0->argument)
-    return false;
+  if (dims.empty()) dims = allocatedDims(eltDg);
+  if (dims.size() != eltDg.getIndices().size()) return false;
+  auto count = sumOf(n);
+  auto e0 = sumOf(eltDg.getIndices()[0]);
+  auto lb0 = dims[0].lb ? sumOf(dims[0].lb) : Sum{nullptr, {}, 1};
+  auto ext0 = sumOf(dims[0].extent);
+  if (!count || !e0 || !lb0 || !ext0 || !e0->sameVariable(*lb0) || !count->sameVariable(*ext0)) return false;
   return (e0->offset - lb0->offset) + count->offset <= ext0->offset;
 }
 
