@@ -16,6 +16,8 @@ whose CI is green).
   an array that the kernel allocates.
 - Building no longer fails with `RecursionError` when a scalar takes its value from a view of another view, for example a
   dummy of a dummy of another shape.
+- A scalar that appears only inside an extent expression (`a(n, m * m)`) stays a symbol with dace-extended 1.2.2, which no
+  longer declares such names itself. It would have become an array argument.
 
 ## 2.0.0a13 (2026-12-30)
 
