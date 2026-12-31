@@ -117,10 +117,9 @@
 //   uses below the declare.  The constant-N path inserts there too
 //   for symmetry  --  constants don't have dominance issues anyway.
 //
-// * A formal used whole (``sum``, GEMM, passed on as an array) over a
-//   multi-dim parent keeps the section form.  For ``f(d(2, j), 10)``
-//   with ``d(8, N)`` that is the syntactic ``d(2:11, j)``, past the
-//   end of dimension 1: correct for the column-major layout only.
+// * A formal used whole (``sum``, GEMM, passed on as an array) that may
+//   run past the first dimension of a multi-dim parent becomes a view,
+//   or an error if the storage behind the element is not contiguous.
 //   Element-wise formals are delinearised instead (variant 6).
 //
 // * The pass walks the WHOLE module (all ``fir.convert`` ops in every
@@ -659,15 +658,15 @@ struct RewriteSequenceAssociationPass
     auto shapeVal = formalDecl.getShape();
     if (!shapeVal) return mlir::success();
     auto shapeOp = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeVal.getDefiningOp());
-    if (dimsOf(shapeVal).size() > 1) {
-      // The bridge makes a dummy of rank 2 or more a view from the element on, so the adapter stays.
+    // The bridge makes the dummy a view from the element on when the adapter stays.
+    auto keepForView = [&](llvm::StringRef reach) -> mlir::LogicalResult {
       if (isContiguousStorage(eltDg.getResult())) return mlir::success();
       auto const uniq = formalDecl.getUniqName().str();
       return conv.emitError("hlfir-rewrite-sequence-association: an array element is passed to the dummy ``")
-             << uniq.substr(uniq.rfind('E') + 1)
-             << "`` of rank 2 or more, and the storage behind it is not contiguous (a strided section, or a member "
-                "of an array of records)";
-    }
+             << uniq.substr(uniq.rfind('E') + 1) << "`` " << reach
+             << ", and the storage behind it is not contiguous (a strided section, or a member of an array of records)";
+    };
+    if (dimsOf(shapeVal).size() > 1) return keepForView("of rank 2 or more");
     if (!shapeOp) return mlir::success();
     mlir::Value const extentVal = shapeOp.getExtents()[0];
     auto Nopt = traceConstIndex(extentVal);
@@ -692,13 +691,12 @@ struct RewriteSequenceAssociationPass
     // element.  The section ``parent(e0:e0+n-1, e1, ...)`` would index the first dimension out of its bounds and
     // hold only for the column-major layout, which a layout transformation of the parent changes.  Each element
     // ``formal(i)`` becomes the parent element at the same position in array element order instead, every index
-    // inside its dimension.
-    {
-      auto dims = parentDims(eltDg);
+    // inside its dimension.  A formal used as a whole (``var = 0``, ``sum(var)``) has no single index to split and
+    // becomes a view.
+    if (auto dims = parentDims(eltDg); !withinFirstDimension(eltDg, dims, Nopt)) {
       llvm::SmallVector<hlfir::DesignateOp, 8> uses;
       llvm::SmallVector<hlfir::DeclareOp, 4> redeclares;
-      if (!dims.empty() && !withinFirstDimension(eltDg, dims, Nopt) &&
-          collectElementUses(formalDecl, uses, redeclares)) {
+      if (!dims.empty() && collectElementUses(formalDecl, uses, redeclares)) {
         delineariseElementUses(eltDg, dims, uses);
         for (auto it = redeclares.rbegin(); it != redeclares.rend(); ++it) it->erase();
         formalDecl.erase();
@@ -706,6 +704,7 @@ struct RewriteSequenceAssociationPass
         if (eltDg.getResult().use_empty()) eltDg.erase();
         return mlir::success();
       }
+      return keepForView("that may reach past the first dimension of the array");
     }
 
     // Element-access variant: an inlined callee that reads the formal's

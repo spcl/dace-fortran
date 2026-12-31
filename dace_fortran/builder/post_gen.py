@@ -11,10 +11,8 @@ from dace.properties import CodeBlock
 if TYPE_CHECKING:
     from dace import SDFG
 
-    from dace_fortran.builder import SDFGBuilder
 
-
-def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
+def run_post_gen_passes(sdfg: SDFG) -> None:
     """Run the post-generation cleanup passes that take a freshly-
     emitted bridge SDFG to its canonical shape.
 
@@ -35,7 +33,6 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
     from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
     from dace_fortran.builder.scalar_shape_symbol_cleanup import RemoveScalarFortranShapeSymbols
-    from dace_fortran.builder.view_interstate_reads import stage_view_reads_off_interstate_edges
     from dace_fortran.integer_power_exponents import IntegerizePowerExponents
 
     # Empty-region cleanup: any ControlFlowRegion (LoopRegion,
@@ -53,8 +50,6 @@ def run_post_gen_passes(builder: SDFGBuilder, sdfg: SDFG) -> None:
     for region in list(sdfg.all_control_flow_regions()):
         if len(list(region.nodes())) == 0:
             region.add_state("empty_body", is_start_block=True)
-
-    stage_view_reads_off_interstate_edges(builder, sdfg)
 
     UniqueLoopIterators().apply_pass(sdfg, {})
 
