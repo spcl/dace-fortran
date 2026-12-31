@@ -191,3 +191,6 @@ python_files = ["test_*.py", "*_test.py"]
 # its own dependency closure.
 norecursedirs = ["icon-model", ".git", "*.egg-info", "build", ".dacecache*"]
 addopts = "--color=yes"
+
+[tool.uv.sources]
+dace-extended = { git = "https://github.com/spcl/dace.git", rev = "230f182571cc5aa49e1828e9bdcfba485442ba46" }
