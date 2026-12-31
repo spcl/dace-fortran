@@ -17,3 +17,13 @@ def optimized(sdfg: dace.SDFG) -> None:
     """Parallelize solve_nh with ``dace_fortran.pipelines.optimize`` and time every call."""
     optimize(sdfg)
     timed(sdfg)
+
+
+def canonical(sdfg: dace.SDFG) -> None:
+    """Parallelize solve_nh with DaCe's own pipeline and time every call (measurement on this branch only)."""
+    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
+
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu", validate=True)
+    timed(sdfg)
