@@ -52,15 +52,18 @@ def _is_len1_scalar_view(builder: SDFGBuilder, nm: str) -> bool:
 
 
 def ensure_view_read_link(builder: SDFGBuilder, state: SDFGState, read_node: AccessNode, target: str) -> None:
-    """Link source to a given read node of View ``target``, from a fresh source node: a library node reading and writing
-    the view (in-place FFT) would otherwise self-cycle.
+    """Link source to a given read node of View ``target``, and a source that is a view to its own, down to the
+    container. Each source node is new: a library node reading and writing the view (in-place FFT) would otherwise
+    self-cycle.
     """
-    spec = view_link_spec(builder, state, target)
-    if spec is None:
-        return
-    src, src_subset, view_subset = spec
-    src_node = state.add_access(src)
-    state.add_edge(src_node, None, read_node, "views", Memlet(data=src, subset=src_subset, other_subset=view_subset))
+    linked: set[str] = set()
+    while target not in linked and (spec := view_link_spec(builder, state, target)) is not None:
+        linked.add(target)
+        src, src_subset, view_subset = spec
+        src_node = state.add_access(src)
+        memlet = Memlet(data=src, subset=src_subset, other_subset=view_subset)
+        state.add_edge(src_node, None, read_node, "views", memlet)
+        read_node, target = src_node, src
 
 
 def assign_reads_array(assign_node: NodeLike, arrays: Container[str]) -> bool:
