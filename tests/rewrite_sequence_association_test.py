@@ -378,6 +378,115 @@ def test_element_formal_past_first_dimension_e2e(tmp_path, j0, k, n):
     np.testing.assert_array_equal(a, want)
 
 
+_COLUMN = """
+module lib
+contains
+  real(8) function total(x, n)
+    integer, intent(in) :: n
+    real(8), intent(in) :: x(n)
+    total = sum(x)
+  end function total
+end module lib
+
+subroutine main(a, r, n, m)
+  use lib
+  integer, intent(inout) :: n
+  integer, intent(in) :: m
+  real(8), intent(in) :: a({extent}, m)
+  real(8), intent(out) :: r(m)
+  integer :: j, k
+  {before}
+  do j = 1, m
+    r(j) = total(a({start}, j), {count})
+  end do
+end subroutine main
+"""
+
+
+@pytest.mark.parametrize(
+    "extent, start, count, before, inside",
+    [
+        ("n", "1", "n", "", True),
+        ("n + 1", "2", "n", "", True),
+        ("0:n", "0", "n + 1", "", True),
+        ("n", "1", "k", "k = n - 1", True),
+        ("n", "2", "n", "", False),
+        ("n", "1", "m", "", False),
+        ("n", "1", "n", "n = n + 1", False),
+        ("n", "1", "k", "k = n; if (m > 2) k = m", False),
+    ],
+)
+def test_a_column_of_symbolic_length_stays_a_section(tmp_path, extent, start, count, before, inside):
+    """Elements that provably stay in the first dimension are a section, over which every DaCe parallelizes the loop.
+    All others are a view (the adapter stays), also where a variable of the sizes changes before the call."""
+    source = _COLUMN.format(extent=extent, start=start, count=count, before=before)
+    _, after = _run(source, tmp_path, "seq_column")
+    assert (_count_seq_adapter(after) == 0) == inside
+
+
+_ALLOCATED_COLUMN = """
+module lib
+  type grid
+    integer :: ngm
+  end type grid
+  real(8), allocatable :: q(:, :)
+  interface
+    subroutine outside(n)
+      integer, intent(inout) :: n
+    end subroutine outside
+  end interface
+contains
+  subroutine fill(x, n)
+    integer, intent(in) :: n
+    real(8), intent(out) :: x(n)
+    x = 0.0d0
+  end subroutine fill
+  subroutine columns(n, m)
+    integer, intent({intent}) :: n
+    integer, intent(in) :: m
+    integer :: j
+    {allocate}
+    do j = 1, m
+      call fill(q(1, j), n)
+    end do
+    deallocate(q)
+  end subroutine columns
+end module lib
+
+subroutine main(g, m, r)
+  use lib
+  type(grid), intent(inout) :: g
+  integer, intent(in) :: m
+  real(8), intent(out) :: r
+  call columns(g%ngm, m)
+  r = 1.0d0
+end subroutine main
+"""
+
+
+@pytest.mark.parametrize(
+    "intent, allocate, inside",
+    [
+        ("in", "allocate(q(n, m))", True),
+        ("in", "allocate(q(0:n, m))", True),
+        ("in", "allocate(q(m, n))", False),
+        ("in", "if (m > 2) allocate(q(n, m))", False),
+        ("in", "if (m > 2) then; allocate(q(n, m)); else; allocate(q(m, m)); end if", False),
+        ("inout", "allocate(q(n, m)); n = n + 1", False),
+        ("inout", "n = n + 1; allocate(q(n, m))", True),
+        ("inout", "call outside(n); allocate(q(n, m))", True),
+        ("inout", "allocate(q(n, m)); call outside(n)", False),
+    ],
+)
+def test_a_column_of_an_allocated_array_stays_a_section(tmp_path, intent, allocate, inside):
+    """QE's ``qvan2(..., qgm(1, ijh))`` on ``allocate(qgm(ngms, nij))``, with ``ngms`` a record member: the only ALLOCATE,
+    which runs before the call, gives the first extent, if nothing may write the size in between. Without that certainty
+    the dummy is a view."""
+    source = _ALLOCATED_COLUMN.format(intent=intent, allocate=allocate.replace("; ", "\n    "))
+    _, after = _run(source, tmp_path, "seq_allocated")
+    assert (_count_seq_adapter(after) == 0) == inside
+
+
 _WHOLE_ARRAY_USES = """
 module seqwhole_mod
   implicit none
