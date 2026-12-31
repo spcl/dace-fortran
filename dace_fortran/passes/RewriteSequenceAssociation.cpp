@@ -240,8 +240,8 @@ bool collectElementUses(hlfir::DeclareOp decl, llvm::SmallVectorImpl<hlfir::Desi
   return true;
 }
 
-/// Whether the elements from ``v`` on are contiguous in the bridge's storage, so that a dummy of rank 2 or more can be
-/// a view with column-major strides over its own shape.  Not behind a copy-in, which the bridge reads as its strided
+/// Whether the elements from ``v`` on are contiguous in the bridge's storage, so that a dummy can be a view with
+/// column-major strides over its own shape.  Not behind a copy-in, which the bridge reads as its strided
 /// section, nor in a member of an array element, which it flattens with the record dimensions leading.
 bool isContiguousStorage(mlir::Value v) {
   bool member = false;
@@ -400,15 +400,15 @@ struct RewriteSequenceAssociationPass
     auto shapeVal = formalDecl.getShape();
     if (!shapeVal) return mlir::success();
     auto shapeOp = mlir::dyn_cast_or_null<fir::ShapeOp>(shapeVal.getDefiningOp());
-    if (dimsOf(shapeVal).size() > 1) {
-      // The bridge makes a dummy of rank 2 or more a view from the element on, so the adapter stays.
+    // The bridge makes the dummy a view from the element on when the adapter stays.
+    auto keepForView = [&](llvm::StringRef reach) -> mlir::LogicalResult {
       if (isContiguousStorage(eltDg.getResult())) return mlir::success();
       auto const uniq = formalDecl.getUniqName().str();
       return conv.emitError("hlfir-rewrite-sequence-association: an array element is passed to the dummy ``")
-             << uniq.substr(uniq.rfind('E') + 1)
-             << "`` of rank 2 or more, and the storage behind it is not contiguous (a strided section, or a member "
-                "of an array of records)";
-    }
+             << uniq.substr(uniq.rfind('E') + 1) << "`` " << reach
+             << ", and the storage behind it is not contiguous (a strided section, or a member of an array of records)";
+    };
+    if (dimsOf(shapeVal).size() > 1) return keepForView("of rank 2 or more");
     if (!shapeOp) return mlir::success();
     mlir::Value const extentVal = shapeOp.getExtents()[0];
     auto Nopt = traceConstIndex(extentVal);
@@ -419,13 +419,12 @@ struct RewriteSequenceAssociationPass
     // A multi-dimensional parent whose associated elements may run past its first dimension (ICON's
     // ``init_zero_contiguous_dp(z_rho_e(1, 1, jb), nproma * nlev * n)``): a section would index out of bounds and tie
     // the code to column-major layout, so each ``formal(i)`` becomes the parent element at the same array element
-    // order position instead.
-    {
-      auto dims = parentDims(eltDg);
+    // order position instead.  A formal used as a whole (``var = 0``, ``sum(var)``) has no single index to split and
+    // becomes a view.
+    if (auto dims = parentDims(eltDg); !withinFirstDimension(eltDg, dims, Nopt)) {
       llvm::SmallVector<hlfir::DesignateOp, 8> uses;
       llvm::SmallVector<hlfir::DeclareOp, 4> redeclares;
-      if (!dims.empty() && !withinFirstDimension(eltDg, dims, Nopt) &&
-          collectElementUses(formalDecl, uses, redeclares)) {
+      if (!dims.empty() && collectElementUses(formalDecl, uses, redeclares)) {
         delineariseElementUses(eltDg, dims, uses);
         for (auto it = redeclares.rbegin(); it != redeclares.rend(); ++it) it->erase();
         formalDecl.erase();
@@ -433,6 +432,7 @@ struct RewriteSequenceAssociationPass
         if (eltDg.getResult().use_empty()) eltDg.erase();
         return mlir::success();
       }
+      return keepForView("that may reach past the first dimension of the array");
     }
 
     // Otherwise a section of the parent's FIRST dimension (the column-major one the formal strides over), with the

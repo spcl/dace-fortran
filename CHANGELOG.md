@@ -11,6 +11,9 @@ whose CI is green).
 
 - A scalar that appears only inside an extent expression (`a(n, m * m)`) stays a symbol with dace-extended 1.2.2, which no
   longer declares such names itself. It would have become an array argument.
+- An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past
+  the first dimension of the array. The numbers were right only in column-major layout. The dummy is now a view, or the
+  build stops with an error when the storage behind the element is not contiguous.
 
 ## 2.0.0a13 (2026-12-30)
 
