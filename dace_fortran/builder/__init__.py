@@ -86,6 +86,7 @@ from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.prune_unused_arrays import prune_unused_arrays
 from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
 from dace_fortran.builder.statement_order import enforce_statement_order
+from dace_fortran.builder.view_interstate_reads import stage_view_reads_off_interstate_edges
 from dace_fortran.builder.zero_init import written_data, zero_init_unwritten_transients
 from dace_fortran.entry_names import split_qualified_entry
 from dace_fortran.symbol_writeback import (
@@ -644,6 +645,8 @@ class SDFGBuilder:
         self._seed_written_inits(ctx, sdfg)
         self.emit_nodes(ctx, self.ast, sdfg)
         ctx.flush(self)
+        # Its memlets name the offsets and the arrays as the builder does, so it runs before both are renamed below.
+        stage_view_reads_off_interstate_edges(self, sdfg)
         # Rename identifiers colliding with sympy attributes. ``dace_name_map`` keeps the Fortran names on the Python
         # side.
         self.dace_name_map = _rename_reserved_collisions(sdfg)
@@ -698,7 +701,7 @@ class SDFGBuilder:
         # Pin statement order while node ids still are the emission order.
         enforce_statement_order(sdfg)
         # Before the signature snapshot, which must see the cleaned-up signature.
-        run_post_gen_passes(self, sdfg)
+        run_post_gen_passes(sdfg)
         # Prune unreferenced SoA companions, keeping the FlattenPlan's ``flat_names``.
         _plan_raw = self.module.get_flatten_plan() or {}
         _binding_keep = {
