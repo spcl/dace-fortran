@@ -9,6 +9,14 @@ whose CI is green).
 
 ## Unreleased
 
+- An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past
+  the first dimension of the array. The numbers were right only in column-major layout. The dummy is now a view, or the
+  build stops with an error when the storage behind the element is not contiguous.
+- Building no longer fails with unresolved `offset_<array>_d<i>` symbols when a scalar takes its value from such a view of
+  an array that the kernel allocates.
+- Building no longer fails with `RecursionError` when a scalar takes its value from a view of another view, for example a
+  dummy of a dummy of another shape.
+
 ## 2.0.0a13 (2026-12-30)
 
 - **Crash or wrong results:** after `optimize`, `MPI_Isend`, `MPI_Irecv` and `MPI_Send` could transfer the square of their

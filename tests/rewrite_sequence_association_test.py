@@ -17,6 +17,7 @@ SDFG codegen.
 
 from pathlib import Path
 
+import dace
 import numpy as np
 import pytest
 
@@ -375,6 +376,63 @@ def test_element_formal_past_first_dimension_e2e(tmp_path, j0, k, n):
     want = flat.reshape(np_, nl, nb, order="F")
     sdfg(a=a, np=np_, nl=nl, nb=nb, k=k, j0=j0, n=n)
     np.testing.assert_array_equal(a, want)
+
+
+_WHOLE_ARRAY_USES = """
+module seqwhole_mod
+  implicit none
+contains
+  subroutine scale(var, n)
+    integer, intent(in) :: n
+    real(8), intent(inout) :: var(n)
+    var = 2.0d0 * var + 1.0d0
+  end subroutine scale
+  real(8) function total(var, n)
+    integer, intent(in) :: n
+    real(8), intent(in) :: var(n)
+    total = sum(var)
+  end function total
+  subroutine apply(a, out, np, nl, nb, k, j0, n)
+    integer, intent(in) :: np, nl, nb, k, j0, n
+    real(8), intent(inout) :: a(np, nl, nb)
+    real(8), intent(out) :: out
+    call scale(a(j0, 1, k), n)
+    out = total(a(j0, 1, k), n)
+  end subroutine apply
+end module seqwhole_mod
+"""
+
+
+@pytest.mark.parametrize("j0, k, n", [(1, 2, 4 * 3 * 2), (2, 1, 4 + 3), (3, 2, 4 * 3 + 2)])
+def test_whole_array_use_past_first_dimension_stays_in_bounds(tmp_path, j0, k, n):
+    """``var = 2 * var + 1`` and ``sum(var)`` on an element actual: the values are right, and every memlet on ``a`` stays
+    inside its dimensions. ``a[j0 - 2 + i, 0, k - 1]`` with ``i`` up to ``n`` also hits the right address, but only
+    in column-major layout."""
+    sdfg = build_sdfg(_WHOLE_ARRAY_USES, tmp_path, name=f"seqwhole_{j0}_{k}_{n}", entry="seqwhole_mod::apply").build()
+    np_, nl, nb = 4, 3, 4
+    sizes = {"np": np_, "nl": nl, "nb": nb, "k": k, "j0": j0, "n": n}
+    checked = 0
+    for state in sdfg.states():
+        for edge in state.edges():
+            if edge.data.data != "a":
+                continue
+            for (_, last, _), extent in zip(edge.data.subset.ndrange(), (np_, nl, nb), strict=True):
+                free = {str(s) for s in dace.symbolic.pystr_to_symbolic(last).free_symbols}
+                assert free <= set(sizes), (
+                    f"index {last} of memlet a[{edge.data.subset}] runs with a map over the dummy"
+                )
+                assert dace.symbolic.evaluate(last, sizes) < extent
+            checked += 1
+    assert checked
+
+    a = np.arange(1, np_ * nl * nb + 1, dtype=np.float64).reshape(np_, nl, nb, order="F").copy(order="F")
+    flat = a.ravel(order="F").copy()
+    start = (j0 - 1) + (k - 1) * np_ * nl
+    flat[start : start + n] = 2.0 * flat[start : start + n] + 1.0
+    out = np.zeros(1)
+    sdfg(a=a, out=out, **sizes)
+    np.testing.assert_array_equal(a, flat.reshape(np_, nl, nb, order="F"))
+    assert out[0] == flat[start : start + n].sum()
 
 
 if __name__ == "__main__":
