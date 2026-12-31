@@ -14,6 +14,8 @@ whose CI is green).
   build stops with an error when the storage behind the element is not contiguous.
 - Building no longer fails with unresolved `offset_<array>_d<i>` symbols when a scalar takes its value from such a view of
   an array that the kernel allocates.
+- Building no longer fails with `RecursionError` when a scalar takes its value from a view of another view, for example a
+  dummy of a dummy of another shape.
 
 ## 2.0.0a13 (2026-12-30)
 
