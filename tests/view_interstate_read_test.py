@@ -55,6 +55,39 @@ def test_assumed_size_view_read_on_an_interstate_edge(tmp_path):
         assert out[0] == sum(v for v in igk.ravel(order="F") if v > 1)
 
 
+_SRC_KNOWN_BOUNDS = """
+subroutine run(n, k, w, out)
+  implicit none
+  integer, intent(in) :: n, k
+  real(8), intent(in) :: w(4)
+  real(8), intent(out) :: out
+  integer, allocatable :: g(:, :)
+  allocate (g(n, 3))
+  g = 1
+  g(2, k) = 4
+  out = 0.0d0
+  call pick(g(2, k))
+contains
+  subroutine pick(x)
+    integer, intent(in) :: x(2, 2)
+    integer :: i
+    do i = 1, 2
+      if (x(i, 1) > 1) out = out + w(x(i, 1))
+    end do
+  end subroutine pick
+end subroutine run
+"""
+
+
+def test_view_of_an_array_with_known_bounds(tmp_path):
+    """The staged read names the source's bounds by their values: as symbols they would be free (QE's ``igk_exx``)."""
+    sdfg = build_sdfg(_SRC_KNOWN_BOUNDS, tmp_path / "sdfg", name="view_known_bounds", entry="run").build()
+    assert not [s for s in map(str, sdfg.free_symbols) if s.startswith("offset_")]
+    out = np.zeros(1)
+    sdfg(n=np.int32(3), k=np.int32(1), w=np.array([1.0, 2.0, 4.0, 8.0]), out=out)
+    assert out[0] == 8.0
+
+
 if __name__ == "__main__":
     import tempfile
     from pathlib import Path
