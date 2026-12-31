@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran fixes explicit bounds at entry: a body assigning an extent leaves the array's bounds alone."""
 
+import dace
 import numpy as np
 import pytest
 
@@ -52,6 +53,29 @@ end subroutine
     s = np.zeros(1)
     sdfg(n=np.int32(3), s=s)
     assert s[0] == 6.0
+
+
+@pytest.mark.parametrize("kind, dtype", [(4, dace.int32), (8, dace.int64)])
+def test_scalar_only_inside_an_extent_expression_is_a_symbol(tmp_path, kind, dtype):
+    """QE vexx's ``ylmk0(ngms, lmaxq * lmaxq)``: ``lmaxq`` sizes the array and is no array argument itself."""
+    src = f"""
+module sizes
+  implicit none
+  integer({kind}) :: lmaxq
+contains
+  subroutine clear(n, y)
+    integer, intent(in) :: n
+    real(8), intent(inout) :: y(n, lmaxq * lmaxq)
+    y = 0.0d0
+  end subroutine clear
+end module sizes
+"""
+    sdfg = build_sdfg(src, tmp_path, name=f"clear_{kind}", entry="sizes::clear").build()
+    assert sdfg.symbols["lmaxq"] == dtype
+    assert "lmaxq" not in sdfg.arrays
+    y = np.ones((3, 5), order="F")
+    sdfg(n=3, lmaxq=2, y=y)
+    assert not y[:, :4].any() and y[:, 4].all()
 
 
 if __name__ == "__main__":

@@ -473,7 +473,7 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
                 continue
             builder.extent_aliases[syn] = resolve_object_member_expr(builder, str(ext))
 
-    # Literal dims need no symbol, and expression strings have their leaf symbols registered separately.
+    # Literal dims need no symbol, and ``_dim`` declares the names inside an expression.
     known = {v.fortran_name for v in builder.variables}
     for v in builder.arrays.values():
         for s in shape_syms[v.fortran_name]:
@@ -485,9 +485,16 @@ def add_descriptors(builder: SDFGBuilder, sdfg: SDFG) -> None:
     def _dim(s: str) -> Any:
         if s.lstrip("-").isdigit():
             return int(s)
-        if _is_expr(s):
-            return dace.symbolic.pystr_to_symbolic(apply_reserved(s))
-        return dace.symbol(s)
+        if not _is_expr(s):
+            return dace.symbol(s)
+        extent = dace.symbolic.pystr_to_symbolic(apply_reserved(s))
+        # DaCe declares a dimension that is a symbol, but no name inside an expression. Such a name is a symbol with the
+        # scalar's own type: the scalars below then skip it (QE's ``ylmk0(ngms, lmaxq * lmaxq)``).
+        for name in sorted(str(x) for x in extent.free_symbols):
+            if name not in sdfg.symbols and name not in builder.arrays:
+                scalar = builder.scalars.get(name)
+                sdfg.add_symbol(name, dt(scalar.dtype) if scalar else dace.int64)
+        return extent
 
     # DaCe rejects dotted names (flang temporaries like ``.tmp.arrayctor``). Accesses use the source names.
     def _is_flang_internal(nm: str) -> bool:

@@ -9,6 +9,9 @@ whose CI is green).
 
 ## Unreleased
 
+- A scalar that appears only inside an extent expression (`a(n, m * m)`) stays a symbol with dace-extended 1.2.2, which no
+  longer declares such names itself. It would have become an array argument.
+
 ## 2.0.0a13 (2026-12-30)
 
 - **Crash or wrong results:** after `optimize`, `MPI_Isend`, `MPI_Irecv` and `MPI_Send` could transfer the square of their
