@@ -193,4 +193,4 @@ norecursedirs = ["icon-model", ".git", "*.egg-info", "build", ".dacecache*"]
 addopts = "--color=yes"
 
 [tool.uv.sources]
-dace-extended = { git = "https://github.com/spcl/dace.git", rev = "c9532a689e5f45d0c7c250508872cacf526f8327" }
+dace-extended = { git = "https://github.com/spcl/dace.git", rev = "fefab6d8b92105ceaae267c71098a30f575a6373" }
