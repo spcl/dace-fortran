@@ -200,15 +200,93 @@ llvm::SmallVector<Dim, 4> parentDims(hlfir::DesignateOp eltDg) {
   return dims;
 }
 
-/// True when the ``n`` elements from the parent element on stay inside the parent's first dimension, proven
-/// from constants: then the section ``parent(e0:e0+n-1, e1, ...)`` names exactly the associated elements.
-bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::ArrayRef<Dim> dims, std::optional<int64_t> n) {
+/// The one value ever written to the local scalar or expression temporary ``root`` or, for a dummy argument that
+/// nothing writes, ``root`` itself. Null when a write may be missed (a call, an address stored elsewhere) or several
+/// exist.
+mlir::Value onlyValue(mlir::Value root) {
+  llvm::SmallVector<mlir::Value, 4> written;
+  llvm::SmallVector<mlir::Value, 8> aliases{root};
+  auto temporary = root.getDefiningOp<hlfir::AssociateOp>();
+  if (temporary) {
+    written.push_back(temporary.getSource());
+    aliases.assign({temporary.getResult(0), temporary.getResult(1)});
+  }
+  for (size_t i = 0; i < aliases.size(); ++i) {
+    mlir::Value const alias = aliases[i];
+    for (mlir::OpOperand& use : alias.getUses()) {
+      mlir::Operation* const op = use.getOwner();
+      if (mlir::isa<fir::LoadOp, hlfir::EndAssociateOp>(op)) continue;
+      if (auto decl = mlir::dyn_cast<hlfir::DeclareOp>(op); decl && decl.getMemref() == alias) {
+        aliases.append({decl.getResult(0), decl.getResult(1)});
+      } else if (auto cv = mlir::dyn_cast<fir::ConvertOp>(op); cv && mlir::isa<fir::ReferenceType>(cv.getType())) {
+        aliases.push_back(cv.getResult());
+      } else if (auto store = mlir::dyn_cast<fir::StoreOp>(op); store && store.getValue() != alias) {
+        written.push_back(store.getValue());
+      } else if (auto assign = mlir::dyn_cast<hlfir::AssignOp>(op); assign && assign.getRhs() != alias) {
+        written.push_back(assign.getRhs());
+      } else if (!assign) {
+        return {};
+      }
+    }
+  }
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(root))
+    return written.empty() && mlir::isa<mlir::func::FuncOp>(arg.getOwner()->getParentOp()) ? root : mlir::Value{};
+  return (temporary || root.getDefiningOp<fir::AllocaOp>()) && written.size() == 1 ? written.front() : mlir::Value{};
+}
+
+/// ``argument + offset`` for a dummy argument that nothing writes, or ``offset`` alone when ``argument`` is null: the
+/// same number everywhere in the function.
+struct FixedSum {
+  mlir::Value argument;
+  int64_t offset = 0;
+};
+
+/// ``v`` as a ``FixedSum``, through converts, the extent clamp, added constants and variables with a single value.
+std::optional<FixedSum> fixedSum(mlir::Value v) {
+  int64_t offset = 0;
+  for (int i = 0; i < 32 && v; ++i) {
+    if (auto c = traceConstIndex(v)) return FixedSum{{}, offset + *c};
+    v = peelExtentClamp(v);
+    auto* def = v.getDefiningOp();
+    if (auto cv = mlir::dyn_cast_or_null<fir::ConvertOp>(def)) {
+      v = cv.getValue();
+    } else if (mlir::isa_and_nonnull<mlir::arith::AddIOp, mlir::arith::SubIOp>(def)) {
+      bool const minus = mlir::isa<mlir::arith::SubIOp>(def);
+      auto rhs = traceConstIndex(def->getOperand(1));
+      auto lhs = rhs || minus ? std::nullopt : traceConstIndex(def->getOperand(0));
+      if (!rhs && !lhs) return std::nullopt;
+      offset += rhs ? (minus ? -*rhs : *rhs) : *lhs;
+      v = def->getOperand(rhs ? 0 : 1);
+    } else if (auto ld = mlir::dyn_cast_or_null<fir::LoadOp>(def)) {
+      mlir::Value root = ld.getMemref();
+      while (true) {
+        root = peelFirConverts(root);
+        auto decl = root.getDefiningOp<hlfir::DeclareOp>();
+        if (!decl) break;
+        root = decl.getMemref();
+      }
+      mlir::Value const value = onlyValue(root);
+      if (value == root && value) return FixedSum{root, offset};
+      v = value;
+    } else {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+/// True when the ``n`` elements from the parent element on provably stay inside the parent's first dimension: then the
+/// section ``parent(e0:e0+n-1, e1, ...)`` names exactly the associated elements.
+bool withinFirstDimension(hlfir::DesignateOp eltDg, llvm::ArrayRef<Dim> dims, mlir::Value n) {
   if (eltDg.getIndices().size() == 1) return true;
-  if (!n || dims.empty()) return false;
-  auto e0 = traceConstIndex(eltDg.getIndices()[0]);
-  auto lb0 = dims[0].lb ? traceConstIndex(dims[0].lb) : std::optional<int64_t>{1};
-  auto ext0 = traceConstIndex(dims[0].extent);
-  return e0 && lb0 && ext0 && (*e0 - *lb0) + *n <= *ext0;
+  if (dims.empty()) return false;
+  auto count = fixedSum(n);
+  auto e0 = fixedSum(eltDg.getIndices()[0]);
+  auto lb0 = dims[0].lb ? fixedSum(dims[0].lb) : FixedSum{{}, 1};
+  auto ext0 = fixedSum(dims[0].extent);
+  if (!count || !e0 || !lb0 || !ext0 || e0->argument != lb0->argument || count->argument != ext0->argument)
+    return false;
+  return (e0->offset - lb0->offset) + count->offset <= ext0->offset;
 }
 
 /// The element designates that reach the formal through its declare and through re-declares of the formal in
@@ -421,7 +499,7 @@ struct RewriteSequenceAssociationPass
     // the code to column-major layout, so each ``formal(i)`` becomes the parent element at the same array element
     // order position instead.  A formal used as a whole (``var = 0``, ``sum(var)``) has no single index to split and
     // becomes a view.
-    if (auto dims = parentDims(eltDg); !withinFirstDimension(eltDg, dims, Nopt)) {
+    if (auto dims = parentDims(eltDg); !withinFirstDimension(eltDg, dims, extentVal)) {
       llvm::SmallVector<hlfir::DesignateOp, 8> uses;
       llvm::SmallVector<hlfir::DeclareOp, 4> redeclares;
       if (!dims.empty() && collectElementUses(formalDecl, uses, redeclares)) {
