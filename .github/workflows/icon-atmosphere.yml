@@ -50,7 +50,7 @@ env:
 jobs:
   icon-atmosphere-solve-nh:
     name: ICON atmosphere solve_nh dace-fortran (llvm22)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     env:
       LLVM_VERSION: "22"
@@ -60,9 +60,10 @@ jobs:
     - name: Single-node Open MPI environment (mpi.env)
       run: |
         grep -v '^#' mpi.env | grep . >> "$GITHUB_ENV"
-        # The runner's Open MPI 4.1 (apt) has no osc/ucx path for ICON's MPI_THREAD_MULTIPLE grid-reading window
+        # Ubuntu 24.04's Open MPI 4.1 (apt) had no osc/ucx path for ICON's MPI_THREAD_MULTIPLE grid-reading window
         # (MPI_ERR_WIN): osc/rdma over vader with CMA single copy creates it (checked on ubuntu:24.04, non-root), but
         # not on a one-rank communicator (self has no RDMA), hence 3 ranks by default: two work ranks and one I/O rank.
+        # Not checked yet on Open MPI 5.0 of ubuntu-26.04.
         {
           echo "OMPI_MCA_osc=rdma"
           echo "OMPI_MCA_btl_vader_single_copy_mechanism=cma"

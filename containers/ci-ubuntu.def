@@ -1,14 +1,16 @@
 # Copyright 2026 ETH Zurich and the dace-fortran authors.
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# The CI toolchain (.github/actions/setup) as an Apptainer image, for clusters without apt: Ubuntu 24.04, LLVM/MLIR/flang
-# from apt.llvm.org, gfortran, OpenMPI, NetCDF, HDF5, libfyaml, ecCodes (ICON --enable-grib2), LAPACK, and uv.
+# The CI toolchain (.github/actions/setup) as an Apptainer image, for clusters without apt: Ubuntu 26.04, GCC 16
+# (the release, from ppa:ubuntu-toolchain-r/ppa), LLVM/MLIR/flang from apt.llvm.org, OpenMPI, NetCDF, HDF5, libfyaml,
+# ecCodes (ICON --enable-grib2), LAPACK, and uv.
 # Build: apptainer build ci-ubuntu.sif containers/ci-ubuntu.def  (LLVM major: --build-arg LLVM=23). The repository's uv environment is created at run time.
 Bootstrap: docker
-From: ubuntu:24.04
+From: ubuntu:26.04
 
 %arguments
     LLVM=22
+    GCC=16
 
 %post
     set -eux
@@ -17,14 +19,19 @@ From: ubuntu:24.04
     apt-get update
     apt-get install -y --no-install-recommends ca-certificates curl wget gnupg software-properties-common git
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key > /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-    add-apt-repository -y "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-{{ LLVM }} main"
+    add-apt-repository -y "deb http://apt.llvm.org/resolute/ llvm-toolchain-resolute-{{ LLVM }} main"
+    # Ubuntu 26.04 itself carries only a pre-release snapshot of GCC 16.
+    add-apt-repository -y ppa:ubuntu-toolchain-r/ppa
     apt-get update
     V={{ LLVM }}
+    G={{ GCC }}
     apt-get install -y --no-install-recommends \
         llvm-$V-dev libmlir-$V-dev mlir-$V-tools libflang-$V-dev flang-$V clang-$V clang-tidy-$V \
-        build-essential cmake ninja-build meson libtool gfortran libgomp1 libopenmpi-dev openmpi-bin \
+        build-essential cmake ninja-build meson libtool gcc-$G g++-$G gfortran-$G libgomp1 libopenmpi-dev openmpi-bin \
         libnetcdff-dev libnetcdf-dev libhdf5-dev libfftw3-dev libfyaml-dev libxml2-dev libeccodes-dev liblapack-dev libblas-dev \
         pkg-config perl bear autoconf automake m4 rsync zlib1g-dev cppcheck valgrind python3 python3-dev
+    for t in gcc g++ gfortran; do update-alternatives --install /usr/bin/$t $t /usr/bin/$t-$G 100; done
+    for t in gcc g++ gfortran; do $t -dumpfullversion | grep -E "^$G\.[1-9]"; done  # a snapshot reports $G.0
     ln -sf /usr/lib/llvm-$V/bin/clang-tidy /usr/local/bin/clang-tidy
     ln -sf /usr/lib/llvm-$V/bin/flang-$V /usr/local/bin/flang-new-$V
     ln -sf "$(command -v mpifort)" /usr/local/bin/mpif90
@@ -34,3 +41,7 @@ From: ubuntu:24.04
 %environment
     export PATH=/usr/lib/llvm-{{ LLVM }}/bin:$PATH
     export LANG=C.UTF-8
+    # Ubuntu's mpifort calls gfortran-15 by name.
+    export OMPI_FC=gfortran
+    # The Python of CI, the system's is 3.14.
+    export UV_PYTHON=3.12
