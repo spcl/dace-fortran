@@ -81,7 +81,7 @@ def test_reads_through_a_dummy_with_lower_bounds(tmp_path, caller, dummy, first)
     sdfg = build_sdfg(source, tmp_path, name=name, entry=f"dummy_bounds_mod::{name}").build()
     values = 100.0 + np.arange(_N, dtype=np.float64) ** 2
     k = first + 4  # the element at position 4, counted from 0
-    a = values.reshape((3, 4), order="F") if "," in caller else values
+    a = np.array(values.reshape((3, 4), order="F"), order="F") if "," in caller else values
     r = np.zeros(8)
     sdfg(a=np.asfortranarray(a), r=r, n=np.int32(_N), k=np.int32(k), lb=np.int32(_LB))
     v = values[4:]

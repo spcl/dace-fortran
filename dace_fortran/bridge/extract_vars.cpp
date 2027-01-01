@@ -1429,6 +1429,9 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
                 bitEnumContainsAny(fa, fir::FortranVariableFlagsEnum::intent_inout) ||
                 bitEnumContainsAny(fa, fir::FortranVariableFlagsEnum::value);
     }
+    if (llvm::StringRef rest(lower); rest.consume_front("program_") && kPythonKeywords().count(rest.str()))
+      throw std::runtime_error("the variable \"" + shortName + "\" has the name the bridge gives a dummy \"" +
+                               rest.str() + "\", which is unsupported: rename it");
     if (rejected.count(lower)) {
       // A user VARIABLE whose name shadows an intrinsic the bridge
       // renders as a bare token (``max``, ``sum``, ``sqrt``, ...).
@@ -3418,7 +3421,8 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                 std::string const st = renderBound(secIdx[cursor + 2]);
                 auto loC = traceConstInt(secIdx[cursor]);
                 auto stC = traceConstInt(secIdx[cursor + 2]);
-                bool const is_full = (loC && *loC == 1) && (stC && *stC == 1);
+                // From 1 is from the start only where the source is proved to start at 1 (``a(1:4)`` of ``a(0:7)``).
+                bool const is_full = (loC && *loC == 1) && (stC && *stC == 1) && sourceOffset(subset.size()).empty();
                 if (!is_full) is_trivial_section = false;
                 if (!lo.empty() && !hi.empty()) {
                   // DaCe subset uses ``lo-1:hi`` (0-based,
