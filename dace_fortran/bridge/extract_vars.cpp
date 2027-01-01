@@ -1373,6 +1373,17 @@ const std::set<std::string>& kSympyReservedNames() {
   return v;
 }
 
+// Names a Python expression reads as an operator or a statement (``in``, ``is``, ``lambda``, ``from``). The builder
+// keeps the Fortran name of a dummy by the prefix ``program_`` (builder/names.py).
+const std::set<std::string>& kPythonKeywords() {
+  static const std::set<std::string> v = {
+      "and",      "as",     "assert",  "async", "await", "break",  "class", "continue", "def",  "del",   "elif",
+      "else",     "except", "finally", "for",   "from",  "global", "if",    "import",   "in",   "is",    "lambda",
+      "nonlocal", "not",    "or",      "pass",  "raise", "return", "try",   "while",    "with", "yield",
+  };
+  return v;
+}
+
 // Walk every user-declared hlfir.declare in the module.  Two passes:
 //
 //   * Hard-reject when a short name collides with a Fortran intrinsic
@@ -1442,7 +1453,11 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
         hardHits.insert(lower + " (mangled: " + un + ")");
         return;
       }
-      setManglingOverride(un, "var_" + lower);
+      setReservedNamePrefix(un, "var_");
+      return;
+    }
+    if (kPythonKeywords().count(lower)) {
+      setReservedNamePrefix(un, isDummy ? "program_" : "fortran_");
       return;
     }
     if (sympyReserved.count(lower)) {
@@ -1452,13 +1467,7 @@ void rejectOrRenameReservedShortNames(mlir::ModuleOp module) {
       // specific contexts (memlet subsets) without changing the
       // signature.
       if (isDummy) return;
-      // Install a mangling override that prefixes the short name with
-      // ``fortran_``.  ``extractName`` consults
-      // ``kManglingOverride`` first (trace_utils.cpp:60) so every
-      // downstream consumer of this declare's name sees the prefixed
-      // form.
-      std::string const prefixed = "fortran_" + lower;
-      setManglingOverride(un, prefixed);
+      setReservedNamePrefix(un, "fortran_");
     }
   });
   if (!hardHits.empty()) {
@@ -1945,6 +1954,22 @@ static hlfir::DeclareOp rootDeclareOf(mlir::Value v) {
   return last;
 }
 
+/// The declare of the array that the bridge names for ``memref``: a dummy that reinterprets its actual (``x(0:)`` bound
+/// to ``a(n, m)``) has a rank and bounds of its own, which the root does not.
+static hlfir::DeclareOp sourceDeclareOf(mlir::Value memref) {
+  std::string const name = traceToDecl(memref);
+  mlir::Value v = memref;
+  for (int i = 0; i < limits::kSsaBackWalkDepth && v; ++i) {
+    v = peelBoxReinterpret(v);
+    auto dc = v.getDefiningOp<hlfir::DeclareOp>();
+    if (!dc) break;
+    auto storage = aliasedStorage(dc);
+    if (extractName(storage.getUniqName().str()) == name) return storage;
+    v = storage.getMemref();
+  }
+  return rootDeclareOf(memref);
+}
+
 /// Number of source DIMS a designate selects (a triplet subscript is one dim,
 /// though it carries three operands).
 static size_t designateDimCount(hlfir::DesignateOp dg) {
@@ -1956,7 +1981,7 @@ static size_t designateDimCount(hlfir::DesignateOp dg) {
 /// (``hlfir-flatten-structs`` lb_hint, shape_shift / shift, plain shape, or
 /// empty for a deferred shape).
 static std::vector<std::string> sourceRootLowerBounds(hlfir::DesignateOp sec, std::vector<ValueSymbol>* valueSymbols) {
-  hlfir::DeclareOp const srcDecl = rootDeclareOf(sec.getMemref());
+  hlfir::DeclareOp const srcDecl = sourceDeclareOf(sec.getMemref());
   return srcDecl ? resolveLowerBounds(srcDecl, valueSymbols) : std::vector<std::string>{};
 }
 
@@ -3614,7 +3639,7 @@ std::vector<VarInfo> extractVariables(mlir::ModuleOp module, std::vector<ValueSy
                 // dims.
                 if (composedOk && aosElemIdx.empty() && !baseIsComponent) {
                   int expected = -1;
-                  if (hlfir::DeclareOp root = rootDeclareOf(sec.getMemref()))
+                  if (hlfir::DeclareOp root = sourceDeclareOf(sec.getMemref()))
                     if (auto seq = mlir::dyn_cast<fir::SequenceType>(peelTypeLayers(root.getResult(0).getType())))
                       expected = static_cast<int>(seq.getDimension());
                   if (expected > 0 && static_cast<int>(subset.size()) != expected) composedOk = false;

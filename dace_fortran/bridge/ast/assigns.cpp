@@ -1650,6 +1650,7 @@ std::string declaredLowerBound(mlir::Value memref, const std::string& name, unsi
       continue;
     }
     if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
+      if (decl->hasAttr(kRebasedDummyAttr)) return declaredLowerBound(aliasedStorage(decl).getResult(0), name, dim);
       // ALLOCATE and pointer association set the lower bounds after the declare: only the offset symbol has them.
       if (decl.getFortranAttrs() &&
           bitEnumContainsAny(*decl.getFortranAttrs(),

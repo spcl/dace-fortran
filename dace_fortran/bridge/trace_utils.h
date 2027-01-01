@@ -81,6 +81,12 @@ inline constexpr const char* kShapeHintAttr = "hlfir_bridge.shape_hint";
 /// flattened dim.
 inline constexpr const char* kLbHintAttr = "hlfir_bridge.lb_hint";
 
+/// UnitAttr on an inlined dummy whose subscripts ``hlfir-rebase-inlined-dummies`` counts from the bounds of its actual.
+inline constexpr const char* kRebasedDummyAttr = "hlfir_bridge.rebased_dummy";
+
+/// UnitAttr on a ``fir.box_dims`` whose lower bound is the one the memlets of the array subtract, its offset symbol.
+inline constexpr const char* kStorageLowerBoundAttr = "hlfir_bridge.storage_lower_bound";
+
 /// StringAttr on a kernel local that stands for state of the caller no binding can hand back: why, for the
 /// variable's ``unbindable_reason``.
 inline constexpr const char* kUnbindableAttr = "hlfir_bridge.unbindable";
@@ -93,6 +99,12 @@ inline constexpr const char* kCallerDeallocationsAttr = "hlfir_bridge.caller_dea
 /// hlfir-flatten-structs holds flattened from index 1. The bindings stop when one has another lower bound.
 inline constexpr const char* kHostRecordArraysAttr = "hlfir_bridge.host_record_arrays";
 
+/// Array rank of a value's type under those wrappers, 0 for a non-array.
+int arrayRankOf(mlir::Value v);
+
+/// True iff ``attrs`` contains any of ``flags``.
+bool hasFortranAttr(std::optional<fir::FortranVariableFlagsEnum> attrs, fir::FortranVariableFlagsEnum flags);
+
 /// Extract the short Fortran name from Flang's mangled name (e.g. "_QFcompute_z_v_grad_wEnproma" -> "nproma"); consults
 /// a thread-local override map (set by extract_vars) to avoid inlined-dummy vs caller-scope short-name collisions.
 std::string extractName(const std::string& mangled);
@@ -100,6 +112,8 @@ std::string extractName(const std::string& mangled);
 /// Register mangled -> shortName override for extractName, used by extract_vars to break short-name collisions between
 /// caller and inlined-callee dummy declares. Per thread.
 void setManglingOverride(const std::string& mangled, const std::string& shortName);
+/// Puts ``prefix`` before the short name of ``mangled`` in extractName, unless a scope prefix already sets it apart.
+void setReservedNamePrefix(const std::string& mangled, const std::string& prefix);
 /// Names the inlined-callee alias declare ``aliasMangled`` after its root declare ``rootMangled`` in ``extractName``.
 void setAliasRoot(const std::string& aliasMangled, const std::string& rootMangled);
 
@@ -235,6 +249,8 @@ llvm::SmallVector<mlir::Value, 4> extractExtents(mlir::Value shape);
 /// fir.convert to another hlfir.declare) and returns the outer declare, else null; callers skip registering the alias
 /// and walk index exprs through to the outer frame.
 hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl);
+/// The declare that owns the storage an inlined dummy names, ``decl`` itself for any other.
+hlfir::DeclareOp aliasedStorage(hlfir::DeclareOp decl);
 
 /// Peel storage-transparent reinterpret ops (fir.convert/load/embox/rebox/box_addr,
 /// hlfir.copy_in/coordinate_of/as_expr) off v to the underlying memref, stopping at the first non-transparent op

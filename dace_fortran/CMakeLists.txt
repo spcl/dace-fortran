@@ -403,6 +403,7 @@ add_library(hlfir_bridge_passes STATIC
     passes/Passes.cpp
     passes/PropagateShapes.cpp
     passes/VersionShapeScalars.cpp
+    passes/RebaseInlinedDummies.cpp
     passes/InlineAll.cpp
     passes/LowerFirSelectCase.cpp
     passes/LowerFirLogicalOps.cpp
