@@ -165,21 +165,22 @@ Order = `DEFAULT_PIPELINE` in `dace_fortran/builder/__init__.py` (`MULTI_FILE_PI
 | 23 | `hlfir-split-aor-dummies` | Split allocatable-array-of-records dummies into per-member descriptors. |
 | 24 | `hlfir-marshal-external-structs` | Expand registered-external `aos` calls into per-member arguments. |
 | 25 | `hlfir-prune-never-allocated-member-deref` | Erase a guard that dereferences a `CLASS` record member that is never allocated, unless a dummy reaches it. |
-| 26 | `hlfir-flatten-structs` | AoS → SoA; emits the `hlfir.flatten_plan` attribute. |
-| 27 | `hlfir-flatten-global-scalar-reads` | Read a never-written scalar member of a module-global record through a synthetic global of its own. |
-| 28 | `hlfir-mark-bounds-remap-views` | Tag F2003 bounds-remapping pointer assigns so a DaCe View is emitted. |
-| 29 | `hlfir-rewrite-pointer-assigns` | Collapse plain `ptr => target` rebinds under strict no-alias. |
-| 30 | `hlfir-propagate-shapes` | Assumed-shape dummies acquire real extent symbols. |
-| 31 | `hlfir-version-shape-scalars` | SSA-version a straight-line reassigned scalar used as an array extent. |
-| 32 | `hlfir-lift-reduction-operands` | Lift inline reductions (`max(x, MAXVAL(slice))`) into a preceding scalar temporary. |
-| 33 | `hlfir-default-intent` | Intent-less dummies default to `intent_inout`. |
-| 34 | `lift-cf-to-scf` | Raw-CFG loops (`DO WHILE`, `DO…EXIT`) → `scf.while` + `scf.if`. |
-| 35 | `hlfir-snapshot-declared-bounds` | Copy a scalar that bounds a declared array and is written afterwards, so the bounds keep their value. |
-| 36 | `hlfir-rebase-inlined-dummies` | Count the subscripts of an inlined dummy from the lower bounds of its actual. |
-| 37 | `hlfir-preserve-mutable-globals` | Clear init bodies of caller-mutable globals so `sccp` cannot fold their loads. |
-| 38 | `hlfir-fold-assumed-rank-queries` | Fold `fir.box_rank` / `fir.is_assumed_size` when the rank / shape is statically known. |
-| 39 | `hlfir-fold-constant-scalars` | Promote scalar stack variables with a single constant store to SSA constants. |
-| 40–42 | `sccp,canonicalize,cse` | Fold, simplify, deduplicate. |
+| 26 | `hlfir-rebase-inlined-record-dummies` | The same for arrays of records, before their members replace them. |
+| 27 | `hlfir-flatten-structs` | AoS → SoA; emits the `hlfir.flatten_plan` attribute. |
+| 28 | `hlfir-flatten-global-scalar-reads` | Read a never-written scalar member of a module-global record through a synthetic global of its own. |
+| 29 | `hlfir-mark-bounds-remap-views` | Tag F2003 bounds-remapping pointer assigns so a DaCe View is emitted. |
+| 30 | `hlfir-rewrite-pointer-assigns` | Collapse plain `ptr => target` rebinds under strict no-alias. |
+| 31 | `hlfir-propagate-shapes` | Assumed-shape dummies acquire real extent symbols. |
+| 32 | `hlfir-version-shape-scalars` | SSA-version a straight-line reassigned scalar used as an array extent. |
+| 33 | `hlfir-lift-reduction-operands` | Lift inline reductions (`max(x, MAXVAL(slice))`) into a preceding scalar temporary. |
+| 34 | `hlfir-default-intent` | Intent-less dummies default to `intent_inout`. |
+| 35 | `lift-cf-to-scf` | Raw-CFG loops (`DO WHILE`, `DO…EXIT`) → `scf.while` + `scf.if`. |
+| 36 | `hlfir-snapshot-declared-bounds` | Copy a scalar that bounds a declared array and is written afterwards, so the bounds keep their value. |
+| 37 | `hlfir-rebase-inlined-dummies` | Count the subscripts of an inlined dummy from the lower bounds of its actual. |
+| 38 | `hlfir-preserve-mutable-globals` | Clear init bodies of caller-mutable globals so `sccp` cannot fold their loads. |
+| 39 | `hlfir-fold-assumed-rank-queries` | Fold `fir.box_rank` / `fir.is_assumed_size` when the rank / shape is statically known. |
+| 40 | `hlfir-fold-constant-scalars` | Promote scalar stack variables with a single constant store to SSA constants. |
+| 41–43 | `sccp,canonicalize,cse` | Fold, simplify, deduplicate. |
 
 ### Bridge (HLFIR → SDFG)
 

@@ -12,6 +12,8 @@ All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`
   caller. Locals named like an intrinsic (`max`, `sum`) had the same fault.
 - **Wrong results:** a dummy with a lower bound other than 1 (`x(0:)`), or whose actual has one, read and wrote the wrong
   elements when its procedure was inlined, and so did its sections passed on to another procedure.
+- **Wrong results:** an array of records passed to a dummy with other lower bounds (`x(0:3)`) read the members of the
+  neighbouring record.
 - **Wrong results:** a dummy bound to a section that starts after the lower bound of its array (`a(1:4)` of `a(0:7)`) read
   and wrote from the start of the array when the callee used it as a whole (`sum(x)`, `x = 0`).
 - **Wrong results:** the bindings did not connect a dummy whose name is reserved in the SDFG (`im`, `re`, `test`, `new`):

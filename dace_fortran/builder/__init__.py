@@ -308,6 +308,8 @@ _LOWERING_PASSES = (
     # dead chain (which would otherwise leak free symbols the bindings cannot
     # bind).  See ``passes/PruneNeverAllocatedMemberDeref.cpp``.
     "hlfir-prune-never-allocated-member-deref,"
+    # Count the subscripts of an inlined array of records from the bounds of its actual, which its members keep.
+    "hlfir-rebase-inlined-record-dummies,"
     "hlfir-flatten-structs,"
     # Must sit AFTER flatten-structs (the struct rewrites it depends on are done)
     # and BEFORE hlfir-preserve-mutable-globals, whose INPUT/MUTABLE

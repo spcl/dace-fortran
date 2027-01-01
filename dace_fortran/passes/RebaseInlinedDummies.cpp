@@ -48,7 +48,13 @@ struct RebaseInlinedDummiesPass
   // NOLINTNEXTLINE(misc-const-correctness): 'id' is defined by the LLVM MLIR_DEFINE_*_TYPE_ID macro.
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RebaseInlinedDummiesPass)
 
-  llvm::StringRef getArgument() const final { return "hlfir-rebase-inlined-dummies"; }
+  /// ``records``: only arrays of records, before ``hlfir-flatten-structs`` replaces them by their members.
+  explicit RebaseInlinedDummiesPass(bool records) : records(records) {}
+  RebaseInlinedDummiesPass(const RebaseInlinedDummiesPass&) = default;
+
+  llvm::StringRef getArgument() const final {
+    return records ? "hlfir-rebase-inlined-record-dummies" : "hlfir-rebase-inlined-dummies";
+  }
   llvm::StringRef getDescription() const final {
     return "Count the subscripts of an inlined dummy from the lower bounds of its actual argument.";
   }
@@ -60,6 +66,8 @@ struct RebaseInlinedDummiesPass
     for (auto decl : declares) {
       if (decl->hasAttr(kRebasedDummyAttr) || boundsSetLater(decl) || decl->hasAttr(kLbHintAttr)) continue;
       int const rank = arrayRankOf(decl.getResult(0));
+      auto const seq = mlir::dyn_cast<fir::SequenceType>(unwrapFIRWrappers(decl.getResult(0).getType()));
+      if (records != (seq && mlir::isa<fir::RecordType>(seq.getEleTy()))) continue;
       auto storage = asAssumedShapeAlias(decl);
       if (!storage || rank <= 0) continue;
       while (auto outer = asAssumedShapeAlias(storage)) storage = outer;
@@ -71,6 +79,18 @@ struct RebaseInlinedDummiesPass
           if (auto dg = mlir::dyn_cast<hlfir::DesignateOp>(user);
               dg && dg.getMemref() == result && !dg.getComponentAttr() && !dg.getIndices().empty())
             subscripted.push_back(dg);
+      // shortcut: a record dummy from 1 over ALLOCATABLE or POINTER records is taken to match them, as before this
+      // pass. Their bounds are known only after the pointer passes, which run on the flattened members.
+      if (records && boundsSetLater(storage)) {
+        auto const own = declaredBounds(decl, rank);
+        if (subscripted.empty() || (own && llvm::all_of(*own, [](const Bound& bound) { return bound.constant == 1; })))
+          continue;
+        decl.emitError("hlfir-rebase-inlined-dummies: the dummy ``")
+            << decl.getUniqName() << "`` has lower bounds of its own over the ALLOCATABLE or POINTER records ``"
+            << storage.getUniqName() << "``, which is unsupported";
+        signalPassFailure();
+        return;
+      }
       if (!subscripted.empty()) {
         auto const own = declaredBounds(decl, rank);
         auto const actual = storageBounds(storage, rank, decl);
@@ -89,6 +109,8 @@ struct RebaseInlinedDummiesPass
   }
 
  private:
+  bool records;
+
   /// The bounds ``decl`` states itself, 1 without a statement.
   static std::optional<Bounds> declaredBounds(hlfir::DeclareOp decl, int rank) {
     Bounds bounds;
@@ -169,6 +191,8 @@ struct RebaseInlinedDummiesPass
 
 }  // namespace
 
-std::unique_ptr<mlir::Pass> createRebaseInlinedDummiesPass() { return std::make_unique<RebaseInlinedDummiesPass>(); }
+std::unique_ptr<mlir::Pass> createRebaseInlinedDummiesPass(bool records) {
+  return std::make_unique<RebaseInlinedDummiesPass>(records);
+}
 
 }  // namespace hlfir_bridge
