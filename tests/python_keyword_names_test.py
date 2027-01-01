@@ -54,7 +54,7 @@ def test_renamed_dummies_keep_their_name_in_the_binding(tmp_path, data, shift, r
     src = f"""
 module keyword_dummy_mod
 contains
-subroutine keyword_dummies({data}, {shift}, {result})
+subroutine keyword_{data}({data}, {shift}, {result})
   implicit none
   integer, intent(in) :: {shift}
   real(8), intent(in) :: {data}(4)
@@ -70,18 +70,19 @@ end module
     shim = f"""
 subroutine run_kern(a, b) bind(c, name="run_kern")
   use iso_c_binding
-  use keyword_dummies_dace_bindings, only: keyword_dummies_dace
+  use keyword_{data}_dace_bindings, only: keyword_{data}_dace
   real(c_double), intent(in) :: a(4)
   real(c_double), intent(out) :: b(4)
-  call keyword_dummies_dace({result}=b, {shift}=3, {data}=a)
+  call keyword_{data}_dace({result}=b, {shift}=3, {data}=a)
 end subroutine
 """
     source, caller = tmp_path / "kernel.f90", tmp_path / "shim.f90"
     source.write_text(src)
     caller.write_text(shim)
-    entry = "keyword_dummy_mod::keyword_dummies"
-    sdfg = build_sdfg(src, tmp_path / "sdfg", name="keyword_dummies", entry=entry).build()
-    sdfg.name = "keyword_dummies"  # the wrapper is named after it, without the suffix of the test helper
+    # One entry name per case: the loader keeps one library per name in a process.
+    name = f"keyword_{data}"
+    sdfg = build_sdfg(src, tmp_path / "sdfg", name=name, entry=f"keyword_dummy_mod::{name}").build()
+    sdfg.name = name  # the wrapper is named after it, without the suffix of the test helper
     sdfg.build_folder = str(tmp_path / "dacecache")
     library = build_fortran_library(
         sdfg, out_dir=tmp_path / "lib", prelude_sources=[source], extra_sources=[caller]

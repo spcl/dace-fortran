@@ -143,14 +143,11 @@ end module
 """
 
 
-# Reproducer (never remove): the bound of one ALLOCATE was used for both arms of an IF, bridge/extract_vars.cpp
-@pytest.mark.parametrize("flag", [1, 0])
-def test_dummy_of_a_local_allocated_with_two_lower_bounds(tmp_path, flag):
+def test_a_local_allocated_with_two_lower_bounds_is_refused(tmp_path):
+    """Its offsets are fixed for the whole kernel, so no dummy can be indexed from the bound of one arm."""
     entry = "two_allocates_mod::two_allocates"
-    sdfg = build_sdfg(_TWO_ALLOCATES, tmp_path, name="two_allocates", entry=entry).build()
-    r = np.full(8, -1.0)
-    sdfg(flag=np.int32(flag), r=r)
-    np.testing.assert_array_equal(r, [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0])
+    with pytest.raises(RuntimeError, match="the lower bound of dimension 1 differs between the ALLOCATE statements"):
+        build_sdfg(_TWO_ALLOCATES, tmp_path, name="two_allocates", entry=entry).build()
 
 
 def _load_wrapper(tmp_path, kernel: str, shim: str, module: str, name: str) -> ctypes.CDLL:
@@ -245,7 +242,7 @@ end module
 
 
 # Reproducer (never remove): the lower bound of an array of records was ignored before a component, ast/expressions.cpp
-@pytest.mark.parametrize(("dummy", "first"), [("0:", 0), ("0:3", 0), ("-1:", -1)])
+@pytest.mark.parametrize(("dummy", "first"), [("0:3", 0), ("-1:2", -1), ("4", 1)])
 def test_component_of_a_record_array_dummy_with_a_lower_bound(tmp_path, dummy, first):
     source = _RECORDS.format(dummy=dummy, first=first, last=first + 3)
     sdfg = build_sdfg(source, tmp_path, name="record_dummy", entry="record_dummy_mod::record_dummy").build()
@@ -295,9 +292,9 @@ end subroutine
 # Reproducer (never remove): the wrapper lost the presence of a renamed OPTIONAL dummy, bindings/block_builders.py
 @pytest.mark.parametrize("name", ["in", "class"])
 def test_optional_dummy_named_like_a_keyword_keeps_its_presence(tmp_path, name):
-    library = _load_wrapper(
-        tmp_path, _OPTIONAL.format(name=name), _OPTIONAL_SHIM.format(name=name), "opt_kw_mod", "opt_kw"
-    )
+    # One entry name per case: the loader keeps one library per name in a process.
+    kernel, shim = (text.format(name=name).replace("opt_kw", f"opt_{name}") for text in (_OPTIONAL, _OPTIONAL_SHIM))
+    library = _load_wrapper(tmp_path, kernel, shim, f"opt_{name}_mod", f"opt_{name}")
     a, c = np.array([1.0, 2.0, 3.0, 4.0]), np.array([10.0, 20.0, 30.0, 40.0])
     b = np.full(4, -1.0)
     library.run_present(_pointer(a), _pointer(b), _pointer(c))

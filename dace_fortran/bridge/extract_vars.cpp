@@ -1451,8 +1451,14 @@ static size_t designateDimCount(hlfir::DesignateOp dg) {
 
 /// Lower bounds of the ROOT declare behind ``sec``'s memref, empty for a deferred shape.
 static std::vector<std::string> sourceRootLowerBounds(hlfir::DesignateOp sec, std::vector<ValueSymbol>* valueSymbols) {
-  hlfir::DeclareOp const srcDecl = sourceDeclareOf(sec.getMemref());
-  return srcDecl ? resolveLowerBounds(srcDecl, valueSymbols) : std::vector<std::string>{};
+  hlfir::DeclareOp srcDecl = sourceDeclareOf(sec.getMemref());
+  if (!srcDecl) return {};
+  // An inlined assumed-shape dummy starts at 1. That of the entry starts where its caller says.
+  bool const later = hasFortranAttr(
+      srcDecl.getFortranAttrs(), fir::FortranVariableFlagsEnum::allocatable | fir::FortranVariableFlagsEnum::pointer);
+  if (!srcDecl.getShape() && !later && srcDecl.getDummyScope() && srcDecl.getMemref().getDefiningOp())
+    return std::vector<std::string>(arrayRankOf(srcDecl.getResult(0)), "1");
+  return resolveLowerBounds(srcDecl, valueSymbols);
 }
 
 /// Offset term per source dim of ``sec`` (``offset_<src>_d<i>``, "" when the bound is proved 1). Bounds come from the

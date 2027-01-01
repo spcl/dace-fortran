@@ -168,6 +168,8 @@ _LOWERING_PASSES = (
     # Erase guards that dereference a never-allocated record member (already UB in Fortran), before flatten-structs
     # mints unbindable companions.
     "hlfir-prune-never-allocated-member-deref,"
+    # Count the subscripts of an inlined array of records from the bounds of its actual, which its members keep.
+    "hlfir-rebase-inlined-record-dummies,"
     "hlfir-flatten-structs,"
     # After flatten-structs and before preserve-mutable-globals, which must see the globals minted here.
     "hlfir-flatten-global-scalar-reads,"
