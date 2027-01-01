@@ -7,7 +7,7 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
-## Unreleased
+## 2.0.0a14 (2027-01-01)
 
 - An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past
   the first dimension of the array. The numbers were right only in column-major layout. The dummy is now a view, or the
