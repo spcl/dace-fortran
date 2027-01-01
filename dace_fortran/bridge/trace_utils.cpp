@@ -24,6 +24,13 @@ void setManglingOverride(const std::string& mangled, const std::string& shortNam
   kManglingOverride[mangled] = shortName;
 }
 
+// mangled -> prefix of a name that DaCe or Python would read as something else.
+static thread_local std::unordered_map<std::string, std::string> kReservedNamePrefix;
+
+void setReservedNamePrefix(const std::string& mangled, const std::string& prefix) {
+  kReservedNamePrefix[mangled] = prefix;
+}
+
 // Inlined-callee alias declare uniq_name -> its root declare's uniq_name (see buildCollisionSet); ``extractName``
 // names an alias by its root, resolved at lookup time so later renames of the root carry over.
 static thread_local std::unordered_map<std::string, std::string> kAliasRoot;
@@ -61,6 +68,7 @@ static bool funcHasDeclareTail(mlir::Operation* func, llvm::StringRef tail) {
 
 void clearManglingOverrides() {
   kManglingOverride.clear();
+  kReservedNamePrefix.clear();
   kAliasRoot.clear();
   kEntryScope.clear();
   kShortNameCollisions.clear();
@@ -99,6 +107,7 @@ std::string extractName(const std::string& m) {
   auto p = m.rfind('E');
   std::string name = p != std::string::npos ? m.substr(p + 1) : m;
 
+  bool qualified = false;
   // Qualify only names that collide across scopes, else unused inlined-callee dummies add SDFG signature variables.
   if (!kEntryScope.empty()) {
     std::string const scope = getFScope(m);
@@ -109,9 +118,14 @@ std::string extractName(const std::string& m) {
       if (collides) {
         std::string const prefix = scope + "_";
         if (name.compare(0, prefix.size(), prefix) != 0) name = prefix + name;
+        qualified = true;
       }
     }
   }
+  // After the scope: same-named locals of two procedures must not meet again under one prefix.
+  if (!qualified)
+    if (auto reserved = kReservedNamePrefix.find(m); reserved != kReservedNamePrefix.end())
+      name = reserved->second + name;
 
   // Sanitize dots: flang emits compiler-generated globals like _QQro.4xi4.0 whose names contain '.', which DaCe's
   // NestedDict rejects as a nested-key separator. Collision-free since Fortran identifiers can't contain '.'.
@@ -679,6 +693,10 @@ static std::string traceExtentExprMemo(mlir::Value v, llvm::DenseMap<mlir::Opera
           if (!base.empty()) return base + "_d" + std::to_string(*dim);
         }
       }
+      if (bd->hasAttr(kStorageLowerBoundAttr) && v == bd.getResult(0))
+        if (auto const dim = traceConstInt(bd.getDim()))
+          if (auto const base = traceToDecl(bd.getVal()); !base.empty())
+            return "offset_" + base + "_d" + std::to_string(*dim);
       return "";
     }
 
@@ -948,6 +966,11 @@ hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl) {
     break;
   }
   return {};
+}
+
+hlfir::DeclareOp aliasedStorage(hlfir::DeclareOp decl) {
+  while (auto outer = asAssumedShapeAlias(decl)) decl = outer;
+  return decl;
 }
 
 ShapeOperandInfo classifyShapeOperand(mlir::Value shape) {

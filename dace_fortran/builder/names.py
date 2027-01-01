@@ -8,6 +8,8 @@ emitters can use these names without a circular import.
 
 from __future__ import annotations
 
+import keyword
+
 # Fortran identifiers that break sympy parsing of memlet and interstate strings: ``test`` / ``doctest`` do not
 # sympify, and ``im`` / ``re`` / ``ln`` are sympy functions (QE uses ``im`` and ``ln`` as variables). Other sympy
 # names (``S``, ``N``, ``zeta``, ``gamma``) shadow without raising and are common Fortran variables, so renaming them
@@ -117,3 +119,12 @@ SYMPY_RESERVED_NAMES = frozenset({"test", "doctest", "im", "re", "ln", "limit"})
 RESERVED_DACE_NAMES = SYMPY_RESERVED_NAMES | CPP_KEYWORDS
 
 DACE_NAME_PREFIX = "program_"
+
+
+def python_keyword_of(name: str) -> str | None:
+    """The Fortran name of a dummy the bridge renamed because Python reads it as a keyword (``program_in`` -> ``in``).
+
+    The bridge does this rename, before any expression is written: in text, ``in`` and ``not`` are also operators.
+    """
+    fortran_name = name.removeprefix(DACE_NAME_PREFIX)
+    return fortran_name if fortran_name != name and keyword.iskeyword(fortran_name) else None
