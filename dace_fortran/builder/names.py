@@ -8,6 +8,8 @@ emitters can use these names without a circular import.
 
 from __future__ import annotations
 
+import keyword
+
 # Sympy module-level attributes that turn user-source identifiers into
 # parser hazards.  ``test`` / ``doctest`` are ``LazyFunction`` wrappers
 # that fail sympify with ``cannot sympify object of type LazyFunction``
@@ -141,3 +143,12 @@ SYMPY_RESERVED_NAMES = frozenset({"test", "doctest", "im", "re", "ln", "limit"})
 RESERVED_DACE_NAMES = SYMPY_RESERVED_NAMES | CPP_KEYWORDS
 
 DACE_NAME_PREFIX = "program_"
+
+
+def python_keyword_of(name: str) -> str | None:
+    """The Fortran name of a dummy the bridge renamed because Python reads it as a keyword (``program_in`` -> ``in``).
+
+    The bridge does this rename, before any expression is written: in text, ``in`` and ``not`` are also operators.
+    """
+    fortran_name = name.removeprefix(DACE_NAME_PREFIX)
+    return fortran_name if fortran_name != name and keyword.iskeyword(fortran_name) else None

@@ -5,6 +5,21 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
+## Unreleased
+
+- Variables named like Python keywords (`in`, `is`, `from`, `lambda`) build. The bindings keep the Fortran names of dummies.
+- **Wrong results:** a local `e`, `s` or `pi` of an inlined procedure shared its storage with a local of the same name in the
+  caller. Locals named like an intrinsic (`max`, `sum`) had the same fault.
+- **Wrong results:** a dummy with a lower bound other than 1 (`x(0:)`), or whose actual has one, read and wrote the wrong
+  elements when its procedure was inlined, and so did its sections passed on to another procedure.
+- **Wrong results:** an array of records passed to a dummy with other lower bounds (`x(0:3)`) read the members of the
+  neighbouring record.
+- **Wrong results:** a dummy bound to a section that starts after the lower bound of its array (`a(1:4)` of `a(0:7)`) read
+  and wrote from the start of the array when the callee used it as a whole (`sum(x)`, `x = 0`).
+- **Wrong results:** the bindings did not connect a dummy whose name is reserved in the SDFG (`im`, `re`, `test`, `new`):
+  the kernel worked on an empty local instead, and its results were lost.
+- `inline_external` binds callee dummies that have another name in the SDFG (`im`, `new`, `in`).
+
 ## 1.7.5 (2027-01-01)
 
 - An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past

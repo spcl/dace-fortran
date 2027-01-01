@@ -179,6 +179,14 @@ inline std::optional<llvm::SmallVector<mlir::Value, 4>> shiftLowerBounds(mlir::V
   return std::nullopt;
 }
 
+/// The first user of ``v`` that is an ``OpT``, null when there is none.
+template <typename OpT>
+OpT firstUser(mlir::Value v) {
+  for (auto* u : v.getUsers())
+    if (auto op = mlir::dyn_cast<OpT>(u)) return op;
+  return {};
+}
+
 /// The declare a designate, load or convert chain starts at, null when it starts elsewhere.
 inline hlfir::DeclareOp traceToRootDeclare(mlir::Value v) {
   for (int i = 0; i < 128 && v; ++i) {

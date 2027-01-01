@@ -127,6 +127,19 @@ class AliasResolution(NamedTuple):
     access: AccessLike
 
 
+def _bound_shift(builder: SDFGBuilder, v: VarLike, src_dim: int, dummy_dim: int) -> str:
+    """What an index of the section dummy ``v`` gains when it names its source: both count from their own lower bound.
+    Empty when the bounds are the same."""
+    source = builder.arrays.get(v.view_source)
+    if source is None or dummy_dim >= len(v.lower_bounds):
+        return ""
+    own = v.lower_bounds[dummy_dim]
+    bound = source.lower_bounds[src_dim] if src_dim < len(source.lower_bounds) else "?"
+    if own in (bound, "?"):
+        return ""
+    return f"({_offset_token(v.view_source, src_dim) if bound == '?' else bound}) - ({own})"
+
+
 def resolve_section_alias(builder: SDFGBuilder, array_name: str, access: AccessLike) -> AliasResolution:
     """If ``array_name`` is a trivial ``section_alias`` slice (full-range
     triplets + scalar drops only), return ``(source_name, spliced_access)``
@@ -146,8 +159,14 @@ def resolve_section_alias(builder: SDFGBuilder, array_name: str, access: AccessL
     dummy_exprs = list(access.index_exprs or [])
     dummy_vars = list(access.index_vars or [])
     new_exprs, new_vars = [], []
-    for _src_dim, slot, dummy_dim in iter_view_dim_map(v.view_dim_map):
-        if dummy_dim is not None:
+    for src_dim, slot, dummy_dim in iter_view_dim_map(v.view_dim_map):
+        index = next(
+            (e[dummy_dim] for e in (dummy_exprs, dummy_vars) if dummy_dim is not None and dummy_dim < len(e)), ""
+        )
+        if index and dummy_dim is not None and (shift := _bound_shift(builder, v, src_dim, dummy_dim)):
+            new_exprs.append(f"(({index}) + {shift})")
+            new_vars.append("")
+        elif dummy_dim is not None:
             new_exprs.append(dummy_exprs[dummy_dim] if dummy_dim < len(dummy_exprs) else "")
             new_vars.append(dummy_vars[dummy_dim] if dummy_dim < len(dummy_vars) else "")
         else:

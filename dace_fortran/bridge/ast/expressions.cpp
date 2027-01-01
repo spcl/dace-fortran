@@ -376,7 +376,10 @@ std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned 
   auto const kind = classifyShapeOperand(decl.getShape()).kind;
   bool const ownBounds = (kind == ShapeOperandInfo::Shift || kind == ShapeOperandInfo::ShapeShift) &&
                          traceToDecl(decl.getResult(0)) == arr;
-  if (auto outer = asAssumedShapeAlias(decl); outer && !ownBounds) decl = outer;
+  if (decl->hasAttr(kRebasedDummyAttr))
+    decl = aliasedStorage(decl);
+  else if (auto outer = asAssumedShapeAlias(decl); outer && !ownBounds)
+    decl = outer;
   // ALLOCATE and pointer association set the lower bounds after the declare: only the offset symbol has them.
   if (auto attrs = decl.getFortranAttrs()) {
     if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable) ||
@@ -564,7 +567,7 @@ std::string buildDesignateIndexExpr(hlfir::DesignateOp dg, unsigned dim, mlir::V
   // array's offset is the caller's lb.  Add ``(lb_outer - 1)`` so
   // the memlet form gives the right element after specialise.
   auto declOp = mlir::dyn_cast<hlfir::DeclareOp>(defOp);
-  if (!declOp) return raw;
+  if (!declOp || declOp->hasAttr(kRebasedDummyAttr)) return raw;
   auto outer = asAssumedShapeAlias(declOp);
   if (!outer) return raw;
   auto lbs = declareLowerBounds(outer);
@@ -998,6 +1001,7 @@ std::string buildExpr(mlir::Value val, int d) {
     }
     if (!dimC || arrName.empty()) return "?";
     auto const dim = static_cast<unsigned>(*dimC);
+    if (resIdx == 0 && def->hasAttr(kStorageLowerBoundAttr)) return "offset_" + arrName + "_d" + std::to_string(dim);
 
     // Try to get the extent / lb from the declare's shape operand.
     // For inlined assumed-shape callee aliases (no shape on the
@@ -1108,35 +1112,17 @@ std::string buildExpr(mlir::Value val, int d) {
     }
     // Extent (#1):
     if (resIdx == 1) {
-      if (shapeVal) {
-        if (auto sh = mlir::dyn_cast<fir::ShapeOp>(shapeVal.getDefiningOp())) {
-          if (dim < sh.getExtents().size()) {
-            auto s = buildIndexExpr(sh.getExtents()[dim], d + 1);
-            if (!s.empty() && s != "?") return s;
-            // ``buildIndexExpr`` doesn't handle Flang's
-            // ``max(ext, 0)`` extent-clamp idiom (an
-            // ``arith.select`` over an ``arith.cmpi sgt``).
-            // ``traceExtentExpr`` peels the clamp -- it's what
-            // ``extract_vars`` already uses to derive
-            // ``v.shape_symbols``.  Routes the box_dims extent
-            // for an explicit-shape caller (``arr(n)``) directly
-            // to ``n`` instead of falling through to the
-            // synthetic ``<arr>_d<dim>`` symbol, which the
-            // caller wouldn't know to bind.
-            auto te = traceExtentExpr(sh.getExtents()[dim]);
-            if (!te.empty() && te != "?") return te;
-          }
-        }
-        if (auto ss = mlir::dyn_cast<fir::ShapeShiftOp>(shapeVal.getDefiningOp())) {
-          auto ops = ss->getOperands();
-          unsigned const extIdx = (2 * dim) + 1;
-          if (extIdx < ops.size()) {
-            auto s = buildIndexExpr(ops[extIdx], d + 1);
-            if (!s.empty() && s != "?") return s;
-            auto te = traceExtentExpr(ops[extIdx]);
-            if (!te.empty() && te != "?") return te;
-          }
-        }
+      auto info = classifyShapeOperand(shapeVal);
+      // ``x(0:)`` states only its lower bound: the extent is that of its actual.
+      if (auto decl = arrayVal.getDefiningOp<hlfir::DeclareOp>(); decl && info.extents.empty())
+        info = classifyShapeOperand(aliasedStorage(decl).getShape());
+      if (dim < info.extents.size()) {
+        auto s = buildIndexExpr(info.extents[dim], d + 1);
+        if (!s.empty() && s != "?") return s;
+        // traceExtentExpr also peels flang's ``max(ext, 0)`` clamp, so an explicit-shape ``arr(n)`` resolves to ``n``
+        // and not to a synthetic symbol no caller binds.
+        auto te = traceExtentExpr(info.extents[dim]);
+        if (!te.empty() && te != "?") return te;
       }
       if (auto ss = resolveAllocShapeShift()) {
         auto ops = ss->getOperands();

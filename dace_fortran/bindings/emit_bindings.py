@@ -8,6 +8,7 @@ Real work lives in sibling modules (``flatten_plan.py`` data model,
 ``assemble_module``); this file is pure orchestration.
 """
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,11 +21,45 @@ from dace_fortran.bindings.block_builders import (
     build_wrapper_body,
     build_wrapper_head,
     build_wrapper_tail,
+    dace_call_order,
+    init_sym_names,
     splice_acc_staging,
 )
 from dace_fortran.bindings.flatten_plan import FlattenPlan
 from dace_fortran.bindings.fortran_interface import OriginalInterface
 from dace_fortran.bindings.frozen_signature import FrozenSignature
+
+# A symbol the SDFG names after an array or scalar: its offset, extent, presence, allocation status or an element.
+_DERIVED_SYMBOL = re.compile(r"(offset_|__sym_)?(\w+?)(_d\d+|_present|_allocated|(?:_\d+)+)?")
+
+
+def _renamed(text: str, names: dict[str, str]) -> str:
+    """``text`` with the arrays and scalars of ``names`` renamed, also in the symbols derived from them."""
+
+    def rename(match: re.Match[str]) -> str:
+        if match[0] in names:
+            return names[match[0]]
+        parts = _DERIVED_SYMBOL.fullmatch(match[0])
+        if parts is None or parts[2] not in names:
+            return match[0]
+        return (parts[1] or "") + names[parts[2]] + (parts[3] or "")
+
+    return re.sub(r"\b\w+\b", rename, text)
+
+
+def _with_names(frozen: FrozenSignature, names: dict[str, str]) -> FrozenSignature:
+    """The signature with the SDFG names of ``names`` replaced, in the same argument order."""
+    return replace(
+        frozen,
+        args=tuple(
+            replace(a, sdfg_name=names.get(a.sdfg_name, a.sdfg_name), shape=tuple(_renamed(s, names) for s in a.shape))
+            for a in frozen.args
+        ),
+        free_symbols=tuple(_renamed(s, names) for s in frozen.free_symbols),
+        symbol_outputs={names.get(k, k): v for k, v in frozen.symbol_outputs.items()},
+        module_symbol_origins={names.get(k, k): v for k, v in frozen.module_symbol_origins.items()},
+        module_symbol_members={names.get(k, k): v for k, v in frozen.module_symbol_members.items()},
+    )
 
 
 def emit_bindings(
@@ -76,31 +111,36 @@ def emit_bindings(
     # A written symbol leaves in a ``__return_<i>`` array, which is no Fortran name: the wrapper uses ``<name>_out``.
     returned = {a.sdfg_name: a.fortran_name for a in frozen.args if a.sdfg_name.startswith("__return_")}
     if returned:
-        frozen = replace(
-            frozen,
-            args=tuple(replace(a, sdfg_name=returned.get(a.sdfg_name, a.sdfg_name)) for a in frozen.args),
-            symbol_outputs={returned.get(k, k): v for k, v in frozen.symbol_outputs.items()},
-            module_symbol_origins={returned.get(k, k): v for k, v in frozen.module_symbol_origins.items()},
-            module_symbol_members={returned.get(k, k): v for k, v in frozen.module_symbol_members.items()},
-        )
+        frozen = _with_names(frozen, returned)
         dace_arglist = tuple(returned.get(n, n) for n in dace_arglist)
     from dace_fortran.bindings.acc_transfers import plan_frozen_transfers
 
+    # The wrapper passes its dummies by position, so it keeps their Fortran names where the SDFG has others (``im``,
+    # ``in``). The orders are those of the SDFG names.
+    dummies = {a.name for a in iface.args}
+    reserved = {
+        a.sdfg_name: a.fortran_name for a in frozen.args if a.sdfg_name not in dummies and a.fortran_name in dummies
+    }
+    wrapper = _with_names(frozen, reserved)
+    call_order = tuple(
+        _renamed(a if isinstance(a, str) else a.sdfg_name, reserved) for a in dace_call_order(frozen, dace_arglist)
+    )
+    init_order = tuple(_renamed(n, reserved) for n in init_sym_names(frozen, init_symbols))
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     enum_maps = enum_maps or {}
     if acc_residency is None:
-        acc_residency = plan_frozen_transfers(frozen)
+        acc_residency = plan_frozen_transfers(wrapper)
 
     blocks = {
         "c_interface": build_c_interface(frozen, iface, dace_arglist, init_symbols),
         "handle_state": build_handle_state(iface),
-        "wrapper_head": build_wrapper_head(frozen, iface, plan, enum_maps=enum_maps),
-        "wrapper_body": build_wrapper_body(frozen, iface, plan, enum_maps=enum_maps),
+        "wrapper_head": build_wrapper_head(wrapper, iface, plan, enum_maps=enum_maps),
+        "wrapper_body": build_wrapper_body(wrapper, iface, plan, enum_maps=enum_maps),
         "wrapper_tail": build_wrapper_tail(
-            frozen, iface, plan, dace_arglist, enum_maps=enum_maps, init_symbols=init_symbols
+            wrapper, iface, plan, call_order, enum_maps=enum_maps, init_symbols=init_order
         ),
     }
     blocks = splice_acc_staging(blocks, iface.entry, acc_residency, directive)
-    out_file.write_text(assemble_module(iface, frozen, blocks, plan, downcasts))
+    out_file.write_text(assemble_module(iface, wrapper, blocks, plan, downcasts))
     return out_file

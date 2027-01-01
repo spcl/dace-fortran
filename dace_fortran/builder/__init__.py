@@ -93,7 +93,7 @@ from dace_fortran.builder.emit_library import (
     emit_unsupported_libcall,
 )
 from dace_fortran.builder.emit_tasklet import emit_scalar_assign
-from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES
+from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES, python_keyword_of
 from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
 from dace_fortran.builder.view_interstate_reads import stage_view_reads_off_interstate_edges
@@ -308,6 +308,8 @@ _LOWERING_PASSES = (
     # dead chain (which would otherwise leak free symbols the bindings cannot
     # bind).  See ``passes/PruneNeverAllocatedMemberDeref.cpp``.
     "hlfir-prune-never-allocated-member-deref,"
+    # Count the subscripts of an inlined array of records from the bounds of its actual, which its members keep.
+    "hlfir-rebase-inlined-record-dummies,"
     "hlfir-flatten-structs,"
     # Must sit AFTER flatten-structs (the struct rewrites it depends on are done)
     # and BEFORE hlfir-preserve-mutable-globals, whose INPUT/MUTABLE
@@ -360,6 +362,9 @@ _LOWERING_PASSES = (
     # Copy a scalar that bounds a declared array and is written afterwards. After default-intent, which keeps a
     # written dummy's entry value in the dummy itself.
     "hlfir-snapshot-declared-bounds,"
+    # Count the subscripts of an inlined dummy from the bounds of its actual. After the snapshot, which keeps the bounds
+    # it reads at their value on entry.
+    "hlfir-rebase-inlined-dummies,"
     # Classify ``fir.global`` ops as INPUT vs MUTABLE based on whether
     # the IR writes them.  INPUT globals (no in-IR writes -- the caller
     # mutates them from OUTSIDE via the bindings layer) have their
@@ -1037,6 +1042,9 @@ class SDFGBuilder:
         # original Fortran name on the Python wrapper, so user-side
         # calls (``sdfg(test=arr)``) keep working.
         self.dace_name_map = _rename_reserved_collisions(sdfg)
+        self.dace_name_map |= {
+            fortran_name: v.fortran_name for v in self.variables if (fortran_name := python_keyword_of(v.fortran_name))
+        }
         # Always-on post-emit substitution.  ``offset_values`` carries
         # two flavours of mapping: int constants (``offset_d_d0 = 50``
         # for ``dimension(50:54)``) and symbol aliases (``offset_d_d0 =
@@ -1683,7 +1691,8 @@ class SDFGBuilder:
         for sdfg_name_, desc in arglist_items:
             if sdfg_name_ in leaked_syms:
                 continue  # leaked-but-unused; not a real argument
-            user_key = dace_to_user.get(sdfg_name_, sdfg_name_)
+            # The builder knows a name that the bridge renamed only by its new name.
+            user_key = sdfg_name_ if python_keyword_of(sdfg_name_) else dace_to_user.get(sdfg_name_, sdfg_name_)
             v = self.arrays.get(user_key) or self.symbols.get(user_key) or self.scalars.get(user_key)
             _dt = desc.dtype
             if sdfg_name_ in ("dace_user_comm", "dace_user_comm_size"):
@@ -1728,7 +1737,7 @@ class SDFGBuilder:
                 module_symbol_origins[sdfg_name_] = origin
             args_list.append(
                 FrozenArg(
-                    fortran_name=v.fortran_name if v is not None else user_key,
+                    fortran_name=(python_keyword_of(v.fortran_name) or v.fortran_name) if v is not None else user_key,
                     sdfg_name=sdfg_name_,
                     kind=kind,
                     dtype=dtype_str,
@@ -1800,7 +1809,8 @@ class SDFGBuilder:
                 *(
                     v.unbindable_reason
                     for v in self.variables
-                    if v.unbindable_reason and v.fortran_name not in argument_names
+                    if v.unbindable_reason
+                    and (python_keyword_of(v.fortran_name) or v.fortran_name) not in argument_names
                 ),
                 *self._unreturned_writes,
             ),

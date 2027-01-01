@@ -612,8 +612,11 @@ def inline_external(sdfg: dace.SDFG, name: str, callee_sdfg: dace.SDFG) -> int:
                 targets.append((state, node))
     if not targets:
         return 0
-    callee_args = positional_arguments(callee_sdfg)
-    returned = returned_dummies(callee_sdfg)
+    frozen = get_frozen_signature(callee_sdfg)
+    # A dummy with a reserved name (``im``, ``in``) has another name in the SDFG.
+    sdfg_names = {a.fortran_name: a.sdfg_name for a in frozen.args} if frozen else {}
+    callee_args = [sdfg_names.get(a, a) for a in positional_arguments(callee_sdfg)]
+    returned = {array: sdfg_names.get(a, a) for array, a in returned_dummies(callee_sdfg).items()}
     callee_symbols = {str(s) for s in callee_sdfg.free_symbols}
     replaced = 0
     for state, node in targets:
