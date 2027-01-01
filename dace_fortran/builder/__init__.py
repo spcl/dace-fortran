@@ -81,7 +81,7 @@ from dace_fortran.builder.emit_library import (
 from dace_fortran.builder.emit_tasklet import emit_scalar_assign
 from dace_fortran.builder.hoist_conditional_sizing import hoist_conditional_sizing
 from dace_fortran.builder.loop_local_arrays import place_loop_local_arrays_on_stack
-from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES
+from dace_fortran.builder.names import DACE_NAME_PREFIX, RESERVED_DACE_NAMES, python_keyword_of
 from dace_fortran.builder.post_gen import run_post_gen_passes
 from dace_fortran.builder.prune_unused_arrays import prune_unused_arrays
 from dace_fortran.builder.records import NodeLike, SyntheticVar, VarLike, global_is_baked_constant
@@ -188,6 +188,9 @@ _LOWERING_PASSES = (
     # Copy a scalar that bounds a declared array and is written afterwards. After default-intent, which keeps a
     # written dummy's entry value in the dummy itself.
     "hlfir-snapshot-declared-bounds,"
+    # Count the subscripts of an inlined dummy from the bounds of its actual. After the snapshot, which keeps the bounds
+    # it reads at their value on entry.
+    "hlfir-rebase-inlined-dummies,"
     # Clear the initialiser of globals the IR never writes, else sccp bakes it over the caller's value. After
     # inline-all, before sccp.
     "hlfir-preserve-mutable-globals,"
@@ -650,6 +653,9 @@ class SDFGBuilder:
         # Rename identifiers colliding with sympy attributes. ``dace_name_map`` keeps the Fortran names on the Python
         # side.
         self.dace_name_map = _rename_reserved_collisions(sdfg)
+        self.dace_name_map |= {
+            fortran_name: v.fortran_name for v in self.variables if (fortran_name := python_keyword_of(v.fortran_name))
+        }
         # Substitute the offsets: constants become literals (transformations match integer constants), aliases are
         # renamed to their source symbol.
         const_offsets: dict[str, int] = {}
@@ -1066,7 +1072,8 @@ class SDFGBuilder:
         for sdfg_name_, desc in arglist_items:
             if sdfg_name_ in leaked_syms:
                 continue  # leaked-but-unused; not a real argument
-            user_key = dace_to_user.get(sdfg_name_, sdfg_name_)
+            # The builder knows a name that the bridge renamed only by its new name.
+            user_key = sdfg_name_ if python_keyword_of(sdfg_name_) else dace_to_user.get(sdfg_name_, sdfg_name_)
             v = self.arrays.get(user_key) or self.symbols.get(user_key) or self.scalars.get(user_key)
             if sdfg_name_ in ("dace_user_comm", "dace_user_comm_size"):
                 # Process-grid symbols are sourced by the bindings' init path from the communicator.
@@ -1096,7 +1103,7 @@ class SDFGBuilder:
             record = v if v is not None else SyntheticVar(fortran_name=user_key)
             args_list.append(
                 FrozenArg(
-                    fortran_name=record.fortran_name,
+                    fortran_name=python_keyword_of(record.fortran_name) or record.fortran_name,
                     sdfg_name=sdfg_name_,
                     kind=kind,
                     dtype=dtype_str,
@@ -1157,7 +1164,8 @@ class SDFGBuilder:
                 *(
                     v.unbindable_reason
                     for v in self.variables
-                    if v.unbindable_reason and v.fortran_name not in argument_names
+                    if v.unbindable_reason
+                    and (python_keyword_of(v.fortran_name) or v.fortran_name) not in argument_names
                 ),
                 *self._unreturned_writes,
             ),

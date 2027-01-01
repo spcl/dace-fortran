@@ -81,6 +81,12 @@ inline constexpr const char* kShapeHintAttr = "hlfir_bridge.shape_hint";
 /// flattened dim.
 inline constexpr const char* kLbHintAttr = "hlfir_bridge.lb_hint";
 
+/// UnitAttr on an inlined dummy whose subscripts ``hlfir-rebase-inlined-dummies`` counts from the bounds of its actual.
+inline constexpr const char* kRebasedDummyAttr = "hlfir_bridge.rebased_dummy";
+
+/// UnitAttr on a ``fir.box_dims`` whose lower bound is the one the memlets of the array subtract, its offset symbol.
+inline constexpr const char* kStorageLowerBoundAttr = "hlfir_bridge.storage_lower_bound";
+
 /// StringAttr on a kernel local that stands for state of the caller no binding can hand back: why, for the
 /// variable's ``unbindable_reason``.
 inline constexpr const char* kUnbindableAttr = "hlfir_bridge.unbindable";
@@ -109,6 +115,8 @@ std::string extractName(const std::string& mangled);
 /// Register mangled -> shortName override for extractName, used by extract_vars to break short-name collisions between
 /// caller and inlined-callee dummy declares. Per thread.
 void setManglingOverride(const std::string& mangled, const std::string& shortName);
+/// Puts ``prefix`` before the short name of ``mangled`` in extractName, unless a scope prefix already sets it apart.
+void setReservedNamePrefix(const std::string& mangled, const std::string& prefix);
 /// Names the inlined-callee alias declare ``aliasMangled`` after its root declare ``rootMangled`` in ``extractName``.
 void setAliasRoot(const std::string& aliasMangled, const std::string& rootMangled);
 
@@ -246,6 +254,8 @@ llvm::SmallVector<mlir::Value, 4> extractExtents(mlir::Value shape);
 
 /// The outer declare when ``decl`` is an inlined assumed-shape callee alias sharing its storage, else null.
 hlfir::DeclareOp asAssumedShapeAlias(hlfir::DeclareOp decl);
+/// The declare that owns the storage an inlined dummy names, ``decl`` itself for any other.
+hlfir::DeclareOp aliasedStorage(hlfir::DeclareOp decl);
 
 /// The storage operand of a box reinterpret (fir.convert/load/embox/rebox/box_addr, hlfir.copy_in), else null.
 mlir::Value boxOperand(mlir::Operation* op);

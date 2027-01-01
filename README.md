@@ -177,10 +177,11 @@ Order = `DEFAULT_PIPELINE` in `dace_fortran/builder/__init__.py` (`MULTI_FILE_PI
 | 33 | `hlfir-default-intent` | Intent-less dummies default to `intent_inout`. |
 | 34 | `lift-cf-to-scf` | Raw-CFG loops (`DO WHILE`, `DO…EXIT`) → `scf.while` + `scf.if`. |
 | 35 | `hlfir-snapshot-declared-bounds` | Copy a scalar that bounds a declared array and is written afterwards, so the bounds keep their value. |
-| 36 | `hlfir-preserve-mutable-globals` | Clear init bodies of caller-mutable globals so `sccp` cannot fold their loads. |
-| 37 | `hlfir-fold-assumed-rank-queries` | Fold `fir.box_rank` / `fir.is_assumed_size` when the rank / shape is statically known. |
-| 38 | `hlfir-fold-constant-scalars` | Promote scalar stack variables with a single constant store to SSA constants. |
-| 39–41 | `sccp,canonicalize,cse` | Fold, simplify, deduplicate. |
+| 36 | `hlfir-rebase-inlined-dummies` | Count the subscripts of an inlined dummy from the lower bounds of its actual. |
+| 37 | `hlfir-preserve-mutable-globals` | Clear init bodies of caller-mutable globals so `sccp` cannot fold their loads. |
+| 38 | `hlfir-fold-assumed-rank-queries` | Fold `fir.box_rank` / `fir.is_assumed_size` when the rank / shape is statically known. |
+| 39 | `hlfir-fold-constant-scalars` | Promote scalar stack variables with a single constant store to SSA constants. |
+| 40–42 | `sccp,canonicalize,cse` | Fold, simplify, deduplicate. |
 
 ### Bridge (HLFIR → SDFG)
 

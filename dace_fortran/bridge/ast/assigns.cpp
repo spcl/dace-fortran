@@ -1086,6 +1086,7 @@ std::string declaredLowerBound(mlir::Value memref, const std::string& name, unsi
       continue;
     }
     if (auto decl = mlir::dyn_cast_or_null<hlfir::DeclareOp>(d)) {
+      if (decl->hasAttr(kRebasedDummyAttr)) return declaredLowerBound(aliasedStorage(decl).getResult(0), name, dim);
       std::string lower = rootLowerBound(memref, name, dim);
       // An assumed-shape dummy has no shape operand and starts at 1. An inlined one has no offset symbol at all.
       bool const boundLater = decl.getFortranAttrs() &&

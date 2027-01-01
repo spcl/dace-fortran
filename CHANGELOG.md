@@ -7,6 +7,17 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+- Variables named like Python keywords (`in`, `is`, `from`, `lambda`) build. The bindings keep the Fortran names of dummies.
+- **Wrong results:** a local `e`, `s` or `pi` of an inlined procedure shared its storage with a local of the same name in the
+  caller. Locals named like an intrinsic (`max`, `sum`) had the same fault.
+- **Wrong results:** a dummy with a lower bound other than 1 (`x(0:)`), or whose actual has one, read and wrote the wrong
+  elements when its procedure was inlined, and so did its sections passed on to another procedure.
+- **Wrong results:** the bindings did not connect a dummy whose name is reserved in the SDFG (`im`, `re`, `test`, `new`):
+  the kernel worked on an empty local instead, and its results were lost.
+- `inline_external` binds callee dummies that have another name in the SDFG (`im`, `new`, `in`).
+
 ## 2.0.0a14 (2027-01-01)
 
 - An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past

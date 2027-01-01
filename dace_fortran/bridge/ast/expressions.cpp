@@ -293,7 +293,10 @@ std::string rootLowerBound(mlir::Value memref, const std::string& arr, unsigned 
   auto const kind = classifyShapeOperand(decl.getShape()).kind;
   bool const ownBounds = (kind == ShapeOperandInfo::Shift || kind == ShapeOperandInfo::ShapeShift) &&
                          traceToDecl(decl.getResult(0)) == arr;
-  if (auto outer = asAssumedShapeAlias(decl); outer && !ownBounds) decl = outer;
+  if (decl->hasAttr(kRebasedDummyAttr))
+    decl = aliasedStorage(decl);
+  else if (auto outer = asAssumedShapeAlias(decl); outer && !ownBounds)
+    decl = outer;
   // ALLOCATE and pointer association set the lower bounds after the declare: only the offset symbol has them.
   if (auto attrs = decl.getFortranAttrs()) {
     if (bitEnumContainsAny(*attrs, fir::FortranVariableFlagsEnum::allocatable) ||
@@ -429,7 +432,7 @@ std::string buildDesignateIndexExpr(hlfir::DesignateOp dg, unsigned dim, mlir::V
 
   // Assumed-shape alias.
   auto declOp = mlir::dyn_cast<hlfir::DeclareOp>(defOp);
-  if (!declOp) return raw;
+  if (!declOp || declOp->hasAttr(kRebasedDummyAttr)) return raw;
   auto outer = asAssumedShapeAlias(declOp);
   if (!outer) return raw;
   auto lbs = declareLowerBounds(outer);
@@ -655,6 +658,7 @@ std::string buildExpr(mlir::Value val, int d) {
     std::string const& arrName = array.second;
     if (!dimC || arrName.empty()) return "?";
     auto const dim = static_cast<unsigned>(*dimC);
+    if (resIdx == 0 && def->hasAttr(kStorageLowerBoundAttr)) return "offset_" + arrName + "_d" + std::to_string(dim);
 
     // The declare's shape, or the outer declare's for an inlined assumed-shape alias.
     mlir::Value shapeVal;
@@ -713,7 +717,10 @@ std::string buildExpr(mlir::Value val, int d) {
     }
     // Extent (#1):
     if (resIdx == 1) {
-      auto const info = classifyShapeOperand(shapeVal);
+      auto info = classifyShapeOperand(shapeVal);
+      // ``x(0:)`` states only its lower bound: the extent is that of its actual.
+      if (auto decl = arrayVal.getDefiningOp<hlfir::DeclareOp>(); decl && info.extents.empty())
+        info = classifyShapeOperand(aliasedStorage(decl).getShape());
       if (dim < info.extents.size()) {
         auto s = buildIndexExpr(info.extents[dim], d + 1);
         if (!s.empty() && s != "?") return s;

@@ -91,7 +91,7 @@ def build_c_interface(
     tpl = _load("c_interface.f90.in")
     header_lines: list[str] = []
     body_lines: list[str] = []
-    for a in _dace_call_order(frozen, dace_arglist):
+    for a in dace_call_order(frozen, dace_arglist):
         if isinstance(a, str):
             # Shape-only free symbol: pass-by-value int, except pgrid symbols
             # (dace_user_comm/dace_user_comm_size) which have non-int dtypes.
@@ -116,7 +116,7 @@ def build_c_interface(
             body_lines.append(f"      {fortran_c_type(a.dtype)}, value :: {a.sdfg_name}")
         else:
             body_lines.append(f"      type(c_ptr), value :: {a.sdfg_name}")
-    init_syms = _init_sym_names(frozen, init_symbols)
+    init_syms = init_sym_names(frozen, init_symbols)
     init_arg_decls = "".join(f"      {_init_symbol_decl(s, frozen)} :: {s}\n" for s in init_syms)
     rendered = tpl.format(
         entry=iface.entry,
@@ -183,7 +183,7 @@ def _mpi_comm_local(sdfg_name: str) -> str:
     return f"{sdfg_name}__commc"
 
 
-def _init_sym_names(frozen: FrozenSignature, init_symbols: Sequence[str] | None = None) -> list:
+def init_sym_names(frozen: FrozenSignature, init_symbols: Sequence[str] | None = None) -> list:
     """Symbol list for __dace_init_<entry>.
 
     ``init_symbols`` is what the compiled ``__dace_init`` really declares (read from its header): DaCe takes only the
@@ -194,7 +194,7 @@ def _init_sym_names(frozen: FrozenSignature, init_symbols: Sequence[str] | None 
     return sorted(s for s in frozen.free_symbols if not s.startswith("__dace"))
 
 
-def _dace_call_order(frozen: FrozenSignature, dace_arglist: Sequence[str]) -> list[FrozenArg | str]:
+def dace_call_order(frozen: FrozenSignature, dace_arglist: Sequence[str]) -> list[FrozenArg | str]:
     """The exact __program_<entry> argument order DaCe codegen emitted
     (dace_arglist = CompiledSDFG._sig). Each name resolves to its FrozenArg;
     unmatched names are free symbols, yielded as str. No dace_arglist -> falls
@@ -913,9 +913,9 @@ def build_wrapper_tail(
             return f"c_loc({actual})"
         return actual
 
-    call_args = ",  &\n".join(f"      {_call_actual(a)}" for a in _dace_call_order(frozen, dace_arglist))
+    call_args = ",  &\n".join(f"      {_call_actual(a)}" for a in dace_call_order(frozen, dace_arglist))
     call_block = tpl.format(
-        entry=iface.entry, call_arg_list=call_args, init_call_args=", ".join(_init_sym_names(frozen, init_symbols))
+        entry=iface.entry, call_arg_list=call_args, init_call_args=", ".join(init_sym_names(frozen, init_symbols))
     )
 
     copy_out_lines: list[str] = []
