@@ -23,10 +23,22 @@ from dace_fortran.bindings.flatten_plan import FlattenPlan
 from dace_fortran.bindings.fortran_interface import OriginalInterface
 from dace_fortran.bindings.frozen_signature import FrozenSignature
 
+# A symbol the SDFG names after an array or scalar: its offset, extent, presence, allocation status or an element.
+_DERIVED_SYMBOL = re.compile(r"(offset_|__sym_)?(\w+?)(_d\d+|_present|_allocated|(?:_\d+)+)?")
+
 
 def _renamed(text: str, names: dict[str, str]) -> str:
-    """``text`` with the arrays and scalars of ``names`` renamed, also in their extent and offset symbols."""
-    return re.sub(r"\b(offset_)?(\w+?)(_d\d+)?\b", lambda m: (m[1] or "") + names.get(m[2], m[2]) + (m[3] or ""), text)
+    """``text`` with the arrays and scalars of ``names`` renamed, also in the symbols derived from them."""
+
+    def rename(match: re.Match[str]) -> str:
+        if match[0] in names:
+            return names[match[0]]
+        parts = _DERIVED_SYMBOL.fullmatch(match[0])
+        if parts is None or parts[2] not in names:
+            return match[0]
+        return (parts[1] or "") + names[parts[2]] + (parts[3] or "")
+
+    return re.sub(r"\b\w+\b", rename, text)
 
 
 def _with_names(frozen: FrozenSignature, names: dict[str, str]) -> FrozenSignature:
@@ -103,8 +115,9 @@ def emit_bindings(
         a.sdfg_name: a.fortran_name for a in frozen.args if a.sdfg_name not in dummies and a.fortran_name in dummies
     }
     wrapper = _with_names(frozen, reserved)
-    call_order = [a if isinstance(a, str) else a.sdfg_name for a in dace_call_order(frozen, dace_arglist)]
-    call_order = tuple(_renamed(n, reserved) for n in call_order)
+    call_order = tuple(
+        _renamed(a if isinstance(a, str) else a.sdfg_name, reserved) for a in dace_call_order(frozen, dace_arglist)
+    )
     init_order = tuple(_renamed(n, reserved) for n in init_sym_names(frozen, init_symbols))
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
