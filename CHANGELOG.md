@@ -7,6 +7,10 @@ All notable changes to dace-fortran. `helpers/release_patch.sh` adds a section p
 (unreleased work accumulates under `## Unreleased` below; releases are cut from a clean main
 whose CI is green).
 
+## Unreleased
+
+- The CI runners and the container recipe use Ubuntu 26.04 and GCC 16.2 (before: Ubuntu 24.04 and GCC 13.3).
+
 ## 2.0.0a14 (2027-01-01)
 
 - An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past

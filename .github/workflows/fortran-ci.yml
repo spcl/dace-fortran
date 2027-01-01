@@ -64,7 +64,7 @@ jobs:
         - llvm: '23'
           lane: fast
     name: test-fortran (llvm${{ matrix.llvm }}, ${{ matrix.lane }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # heavy-qe: test_h_psi_numerical_correctness's own pytest timeout is 120 minutes.
     timeout-minutes: ${{ matrix.lane == 'heavy-qe' && 150 || matrix.lane == 'heavy-atmo' && 110 || matrix.lane == 'e2e-graupel' && 45 || 75 }}
     env:
