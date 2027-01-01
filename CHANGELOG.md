@@ -5,7 +5,7 @@
 
 All notable changes to dace-fortran 1.x, the line following upstream DaCe `main`.
 
-## Unreleased
+## 1.7.5 (2027-01-01)
 
 - An array element passed to a rank-1 dummy that the callee uses as a whole (`var = 0`, `sum(var)`) no longer indexes past
   the first dimension of the array. The numbers were right only in column-major layout. The dummy is now a view, or the
